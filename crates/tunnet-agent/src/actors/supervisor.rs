@@ -250,17 +250,19 @@ impl Actor for AgentSupervisor {
         // valid across supervised restarts (restart is in place).
         #[cfg(feature = "managed")]
         if let Some(control) = &control_actor {
+            use super::control::SetDataPlaneActors;
             #[cfg(feature = "posture")]
             use super::control::SetPostureActor;
-            use super::control::{SetDataPlaneActor, SetRouteActor};
             let mut route_ref = None;
             let mut dataplane_ref = None;
             if let Ok(children) = dataplane_sup.ask(GetDataPlaneChildren).await {
                 route_ref = children.route_actor;
                 dataplane_ref = children.dataplane_actor;
             }
-            let _ = control.tell(SetRouteActor(route_ref)).send().await;
-            let _ = control.tell(SetDataPlaneActor(dataplane_ref)).send().await;
+            let _ = control
+                .tell(SetDataPlaneActors(route_ref, dataplane_ref))
+                .send()
+                .await;
             #[cfg(feature = "posture")]
             let _ = control
                 .tell(SetPostureActor(posture_actor.clone()))
