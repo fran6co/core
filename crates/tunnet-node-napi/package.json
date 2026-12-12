@@ -12,6 +12,12 @@
     }
   },
   "license": "MPL-2.0",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/tunnetio/core.git",
+    "directory": "crates/tunnet-node-napi"
+  },
+  "homepage": "https://github.com/tunnetio/core#readme",
   "publishConfig": {
     "registry": "https://registry.npmjs.org/",
     "access": "public"
@@ -49,13 +55,11 @@
     "build:debug": "napi build --platform --manifest-path ./Cargo.toml --js binding.js --dts binding.d.ts --esm && bun run build:ts",
     "build:ts": "tsc -p tsconfig.json",
     "create-npm-dirs": "napi create-npm-dirs",
-    "prepublishOnly": "napi prepublish -t npm --no-gh-release",
     "version": "napi version"
   },
   "optionalDependencies": {
     "@tunnet/sdk-linux-x64-gnu": "0.3.0",
     "@tunnet/sdk-linux-arm64-gnu": "0.3.0",
-    "@tunnet/sdk-darwin-x64": "0.3.0",
     "@tunnet/sdk-darwin-arm64": "0.3.0",
     "@tunnet/sdk-win32-x64-msvc": "0.3.0",
     "@tunnet/sdk-win32-arm64-msvc": "0.3.0",
