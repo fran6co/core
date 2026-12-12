@@ -243,6 +243,10 @@ jobs:
           name: npm-tarballs
           path: tarballs
 
+      # A trusted-publisher token cannot list staged versions, so a failed run
+      # cannot resume by itself. Recovery: reject the versions this run staged
+      # (`npm stage list`, then `npm stage reject <id>`, or the Staged Packages
+      # tab on npmjs.com), then re-run the job.
       - name: Stage packages
         shell: bash
         env:
@@ -250,6 +254,11 @@ jobs:
         run: |
           set -euo pipefail
           cd tarballs
+          staged=()
           while read -r tarball; do
-            npm stage publish "./$tarball" --access public --tag "$NPM_TAG"
+            if ! npm stage publish "./$tarball" --access public --tag "$NPM_TAG"; then
+              echo "::error::Staging $tarball failed. Already staged by this run: ${staged[*]:-none}. Reject those, then re-run."
+              exit 1
+            fi
+            staged+=("$tarball")
           done < order.txt
