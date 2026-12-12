@@ -20,8 +20,8 @@ send = ["tunnet-core/send", "dep:iroh-blobs"]
 serve = ["tunnet-core/serve"]
 
 [dependencies]
-tunnet-common = { version = "0.10.0", path = "../tunnet-common", default-features = false }
-tunnet-core = { version = "0.10.0", path = "../tunnet-core", default-features = false }
+tunnet-common = { version = "0.10.1", path = "../tunnet-common", default-features = false }
+tunnet-core = { version = "0.10.1", path = "../tunnet-core", default-features = false }
 
 tokio.workspace = true
 thiserror.workspace = true
