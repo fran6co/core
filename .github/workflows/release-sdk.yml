@@ -60,12 +60,18 @@ jobs:
       fail-fast: false
       matrix:
         include:
+          # napi-cross links against an old glibc. RUSTFLAGS replaces the mold
+          # flags .cargo/config.toml sets for x86_64-unknown-linux-gnu, which its
+          # gcc rejects.
           - host: ubuntu-latest
             target: x86_64-unknown-linux-gnu
             build: --use-napi-cross
+            cc: clang
+            rustflags: -C debuginfo=0
           - host: ubuntu-latest
             target: aarch64-unknown-linux-gnu
             build: --use-napi-cross
+            cc: clang
           - host: ubuntu-latest
             target: x86_64-unknown-linux-musl
             build: -x
@@ -109,12 +115,17 @@ jobs:
         shell: bash
         run: npm version "${{ needs.meta.outputs.version }}" --no-git-tag-version --allow-same-version
 
+      # Only export what a target needs: cc-rs treats an empty TARGET_CC as the compiler.
       - name: Build
         shell: bash
-        env:
-          TARGET_CC: ${{ contains(matrix.target, 'linux-gnu') && 'clang' || '' }}
-          TARGET_CXX: ${{ contains(matrix.target, 'linux-gnu') && 'clang++' || '' }}
-        run: bun run build:native --target ${{ matrix.target }} ${{ matrix.build }}
+        run: |
+          if [ -n "${{ matrix.cc }}" ]; then
+            export TARGET_CC="${{ matrix.cc }}" TARGET_CXX="${{ matrix.cc }}++"
+          fi
+          if [ -n "${{ matrix.rustflags }}" ]; then
+            export RUSTFLAGS="${{ matrix.rustflags }}"
+          fi
+          bun run build:native --target ${{ matrix.target }} ${{ matrix.build }}
 
       - uses: actions/upload-artifact@v7
         with:
