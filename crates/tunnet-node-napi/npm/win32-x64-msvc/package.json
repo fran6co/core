@@ -9,6 +9,11 @@
     "tunnet-node.win32-x64-msvc.node"
   ],
   "license": "MPL-2.0",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/tunnetio/core.git",
+    "directory": "crates/tunnet-node-napi/npm/win32-x64-msvc"
+  },
   "engines": {
     "node": ">= 18"
   },
