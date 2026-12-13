@@ -278,6 +278,9 @@ pub struct DesiredRoutes {
     /// destinations are routed through the TUN.
     pub remote_subnets: Vec<Ipv4Net>,
     pub peer_routes: Vec<Ipv4Net>,
+    /// The TUN's own addresses. The kernel routes to them are its own, so
+    /// they are never removed.
+    pub local_addrs: Vec<Ipv4Addr>,
     pub has_exit: bool,
     pub underlay_hosts: Vec<Ipv4Addr>,
     /// When set, tests and callers skip live underlay discovery.
@@ -480,6 +483,11 @@ impl RouteEngine {
             if matches_want {
                 continue;
             }
+            let own_addr =
+                k.dest.prefix_len() == 32 && desired.local_addrs.contains(&k.dest.addr());
+            if tun_owned && own_addr {
+                continue;
+            }
             if tun_owned && !want.iter().any(|w| w.dest == k.dest && w.gateway.is_none()) {
                 if !to_del.iter().any(|d| d.identity() == k.identity()) {
                     to_del.push(k.clone());
@@ -620,8 +628,8 @@ fn resolve_if_index(name: &str) -> Option<u32> {
 pub fn desired_from_membership(
     ifname: &str,
     profile: &DeviceProfile,
-    _assigned_ipv4: Ipv4Addr,
-    _prefix: u8,
+    local_addrs: &[Ipv4Addr],
+    peer_ips: &[Ipv4Addr],
     remote_subnets: &[Ipv4Net],
     has_exit: bool,
     underlay_hosts: &[Ipv4Addr],
@@ -631,15 +639,26 @@ pub fn desired_from_membership(
         tun_if_index: resolve_if_index(ifname),
         profile: profile.clone(),
         remote_subnets: remote_subnets.to_vec(),
-        peer_routes: vec![],
+        peer_routes: peer_routes(local_addrs, peer_ips),
+        local_addrs: local_addrs.to_vec(),
         has_exit,
         underlay_hosts: underlay_hosts.to_vec(),
         underlay: None,
     }
 }
 
+/// One host route per peer, never one for an address of our own.
+fn peer_routes(local_addrs: &[Ipv4Addr], peer_ips: &[Ipv4Addr]) -> Vec<Ipv4Net> {
+    peer_ips
+        .iter()
+        .filter(|ip| !local_addrs.contains(ip))
+        .map(|ip| Ipv4Net::from(*ip))
+        .collect()
+}
+
 pub fn desired_direct(
     ifname: &str,
+    local_addrs: &[Ipv4Addr],
     peer_ips: &[Ipv4Addr],
     underlay_hosts: &[Ipv4Addr],
 ) -> DesiredRoutes {
@@ -648,7 +667,8 @@ pub fn desired_direct(
         tun_if_index: resolve_if_index(ifname),
         profile: DeviceProfile::default(),
         remote_subnets: vec![],
-        peer_routes: peer_ips.iter().map(|ip| Ipv4Net::from(*ip)).collect(),
+        peer_routes: peer_routes(local_addrs, peer_ips),
+        local_addrs: local_addrs.to_vec(),
         has_exit: false,
         underlay_hosts: underlay_hosts.to_vec(),
         underlay: None,
@@ -747,6 +767,7 @@ mod tests {
             profile: DeviceProfile::default(),
             remote_subnets: vec![],
             peer_routes: vec!["10.99.0.5/32".parse().unwrap()],
+            local_addrs: vec![],
             has_exit: false,
             underlay_hosts: vec![],
             underlay: Some(underlay()),
@@ -766,6 +787,7 @@ mod tests {
             profile,
             remote_subnets: vec![],
             peer_routes: vec![],
+            local_addrs: vec![],
             has_exit: true,
             underlay_hosts: vec!["1.2.3.4".parse().unwrap()],
             underlay: Some(underlay()),
@@ -1071,6 +1093,7 @@ mod tests {
             profile: DeviceProfile::default(),
             remote_subnets: vec![],
             peer_routes: vec!["10.7.0.2/32".parse().unwrap()],
+            local_addrs: vec![],
             has_exit: false,
             underlay_hosts: vec![],
             underlay: Some(underlay()),
@@ -1080,6 +1103,50 @@ mod tests {
         let kernel = state.lock().unwrap().kernel.clone();
         assert!(!kernel.contains(&mesh));
         assert!(kernel.contains(&host));
+    }
+
+    #[tokio::test]
+    async fn own_address_route_is_left_alone() {
+        // Linux lists the local-table route for the TUN's own address, and
+        // deleting it from the main table fails, which failed bring-up.
+        let own = spec_tun("10.7.0.3/32", 9);
+        let state = Arc::new(Mutex::new(MockState {
+            kernel: [own.clone()].into(),
+            fail_delete: [own.identity()].into(),
+            ..Default::default()
+        }));
+        let mut r = reconciler(MockBackend {
+            state: state.clone(),
+        });
+        let mut desired = desired_from_membership(
+            "tun0",
+            &DeviceProfile::default(),
+            &["10.7.0.3".parse().unwrap()],
+            &[],
+            &[],
+            false,
+            &[],
+        );
+        desired.tun_if_index = Some(9);
+        desired.underlay = Some(underlay());
+        r.reconcile(&desired).await.unwrap();
+        let s = state.lock().unwrap();
+        assert!(s.delete_calls.is_empty());
+        assert!(s.kernel.contains(&own));
+    }
+
+    #[test]
+    fn membership_routes_each_peer_but_not_self() {
+        let desired = desired_from_membership(
+            "tun0",
+            &DeviceProfile::default(),
+            &["10.7.0.3".parse().unwrap()],
+            &["10.7.0.2".parse().unwrap(), "10.7.0.3".parse().unwrap()],
+            &[],
+            false,
+            &[],
+        );
+        assert_eq!(desired.peer_routes, vec!["10.7.0.2/32".parse().unwrap()]);
     }
 
     #[tokio::test]
@@ -1094,6 +1161,7 @@ mod tests {
             profile: DeviceProfile::default(),
             remote_subnets: vec![],
             peer_routes: vec!["10.7.0.2/32".parse().unwrap()],
+            local_addrs: vec![],
             has_exit: false,
             underlay_hosts: vec![],
             underlay: Some(underlay()),
