@@ -15,7 +15,16 @@ pub fn best_tier() -> SealTier {
     }
     #[cfg(target_os = "macos")]
     {
-        SealTier::Keychain
+        // Root has no keychain the CLI and daemon share: `sudo` keeps the
+        // caller's login keychain, and a System keychain item is readable
+        // only by the binary that wrote it, so any upgrade loses it. Root's
+        // state files are already root-only, so derive as on Linux.
+        // SAFETY: geteuid has no preconditions.
+        if unsafe { libc::geteuid() } == 0 {
+            SealTier::Derived
+        } else {
+            SealTier::Keychain
+        }
     }
     #[cfg(not(any(windows, target_os = "macos", target_os = "android")))]
     {
