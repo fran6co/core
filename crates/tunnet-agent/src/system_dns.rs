@@ -33,8 +33,8 @@ use std::net::{IpAddr, Ipv4Addr};
 use std::sync::Arc;
 
 use osdns::{
-    Capabilities, ConflictPolicy, DnsConfig, DnsManager, DnsScope, InterfaceSelector, Lease,
-    RecoveryOutcome, RestoreFailure,
+    BackendKind, Capabilities, ConflictPolicy, DnsConfig, DnsManager, DnsScope, InterfaceSelector,
+    Lease, RecoveryOutcome, RestoreFailure,
 };
 
 /// Owner tag for every lease, journal record, and platform ownership marker.
@@ -133,7 +133,7 @@ impl DnsController {
             return self.apply_fresh(ifname, resolver_ip, suffix);
         }
         let caps = self.manager.capabilities()?;
-        let config = desired_config(&caps, tun_selector(ifname), resolver_ip, suffix)?;
+        let config = desired_config(&caps, tun_selector(&caps, ifname), resolver_ip, suffix)?;
         // `apply`/`update` validate again before mutation, so no separate
         // preflight is needed here: osdns guarantees every explicitly
         // requested semantic is representable when these succeed.
@@ -216,7 +216,7 @@ impl DnsController {
 
     fn apply_fresh(&self, ifname: &str, resolver_ip: Ipv4Addr, suffix: &str) -> osdns::Result<()> {
         let caps = self.manager.capabilities()?;
-        let config = desired_config(&caps, tun_selector(ifname), resolver_ip, suffix)?;
+        let config = desired_config(&caps, tun_selector(&caps, ifname), resolver_ip, suffix)?;
         match self.manager.apply(&config) {
             Ok(lease) => {
                 if lease.is_noop() {
@@ -267,8 +267,16 @@ impl DnsController {
 /// `osdns` resolves the name to a native incarnation (Linux ifindex, Windows
 /// GUID, macOS service UUID, plus backend identity evidence) at apply time.
 /// The lease owns that incarnation, so Tunnet never resolves OS identity.
-fn tun_selector(ifname: &str) -> InterfaceSelector {
-    InterfaceSelector::Name(OsString::from(ifname))
+///
+/// macOS scopes DNS per network service and a utun has none, so osdns can't
+/// resolve it by name. The split-DNS config there is only an
+/// `/etc/resolver` file, which needs no service: use the default scope.
+fn tun_selector(caps: &Capabilities, ifname: &str) -> InterfaceSelector {
+    if caps.backend == BackendKind::MacosSystemConfiguration {
+        InterfaceSelector::Default
+    } else {
+        InterfaceSelector::Name(OsString::from(ifname))
+    }
 }
 
 /// Tunnet's capability-driven DNS strategy.
@@ -492,6 +500,20 @@ mod tests {
             .build()
             .unwrap();
         assert_eq!(config.routing_domains().len(), 2);
+    }
+
+    #[test]
+    fn macos_backend_scopes_tun_by_default_service() {
+        let macos = Capabilities::new(BackendKind::MacosSystemConfiguration);
+        assert!(matches!(
+            tun_selector(&macos, "utun9"),
+            InterfaceSelector::Default
+        ));
+        let other = Capabilities::new(BackendKind::Fake);
+        assert!(matches!(
+            tun_selector(&other, "utun9"),
+            InterfaceSelector::Name(_)
+        ));
     }
 
     #[test]
