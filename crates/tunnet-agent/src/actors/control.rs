@@ -317,6 +317,7 @@ impl ControlPlaneActor {
                         let _ = dataplane_actor
                             .tell(super::dataplane::ApplyMembershipRoutes {
                                 remote_subnets,
+                                peer_ips: m.ipv4_peers.iter().map(|p| p.ip).collect(),
                                 profile: m.device_profile.clone(),
                                 version: network_version,
                             })

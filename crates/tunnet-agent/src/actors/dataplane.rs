@@ -209,21 +209,20 @@ impl DataPlaneActor {
     fn desired_routes(&self) -> crate::system_routes::DesiredRoutes {
         let mut desired = if self.cfg.is_direct {
             let peer_ips: Vec<Ipv4Addr> = self.node.routes.peers().iter().map(|p| p.ip).collect();
-            crate::system_routes::desired_direct(self.ifname(), &peer_ips, &self.cfg.underlay_hosts)
+            crate::system_routes::desired_direct(
+                self.ifname(),
+                &self.cfg.local_addrs,
+                &peer_ips,
+                &self.cfg.underlay_hosts,
+            )
         } else {
-            let (remote_subnets, profile, has_exit) =
+            let (remote_subnets, peer_ips, profile, has_exit) =
                 route_snapshot(&self.node, self.cfg.is_direct, self.cfg.network_id);
-            let first = self
-                .cfg
-                .local_addrs
-                .first()
-                .copied()
-                .unwrap_or(std::net::Ipv4Addr::LOCALHOST);
             desired_from_membership(
                 self.ifname(),
                 &profile,
-                first,
-                32,
+                &self.cfg.local_addrs,
+                &peer_ips,
                 &remote_subnets,
                 has_exit,
                 &self.cfg.underlay_hosts,
@@ -454,9 +453,19 @@ fn route_snapshot(
     node: &CoreNode,
     is_direct: bool,
     network_id: Uuid,
-) -> (Vec<ipnet::Ipv4Net>, tunnet_common::DeviceProfile, bool) {
+) -> (
+    Vec<ipnet::Ipv4Net>,
+    Vec<Ipv4Addr>,
+    tunnet_common::DeviceProfile,
+    bool,
+) {
     if is_direct {
-        return (vec![], tunnet_common::DeviceProfile::default(), false);
+        return (
+            vec![],
+            vec![],
+            tunnet_common::DeviceProfile::default(),
+            false,
+        );
     }
     if let Some(snap) = tunnet_core::state::load_snapshot_cache(&node.paths)
         && let Some(m) = snap.memberships.iter().find(|m| m.network_id == network_id)
@@ -467,10 +476,16 @@ fn route_snapshot(
             .filter(|r| r.via_endpoint_id != node.identity.endpoint_id_hex())
             .map(|r| r.cidr)
             .collect();
+        let peer_ips = m.ipv4_peers.iter().map(|p| p.ip).collect();
         let has_exit = m.device_profile.exit_node_endpoint_id.is_some();
-        return (remote_subnets, m.device_profile.clone(), has_exit);
+        return (remote_subnets, peer_ips, m.device_profile.clone(), has_exit);
     }
-    (vec![], tunnet_common::DeviceProfile::default(), false)
+    (
+        vec![],
+        vec![],
+        tunnet_common::DeviceProfile::default(),
+        false,
+    )
 }
 
 // ---------------------------------------------------------------------------
@@ -487,6 +502,7 @@ pub struct BringDown;
 /// the actor.
 pub struct ApplyMembershipRoutes {
     pub remote_subnets: Vec<ipnet::Ipv4Net>,
+    pub peer_ips: Vec<Ipv4Addr>,
     pub profile: tunnet_common::DeviceProfile,
     pub version: u64,
 }
@@ -498,17 +514,11 @@ impl Message<ApplyMembershipRoutes> for DataPlaneActor {
         #[cfg(not(target_os = "android"))]
         if self.up && !self.cfg.is_direct {
             let has_exit = msg.profile.exit_node_endpoint_id.is_some();
-            let first = self
-                .cfg
-                .local_addrs
-                .first()
-                .copied()
-                .unwrap_or(std::net::Ipv4Addr::LOCALHOST);
             let mut desired = desired_from_membership(
-                &self.cfg.ifname,
+                self.ifname(),
                 &msg.profile,
-                first,
-                32,
+                &self.cfg.local_addrs,
+                &msg.peer_ips,
                 &msg.remote_subnets,
                 has_exit,
                 &self.cfg.underlay_hosts,
@@ -782,6 +792,7 @@ mod tests {
         actor
             .ask(ApplyMembershipRoutes {
                 remote_subnets: vec!["10.20.0.0/16".parse().unwrap()],
+                peer_ips: vec![],
                 profile: Default::default(),
                 version: 1,
             })

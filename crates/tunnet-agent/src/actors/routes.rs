@@ -406,6 +406,7 @@ mod tests {
             profile: DeviceProfile::default(),
             remote_subnets: vec![],
             peer_routes: vec![],
+            local_addrs: vec![],
             has_exit: false,
             underlay_hosts: vec![],
             underlay: Some(UnderlayInfo {
