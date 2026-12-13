@@ -207,23 +207,22 @@ impl DataPlaneActor {
 
     #[cfg(not(target_os = "android"))]
     fn desired_routes(&self) -> crate::system_routes::DesiredRoutes {
+        let peer_ips = routed_peer_ips(&self.node.routes);
         let mut desired = if self.cfg.is_direct {
-            let peer_ips: Vec<Ipv4Addr> = self.node.routes.peers().iter().map(|p| p.ip).collect();
-            crate::system_routes::desired_direct(self.ifname(), &peer_ips, &self.cfg.underlay_hosts)
+            crate::system_routes::desired_direct(
+                self.ifname(),
+                &self.cfg.local_addrs,
+                &peer_ips,
+                &self.cfg.underlay_hosts,
+            )
         } else {
             let (remote_subnets, profile, has_exit) =
                 route_snapshot(&self.node, self.cfg.is_direct, self.cfg.network_id);
-            let first = self
-                .cfg
-                .local_addrs
-                .first()
-                .copied()
-                .unwrap_or(std::net::Ipv4Addr::LOCALHOST);
             desired_from_membership(
                 self.ifname(),
                 &profile,
-                first,
-                32,
+                &self.cfg.local_addrs,
+                &peer_ips,
                 &remote_subnets,
                 has_exit,
                 &self.cfg.underlay_hosts,
@@ -473,6 +472,13 @@ fn route_snapshot(
     (vec![], tunnet_common::DeviceProfile::default(), false)
 }
 
+/// Overlay IPs of every peer in the routing table. Snapshots and deltas both
+/// update the table, so routes built from it follow peers joining and leaving.
+#[cfg(not(target_os = "android"))]
+fn routed_peer_ips(routes: &tunnet_core::RoutingTable) -> Vec<Ipv4Addr> {
+    routes.peers().iter().map(|p| p.ip).collect()
+}
+
 // ---------------------------------------------------------------------------
 // Messages
 // ---------------------------------------------------------------------------
@@ -480,15 +486,14 @@ fn route_snapshot(
 pub struct BringUp;
 pub struct BringDown;
 
-/// Routes from an accepted managed snapshot. Control doesn't own the device,
-/// so the data plane adds its live interface and underlay escape hosts and
-/// applies them only while up; while down, bring-up reads the snapshot cache.
+/// Reapplies managed routes after an accepted snapshot or delta. Control
+/// doesn't own the device, so the data plane builds the routes from the
+/// routing table and snapshot cache and applies them only while up; while
+/// down, bring-up builds them the same way.
 /// Failures are logged, not returned: an `Err` reply to a `tell` would stop
 /// the actor.
 #[cfg_attr(target_os = "android", allow(dead_code))]
 pub struct ApplyMembershipRoutes {
-    pub remote_subnets: Vec<ipnet::Ipv4Net>,
-    pub profile: tunnet_common::DeviceProfile,
     pub version: u64,
 }
 
@@ -498,25 +503,7 @@ impl Message<ApplyMembershipRoutes> for DataPlaneActor {
     async fn handle(&mut self, msg: ApplyMembershipRoutes, _ctx: &mut Context<Self, Self::Reply>) {
         #[cfg(not(target_os = "android"))]
         if self.up && !self.cfg.is_direct {
-            let has_exit = msg.profile.exit_node_endpoint_id.is_some();
-            let first = self
-                .cfg
-                .local_addrs
-                .first()
-                .copied()
-                .unwrap_or(std::net::Ipv4Addr::LOCALHOST);
-            let mut desired = desired_from_membership(
-                self.ifname(),
-                &msg.profile,
-                first,
-                32,
-                &msg.remote_subnets,
-                has_exit,
-                &self.cfg.underlay_hosts,
-            );
-            if let Some(index) = self.tun_if_index {
-                desired.tun_if_index = Some(index);
-            }
+            let desired = self.desired_routes();
             let applied = tokio::time::timeout(
                 std::time::Duration::from_secs(15),
                 self.route_actor.ask(ApplyDesiredRoutes {
@@ -781,16 +768,71 @@ mod tests {
         );
         actor.wait_for_startup().await;
         actor
-            .ask(ApplyMembershipRoutes {
-                remote_subnets: vec!["10.20.0.0/16".parse().unwrap()],
-                profile: Default::default(),
-                version: 1,
-            })
+            .ask(ApplyMembershipRoutes { version: 1 })
             .await
             .expect("no-op while down");
         let status: DataPlaneStatus = actor.ask(GetStatus).await.expect("status");
         assert!(!status.up);
         actor.stop_gracefully().await.expect("stop");
+    }
+
+    /// A peer added by a delta gets a route, and a removed one loses it.
+    #[cfg(not(target_os = "android"))]
+    #[test]
+    fn delta_peers_follow_membership_routes() {
+        let peer = |id: &str, ip: &str| tunnet_common::PeerEntry {
+            ip: ip.parse().unwrap(),
+            endpoint_id: id.into(),
+            hostname: id.into(),
+            tags: vec![],
+            ssh_host_key: None,
+        };
+        let peer_routes = |routes: &tunnet_core::RoutingTable| {
+            let mut routes = desired_from_membership(
+                "tun0",
+                &Default::default(),
+                &["10.7.0.1".parse().unwrap()],
+                &routed_peer_ips(routes),
+                &[],
+                false,
+                &[],
+            )
+            .peer_routes;
+            routes.sort();
+            routes
+        };
+        let (self_id, a, b) = ("a".repeat(64), "b".repeat(64), "c".repeat(64));
+        let network = Uuid::nil();
+        let routes = tunnet_core::RoutingTable::new();
+        routes.replace(
+            &[peer(&a, "10.7.0.2")],
+            &[],
+            &[],
+            &[],
+            &Default::default(),
+            &Default::default(),
+            "office",
+            network,
+            &self_id,
+            1,
+        );
+        routes.apply_peer_delta(network, &[peer(&b, "10.7.0.3")], &[], 2, &self_id, "office");
+        assert_eq!(
+            peer_routes(&routes),
+            vec![
+                "10.7.0.2/32".parse().unwrap(),
+                "10.7.0.3/32".parse().unwrap()
+            ]
+        );
+        routes.apply_peer_delta(
+            network,
+            &[],
+            std::slice::from_ref(&a),
+            3,
+            &self_id,
+            "office",
+        );
+        assert_eq!(peer_routes(&routes), vec!["10.7.0.3/32".parse().unwrap()]);
     }
 
     #[tokio::test]

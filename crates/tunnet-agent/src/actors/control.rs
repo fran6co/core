@@ -293,12 +293,6 @@ impl ControlPlaneActor {
                     );
                     node.pool.reconcile().await;
                     node.tunnel_pool.reconcile().await;
-                    let remote_subnets = m
-                        .subnet_routes
-                        .iter()
-                        .filter(|r| r.via_endpoint_id != self.cfg.transport.endpoint_id)
-                        .map(|r| r.cidr)
-                        .collect::<Vec<_>>();
                     // Saved before BringUp, which builds routes from it.
                     if let Err(error) =
                         tunnet_core::state::save_snapshot_cache(&self.cfg.paths, &snap)
@@ -316,8 +310,6 @@ impl ControlPlaneActor {
                     if let Some(dataplane_actor) = &self.cfg.dataplane_actor {
                         let _ = dataplane_actor
                             .tell(super::dataplane::ApplyMembershipRoutes {
-                                remote_subnets,
-                                profile: m.device_profile.clone(),
                                 version: network_version,
                             })
                             .await;
@@ -403,6 +395,13 @@ impl ControlPlaneActor {
                 }
                 node.pool.reconcile().await;
                 node.tunnel_pool.reconcile().await;
+                if let Some(dataplane_actor) = &self.cfg.dataplane_actor {
+                    let _ = dataplane_actor
+                        .tell(super::dataplane::ApplyMembershipRoutes {
+                            version: delta.version,
+                        })
+                        .await;
+                }
                 tracing::info!(
                     v = delta.version,
                     added = delta.added.len(),
