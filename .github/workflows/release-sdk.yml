@@ -1,9 +1,9 @@
 name: Release SDK
 
 # Builds the @tunnet/sdk native binding for every target on pull requests that
-# touch the SDK, and on a v* tag stages @tunnet/sdk, its platform packages and the
-# `tunnet` alias on npm with trusted publishing. A maintainer approves the staged
-# versions on npmjs.com.
+# touch the SDK, and on a v* tag publishes @tunnet/sdk, its platform packages and
+# the `tunnet` alias to npm with trusted publishing (OIDC, provenance). The publish
+# job runs in the protected production environment.
 
 on:
   push:
@@ -219,7 +219,7 @@ jobs:
           if-no-files-found: error
 
   publish:
-    name: Stage on npm
+    name: Publish to npm
     needs: [meta, package]
     if: github.event_name == 'push' && github.ref_type == 'tag'
     runs-on: ubuntu-latest
@@ -234,31 +234,29 @@ jobs:
           registry-url: https://registry.npmjs.org
           package-manager-cache: false
 
-      # Staged publishing needs npm 11.15 or later.
+      # Trusted publishing needs npm 11.5.1 or later.
       - name: Update npm
-        run: npm install -g npm@^11.15.0
+        run: npm install -g npm@^11.5.1
 
       - uses: actions/download-artifact@v8
         with:
           name: npm-tarballs
           path: tarballs
 
-      # A trusted-publisher token cannot list staged versions, so a failed run
-      # cannot resume by itself. Recovery: reject the versions this run staged
-      # (`npm stage list`, then `npm stage reject <id>`, or the Staged Packages
-      # tab on npmjs.com), then re-run the job.
-      - name: Stage packages
+      # Published versions are immutable, so a re-run skips the tarballs an earlier
+      # attempt already published and continues with the rest.
+      - name: Publish packages
         shell: bash
         env:
           NPM_TAG: ${{ needs.meta.outputs.npm-tag }}
         run: |
           set -euo pipefail
           cd tarballs
-          staged=()
           while read -r tarball; do
-            if ! npm stage publish "./$tarball" --access public --tag "$NPM_TAG"; then
-              echo "::error::Staging $tarball failed. Already staged by this run: ${staged[*]:-none}. Reject those, then re-run."
-              exit 1
+            spec="$(tar xzf "$tarball" -O package/package.json | node -p 'const p = JSON.parse(require("fs").readFileSync(0, "utf8")); p.name + "@" + p.version')"
+            if [ "$(npm view "$spec" version 2>/dev/null)" != "" ]; then
+              echo "$spec is already published, skipping"
+              continue
             fi
-            staged+=("$tarball")
+            npm publish "./$tarball" --access public --tag "$NPM_TAG"
           done < order.txt
