@@ -15,7 +15,16 @@ pub fn best_tier() -> SealTier {
     }
     #[cfg(target_os = "macos")]
     {
-        SealTier::Keychain
+        // Root has no keychain the CLI and daemon share: `sudo` keeps the
+        // caller's login keychain, and a System keychain item is readable
+        // only by the binary that wrote it, so any upgrade loses it. Root's
+        // state files are already root-only, so derive as on Linux.
+        // SAFETY: geteuid has no preconditions.
+        if unsafe { libc::geteuid() } == 0 {
+            SealTier::Derived
+        } else {
+            SealTier::Keychain
+        }
     }
     #[cfg(not(any(windows, target_os = "macos", target_os = "android", target_os = "ios")))]
     {
@@ -27,6 +36,11 @@ pub fn best_tier() -> SealTier {
 #[cfg(windows)]
 pub fn wrap_dek_tpm(dek: &[u8]) -> anyhow::Result<Vec<u8>> {
     windows_dpapi::protect(dek)
+}
+
+#[cfg(not(windows))]
+pub fn wrap_dek_tpm(_dek: &[u8]) -> anyhow::Result<Vec<u8>> {
+    bail!("TPM/DPAPI seal not available on this platform")
 }
 
 #[cfg(windows)]
@@ -41,11 +55,6 @@ pub fn unwrap_dek_tpm(wrapped: &[u8]) -> anyhow::Result<[u8; 32]> {
 }
 
 #[cfg(not(windows))]
-pub fn wrap_dek_tpm(_dek: &[u8]) -> anyhow::Result<Vec<u8>> {
-    bail!("TPM/DPAPI seal not available on this platform")
-}
-
-#[cfg(not(windows))]
 pub fn unwrap_dek_tpm(_wrapped: &[u8]) -> anyhow::Result<[u8; 32]> {
     bail!("TPM/DPAPI seal not available on this platform")
 }
@@ -55,24 +64,24 @@ pub fn store_dek_keychain(dek: &[u8]) -> anyhow::Result<()> {
     macos_keychain::store(dek)
 }
 
-#[cfg(target_os = "macos")]
-pub fn load_dek_keychain() -> anyhow::Result<[u8; 32]> {
-    macos_keychain::load()
-}
-
-#[cfg(target_os = "macos")]
-pub fn delete_dek_keychain() -> anyhow::Result<()> {
-    macos_keychain::delete()
-}
-
 #[cfg(not(target_os = "macos"))]
 pub fn store_dek_keychain(_dek: &[u8]) -> anyhow::Result<()> {
     bail!("Keychain not available on this platform")
 }
 
+#[cfg(target_os = "macos")]
+pub fn load_dek_keychain() -> anyhow::Result<[u8; 32]> {
+    macos_keychain::load()
+}
+
 #[cfg(not(target_os = "macos"))]
 pub fn load_dek_keychain() -> anyhow::Result<[u8; 32]> {
     bail!("Keychain not available on this platform")
+}
+
+#[cfg(target_os = "macos")]
+pub fn delete_dek_keychain() -> anyhow::Result<()> {
+    macos_keychain::delete()
 }
 
 #[cfg(not(target_os = "macos"))]
