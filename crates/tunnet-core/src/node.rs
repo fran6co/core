@@ -32,8 +32,8 @@ use crate::direct::{
 };
 #[cfg(any(feature = "managed", feature = "direct"))]
 use crate::direct::{
-    ConnectivityOptions, apply_connectivity, apply_overlay_addr_filter, endpoint_builder,
-    relay_auth_denied_detail,
+    ConnectivityOptions, DiscoveryOptions, apply_connectivity, apply_overlay_addr_filter,
+    endpoint_builder, relay_auth_denied_detail,
 };
 use crate::identity::AgentIdentity;
 use crate::iroh_pool::ConnPool;
@@ -80,15 +80,21 @@ pub struct CoreNodeConfig {
     pub kind: &'static str, // "agent" | "sdk"
     /// Shared flag updated by posture status; gates ACL rules with `srcPosture`.
     pub src_posture_ok: Option<Arc<arc_swap::ArcSwap<bool>>>,
-    /// Endpoint connectivity (relay preset, DHT, mDNS).
+    /// Address lookup and LAN flags. The relay policy is resolved per mode:
+    /// Direct from `direct_relay` and the network relay config, Managed from
+    /// the control-plane snapshot.
     #[cfg(any(feature = "managed", feature = "direct"))]
-    pub connectivity: ConnectivityOptions,
+    pub discovery: DiscoveryOptions,
     /// Advertise/run shared iroh-gossip (Managed needs this for presence + service relay).
     pub enable_gossip: bool,
     /// Keep all peer connections open (Managed default: true; Direct default: false = on-demand).
     pub keep_alive: bool,
     /// Optional pre-seeded effective config store (agent shares this with policy hooks).
     pub effective_config: Option<crate::EffectiveConfigStore>,
+    /// Direct mode: the node's own relay choice, resolved against the network
+    /// relay config at bootstrap.
+    #[cfg(feature = "direct")]
+    pub direct_relay: crate::direct::DirectRelayInput,
 }
 
 impl Default for CoreNodeConfig {
@@ -101,10 +107,12 @@ impl Default for CoreNodeConfig {
             kind: "sdk",
             src_posture_ok: None,
             #[cfg(any(feature = "managed", feature = "direct"))]
-            connectivity: ConnectivityOptions::default(),
+            discovery: DiscoveryOptions::default(),
             enable_gossip: true,
             keep_alive: true,
             effective_config: None,
+            #[cfg(feature = "direct")]
+            direct_relay: Default::default(),
         }
     }
 }
@@ -144,6 +152,9 @@ pub struct CoreNode {
     /// Per-network Direct runtime (empty in Managed).
     #[cfg(feature = "direct")]
     pub direct: HashMap<Uuid, DirectNetworkRuntime>,
+    /// Live Direct relay policy (None in Managed).
+    #[cfg(feature = "direct")]
+    pub direct_relay: Option<Arc<crate::direct::DirectRelayRuntime>>,
     /// Shared agent Gossip (Managed + Direct).
     pub gossip: Option<iroh_gossip::net::Gossip>,
     /// Unified iroh-docs engine (Direct).
@@ -152,6 +163,8 @@ pub struct CoreNode {
     /// Live presence tables keyed by network id (populated by agent runtime).
     #[cfg(feature = "direct")]
     pub presence_tables: Arc<Mutex<HashMap<Uuid, Arc<PresenceTable>>>>,
+    /// Set by the first [`CoreNode::shutdown`]; later calls do nothing.
+    pub shut_down: Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl CoreNode {
@@ -382,14 +395,12 @@ impl CoreNode {
         );
 
         let secret = SecretKey::from_bytes(&identity.secret_bytes);
-        let connectivity = cfg
-            .connectivity
-            .clone()
-            .with_managed_snapshot(
-                snapshot.connectivity_relays.clone(),
-                snapshot.connectivity_relay_fallback,
-            )
-            .context("resolve managed relay policy from control-plane snapshot")?;
+        let connectivity = ConnectivityOptions::managed(
+            cfg.discovery,
+            &snapshot.connectivity_relays,
+            snapshot.connectivity_relay_fallback,
+        )
+        .context("resolve managed relay policy from control-plane snapshot")?;
         tracing::info!(relay = connectivity.relay.kind(), "managed relay policy");
         let builder = endpoint_builder(&connectivity)
             .secret_key(secret)
@@ -499,11 +510,14 @@ impl CoreNode {
                 direct_auth: None,
                 #[cfg(feature = "direct")]
                 direct: HashMap::new(),
+                #[cfg(feature = "direct")]
+                direct_relay: None,
                 gossip,
                 #[cfg(feature = "direct")]
                 docs_engine: None,
                 #[cfg(feature = "direct")]
                 presence_tables: Arc::new(Mutex::new(HashMap::new())),
+                shut_down: Default::default(),
             },
             Some(pending),
         ))
@@ -583,8 +597,23 @@ impl CoreNode {
             auth.insert(my_id_hex.clone(), d.network_id);
         }
 
+        let relay_cells = crate::direct::load_relay_config_cells(&paths, &networks);
+        let network_relay = crate::direct::combined_network_policy(relay_cells.values());
+        let relay_resolution =
+            crate::direct::resolve_startup_relay(&cfg.direct_relay, network_relay.as_ref())
+                .context("resolve Direct relay policy")?;
+        let connectivity = ConnectivityOptions::new(relay_resolution.policy.clone(), cfg.discovery);
+        tracing::info!(
+            relay = %crate::direct::describe_relay_policy(&connectivity.relay),
+            network_relay = ?network_relay.as_ref().map(crate::direct::describe_relay_policy),
+            mdns = connectivity.discovery.enable_mdns,
+            lan_discovery = connectivity.discovery.enable_lan_discovery,
+            dht = connectivity.discovery.enable_dht,
+            "direct connectivity"
+        );
+
         let secret = SecretKey::from_bytes(&identity.secret_bytes);
-        let builder = endpoint_builder(&cfg.connectivity)
+        let builder = endpoint_builder(&connectivity)
             .secret_key(secret)
             .alpns(alpns)
             .hooks(DirectAuthHook::new(auth.clone()));
@@ -593,10 +622,16 @@ impl CoreNode {
             .map(|d| d.genesis.address_plan.peer_cidr)
             .collect();
         let endpoint =
-            apply_overlay_addr_filter(apply_connectivity(builder, &cfg.connectivity), &overlay)
+            apply_overlay_addr_filter(apply_connectivity(builder, &connectivity), &overlay)
                 .bind()
                 .await
                 .context("bind iroh endpoint (direct)")?;
+        let direct_relay = crate::direct::DirectRelayRuntime::new(
+            cfg.direct_relay.clone(),
+            endpoint.clone(),
+            relay_cells.clone(),
+            relay_resolution,
+        );
 
         {
             let ep = endpoint.clone();
@@ -677,6 +712,11 @@ impl CoreNode {
                     auth: &auth,
                     endpoint: &endpoint,
                     endpoint_signing_key: &identity.signing_key,
+                    relay_config: relay_cells
+                        .get(&direct.network_id)
+                        .cloned()
+                        .expect("a relay config cell per network"),
+                    relay_runtime: &direct_relay,
                 },
                 &mut direct,
             )
@@ -731,6 +771,10 @@ impl CoreNode {
             );
         }
 
+        // The docs bootstrap may have synced a newer relay config than the
+        // persisted one the endpoint was built with.
+        direct_relay.reapply().await;
+
         if any_secret_update {
             crate::secret_store::persist_agent(
                 &paths,
@@ -773,9 +817,11 @@ impl CoreNode {
             control_link: None,
             direct_auth: Some(auth),
             direct: direct_runtimes,
+            direct_relay: Some(direct_relay),
             gossip: Some(gossip),
             docs_engine: Some(docs_engine),
             presence_tables: Arc::new(Mutex::new(HashMap::new())),
+            shut_down: Default::default(),
         })
     }
 
@@ -795,7 +841,22 @@ impl CoreNode {
         )
     }
 
+    /// Close the endpoint and stop the docs engine and blob store, so their
+    /// on-disk stores are released and the node can start again in the same
+    /// process. Only the first call does anything.
     pub async fn shutdown(&self) {
+        if self
+            .shut_down
+            .swap(true, std::sync::atomic::Ordering::SeqCst)
+        {
+            return;
+        }
+        #[cfg(feature = "direct")]
+        if let Some(docs) = &self.docs_engine {
+            iroh::protocol::ProtocolHandler::shutdown(docs).await;
+        }
+        #[cfg(feature = "send")]
+        iroh::protocol::ProtocolHandler::shutdown(&self.send.blobs_protocol()).await;
         self.endpoint.close().await;
     }
 }
@@ -844,6 +905,8 @@ struct BootstrapOneArgs<'a> {
     auth: &'a AuthCache,
     endpoint: &'a Endpoint,
     endpoint_signing_key: &'a ed25519_dalek::SigningKey,
+    relay_config: crate::direct::RelayConfigCell,
+    relay_runtime: &'a Arc<crate::direct::DirectRelayRuntime>,
 }
 
 #[cfg(feature = "direct")]
@@ -939,6 +1002,8 @@ async fn bootstrap_one_direct_network(
         firewall: Some(firewall.clone()),
         dns: crate::load_dns(args.paths),
         seed_peers: seed_peers.clone(),
+        relay_config: args.relay_config,
+        relay_runtime: Some(args.relay_runtime.clone()),
     })
     .await
     .with_context(|| {

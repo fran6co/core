@@ -203,6 +203,7 @@ impl DirectAuthority {
             expires_at,
             coordinator_addr: None,
             admission,
+            relay_config: None,
         })
     }
 

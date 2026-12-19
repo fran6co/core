@@ -155,6 +155,12 @@ impl StatePaths {
     pub fn authority_file(&self, network_id: Uuid) -> PathBuf {
         self.authority_dir().join(format!("{network_id}.json"))
     }
+    /// Last verified network relay config, used at startup before docs sync.
+    pub fn relay_config_file(&self, network_id: Uuid) -> PathBuf {
+        self.dir
+            .join("direct_relay_config")
+            .join(format!("{network_id}.json"))
+    }
     pub fn pending_file(&self, network_id: Uuid) -> PathBuf {
         self.pending_dir().join(format!("{network_id}.json"))
     }

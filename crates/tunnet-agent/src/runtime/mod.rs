@@ -45,6 +45,8 @@ pub struct AgentConfig {
     pub no_mdns: bool,
     pub relay_mode: Option<String>,
     pub relay_urls: Option<String>,
+    /// Allow a relay policy looser than the Direct network's (reported).
+    pub allow_relay_divergence: bool,
     pub keep_alive: bool,
     pub no_encrypt_state: bool,
 }
@@ -63,6 +65,7 @@ impl AgentConfig {
             no_mdns: false,
             relay_mode: None,
             relay_urls: None,
+            allow_relay_divergence: false,
             keep_alive: false,
             no_encrypt_state: false,
         }

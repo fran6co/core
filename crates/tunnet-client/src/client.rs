@@ -15,7 +15,8 @@ use tunnet_common::local_api::{
     DirectContactResponse, DirectFirewallAddRequest, DirectFirewallPendingResponse,
     DirectFirewallResponse, DirectInviteRequest, DirectInviteResponse, DirectKeepAliveRequest,
     DirectNetworkRequest, DirectPendingResponse, DirectPolicyResponse, DirectPolicySetRequest,
-    DnsStatusInfo, LocalEvent, MetaInfo, NetcheckInfo, NetworkCreateRequest, NetworkJoinRequest,
+    DirectRelayTokenRequest, DirectRelaysResponse, DirectRelaysSetRequest, DnsStatusInfo,
+    LocalEvent, MetaInfo, NetcheckInfo, NetworkCreateRequest, NetworkJoinRequest,
     NetworkLeaveRequest, NetworkSummary, NetworksResponse, NodeSummary, OkResponse, PeersResponse,
     PingEvent, ResetRequest, RouteAddRequest, RouteAddedResponse, RoutesInfo, SendAcceptRequest,
     SendConfigInfo, SendFileRequest, SendRejectRequest, SendSetConfigRequest, ServeInfo,
@@ -507,6 +508,28 @@ impl TunnetClient {
     pub async fn direct_policy_clear(&self, network: Option<&str>) -> anyhow::Result<OkResponse> {
         self.delete_json(&network_query("/v1/direct/policy", network))
             .await
+    }
+
+    pub async fn direct_relays_show(
+        &self,
+        network: Option<&str>,
+    ) -> anyhow::Result<DirectRelaysResponse> {
+        self.get_json(&network_query("/v1/direct/relays", network))
+            .await
+    }
+
+    pub async fn direct_relays_set(
+        &self,
+        body: &DirectRelaysSetRequest,
+    ) -> anyhow::Result<OkResponse> {
+        self.put_json("/v1/direct/relays", body).await
+    }
+
+    pub async fn direct_relays_rotate_token(
+        &self,
+        body: &DirectRelayTokenRequest,
+    ) -> anyhow::Result<OkResponse> {
+        self.post_json("/v1/direct/relays/token", body).await
     }
 
     pub async fn direct_keep_alive(

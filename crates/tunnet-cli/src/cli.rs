@@ -59,6 +59,11 @@ pub enum Command {
     Posture(crate::cmds_posture::PostureCommand),
     Create(crate::cmds_direct::CreateArgs),
     Join(crate::cmds_direct::JoinArgs),
+    /// Issue an invite code (coordinator).
+    ///
+    /// The code carries the network's relay config, including any relay
+    /// access tokens, so a joiner can reach the coordinator before its first
+    /// sync. Share it like a password.
     Invite(crate::cmds_direct::InviteArgs),
     Requests(crate::cmds_direct::RequestsArgs),
     Accept(crate::cmds_direct::AcceptArgs),
@@ -72,6 +77,12 @@ pub enum Command {
     Policy(crate::cmds_policy::PolicyCommand),
     #[command(subcommand, name = "coordinator-policy")]
     CoordinatorPolicy(crate::cmds_direct::PolicyCommand),
+    /// Direct network relay policy (show; coordinator: set, rotate-token).
+    ///
+    /// Members and invite codes carry the relays' access tokens. After a kick,
+    /// change the token on the relay and run `tunnet relays rotate-token`.
+    #[command(subcommand)]
+    Relays(crate::cmds_direct::RelaysCommand),
     KeepAlive(crate::cmds_direct::KeepAliveArgs),
     #[cfg(feature = "managed")]
     UpgradeToManaged(crate::cmds_managed::UpgradeArgs),

@@ -495,9 +495,44 @@ fn print_status(
         out.writeln(line);
     }
 
+    if let Some(relay) = &node.relay {
+        print_relay_status(out, relay);
+    }
+
     for net in &node.networks {
         out.writeln("");
         print_network_section(out, net, peers_by_network.get(&net.network_id));
+    }
+}
+
+fn print_relay_status(out: &Output, relay: &tunnet_common::local_api::RelayStatusInfo) {
+    let mut line = format!("  relay      {}", relay.policy);
+    if let Some(network) = &relay.network
+        && network != &relay.policy
+    {
+        line.push_str(&out.dim(&format!("  ·  network {network}")));
+    }
+    out.writeln(line);
+    if let Some(divergence) = &relay.divergence {
+        out.writeln(format!(
+            "             {}",
+            out.yellow(&format!("{divergence} (allow-relay-divergence)"))
+        ));
+    }
+    if relay.local_config_conflict {
+        out.writeln(format!(
+            "             {}",
+            out.red(
+                "local relay config is looser than the network; the next start refuses \
+                 unless network.allow-relay-divergence = true"
+            )
+        ));
+    }
+    if relay.restart_required {
+        out.writeln(format!(
+            "             {}",
+            out.yellow("restart the agent to apply the relay policy fully")
+        ));
     }
 }
 

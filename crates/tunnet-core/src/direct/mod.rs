@@ -34,7 +34,11 @@ pub mod membership;
 pub mod policy_docs;
 #[cfg(feature = "direct")]
 pub mod presence;
+#[cfg(feature = "direct")]
+pub mod relay_docs;
 pub mod relay_policy;
+#[cfg(feature = "direct")]
+pub mod relay_runtime;
 
 pub use addrplan::{
     AddressPlan, AddressPlanError, ConflictCategory, NetworkConflict, allocate_peer_ip,
@@ -54,8 +58,9 @@ pub use auth::{
 pub use authority::{DirectAuthority, JoinDecision, JoinSnapshot, PendingJoin};
 #[cfg(any(feature = "direct", feature = "managed"))]
 pub use connectivity::{
-    ConnectivityOptions, apply_connectivity, apply_overlay_addr_filter, endpoint_builder,
-    relay_auth_denied_detail, relay_map_from_configs, relay_uses_n0_preset, strip_overlay_addrs,
+    ConnectivityOptions, DiscoveryOptions, apply_connectivity, apply_overlay_addr_filter,
+    endpoint_builder, relay_auth_denied_detail, relay_map_from_configs, relay_uses_n0_preset,
+    strip_overlay_addrs,
 };
 pub use contact::{contact_id_from_endpoint, contact_id_from_hex, is_contact_id, parse_contact_id};
 #[cfg(feature = "direct")]
@@ -90,7 +95,7 @@ pub use join::{
 #[cfg(feature = "direct")]
 pub use mdns::apply_mdns;
 #[cfg(feature = "direct")]
-pub use membership::{DocsBootstrap, DocsMembership, MembershipEntry};
+pub use membership::{DocsBootstrap, DocsMembership, MembershipEntry, WeakDocsMembership};
 #[cfg(feature = "direct")]
 pub use policy_docs::{
     POLICY_BUNDLE_KEY, PendingSuggestion, PolicyBundleDoc, SuggestedPolicy, effective_suggested,
@@ -101,9 +106,23 @@ pub use presence::{
     PRESENCE_PUBLISH_INTERVAL, PRESENCE_TTL, PresenceBeacon, PresenceConfig, PresenceHandle,
     PresenceTable, build_beacon, sign_beacon, spawn_presence, verify_beacon,
 };
+#[cfg(feature = "direct")]
+pub use relay_docs::{
+    KnownRelayConfig, RELAY_CONFIG_KEY, RELAY_CONFIG_SCHEMA_VERSION, RelayConfigCell,
+    SignedRelayConfig, load_persisted_relay_config, persist_relay_config, select_relay_config,
+    sign_relay_config, verify_relay_config,
+};
 pub use relay_policy::{
-    DirectRelayInput, DirectRelayMode, EffectiveRelayPolicy, RelayResolveError,
-    resolve_direct_relay_policy, resolve_managed_relay_policy,
+    DirectRelayInput, DirectRelayMode, DirectRelayResolution, EffectiveRelayPolicy,
+    LocalRelayChoice, RelayDivergence, RelayResolveError, apply_network_relay_policy,
+    combine_network_relay_policies, describe_relay_policy, network_policy_for_set,
+    network_policy_with_token, relay_policy_within, resolve_direct_relay_policy,
+    resolve_managed_relay_policy, validate_relay_policy,
+};
+#[cfg(feature = "direct")]
+pub use relay_runtime::{
+    DirectRelayRuntime, DirectRelayStatus, combined_network_policy, load_relay_config_cells,
+    resolve_startup_relay,
 };
 
 /// ALPNs used by Direct membership (iroh-docs + its gossip transport).

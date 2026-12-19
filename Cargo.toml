@@ -25,6 +25,7 @@ license = "MPL-2.0"
 [workspace.dependencies]
 atomic-write-file = "0.3"
 anyhow = "1"
+rpassword = "7.5.5"
 thiserror = "2"
 kameo = { version = "0.22.2", default-features = false, features = [
   "macros",

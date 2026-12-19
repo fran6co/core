@@ -33,6 +33,7 @@ uuid = { workspace = true, features = ["serde", "v4"] }
 tunnet-core = { version = "0.10.2", path = "../tunnet-core", default-features = false }
 tunnet-update = { version = "0.10.2", path = "../tunnet-update" }
 semver.workspace = true
+rpassword.workspace = true
 
 [target."cfg(windows)".dependencies]
 windows-sys = { version = "0.61", features = [

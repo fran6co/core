@@ -11,7 +11,7 @@ use std::time::Instant;
 
 use anyhow::Context;
 use kameo::actor::Spawn;
-use tunnet_core::direct::ConnectivityOptions;
+use tunnet_core::direct::DiscoveryOptions;
 use tunnet_core::direct::build_auth_server_context;
 #[cfg(feature = "local-api")]
 use tunnet_core::local_api::LocalApiState;
@@ -123,45 +123,40 @@ pub(crate) async fn start_mesh(
         hosts
     };
 
-    let connectivity = if is_direct {
+    let (discovery, direct_relay) = if is_direct {
         if let Err(errs) = agent_cfg.validate() {
             anyhow::bail!("invalid tunnet.toml: {}", errs.join("; "));
         }
         let credentials = tunnet_core::secret_store::load_relay_auth(&paths).unwrap_or_default();
-        let mut opts = ConnectivityOptions::from_direct_config(
-            &agent_cfg,
-            credentials,
-            args.relay_mode.as_deref(),
-            args.relay_urls.as_deref(),
-        )
-        .context("resolve Direct relay policy")?;
+        let direct_relay = agent_cfg
+            .direct_relay_input_with_overrides(
+                credentials,
+                args.relay_mode.as_deref(),
+                args.relay_urls.as_deref(),
+                args.allow_relay_divergence,
+            )
+            .context("resolve Direct relay policy")?;
+        let mut opts = DiscoveryOptions::direct_from_config(&agent_cfg);
         if args.no_mdns {
             opts.enable_mdns = false;
         }
         crate::host_constraints::constrain_lan(&mut opts);
-        tracing::info!(
-            relay = opts.relay.kind(),
-            mdns = opts.enable_mdns,
-            lan_discovery = opts.enable_lan_discovery,
-            dht = opts.enable_dht,
-            "direct connectivity"
-        );
-        opts
+        (opts, direct_relay)
     } else {
         if agent_cfg.has_local_direct_relay_settings() {
             tracing::warn!(
                 "ignoring [network] relay-mode / relay-urls in Managed mode; control-plane snapshot is authoritative"
             );
         }
-        let mut opts = ConnectivityOptions::managed_default();
+        let mut opts = DiscoveryOptions::managed_default();
         crate::host_constraints::constrain_lan(&mut opts);
-        opts
+        (opts, Default::default())
     };
 
     // mDNS lookup is attached during bootstrap. Service relay (mdns-sd) is
     // separate and also needs multicast reception while it runs.
     let lan = crate::host_constraints::lan_available();
-    let need_multicast = connectivity.enable_mdns || (agent_cfg.effective_service_relay() && lan);
+    let need_multicast = discovery.enable_mdns || (agent_cfg.effective_service_relay() && lan);
     let multicast = crate::multicast_demand::MulticastLease::request(need_multicast);
 
     let bootstrapped = CoreNode::bootstrap(
@@ -175,7 +170,7 @@ pub(crate) async fn start_mesh(
             advertise_recording_alpn: args.recorder,
             kind: "agent",
             src_posture_ok: Some(src_posture_ok.clone()),
-            connectivity,
+            discovery,
             enable_gossip: !args.disable_gossip || agent_cfg.effective_service_relay(),
             keep_alive: match std::env::var("TUNNET_KEEP_ALIVE").ok().as_deref() {
                 Some("0" | "false" | "off") => false,
@@ -183,6 +178,7 @@ pub(crate) async fn start_mesh(
                 None => true,
             } || args.keep_alive,
             effective_config: Some(config_store.clone()),
+            direct_relay,
         },
     )
     .await?;

@@ -8,6 +8,7 @@
 //! - `peers/<endpoint_id>/metadata` - endpoint-signed mutable metadata
 //! - `revocations/<endpoint_id>` - signed [`Revocation`] JSON
 //! - `policy/v1/bundle` - coordinator firewall policy bundle
+//! - `config/relays` - coordinator-signed [`SignedRelayConfig`] JSON
 
 use std::collections::{HashMap, HashSet};
 use std::net::Ipv4Addr;
@@ -44,6 +45,10 @@ use crate::direct::grants::{
     sign_grant, sign_member_metadata, sign_member_record, sign_revocation,
     validate_member_against_genesis, verify_epoch, verify_genesis, verify_member_metadata,
     verify_member_record, verify_revocation, verifying_key_from_hex,
+};
+use crate::direct::relay_docs::{
+    KnownRelayConfig, RELAY_CONFIG_KEY, RelayConfigCell, SignedRelayConfig, persist_relay_config,
+    select_relay_config, sign_relay_config,
 };
 use crate::routing::RoutingTable;
 use crate::state::{DirectState, StatePaths};
@@ -194,6 +199,14 @@ struct DocsInner {
     /// Fired after live membership sync (docs events). The agent uses it to
     /// reconcile connection pools: no polling timers for auth changes.
     change_hook: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
+    /// Newest verified `config/relays`, seeded from the persisted copy so a
+    /// node that cannot sync keeps its last known relays. Shared with the
+    /// relay runtime.
+    relay_config: RelayConfigCell,
+    /// Re-applied whenever `relay_config` changes. Holds no docs, so no cycle.
+    relay_runtime: Option<Arc<crate::direct::DirectRelayRuntime>>,
+    /// Serialises publishes so two cannot pick the same sequence.
+    relay_publish: tokio::sync::Mutex<()>,
 }
 
 /// Inputs for [`DocsMembership::bootstrap`].
@@ -215,9 +228,29 @@ pub struct DocsBootstrap<'a> {
     pub firewall: Option<crate::direct::FirewallEngine>,
     pub dns: DnsConfig,
     pub seed_peers: Arc<Mutex<Vec<String>>>,
+    /// Seeded with the persisted relay config; updated on every sync.
+    pub relay_config: RelayConfigCell,
+    /// Relay runtime to re-apply when the relay config changes.
+    pub relay_runtime: Option<Arc<crate::direct::DirectRelayRuntime>>,
+}
+
+/// Non-owning handle to a [`DocsMembership`].
+#[derive(Clone)]
+pub struct WeakDocsMembership(std::sync::Weak<DocsInner>);
+
+impl WeakDocsMembership {
+    pub fn upgrade(&self) -> Option<DocsMembership> {
+        self.0.upgrade().map(|inner| DocsMembership { inner })
+    }
 }
 
 impl DocsMembership {
+    /// Lets an embedder (and the leak test) check the membership is released
+    /// after shutdown without keeping it alive.
+    pub fn downgrade(&self) -> WeakDocsMembership {
+        WeakDocsMembership(Arc::downgrade(&self.inner))
+    }
+
     pub fn docs_protocol(&self) -> Docs {
         self.inner.docs.clone()
     }
@@ -300,6 +333,8 @@ impl DocsMembership {
             firewall,
             dns,
             seed_peers,
+            relay_config,
+            relay_runtime,
         } = cfg;
         paths.ensure_network_dirs(direct.network_id)?;
 
@@ -339,6 +374,9 @@ impl DocsMembership {
                 seed_peers: seed_peers.clone(),
                 coordinator_endpoint_id: direct.coordinator_endpoint_id.clone(),
                 change_hook: Mutex::new(None),
+                relay_config,
+                relay_runtime,
+                relay_publish: tokio::sync::Mutex::new(()),
             }),
         };
 
@@ -726,6 +764,8 @@ impl DocsMembership {
             self.inner.network_epoch.store(min_epoch, Ordering::Relaxed);
         }
 
+        self.refresh_relay_config(&coord_vk).await?;
+
         let mut revoked = HashSet::new();
         let rev_stream = self
             .inner
@@ -897,6 +937,69 @@ impl DocsMembership {
         }
         *self.inner.members.lock() = map;
         Ok(())
+    }
+
+    /// What this node knows about the network relay config.
+    pub fn known_relay_config(&self) -> KnownRelayConfig {
+        self.inner.relay_config.read().clone()
+    }
+
+    /// Newest verified network relay config (synced or last persisted).
+    pub fn relay_config(&self) -> Option<SignedRelayConfig> {
+        self.inner.relay_config.read().signed().cloned()
+    }
+
+    async fn refresh_relay_config(&self, vk: &ed25519_dalek::VerifyingKey) -> anyhow::Result<()> {
+        let candidates = self.get_all_key_bytes(RELAY_CONFIG_KEY.as_bytes()).await?;
+        let current = self.inner.relay_config.read().clone();
+        if let Some(record) = select_relay_config(&current, candidates, vk, self.inner.network_id) {
+            self.store_relay_config(record);
+        }
+        Ok(())
+    }
+
+    fn store_relay_config(&self, record: SignedRelayConfig) {
+        tracing::info!(
+            network = %self.inner.network_name,
+            sequence = record.sequence,
+            relay = %crate::direct::describe_relay_policy(&record.policy),
+            "network relay config updated"
+        );
+        if let Err(error) = persist_relay_config(&self.inner.paths, &record) {
+            tracing::warn!(%error, "persist network relay config");
+        }
+        *self.inner.relay_config.write() = KnownRelayConfig::Signed(record);
+        if let Some(runtime) = self.inner.relay_runtime.clone() {
+            tokio::spawn(async move { runtime.reapply().await });
+        }
+    }
+
+    /// Coordinator publishes a new network relay config.
+    pub async fn publish_relay_config(
+        &self,
+        policy: crate::direct::EffectiveRelayPolicy,
+    ) -> anyhow::Result<SignedRelayConfig> {
+        let _publish = self.inner.relay_publish.lock().await;
+        let Some(sk) = &self.inner.coordinator_signing_key else {
+            anyhow::bail!("coordinator signing key not configured");
+        };
+        // Wall-clock floor: a coordinator restored from an older backup still
+        // publishes above what members already hold.
+        let now = u64::try_from(Timestamp::now().as_second()).unwrap_or_default();
+        let sequence = self
+            .relay_config()
+            .map_or(1, |current| current.sequence.saturating_add(1))
+            .max(now);
+        let record = sign_relay_config(sk, self.inner.network_id, sequence, policy)?;
+        set_json(
+            &self.inner.doc,
+            self.inner.author,
+            Bytes::from(RELAY_CONFIG_KEY),
+            &record,
+        )
+        .await?;
+        self.store_relay_config(record.clone());
+        Ok(record)
     }
 
     pub fn apply_to_routes(

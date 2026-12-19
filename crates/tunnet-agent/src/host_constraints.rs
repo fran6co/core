@@ -6,7 +6,7 @@
 
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use tunnet_core::direct::ConnectivityOptions;
+use tunnet_core::direct::DiscoveryOptions;
 
 static LAN_AVAILABLE: AtomicBool = AtomicBool::new(true);
 
@@ -19,7 +19,7 @@ pub fn lan_available() -> bool {
 }
 
 /// Clear LAN discovery flags when the host cannot use the local network.
-pub fn constrain_lan(opts: &mut ConnectivityOptions) {
+pub fn constrain_lan(opts: &mut DiscoveryOptions) {
     if !lan_available() {
         opts.enable_mdns = false;
         opts.enable_lan_discovery = false;
@@ -38,7 +38,7 @@ mod tests {
         let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let previous = lan_available();
         set_lan_available(false);
-        let mut opts = ConnectivityOptions::direct_default(true);
+        let mut opts = DiscoveryOptions::default();
         constrain_lan(&mut opts);
         assert!(!opts.enable_mdns);
         assert!(!opts.enable_lan_discovery);
@@ -51,7 +51,7 @@ mod tests {
         let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let previous = lan_available();
         set_lan_available(true);
-        let mut opts = ConnectivityOptions::direct_default(true);
+        let mut opts = DiscoveryOptions::default();
         constrain_lan(&mut opts);
         assert!(opts.enable_mdns);
         assert!(opts.enable_lan_discovery);
@@ -63,8 +63,10 @@ mod tests {
         let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let previous = lan_available();
         set_lan_available(true);
-        let mut opts = ConnectivityOptions::direct_default(true);
-        opts.enable_mdns = false;
+        let mut opts = DiscoveryOptions {
+            enable_mdns: false,
+            ..Default::default()
+        };
         constrain_lan(&mut opts);
         assert!(!opts.enable_mdns);
         assert!(opts.enable_dht);
