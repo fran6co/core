@@ -7791,7 +7791,7 @@ dependencies = [
 
 [[package]]
 name = "tunnet-agent"
-version = "0.10.4"
+version = "0.10.5"
 dependencies = [
  "anyhow",
  "arc-swap",
@@ -7859,7 +7859,7 @@ dependencies = [
 
 [[package]]
 name = "tunnet-cli"
-version = "0.10.4"
+version = "0.10.5"
 dependencies = [
  "anyhow",
  "clap",
@@ -7884,7 +7884,7 @@ dependencies = [
 
 [[package]]
 name = "tunnet-client"
-version = "0.10.4"
+version = "0.10.5"
 dependencies = [
  "anyhow",
  "bytes",
@@ -7901,7 +7901,7 @@ dependencies = [
 
 [[package]]
 name = "tunnet-common"
-version = "0.10.4"
+version = "0.10.5"
 dependencies = [
  "anyhow",
  "atomic-write-file",
@@ -7925,7 +7925,7 @@ dependencies = [
 
 [[package]]
 name = "tunnet-core"
-version = "0.10.4"
+version = "0.10.5"
 dependencies = [
  "aes-gcm",
  "anyhow",
@@ -7987,7 +7987,7 @@ dependencies = [
 
 [[package]]
 name = "tunnet-mobile"
-version = "0.10.4"
+version = "0.10.5"
 dependencies = [
  "anyhow",
  "jni 0.22.4",
@@ -8003,7 +8003,7 @@ dependencies = [
 
 [[package]]
 name = "tunnet-node-napi"
-version = "0.10.4"
+version = "0.10.5"
 dependencies = [
  "napi",
  "napi-build",
@@ -8016,7 +8016,7 @@ dependencies = [
 
 [[package]]
 name = "tunnet-policy-engine"
-version = "0.10.4"
+version = "0.10.5"
 dependencies = [
  "anyhow",
  "blake3",
@@ -8033,7 +8033,7 @@ dependencies = [
 
 [[package]]
 name = "tunnet-policy-napi"
-version = "0.10.4"
+version = "0.10.5"
 dependencies = [
  "napi",
  "napi-build",
@@ -8045,7 +8045,7 @@ dependencies = [
 
 [[package]]
 name = "tunnet-posture"
-version = "0.10.4"
+version = "0.10.5"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -8077,7 +8077,7 @@ dependencies = [
 
 [[package]]
 name = "tunnet-service"
-version = "0.10.4"
+version = "0.10.5"
 dependencies = [
  "anyhow",
  "libc",
@@ -8088,7 +8088,7 @@ dependencies = [
 
 [[package]]
 name = "tunnet-update"
-version = "0.10.4"
+version = "0.10.5"
 dependencies = [
  "anyhow",
  "hex",
