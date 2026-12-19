@@ -356,26 +356,51 @@ mod tests {
         endpoint.close().await;
     }
 
-    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    async fn concurrent_reapplies_settle_on_the_latest_config() {
-        let (rt, cell, endpoint) = runtime_with(EffectiveRelayPolicy::Disabled).await;
-        let mut tasks = Vec::new();
-        for i in 0..32u64 {
-            let rt = rt.clone();
-            let cell = cell.clone();
-            tasks.push(tokio::spawn(async move {
-                *cell.write() = signed(custom(&format!("https://r{i}.example.com")), i + 1);
-                rt.reapply().await;
-            }));
+    /// URLs among `candidates` the endpoint's relay map holds. iroh has no
+    /// relay map getter; `remove_relay` reports whether a URL was present.
+    async fn probe_relay_map(endpoint: &Endpoint, candidates: &[String]) -> Vec<String> {
+        let mut present = Vec::new();
+        for url in candidates {
+            let relay: RelayUrl = url.parse().unwrap();
+            if endpoint.remove_relay(&relay).await.is_some() {
+                present.push(relay.to_string());
+            }
         }
-        for task in tasks {
-            task.await.unwrap();
+        present
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+    async fn concurrent_reapplies_leave_exactly_the_applied_relays() {
+        let urls: Vec<String> = (0..16)
+            .map(|i| format!("https://r{i}.example.com"))
+            .collect();
+        for _round in 0..10 {
+            let (rt, cell, endpoint) = runtime_with(EffectiveRelayPolicy::Disabled).await;
+            let mut tasks = Vec::new();
+            for (i, url) in urls.iter().enumerate() {
+                let rt = rt.clone();
+                let cell = cell.clone();
+                let url = url.clone();
+                tasks.push(tokio::spawn(async move {
+                    *cell.write() = signed(custom(&url), i as u64 + 1);
+                    rt.reapply().await;
+                }));
+            }
+            for task in tasks {
+                task.await.unwrap();
+            }
+            // No extra reapply: the last one to run must have seen the
+            // latest config, and the endpoint must hold exactly its relays.
+            let status = rt.status();
+            assert_eq!(status.network, cell.read().network_policy());
+            let expected: Vec<String> = status
+                .policy
+                .custom_relays()
+                .iter()
+                .map(|r| r.url.parse::<RelayUrl>().unwrap().to_string())
+                .collect();
+            assert_eq!(probe_relay_map(&endpoint, &urls).await, expected);
+            endpoint.close().await;
         }
-        rt.reapply().await;
-        let status = rt.status();
-        let expected = cell.read().network_policy();
-        assert_eq!(status.network, expected);
-        assert_eq!(Some(status.policy), expected);
-        endpoint.close().await;
     }
 }

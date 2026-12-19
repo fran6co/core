@@ -787,6 +787,19 @@ mod network_relay_config {
         Ok(node)
     }
 
+    async fn wait_for_policy(
+        relay: &tunnet_core::direct::DirectRelayRuntime,
+        want: &EffectiveRelayPolicy,
+    ) {
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            while &relay.status().policy != want {
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("relay policy not applied after sync");
+    }
+
     #[tokio::test]
     async fn published_config_is_applied_persisted_and_enforced_at_startup() {
         let dir = tempfile::tempdir().unwrap();
@@ -811,32 +824,24 @@ mod network_relay_config {
         let relay = node.direct_relay.clone().unwrap();
         assert_eq!(relay.status().policy, EffectiveRelayPolicy::N0);
 
+        // A bare CoreNode, as the SDK runs it: no agent change hook.
         let docs = node.docs_for(created.network_id).unwrap().clone();
-        // Hook as the agent installs it: it must not own the node.
-        let hook_relay = node.direct_relay.clone();
-        docs.set_change_hook(std::sync::Arc::new(move || {
-            let relay = hook_relay.clone();
-            tokio::spawn(async move {
-                if let Some(relay) = relay {
-                    relay.reapply().await;
-                }
-            });
-        }));
         let published = custom("https://relay.example.com", Some("tok"));
         let record = docs.publish_relay_config(published.clone()).await.unwrap();
         let again = docs.publish_relay_config(published.clone()).await.unwrap();
         assert!(again.sequence > record.sequence);
         docs.rebuild_from_doc().await.unwrap();
         assert_eq!(docs.relay_config().unwrap().sequence, again.sequence);
-        node.reapply_direct_relays().await;
+        wait_for_policy(&relay, &published).await;
         let status = relay.status();
         assert_eq!(status.policy, published);
         assert!(status.restart_required, "built with the n0 preset");
         assert!(paths.relay_config_file(created.network_id).is_file());
         node.shutdown().await;
+        node.shutdown().await;
         let weak_docs = docs.downgrade();
         drop((node, docs, relay));
-        // Nothing (the change hook in particular) keeps the membership alive.
+        // Nothing keeps the membership alive after shutdown.
         tokio::time::timeout(std::time::Duration::from_secs(10), async {
             while weak_docs.upgrade().is_some() {
                 tokio::time::sleep(std::time::Duration::from_millis(20)).await;
@@ -855,6 +860,17 @@ mod network_relay_config {
                     .expect("restart in the same process hung")
             }
         };
+        let node = restart(DirectRelayInput::default()).await.unwrap();
+        assert_eq!(
+            node.direct_relay.as_ref().unwrap().status().policy,
+            published
+        );
+        node.shutdown().await;
+        drop(node);
+
+        // The doc is newer than the saved file (e.g. the save failed): the
+        // config synced during bootstrap is applied before bootstrap returns.
+        std::fs::remove_file(paths.relay_config_file(created.network_id)).unwrap();
         let node = restart(DirectRelayInput::default()).await.unwrap();
         assert_eq!(
             node.direct_relay.as_ref().unwrap().status().policy,

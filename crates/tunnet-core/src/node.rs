@@ -163,6 +163,8 @@ pub struct CoreNode {
     /// Live presence tables keyed by network id (populated by agent runtime).
     #[cfg(feature = "direct")]
     pub presence_tables: Arc<Mutex<HashMap<Uuid, Arc<PresenceTable>>>>,
+    /// Set by the first [`CoreNode::shutdown`]; later calls do nothing.
+    pub shut_down: Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl CoreNode {
@@ -178,14 +180,6 @@ impl CoreNode {
     #[cfg(feature = "direct")]
     pub fn firewall_for(&self, network_id: Uuid) -> Option<&crate::direct::FirewallEngine> {
         self.direct.get(&network_id).map(|r| &r.firewall)
-    }
-
-    /// Re-apply the network relay policy after a membership sync.
-    #[cfg(feature = "direct")]
-    pub async fn reapply_direct_relays(&self) {
-        if let Some(relay) = &self.direct_relay {
-            relay.reapply().await;
-        }
     }
 
     #[cfg(feature = "direct")]
@@ -523,6 +517,7 @@ impl CoreNode {
                 docs_engine: None,
                 #[cfg(feature = "direct")]
                 presence_tables: Arc::new(Mutex::new(HashMap::new())),
+                shut_down: Default::default(),
             },
             Some(pending),
         ))
@@ -721,6 +716,7 @@ impl CoreNode {
                         .get(&direct.network_id)
                         .cloned()
                         .expect("a relay config cell per network"),
+                    relay_runtime: &direct_relay,
                 },
                 &mut direct,
             )
@@ -775,6 +771,10 @@ impl CoreNode {
             );
         }
 
+        // The docs bootstrap may have synced a newer relay config than the
+        // persisted one the endpoint was built with.
+        direct_relay.reapply().await;
+
         if any_secret_update {
             crate::secret_store::persist_agent(
                 &paths,
@@ -821,6 +821,7 @@ impl CoreNode {
             gossip: Some(gossip),
             docs_engine: Some(docs_engine),
             presence_tables: Arc::new(Mutex::new(HashMap::new())),
+            shut_down: Default::default(),
         })
     }
 
@@ -842,9 +843,14 @@ impl CoreNode {
 
     /// Close the endpoint and stop the docs engine and blob store, so their
     /// on-disk stores are released and the node can start again in the same
-    /// process. An iroh `Router` shutdown does the same for registered
-    /// protocols; repeating it is harmless.
+    /// process. Only the first call does anything.
     pub async fn shutdown(&self) {
+        if self
+            .shut_down
+            .swap(true, std::sync::atomic::Ordering::SeqCst)
+        {
+            return;
+        }
         #[cfg(feature = "direct")]
         if let Some(docs) = &self.docs_engine {
             iroh::protocol::ProtocolHandler::shutdown(docs).await;
@@ -900,6 +906,7 @@ struct BootstrapOneArgs<'a> {
     endpoint: &'a Endpoint,
     endpoint_signing_key: &'a ed25519_dalek::SigningKey,
     relay_config: crate::direct::RelayConfigCell,
+    relay_runtime: &'a Arc<crate::direct::DirectRelayRuntime>,
 }
 
 #[cfg(feature = "direct")]
@@ -996,6 +1003,7 @@ async fn bootstrap_one_direct_network(
         dns: crate::load_dns(args.paths),
         seed_peers: seed_peers.clone(),
         relay_config: args.relay_config,
+        relay_runtime: Some(args.relay_runtime.clone()),
     })
     .await
     .with_context(|| {

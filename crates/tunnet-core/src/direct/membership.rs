@@ -203,6 +203,10 @@ struct DocsInner {
     /// node that cannot sync keeps its last known relays. Shared with the
     /// relay runtime.
     relay_config: RelayConfigCell,
+    /// Re-applied whenever `relay_config` changes. Holds no docs, so no cycle.
+    relay_runtime: Option<Arc<crate::direct::DirectRelayRuntime>>,
+    /// Serialises publishes so two cannot pick the same sequence.
+    relay_publish: tokio::sync::Mutex<()>,
 }
 
 /// Inputs for [`DocsMembership::bootstrap`].
@@ -226,6 +230,8 @@ pub struct DocsBootstrap<'a> {
     pub seed_peers: Arc<Mutex<Vec<String>>>,
     /// Seeded with the persisted relay config; updated on every sync.
     pub relay_config: RelayConfigCell,
+    /// Relay runtime to re-apply when the relay config changes.
+    pub relay_runtime: Option<Arc<crate::direct::DirectRelayRuntime>>,
 }
 
 /// Non-owning handle to a [`DocsMembership`].
@@ -239,6 +245,8 @@ impl WeakDocsMembership {
 }
 
 impl DocsMembership {
+    /// Lets an embedder (and the leak test) check the membership is released
+    /// after shutdown without keeping it alive.
     pub fn downgrade(&self) -> WeakDocsMembership {
         WeakDocsMembership(Arc::downgrade(&self.inner))
     }
@@ -326,6 +334,7 @@ impl DocsMembership {
             dns,
             seed_peers,
             relay_config,
+            relay_runtime,
         } = cfg;
         paths.ensure_network_dirs(direct.network_id)?;
 
@@ -366,6 +375,8 @@ impl DocsMembership {
                 coordinator_endpoint_id: direct.coordinator_endpoint_id.clone(),
                 change_hook: Mutex::new(None),
                 relay_config,
+                relay_runtime,
+                relay_publish: tokio::sync::Mutex::new(()),
             }),
         };
 
@@ -958,6 +969,9 @@ impl DocsMembership {
             tracing::warn!(%error, "persist network relay config");
         }
         *self.inner.relay_config.write() = KnownRelayConfig::Signed(record);
+        if let Some(runtime) = self.inner.relay_runtime.clone() {
+            tokio::spawn(async move { runtime.reapply().await });
+        }
     }
 
     /// Coordinator publishes a new network relay config.
@@ -965,6 +979,7 @@ impl DocsMembership {
         &self,
         policy: crate::direct::EffectiveRelayPolicy,
     ) -> anyhow::Result<SignedRelayConfig> {
+        let _publish = self.inner.relay_publish.lock().await;
         let Some(sk) = &self.inner.coordinator_signing_key else {
             anyhow::bail!("coordinator signing key not configured");
         };

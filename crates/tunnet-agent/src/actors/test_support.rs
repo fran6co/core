@@ -73,6 +73,7 @@ pub async fn test_node() -> (tunnet_core::CoreNode, tempfile::TempDir) {
         gossip: None,
         docs_engine: None,
         presence_tables: Arc::new(std::sync::Mutex::new(HashMap::new())),
+        shut_down: Default::default(),
     };
     (node, tmp)
 }
