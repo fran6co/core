@@ -201,7 +201,7 @@ jobs:
 
       - name: Test, lint and build the AAR
         working-directory: android
-        run: ./gradlew --console=plain testDebugUnitTest lintDebug assembleRelease
+        run: ./gradlew --console=plain testDebugUnitTest lintDebug assembleRelease -Ptunnet.abis=arm64-v8a
 
   scripts:
     name: Release scripts
