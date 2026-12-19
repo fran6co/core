@@ -986,6 +986,10 @@ pub struct DirectRelaysResponse {
     pub network: Option<RelayPolicyInfo>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sequence: Option<u64>,
+    /// The saved record exists but does not verify: relays stay disabled
+    /// until a valid one syncs.
+    #[serde(default)]
+    pub unreadable: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub node: Option<RelayStatusInfo>,
 }

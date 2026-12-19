@@ -928,6 +928,11 @@ impl DocsMembership {
         Ok(())
     }
 
+    /// What this node knows about the network relay config.
+    pub fn known_relay_config(&self) -> KnownRelayConfig {
+        self.inner.relay_config.read().clone()
+    }
+
     /// Newest verified network relay config (synced or last persisted).
     pub fn relay_config(&self) -> Option<SignedRelayConfig> {
         self.inner.relay_config.read().signed().cloned()

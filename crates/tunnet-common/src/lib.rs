@@ -518,13 +518,6 @@ impl EffectiveRelayPolicy {
             Self::N0 | Self::Disabled => &[],
         }
     }
-
-    /// True when any custom relay carries an auth token.
-    pub fn has_auth_token(&self) -> bool {
-        self.custom_relays()
-            .iter()
-            .any(|r| r.auth_token.as_deref().is_some_and(|t| !t.is_empty()))
-    }
 }
 
 impl std::fmt::Debug for EffectiveRelayPolicy {

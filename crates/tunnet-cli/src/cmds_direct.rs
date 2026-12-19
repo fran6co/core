@@ -417,6 +417,9 @@ pub async fn run_relays(cmd: RelaysCommand, state_dir: Option<&str>) -> anyhow::
             match (&resp.network, resp.sequence) {
                 (Some(policy), Some(seq)) => println!("policy   {policy}  (sequence {seq})"),
                 (Some(policy), None) => println!("policy   {policy}"),
+                (None, _) if resp.unreadable => println!(
+                    "policy   (saved record invalid; relays disabled until a valid one syncs)"
+                ),
                 (None, _) => println!("policy   (none published; nodes use their own config)"),
             }
             if let Some(policy) = &resp.network {

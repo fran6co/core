@@ -1057,24 +1057,36 @@ pub(crate) async fn direct_invite(
     Ok((crate::direct::encode_invite(&invite)?, warning))
 }
 
-/// The network relay config to embed: from the live docs, else the persisted
-/// copy. Refuses rather than issuing a code that silently drops the policy.
+/// The network's relay config: from the live docs, else the persisted copy.
+fn known_relay_config(
+    state: &LocalApiState,
+    direct: &crate::state::DirectState,
+) -> crate::direct::KnownRelayConfig {
+    if let Some(docs) = state.node.docs_for(direct.network_id) {
+        return docs.known_relay_config();
+    }
+    match crate::direct::verifying_key_from_hex(
+        direct
+            .coordinator_verifying_key
+            .as_deref()
+            .unwrap_or_default(),
+    ) {
+        Ok(vk) => {
+            crate::direct::load_persisted_relay_config(&state.node.paths, direct.network_id, &vk)
+        }
+        Err(_) => crate::direct::KnownRelayConfig::Unreadable,
+    }
+}
+
+/// The relay config to embed in an invite. Refuses rather than issuing a
+/// code that silently drops the policy.
 fn invite_relay_config(
     state: &LocalApiState,
     direct: &crate::state::DirectState,
 ) -> anyhow::Result<Option<crate::direct::SignedRelayConfig>> {
     use crate::direct::KnownRelayConfig;
 
-    if let Some(docs) = state.node.docs_for(direct.network_id) {
-        return Ok(docs.relay_config());
-    }
-    let vk = crate::direct::verifying_key_from_hex(
-        direct
-            .coordinator_verifying_key
-            .as_deref()
-            .unwrap_or_default(),
-    )?;
-    match crate::direct::load_persisted_relay_config(&state.node.paths, direct.network_id, &vk) {
+    match known_relay_config(state, direct) {
         KnownRelayConfig::Unpublished => Ok(None),
         KnownRelayConfig::Signed(record) => Ok(Some(record)),
         KnownRelayConfig::Unreadable => anyhow::bail!(
@@ -1223,14 +1235,13 @@ pub(crate) fn direct_relays_show(
     network: Option<&str>,
 ) -> anyhow::Result<tunnet_common::local_api::DirectRelaysResponse> {
     let direct = state.node.persisted.require_direct_network(network)?;
-    let record = state
-        .node
-        .docs_for(direct.network_id)
-        .and_then(|docs| docs.relay_config());
+    let known = known_relay_config(state, direct);
+    let record = known.signed();
     Ok(tunnet_common::local_api::DirectRelaysResponse {
         network_name: direct.network_name.clone(),
-        network: record.as_ref().map(|r| (&r.policy).into()),
-        sequence: record.as_ref().map(|r| r.sequence),
+        network: record.map(|r| (&r.policy).into()),
+        sequence: record.map(|r| r.sequence),
+        unreadable: known == crate::direct::KnownRelayConfig::Unreadable,
         node: state
             .node
             .direct_relay
