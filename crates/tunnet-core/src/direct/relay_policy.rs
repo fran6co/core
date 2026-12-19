@@ -398,14 +398,14 @@ pub fn validate_relay_policy(policy: &EffectiveRelayPolicy) -> Result<(), RelayR
     Ok(())
 }
 
-/// Policy a coordinator publishes with `relays set`. Tokens the network
-/// config already has win; local credentials only fill URLs it has none for,
-/// so republishing never brings back a token rotated away.
+/// Policy a coordinator publishes with `relays set`. A URL keeps the token it
+/// has in the current network config; no other token enters it. Tokens are
+/// only added with [`network_policy_with_token`] (`relays rotate-token`), so
+/// republishing never brings back a token rotated away or removed.
 pub fn network_policy_for_set(
     mode: RelayPolicyMode,
     urls: &[String],
     current: Option<&EffectiveRelayPolicy>,
-    local_credentials: BTreeMap<String, String>,
 ) -> Result<EffectiveRelayPolicy, RelayResolveError> {
     if mode != RelayPolicyMode::Custom && !urls.is_empty() {
         return Err(RelayResolveError::UrlsRequireCustom);
@@ -417,8 +417,7 @@ pub fn network_policy_for_set(
             RelayPolicyMode::Disabled => DirectRelayMode::Disabled,
         },
         relay_urls: urls.to_vec(),
-        credentials: local_credentials,
-        allow_network_divergence: false,
+        ..Default::default()
     })?;
     Ok(match current {
         Some(current) => merge_tokens(&policy, current, TokenPrecedence::Theirs),
@@ -828,40 +827,49 @@ mod tests {
     }
 
     #[test]
-    fn set_rotate_set_keeps_the_rotated_token() {
-        let local = creds(&[(A, "t1")]);
-        let set1 =
-            network_policy_for_set(RelayPolicyMode::Custom, &[A.into()], None, local.clone())
-                .unwrap();
-        assert_eq!(set1.custom_relays()[0].auth_token.as_deref(), Some("t1"));
+    fn set_only_carries_over_network_tokens() {
+        let set1 = network_policy_for_set(RelayPolicyMode::Custom, &[A.into()], None).unwrap();
+        assert_eq!(set1.custom_relays()[0].auth_token, None);
 
         let rotated = network_policy_with_token(&set1, A, Some("t2")).unwrap();
-        assert_eq!(rotated.custom_relays()[0].auth_token.as_deref(), Some("t2"));
-
-        // Adding a relay must not bring back the coordinator's local t1.
+        // Adding a relay keeps A's network token, B gets none.
         let set2 = network_policy_for_set(
             RelayPolicyMode::Custom,
             &[A.into(), B.into()],
             Some(&rotated),
-            local,
         )
         .unwrap();
         assert_eq!(set2.custom_relays()[0].auth_token.as_deref(), Some("t2"));
         assert_eq!(set2.custom_relays()[1].auth_token, None);
+
+        // A removed token stays removed.
+        let removed = network_policy_with_token(&set2, A, None).unwrap();
+        let set3 = network_policy_for_set(
+            RelayPolicyMode::Custom,
+            &[A.into(), B.into()],
+            Some(&removed),
+        )
+        .unwrap();
+        assert_eq!(set3.custom_relays()[0].auth_token, None);
+
+        // A dropped and re-added relay comes back without a token.
+        let only_b =
+            network_policy_for_set(RelayPolicyMode::Custom, &[B.into()], Some(&set2)).unwrap();
+        let readded = network_policy_for_set(
+            RelayPolicyMode::Custom,
+            &[A.into(), B.into()],
+            Some(&only_b),
+        )
+        .unwrap();
+        assert_eq!(readded.custom_relays()[0].auth_token, None);
     }
 
     #[test]
     fn set_rejects_urls_outside_custom() {
-        let err = network_policy_for_set(
-            RelayPolicyMode::Disabled,
-            &[A.into()],
-            None,
-            BTreeMap::new(),
-        )
-        .unwrap_err();
+        let err = network_policy_for_set(RelayPolicyMode::Disabled, &[A.into()], None).unwrap_err();
         assert_eq!(err, RelayResolveError::UrlsRequireCustom);
         assert_eq!(
-            network_policy_for_set(RelayPolicyMode::N0, &[], None, BTreeMap::new()).unwrap(),
+            network_policy_for_set(RelayPolicyMode::N0, &[], None).unwrap(),
             EffectiveRelayPolicy::N0
         );
     }

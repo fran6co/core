@@ -81,7 +81,7 @@ pub use grants::{
 #[cfg(feature = "direct")]
 pub use invite::{
     InviteAdmission, InviteCode, decode_invite, encode_invite, join_dial_addr,
-    restrict_dial_relays, stamp_coordinator_addr,
+    stamp_coordinator_addr,
 };
 #[cfg(feature = "direct")]
 pub use ip::network_id_from_topic;

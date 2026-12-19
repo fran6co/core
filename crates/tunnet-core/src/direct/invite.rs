@@ -18,11 +18,12 @@ pub type InviteCode = Invite<Genesis, EndpointAddr>;
 /// Address used to open JOIN_ALPN under the joiner's relay `policy`.
 ///
 /// Trust is the genesis coordinator [`EndpointId`]. Overlay/TUN IPs are never
-/// dialed, nor relays outside `policy` (see [`restrict_dial_relays`]). When the snapshot includes a relay, IP candidates are omitted from
-/// this handshake address: iroh treats IP as primary and relay as backup,
-/// then `SendDatagram` uses only `selected_path`, so an unreachable IP starves
-/// a working relay for the rest of the QUIC handshake. The invite still stores
-/// the full snapshot. After join, the mesh endpoint discovers current paths.
+/// dialed, nor relays outside `policy`. When the snapshot includes a relay,
+/// IP candidates are omitted from this handshake address: iroh treats IP as
+/// primary and relay as backup, then `SendDatagram` uses only
+/// `selected_path`, so an unreachable IP starves a working relay for the rest
+/// of the QUIC handshake. The invite still stores the full snapshot. After
+/// join, the mesh endpoint discovers current paths.
 pub fn join_dial_addr(
     invite: &InviteCode,
     policy: &EffectiveRelayPolicy,
@@ -48,7 +49,7 @@ pub fn join_dial_addr(
 
 /// Drop relay URLs the joiner's relay policy does not allow, so a fail-closed
 /// join never contacts a relay outside its network's policy.
-pub fn restrict_dial_relays(mut addr: EndpointAddr, policy: &EffectiveRelayPolicy) -> EndpointAddr {
+fn restrict_dial_relays(mut addr: EndpointAddr, policy: &EffectiveRelayPolicy) -> EndpointAddr {
     match policy {
         EffectiveRelayPolicy::N0 => {}
         EffectiveRelayPolicy::Disabled => addr.addrs.retain(|a| !a.is_relay()),

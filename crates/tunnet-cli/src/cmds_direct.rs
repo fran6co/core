@@ -118,7 +118,9 @@ pub enum RelaysCommand {
         #[arg(long)]
         network: Option<String>,
     },
-    /// Publish the network relay policy (coordinator).
+    /// Publish the network relay policy (coordinator). Relays keep the token
+    /// they already have in the network config; give a relay a token with
+    /// `rotate-token`.
     Set {
         /// n0 | custom | disabled
         mode: tunnet_common::RelayPolicyMode,

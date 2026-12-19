@@ -1250,8 +1250,8 @@ pub(crate) fn direct_relays_show(
     })
 }
 
-/// Coordinator publishes the network relay policy. Tokens already in the
-/// network config win; this node's relay credentials only fill new URLs.
+/// Coordinator publishes the network relay policy. URLs keep their current
+/// network token; new tokens only come from `relays rotate-token`.
 pub(crate) async fn direct_relays_set(
     state: &LocalApiState,
     network: Option<&str>,
@@ -1262,9 +1262,8 @@ pub(crate) async fn direct_relays_set(
     let Some(docs) = state.node.docs_for(direct.network_id) else {
         anyhow::bail!("docs membership not ready");
     };
-    let credentials = crate::secret_store::load_relay_auth(&state.node.paths).unwrap_or_default();
     let current = docs.relay_config().map(|r| r.policy);
-    let policy = crate::direct::network_policy_for_set(mode, urls, current.as_ref(), credentials)?;
+    let policy = crate::direct::network_policy_for_set(mode, urls, current.as_ref())?;
     let record = docs.publish_relay_config(policy).await?;
     let mut message = format!(
         "Published relay policy {} for '{}' (sequence {}).",
