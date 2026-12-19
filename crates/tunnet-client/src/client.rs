@@ -141,17 +141,10 @@ impl TunnetClient {
     where
         F: FnMut(LocalEvent) -> anyhow::Result<()>,
     {
-        let (status, bytes) = self
-            .raw_request("GET", "/v1/events", None::<&EmptyBody>)
-            .await?;
-        if !(200..300).contains(&status) {
-            if let Ok(err) = serde_json::from_slice::<ApiError>(&bytes) {
-                bail!("{}", format_api_error(&err.code, &err.message));
-            }
-            bail!("events SSE failed ({status})");
-        }
-
-        parse_events_sse(&bytes, &mut on_event)
+        self.sse("/v1/events", "events", &mut on_event, |_: &LocalEvent| {
+            false
+        })
+        .await
     }
 
     pub async fn dns(&self) -> anyhow::Result<DnsStatusInfo> {
@@ -193,15 +186,10 @@ impl TunnetClient {
             "/v1/ping/{}?count={count}&interval_ms={interval_ms}",
             urlencoding(peer)
         );
-        let (status, bytes) = self.raw_request("GET", &uri, None::<&EmptyBody>).await?;
-        if !(200..300).contains(&status) {
-            if let Ok(err) = serde_json::from_slice::<ApiError>(&bytes) {
-                bail!("{}", format_api_error(&err.code, &err.message));
-            }
-            bail!("ping SSE failed ({status})");
-        }
-
-        parse_ping_sse(&bytes, &mut on_event)
+        self.sse(&uri, "ping", &mut on_event, |event| {
+            matches!(event, PingEvent::Summary(_))
+        })
+        .await
     }
 
     pub async fn diag(&self) -> anyhow::Result<DiagInfo> {
@@ -687,6 +675,69 @@ impl TunnetClient {
         uri: &str,
         body: Option<&B>,
     ) -> anyhow::Result<(u16, Bytes)> {
+        let res = self.send(method, uri, body).await?;
+        let status = res.status().as_u16();
+        let collected = res
+            .into_body()
+            .collect()
+            .await
+            .context("read Local API body")?;
+        Ok((status, collected.to_bytes()))
+    }
+
+    /// Consume a `text/event-stream` response, handing each event to
+    /// `on_event` as it arrives. Returns once `stop_on` matches an event or the
+    /// daemon closes the stream.
+    async fn sse<T, F>(
+        &self,
+        uri: &str,
+        label: &str,
+        on_event: &mut F,
+        stop_on: impl Fn(&T) -> bool,
+    ) -> anyhow::Result<()>
+    where
+        T: DeserializeOwned,
+        F: FnMut(T) -> anyhow::Result<()>,
+    {
+        let res = self.send("GET", uri, None::<&EmptyBody>).await?;
+        let status = res.status().as_u16();
+        let mut body = res.into_body();
+        if !(200..300).contains(&status) {
+            let bytes = body
+                .collect()
+                .await
+                .context("read Local API body")?
+                .to_bytes();
+            if let Ok(err) = serde_json::from_slice::<ApiError>(&bytes) {
+                bail!("{}", format_api_error(&err.code, &err.message));
+            }
+            bail!("{label} SSE failed ({status})");
+        }
+
+        let mut decoder = SseDecoder::default();
+        while let Some(frame) = body.frame().await {
+            let frame = frame.with_context(|| format!("read {label} SSE stream"))?;
+            let Ok(data) = frame.into_data() else {
+                continue;
+            };
+            for block in decoder.push(&data) {
+                if dispatch_sse_block(&block, on_event, &stop_on)? {
+                    return Ok(());
+                }
+            }
+        }
+        if let Some(block) = decoder.finish() {
+            dispatch_sse_block(&block, on_event, &stop_on)?;
+        }
+        Ok(())
+    }
+
+    async fn send<B: Serialize>(
+        &self,
+        method: &str,
+        uri: &str,
+        body: Option<&B>,
+    ) -> anyhow::Result<hyper::Response<hyper::body::Incoming>> {
         let stream = transport::connect(&self.path)
             .await
             .map_err(|_| anyhow::anyhow!(format_api_error(&ApiErrorCode::DaemonNotRunning, "")))?;
@@ -716,17 +767,10 @@ impl TunnetClient {
             builder.body(Full::new(Bytes::new()))?
         };
 
-        let res = sender
+        sender
             .send_request(req)
             .await
-            .context("send Local API request")?;
-        let status = res.status().as_u16();
-        let collected = res
-            .into_body()
-            .collect()
-            .await
-            .context("read Local API body")?;
-        Ok((status, collected.to_bytes()))
+            .context("send Local API request")
     }
 }
 
@@ -750,51 +794,108 @@ fn urlencoding(s: &str) -> String {
     out
 }
 
-fn parse_sse_data<F, T>(
-    bytes: &Bytes,
-    mut on_event: F,
-    stop_on: impl Fn(&T) -> bool,
-) -> anyhow::Result<()>
+/// Splits an SSE byte stream into event blocks (separated by a blank line),
+/// across arbitrary chunk boundaries.
+#[derive(Default)]
+struct SseDecoder {
+    buf: Vec<u8>,
+}
+
+impl SseDecoder {
+    fn push(&mut self, chunk: &[u8]) -> Vec<String> {
+        self.buf.extend_from_slice(chunk);
+        let mut blocks = Vec::new();
+        while let Some(end) = self.buf.windows(2).position(|w| w == b"\n\n") {
+            let block: Vec<u8> = self.buf.drain(..end + 2).collect();
+            blocks.push(String::from_utf8_lossy(&block[..end]).into_owned());
+        }
+        blocks
+    }
+
+    fn finish(self) -> Option<String> {
+        (!self.buf.is_empty()).then(|| String::from_utf8_lossy(&self.buf).into_owned())
+    }
+}
+
+/// Handles the `data:` lines of one SSE block. Returns true once `stop_on`
+/// matched.
+fn dispatch_sse_block<T, F>(
+    block: &str,
+    on_event: &mut F,
+    stop_on: &impl Fn(&T) -> bool,
+) -> anyhow::Result<bool>
 where
     F: FnMut(T) -> anyhow::Result<()>,
-    T: serde::de::DeserializeOwned,
+    T: DeserializeOwned,
 {
-    let text = String::from_utf8_lossy(bytes);
-    for block in text.split("\n\n") {
-        for line in block.lines() {
-            let Some(data) = line.strip_prefix("data:") else {
-                continue;
-            };
-            let data = data.trim();
-            if data.is_empty() {
-                continue;
+    for line in block.lines() {
+        let Some(data) = line.strip_prefix("data:") else {
+            continue;
+        };
+        let data = data.trim();
+        if data.is_empty() {
+            continue;
+        }
+        if let Ok(event) = serde_json::from_str::<T>(data) {
+            let done = stop_on(&event);
+            on_event(event)?;
+            if done {
+                return Ok(true);
             }
-            if let Ok(event) = serde_json::from_str::<T>(data) {
-                let done = stop_on(&event);
-                on_event(event)?;
-                if done {
-                    return Ok(());
-                }
-            } else if let Ok(err) = serde_json::from_str::<ApiError>(data) {
-                bail!("{}", format_api_error(&err.code, &err.message));
-            }
+        } else if let Ok(err) = serde_json::from_str::<ApiError>(data) {
+            bail!("{}", format_api_error(&err.code, &err.message));
         }
     }
-    Ok(())
+    Ok(false)
 }
 
-fn parse_ping_sse<F>(bytes: &Bytes, on_event: &mut F) -> anyhow::Result<()>
-where
-    F: FnMut(PingEvent) -> anyhow::Result<()>,
-{
-    parse_sse_data(bytes, on_event, |event| {
-        matches!(event, PingEvent::Summary(_))
-    })
-}
+#[cfg(test)]
+mod tests {
+    use super::*;
 
-fn parse_events_sse<F>(bytes: &Bytes, on_event: &mut F) -> anyhow::Result<()>
-where
-    F: FnMut(LocalEvent) -> anyhow::Result<()>,
-{
-    parse_sse_data(bytes, on_event, |_| false)
+    #[test]
+    fn sse_decoder_splits_events_across_chunks() {
+        let mut decoder = SseDecoder::default();
+        assert!(decoder.push(b"data: {\"a\"").is_empty());
+        assert_eq!(decoder.push(b":1}\n\ndata: 2\n"), vec!["data: {\"a\":1}"]);
+        assert_eq!(
+            decoder.push(b"\n: keep-alive\n\n"),
+            vec!["data: 2", ": keep-alive"]
+        );
+        assert!(decoder.finish().is_none());
+    }
+
+    #[test]
+    fn sse_decoder_keeps_an_unterminated_tail() {
+        let mut decoder = SseDecoder::default();
+        assert!(decoder.push(b"data: 3").is_empty());
+        assert_eq!(decoder.finish().as_deref(), Some("data: 3"));
+    }
+
+    #[test]
+    fn dispatch_stops_on_matching_event() {
+        let mut seen = Vec::new();
+        let done = dispatch_sse_block::<u32, _>(
+            "event: x\ndata: 1\ndata: 2",
+            &mut |v| {
+                seen.push(v);
+                Ok(())
+            },
+            &|v| *v == 1,
+        )
+        .unwrap();
+        assert!(done);
+        assert_eq!(seen, vec![1]);
+    }
+
+    #[test]
+    fn dispatch_surfaces_api_errors() {
+        let err = dispatch_sse_block::<u32, _>(
+            r#"data: {"code":"internal","message":"seq=1 timeout"}"#,
+            &mut |_| Ok(()),
+            &|_| false,
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("seq=1 timeout"), "{err}");
+    }
 }

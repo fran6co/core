@@ -362,7 +362,7 @@ fn mark_local_blocked(slot: &mut impl ConnSlot, generation: u64) -> bool {
     fresh
 }
 
-fn selected_path_kind(conn: Option<&Connection>) -> String {
+pub(crate) fn selected_path_kind(conn: Option<&Connection>) -> String {
     let Some(conn) = conn else {
         return "unknown".into();
     };
