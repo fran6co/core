@@ -485,6 +485,7 @@ pub struct BringDown;
 /// applies them only while up; while down, bring-up reads the snapshot cache.
 /// Failures are logged, not returned: an `Err` reply to a `tell` would stop
 /// the actor.
+#[cfg_attr(target_os = "android", allow(dead_code))]
 pub struct ApplyMembershipRoutes {
     pub remote_subnets: Vec<ipnet::Ipv4Net>,
     pub profile: tunnet_common::DeviceProfile,
