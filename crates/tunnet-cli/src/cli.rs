@@ -72,6 +72,9 @@ pub enum Command {
     Policy(crate::cmds_policy::PolicyCommand),
     #[command(subcommand, name = "coordinator-policy")]
     CoordinatorPolicy(crate::cmds_direct::PolicyCommand),
+    /// Direct network relay policy (show; coordinator: set, rotate-token).
+    #[command(subcommand)]
+    Relays(crate::cmds_direct::RelaysCommand),
     KeepAlive(crate::cmds_direct::KeepAliveArgs),
     #[cfg(feature = "managed")]
     UpgradeToManaged(crate::cmds_managed::UpgradeArgs),

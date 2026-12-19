@@ -136,6 +136,7 @@ async fn async_main() -> anyhow::Result<()> {
         #[cfg(feature = "managed")]
         cli::Command::Policy(a) => cmds_policy::run(a, state_dir).await,
         cli::Command::CoordinatorPolicy(a) => cmds_direct::run_policy(a, state_dir).await,
+        cli::Command::Relays(a) => cmds_direct::run_relays(a, state_dir).await,
         cli::Command::KeepAlive(a) => cmds_direct::run_keep_alive(a, state_dir).await,
         #[cfg(feature = "managed")]
         cli::Command::UpgradeToManaged(a) => cmds_managed::run_upgrade(a, state_dir).await,

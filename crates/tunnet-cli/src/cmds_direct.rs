@@ -5,7 +5,8 @@ use clap::{Args, Subcommand};
 use tunnet_common::invite::{InviteAdmission, InviteSummary, decode_invite_payload};
 use tunnet_common::local_api::{
     DirectFirewallAddRequest, DirectInviteRequest, DirectKeepAliveRequest, DirectPolicySetRequest,
-    NetworkCreateRequest, NetworkJoinRequest, NetworkLeaveRequest,
+    DirectRelayTokenRequest, DirectRelaysSetRequest, NetworkCreateRequest, NetworkJoinRequest,
+    NetworkLeaveRequest, RelayStatusInfo,
 };
 
 use crate::cmds::ipc_or_err;
@@ -108,6 +109,31 @@ pub enum PolicyCommand {
     Show,
     Set { file: String },
     Clear,
+}
+
+#[derive(Subcommand, Debug)]
+pub enum RelaysCommand {
+    /// Network relay policy and how this node relates to it.
+    Show {
+        #[arg(long)]
+        network: Option<String>,
+    },
+    /// Publish the network relay policy (coordinator).
+    Set {
+        /// n0 | custom | disabled
+        mode: String,
+        /// Relay URLs (custom only).
+        urls: Vec<String>,
+        #[arg(long)]
+        network: Option<String>,
+    },
+    /// Replace a network relay's access token, read from stdin (coordinator).
+    /// An empty token removes it.
+    RotateToken {
+        url: String,
+        #[arg(long)]
+        network: Option<String>,
+    },
 }
 
 #[derive(Args, Debug)]
@@ -375,6 +401,87 @@ pub async fn run_policy(cmd: PolicyCommand, state_dir: Option<&str>) -> anyhow::
         }
     }
     Ok(())
+}
+
+pub async fn run_relays(cmd: RelaysCommand, state_dir: Option<&str>) -> anyhow::Result<()> {
+    let client = ipc_or_err(state_dir).await?;
+    match cmd {
+        RelaysCommand::Show { network } => {
+            let resp = client.direct_relays_show(network.as_deref()).await?;
+            println!("network  {}", resp.network_name);
+            match (&resp.network, resp.sequence) {
+                (Some(policy), Some(seq)) => println!("policy   {policy}  (sequence {seq})"),
+                (Some(policy), None) => println!("policy   {policy}"),
+                (None, _) => println!("policy   (none published; nodes use their own config)"),
+            }
+            if let Some(policy) = &resp.network {
+                for relay in policy.relays.iter().filter(|r| r.has_token) {
+                    println!("         {} has an access token", relay.url);
+                }
+            }
+            if let Some(node) = &resp.node {
+                print_node_relay(node);
+            }
+        }
+        RelaysCommand::Set {
+            mode,
+            urls,
+            network,
+        } => {
+            let resp = client
+                .direct_relays_set(&DirectRelaysSetRequest {
+                    network,
+                    mode,
+                    urls,
+                })
+                .await?;
+            println!("{}", resp.message);
+        }
+        RelaysCommand::RotateToken { url, network } => {
+            let token = read_secret_line(&format!("New access token for {url}: "))?;
+            let resp = client
+                .direct_relays_rotate_token(&DirectRelayTokenRequest {
+                    network,
+                    url,
+                    token,
+                })
+                .await?;
+            println!("{}", resp.message);
+        }
+    }
+    Ok(())
+}
+
+fn print_node_relay(node: &RelayStatusInfo) {
+    println!("node     {}", node.policy);
+    if let Some(divergence) = &node.divergence {
+        println!("         {divergence} (allow-relay-divergence)");
+    }
+    if node.local_config_conflict {
+        println!(
+            "         local relay config is looser than the network: the network policy \
+             applies until restart, and the next start refuses unless \
+             `network.allow-relay-divergence = true`"
+        );
+    }
+    if node.restart_required {
+        println!("         restart the agent to apply the relay policy fully");
+    }
+}
+
+/// One line from stdin; the prompt goes to stderr only for a terminal.
+fn read_secret_line(prompt: &str) -> anyhow::Result<String> {
+    use std::io::{BufRead, IsTerminal, Write};
+    if std::io::stdin().is_terminal() {
+        eprint!("{prompt}");
+        std::io::stderr().flush().ok();
+    }
+    let mut line = String::new();
+    std::io::stdin()
+        .lock()
+        .read_line(&mut line)
+        .context("read token from stdin")?;
+    Ok(line.trim().to_string())
 }
 
 pub async fn run_keep_alive(args: KeepAliveArgs, state_dir: Option<&str>) -> anyhow::Result<()> {

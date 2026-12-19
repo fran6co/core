@@ -22,8 +22,9 @@ use tunnet_common::local_api::{
     DirectFirewallAddRequest, DirectFirewallPendingResponse, DirectFirewallRemoveRequest,
     DirectFirewallResponse, DirectInviteRequest, DirectInviteResponse, DirectKeepAliveRequest,
     DirectNetworkRequest, DirectPendingResponse, DirectPolicyResponse, DirectPolicySetRequest,
-    MetaInfo, NetworkCreateRequest, NetworkJoinRequest, NetworkLeaveRequest, NetworksResponse,
-    NodeSummary, OkResponse, PeersResponse, ResetRequest, RouteAddRequest, RouteAddedResponse,
+    DirectRelayTokenRequest, DirectRelaysResponse, DirectRelaysSetRequest, MetaInfo,
+    NetworkCreateRequest, NetworkJoinRequest, NetworkLeaveRequest, NetworksResponse, NodeSummary,
+    OkResponse, PeersResponse, ResetRequest, RouteAddRequest, RouteAddedResponse,
     SendAcceptRequest, SendFileRequest, SendRejectRequest, SendSetConfigRequest, ServeStartRequest,
     ServesResponse, SshAuthPollRequest, SshAuthPollResponse, SshCastResponse, SshRecordingsParams,
     SshRecordingsResponse, SshSessionsParams, SshSessionsResponse, TransfersResponse,
@@ -117,6 +118,11 @@ pub fn app(state: ApiState) -> Router {
                 .put(direct_policy_set)
                 .delete(direct_policy_clear),
         )
+        .route(
+            "/v1/direct/relays",
+            get(direct_relays_show).put(direct_relays_set),
+        )
+        .route("/v1/direct/relays/token", post(direct_relays_rotate_token))
         .route("/v1/direct/keep-alive", post(direct_keep_alive))
         .route("/v1/direct/connect", post(direct_connect))
         .route("/v1/direct/connect/allow", post(direct_connect_allow))
@@ -983,6 +989,46 @@ async fn direct_policy_clear(
     let message = handlers::direct_policy_clear(&state, q.network.as_deref())
         .await
         .map_err(map_anyhow)?;
+    Ok(Json(result_ok(message)))
+}
+
+async fn direct_relays_show(
+    Extension(peer): Extension<PeerIdentity>,
+    State(state): State<ApiState>,
+    Query(q): Query<DirectNetworkRequest>,
+) -> ApiResult<Json<DirectRelaysResponse>> {
+    peer.require_cap(STATUS_READ)?;
+    let info = handlers::direct_relays_show(&state, q.network.as_deref()).map_err(map_anyhow)?;
+    Ok(Json(info))
+}
+
+async fn direct_relays_set(
+    Extension(peer): Extension<PeerIdentity>,
+    State(state): State<ApiState>,
+    Json(body): Json<DirectRelaysSetRequest>,
+) -> ApiResult<Json<OkResponse>> {
+    peer.require_cap(POLICY_WRITE)?;
+    let message =
+        handlers::direct_relays_set(&state, body.network.as_deref(), &body.mode, &body.urls)
+            .await
+            .map_err(map_anyhow)?;
+    Ok(Json(result_ok(message)))
+}
+
+async fn direct_relays_rotate_token(
+    Extension(peer): Extension<PeerIdentity>,
+    State(state): State<ApiState>,
+    Json(body): Json<DirectRelayTokenRequest>,
+) -> ApiResult<Json<OkResponse>> {
+    peer.require_cap(POLICY_WRITE)?;
+    let message = handlers::direct_relays_rotate_token(
+        &state,
+        body.network.as_deref(),
+        &body.url,
+        &body.token,
+    )
+    .await
+    .map_err(map_anyhow)?;
     Ok(Json(result_ok(message)))
 }
 

@@ -531,6 +531,7 @@ pub(crate) fn node_summary_from_observation(
         on_demand: None,
         lookup: None,
         control: None,
+        relay: None,
     }
 }
 
@@ -591,6 +592,11 @@ pub(crate) fn build_node_summary(state: &LocalApiState) -> NodeSummary {
         }),
         lookup: Some(iroh_lookup_status(&state.node.endpoint)),
         control,
+        relay: state
+            .node
+            .direct_relay
+            .as_ref()
+            .map(|relay| relay_status_info(&relay.status())),
     };
     if let Some(observe) = &state.mesh_observe {
         let obs = observe();
@@ -657,6 +663,7 @@ pub(crate) fn idle_node_summary(daemon_version: &str) -> NodeSummary {
         on_demand: None,
         lookup: None,
         control: None,
+        relay: None,
     }
 }
 
@@ -1041,6 +1048,10 @@ pub(crate) async fn direct_invite(
         )
         .await?;
     crate::direct::stamp_coordinator_addr(&mut invite, &state.node.endpoint);
+    invite.relay_config = state
+        .node
+        .docs_for(direct.network_id)
+        .and_then(|docs| docs.relay_config());
     crate::direct::encode_invite(&invite)
 }
 
@@ -1112,7 +1123,175 @@ pub(crate) async fn direct_kick(
         network_id: network_id.to_string(),
         endpoint_id: peer_id.to_string(),
     });
-    Ok(result)
+    let relay_config = state
+        .node
+        .docs_for(network_id)
+        .and_then(|docs| docs.relay_config());
+    Ok(match relay_config {
+        Some(record) => format!(
+            "{result}{}",
+            revoked_relay_token_warning(peer_id, &direct.network_name, &record.policy)
+        ),
+        None => result,
+    })
+}
+
+/// Revoking a member does not revoke what it learned from the membership doc.
+fn revoked_relay_token_warning(
+    peer_id: &str,
+    network_name: &str,
+    policy: &crate::direct::EffectiveRelayPolicy,
+) -> String {
+    let mut out = String::new();
+    for relay in policy
+        .custom_relays()
+        .iter()
+        .filter(|r| r.auth_token.as_deref().is_some_and(|t| !t.is_empty()))
+    {
+        out.push_str(&format!(
+            "\nWarning: the network relay config includes an access token for {url}, which \
+             {peer_id} still knows. Change it on the relay, then distribute the new one with \
+             `tunnet relays rotate-token {url} --network {network_name}`.",
+            url = relay.url,
+        ));
+    }
+    out
+}
+
+pub(crate) fn relay_status_info(
+    status: &crate::direct::DirectRelayStatus,
+) -> tunnet_common::local_api::RelayStatusInfo {
+    tunnet_common::local_api::RelayStatusInfo {
+        policy: (&status.policy).into(),
+        network: status.network.as_ref().map(Into::into),
+        divergence: status.divergence.as_ref().map(ToString::to_string),
+        local_config_conflict: status.local_config_conflict,
+        restart_required: status.restart_required,
+    }
+}
+
+pub(crate) fn direct_relays_show(
+    state: &LocalApiState,
+    network: Option<&str>,
+) -> anyhow::Result<tunnet_common::local_api::DirectRelaysResponse> {
+    let direct = state.node.persisted.require_direct_network(network)?;
+    let record = state
+        .node
+        .docs_for(direct.network_id)
+        .and_then(|docs| docs.relay_config());
+    Ok(tunnet_common::local_api::DirectRelaysResponse {
+        network_name: direct.network_name.clone(),
+        network: record.as_ref().map(|r| (&r.policy).into()),
+        sequence: record.as_ref().map(|r| r.sequence),
+        node: state
+            .node
+            .direct_relay
+            .as_ref()
+            .map(|relay| relay_status_info(&relay.status())),
+    })
+}
+
+/// Coordinator publishes the network relay policy. Tokens already in the
+/// network config, or in this node's relay credentials, are kept per URL.
+pub(crate) async fn direct_relays_set(
+    state: &LocalApiState,
+    network: Option<&str>,
+    mode: &str,
+    urls: &[String],
+) -> anyhow::Result<String> {
+    use crate::direct::{DirectRelayInput, DirectRelayMode, EffectiveRelayPolicy};
+
+    let direct = require_direct_coord(state, network)?;
+    let Some(docs) = state.node.docs_for(direct.network_id) else {
+        anyhow::bail!("docs membership not ready");
+    };
+    let mode = DirectRelayMode::parse_str(mode)?;
+    if mode == DirectRelayMode::Auto {
+        anyhow::bail!("network relay mode must be n0, custom or disabled");
+    }
+    let mut credentials =
+        crate::secret_store::load_relay_auth(&state.node.paths).unwrap_or_default();
+    if let Some(current) = docs.relay_config() {
+        for relay in current.policy.custom_relays() {
+            if let Some(token) = relay.auth_token.clone().filter(|t| !t.is_empty()) {
+                credentials.entry(relay.url.clone()).or_insert(token);
+            }
+        }
+    }
+    if mode != DirectRelayMode::Custom && !urls.is_empty() {
+        anyhow::bail!("relay URLs only apply to custom");
+    }
+    let policy = crate::direct::resolve_direct_relay_policy(&DirectRelayInput {
+        mode,
+        relay_urls: urls.to_vec(),
+        credentials,
+        allow_network_divergence: false,
+    })?;
+    let record = docs.publish_relay_config(policy).await?;
+    let mut message = format!(
+        "Published relay policy {} for '{}' (sequence {}).",
+        crate::direct::describe_relay_policy(&record.policy),
+        direct.network_name,
+        record.sequence
+    );
+    if matches!(record.policy, EffectiveRelayPolicy::Custom(_)) {
+        for relay in record.policy.custom_relays() {
+            if relay.auth_token.as_deref().is_none_or(str::is_empty) {
+                message.push_str(&format!(
+                    "\nNo access token for {url}. If the relay requires one: \
+                     `tunnet relays rotate-token {url}`.",
+                    url = relay.url
+                ));
+            }
+        }
+    }
+    Ok(message)
+}
+
+/// Coordinator replaces (or removes) the access token of one network relay.
+pub(crate) async fn direct_relays_rotate_token(
+    state: &LocalApiState,
+    network: Option<&str>,
+    url: &str,
+    token: &str,
+) -> anyhow::Result<String> {
+    use crate::direct::EffectiveRelayPolicy;
+
+    let direct = require_direct_coord(state, network)?;
+    let Some(docs) = state.node.docs_for(direct.network_id) else {
+        anyhow::bail!("docs membership not ready");
+    };
+    let Some(current) = docs.relay_config() else {
+        anyhow::bail!(
+            "network '{}' publishes no relay config",
+            direct.network_name
+        );
+    };
+    let EffectiveRelayPolicy::Custom(mut relays) = current.policy else {
+        anyhow::bail!("network relay policy is not custom; relay tokens only apply to custom");
+    };
+    let wanted: iroh::RelayUrl = url.parse().context("invalid relay URL")?;
+    let Some(relay) = relays
+        .iter_mut()
+        .find(|r| r.url.parse::<iroh::RelayUrl>().is_ok_and(|u| u == wanted))
+    else {
+        anyhow::bail!("{url} is not one of the network relays");
+    };
+    let token = token.trim();
+    relay.auth_token = (!token.is_empty()).then(|| token.to_string());
+    let record = docs
+        .publish_relay_config(EffectiveRelayPolicy::Custom(relays))
+        .await?;
+    Ok(format!(
+        "{} access token for {url} in '{}' (sequence {}). Members pick it up on their next sync.",
+        if token.is_empty() {
+            "Removed"
+        } else {
+            "Rotated"
+        },
+        direct.network_name,
+        record.sequence
+    ))
 }
 
 pub(crate) fn direct_firewall_show(
@@ -1373,6 +1552,40 @@ pub(crate) fn direct_keep_alive(
         "Keep-alive {} for {hostname}",
         if enable { "enabled" } else { "disabled" }
     ))
+}
+
+#[cfg(test)]
+mod relay_token_warning_tests {
+    use super::revoked_relay_token_warning;
+    use crate::direct::EffectiveRelayPolicy;
+    use tunnet_common::ConnectivityRelayConfig;
+
+    fn relay(url: &str, token: Option<&str>) -> ConnectivityRelayConfig {
+        ConnectivityRelayConfig {
+            url: url.into(),
+            region: None,
+            auth_token: token.map(str::to_string),
+            metering: false,
+        }
+    }
+
+    #[test]
+    fn warns_only_for_relays_with_tokens() {
+        let policy = EffectiveRelayPolicy::Custom(vec![
+            relay("https://a.example.com", Some("secret-token")),
+            relay("https://b.example.com", None),
+        ]);
+        let msg = revoked_relay_token_warning("peer1", "home", &policy);
+        assert!(msg.contains("https://a.example.com"), "{msg}");
+        assert!(!msg.contains("https://b.example.com"), "{msg}");
+        assert!(msg.contains("peer1 still knows"), "{msg}");
+        assert!(
+            msg.contains("tunnet relays rotate-token https://a.example.com --network home"),
+            "{msg}"
+        );
+        assert!(!msg.contains("secret-token"), "{msg}");
+        assert!(revoked_relay_token_warning("p", "home", &EffectiveRelayPolicy::N0).is_empty());
+    }
 }
 
 #[cfg(test)]
