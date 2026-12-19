@@ -43,6 +43,10 @@ pub struct RunArgs {
     pub relay_mode: Option<String>,
     #[arg(long, env = "TUNNET_RELAY_URLS")]
     pub relay_urls: Option<String>,
+    /// Run with a relay policy looser than the Direct network's instead of
+    /// refusing to start (one-off form of `network.allow-relay-divergence`).
+    #[arg(long, env = "TUNNET_ALLOW_RELAY_DIVERGENCE")]
+    pub allow_relay_divergence: bool,
     #[arg(long, env = "TUNNET_KEEP_ALIVE")]
     pub keep_alive: bool,
     #[arg(long, env = "TUNNET_NO_ENCRYPT_STATE")]
@@ -191,6 +195,7 @@ fn agent_config(args: RunArgs, paths: &StatePaths) -> crate::runtime::AgentConfi
         no_mdns: args.no_mdns,
         relay_mode: args.relay_mode,
         relay_urls: args.relay_urls,
+        allow_relay_divergence: args.allow_relay_divergence,
         keep_alive: args.keep_alive,
         no_encrypt_state: args.no_encrypt_state,
     }

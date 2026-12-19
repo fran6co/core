@@ -182,6 +182,9 @@ impl AgentHandle {
             no_encrypt_state: request.no_encrypt_state || self.inner.config.no_encrypt_state,
             on_pending: Some(on_pending),
             cancel: Some(self.inner.shutdown.clone()),
+            relay_mode: self.inner.config.relay_mode.clone(),
+            relay_urls: self.inner.config.relay_urls.clone(),
+            allow_relay_divergence: self.inner.config.allow_relay_divergence,
         };
         let state_dir = self.inner.paths.root().to_string_lossy().into_owned();
         let outcome = match crate::cmds_direct::persist_direct_join(args, Some(&state_dir)).await {

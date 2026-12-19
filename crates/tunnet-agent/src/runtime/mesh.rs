@@ -11,8 +11,8 @@ use std::time::Instant;
 
 use anyhow::Context;
 use kameo::actor::Spawn;
-use tunnet_core::direct::ConnectivityOptions;
 use tunnet_core::direct::build_auth_server_context;
+use tunnet_core::direct::{ConnectivityOptions, EffectiveRelayPolicy};
 #[cfg(feature = "local-api")]
 use tunnet_core::local_api::LocalApiState;
 use tunnet_core::{CoreNode, CoreNodeConfig};
@@ -123,30 +123,28 @@ pub(crate) async fn start_mesh(
         hosts
     };
 
-    let connectivity = if is_direct {
+    let (connectivity, direct_relay) = if is_direct {
         if let Err(errs) = agent_cfg.validate() {
             anyhow::bail!("invalid tunnet.toml: {}", errs.join("; "));
         }
         let credentials = tunnet_core::secret_store::load_relay_auth(&paths).unwrap_or_default();
-        let mut opts = ConnectivityOptions::from_direct_config(
-            &agent_cfg,
-            credentials,
-            args.relay_mode.as_deref(),
-            args.relay_urls.as_deref(),
-        )
-        .context("resolve Direct relay policy")?;
+        let direct_relay = agent_cfg
+            .direct_relay_input_with_overrides(
+                credentials,
+                args.relay_mode.as_deref(),
+                args.relay_urls.as_deref(),
+                args.allow_relay_divergence,
+            )
+            .context("resolve Direct relay policy")?;
+        // The relay policy is resolved against the network relay config in
+        // `CoreNode::bootstrap`; this placeholder is replaced there.
+        let mut opts =
+            ConnectivityOptions::direct_with_relay(&agent_cfg, EffectiveRelayPolicy::Disabled);
         if args.no_mdns {
             opts.enable_mdns = false;
         }
         crate::host_constraints::constrain_lan(&mut opts);
-        tracing::info!(
-            relay = opts.relay.kind(),
-            mdns = opts.enable_mdns,
-            lan_discovery = opts.enable_lan_discovery,
-            dht = opts.enable_dht,
-            "direct connectivity"
-        );
-        opts
+        (opts, direct_relay)
     } else {
         if agent_cfg.has_local_direct_relay_settings() {
             tracing::warn!(
@@ -155,7 +153,7 @@ pub(crate) async fn start_mesh(
         }
         let mut opts = ConnectivityOptions::managed_default();
         crate::host_constraints::constrain_lan(&mut opts);
-        opts
+        (opts, Default::default())
     };
 
     // mDNS lookup is attached during bootstrap. Service relay (mdns-sd) is
@@ -183,6 +181,7 @@ pub(crate) async fn start_mesh(
                 None => true,
             } || args.keep_alive,
             effective_config: Some(config_store.clone()),
+            direct_relay,
         },
     )
     .await?;
@@ -560,11 +559,14 @@ pub(crate) async fn start_mesh(
         let stream_pool = node.pool.clone();
         let dgram_pool = node.tunnel_pool.clone();
         let dataplane = dataplane_ref.clone();
+        let relay_node = node.clone();
         docs.set_change_hook(Arc::new(move || {
             let stream_pool = stream_pool.clone();
             let dgram_pool = dgram_pool.clone();
             let dataplane = dataplane.clone();
+            let relay_node = relay_node.clone();
             tokio::spawn(async move {
+                relay_node.reapply_direct_relays().await;
                 stream_pool.reconcile().await;
                 dgram_pool.reconcile().await;
                 if let Err(error) = dataplane

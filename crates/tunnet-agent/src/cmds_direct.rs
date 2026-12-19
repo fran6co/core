@@ -4,8 +4,9 @@ use anyhow::Context;
 use tunnet_core::direct::{
     AddressPlan, ConnectivityOptions, GENESIS_SCHEMA_VERSION, Genesis, JOIN_ALPN, JoinStatus,
     MEMBER_SCHEMA_VERSION, MemberRole, NetworkGrant, allocate_peer_ip, apply_connectivity,
-    decode_and_preflight, endpoint_builder, generate_coordinator_keypair, grant_expiry,
-    network_id_from_topic, relay_auth_denied_detail, run_join_client_notified, sign_genesis,
+    decode_and_preflight, describe_relay_policy, endpoint_builder, generate_coordinator_keypair,
+    grant_expiry, network_id_from_topic, persist_relay_config, relay_auth_denied_detail,
+    resolve_startup_relay, restrict_dial_relays, run_join_client_notified, sign_genesis,
     sign_grant, sign_member_record, topic_from_name_secret, validate_peer_cidr, verify_admission,
 };
 use tunnet_core::{
@@ -54,6 +55,10 @@ pub struct JoinArgs {
     pub no_encrypt_state: bool,
     pub on_pending: Option<std::sync::Arc<dyn Fn() + Send + Sync>>,
     pub cancel: Option<tokio_util::sync::CancellationToken>,
+    /// Daemon relay overrides, so the join resolves relays like the runtime.
+    pub relay_mode: Option<String>,
+    pub relay_urls: Option<String>,
+    pub allow_relay_divergence: bool,
 }
 
 #[cfg(feature = "local-api")]
@@ -348,11 +353,25 @@ pub async fn persist_direct_join(
         anyhow::bail!("invalid tunnet.toml: {}", errs.join("; "));
     }
     let credentials = tunnet_core::secret_store::load_relay_auth(&paths).unwrap_or_default();
-    let mut connectivity =
-        ConnectivityOptions::from_direct_config(&agent_cfg, credentials, None, None)
-            .context("resolve Direct relay policy")?;
+    let relay_input = agent_cfg
+        .direct_relay_input_with_overrides(
+            credentials,
+            args.relay_mode.as_deref(),
+            args.relay_urls.as_deref(),
+            args.allow_relay_divergence,
+        )
+        .context("resolve Direct relay policy")?;
+    // The invite's relay config is the network policy for the join itself: a
+    // fail-closed network is never joined through relays it does not allow.
+    let invite_relay = invite.relay_config.as_ref().map(|r| &r.policy);
+    let resolution = resolve_startup_relay(&relay_input, invite_relay)
+        .context("resolve Direct relay policy for join")?;
+    let mut connectivity = ConnectivityOptions::direct_with_relay(&agent_cfg, resolution.policy);
     crate::host_constraints::constrain_lan(&mut connectivity);
-    let dial = tunnet_core::direct::join_dial_addr(&invite).context("coordinator dial address")?;
+    let dial = restrict_dial_relays(
+        tunnet_core::direct::join_dial_addr(&invite).context("coordinator dial address")?,
+        &connectivity.relay,
+    );
     // `SendDatagram` uses only `selected_path` once an IP path exists.
     // Unreachable join-client IPs (emulator NAT, CGNAT) then starve a working
     // relay for the rest of the handshake. This ephemeral endpoint is relay-only;
@@ -363,7 +382,7 @@ pub async fn persist_direct_join(
         connectivity.enable_dht = false;
     }
     tracing::info!(
-        relay = connectivity.relay.kind(),
+        relay = %describe_relay_policy(&connectivity.relay),
         mdns = connectivity.enable_mdns,
         dht = connectivity.enable_dht,
         "join using Direct relay policy"
@@ -482,6 +501,11 @@ pub async fn persist_direct_join(
     let ipv4 = admission.ipv4;
     let network_grant = Some(serde_json::to_string(&admission.network_grant)?);
 
+    if let Some(relay_config) = &invite.relay_config
+        && let Err(error) = persist_relay_config(&paths, relay_config)
+    {
+        tracing::warn!(%error, "persist invite relay config");
+    }
     let mut networks = existing_networks;
     networks.push(DirectState {
         network_name: network_name.clone(),

@@ -8,6 +8,7 @@
 //! - `peers/<endpoint_id>/metadata` - endpoint-signed mutable metadata
 //! - `revocations/<endpoint_id>` - signed [`Revocation`] JSON
 //! - `policy/v1/bundle` - coordinator firewall policy bundle
+//! - `config/relays` - coordinator-signed [`SignedRelayConfig`] JSON
 
 use std::collections::{HashMap, HashSet};
 use std::net::Ipv4Addr;
@@ -44,6 +45,10 @@ use crate::direct::grants::{
     sign_grant, sign_member_metadata, sign_member_record, sign_revocation,
     validate_member_against_genesis, verify_epoch, verify_genesis, verify_member_metadata,
     verify_member_record, verify_revocation, verifying_key_from_hex,
+};
+use crate::direct::relay_docs::{
+    RELAY_CONFIG_KEY, SignedRelayConfig, load_persisted_relay_config, newest_relay_config,
+    persist_relay_config, sign_relay_config, verify_relay_config,
 };
 use crate::routing::RoutingTable;
 use crate::state::{DirectState, StatePaths};
@@ -194,6 +199,9 @@ struct DocsInner {
     /// Fired after live membership sync (docs events). The agent uses it to
     /// reconcile connection pools: no polling timers for auth changes.
     change_hook: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
+    /// Newest verified `config/relays`, seeded from the persisted copy so a
+    /// node that cannot sync keeps its last known relays.
+    relay_config: parking_lot::RwLock<Option<SignedRelayConfig>>,
 }
 
 /// Inputs for [`DocsMembership::bootstrap`].
@@ -311,6 +319,9 @@ impl DocsMembership {
             open_membership_replica(&docs, direct, self_endpoint_id).await?;
 
         let events = doc.subscribe().await.context("subscribe doc")?;
+        let persisted_relay_config = verifying_key_from_hex(&coordinator_verifying_key)
+            .ok()
+            .and_then(|vk| load_persisted_relay_config(paths, direct.network_id, &vk));
 
         let membership = Self {
             inner: Arc::new(DocsInner {
@@ -339,6 +350,7 @@ impl DocsMembership {
                 seed_peers: seed_peers.clone(),
                 coordinator_endpoint_id: direct.coordinator_endpoint_id.clone(),
                 change_hook: Mutex::new(None),
+                relay_config: parking_lot::RwLock::new(persisted_relay_config),
             }),
         };
 
@@ -726,6 +738,8 @@ impl DocsMembership {
             self.inner.network_epoch.store(min_epoch, Ordering::Relaxed);
         }
 
+        self.refresh_relay_config(&coord_vk).await?;
+
         let mut revoked = HashSet::new();
         let rev_stream = self
             .inner
@@ -897,6 +911,68 @@ impl DocsMembership {
         }
         *self.inner.members.lock() = map;
         Ok(())
+    }
+
+    /// Newest verified network relay config (synced or last persisted).
+    pub fn relay_config(&self) -> Option<SignedRelayConfig> {
+        self.inner.relay_config.read().clone()
+    }
+
+    async fn refresh_relay_config(&self, vk: &ed25519_dalek::VerifyingKey) -> anyhow::Result<()> {
+        let mut newest = self.relay_config();
+        let before = newest.as_ref().map(|r| r.sequence);
+        for bytes in self.get_all_key_bytes(RELAY_CONFIG_KEY.as_bytes()).await? {
+            let Ok(candidate) = serde_json::from_slice::<SignedRelayConfig>(&bytes) else {
+                continue;
+            };
+            if let Err(error) = verify_relay_config(vk, self.inner.network_id, &candidate) {
+                tracing::warn!(%error, "ignoring invalid network relay config");
+                continue;
+            }
+            newest = Some(newest_relay_config(newest, candidate));
+        }
+        if let Some(record) = newest
+            && Some(record.sequence) != before
+        {
+            self.store_relay_config(record);
+        }
+        Ok(())
+    }
+
+    fn store_relay_config(&self, record: SignedRelayConfig) {
+        tracing::info!(
+            network = %self.inner.network_name,
+            sequence = record.sequence,
+            relay = %crate::direct::describe_relay_policy(&record.policy),
+            "network relay config updated"
+        );
+        if let Err(error) = persist_relay_config(&self.inner.paths, &record) {
+            tracing::warn!(%error, "persist network relay config");
+        }
+        *self.inner.relay_config.write() = Some(record);
+    }
+
+    /// Coordinator publishes a new network relay config.
+    pub async fn publish_relay_config(
+        &self,
+        policy: crate::direct::EffectiveRelayPolicy,
+    ) -> anyhow::Result<SignedRelayConfig> {
+        let Some(sk) = &self.inner.coordinator_signing_key else {
+            anyhow::bail!("coordinator signing key not configured");
+        };
+        let sequence = self
+            .relay_config()
+            .map_or(1, |current| current.sequence.saturating_add(1));
+        let record = sign_relay_config(sk, self.inner.network_id, sequence, policy)?;
+        set_json(
+            &self.inner.doc,
+            self.inner.author,
+            Bytes::from(RELAY_CONFIG_KEY),
+            &record,
+        )
+        .await?;
+        self.store_relay_config(record.clone());
+        Ok(record)
     }
 
     pub fn apply_to_routes(

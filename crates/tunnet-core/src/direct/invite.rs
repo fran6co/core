@@ -4,7 +4,8 @@
 //! enforces [`InviteAdmission`]; the copy in the token is informational.
 
 use anyhow::Context;
-use iroh::{EndpointAddr, EndpointId};
+use iroh::{EndpointAddr, EndpointId, TransportAddr};
+use tunnet_common::EffectiveRelayPolicy;
 use tunnet_common::invite::{Invite, decode_invite_payload};
 pub use tunnet_common::invite::{InviteAdmission, encode_invite};
 
@@ -38,6 +39,22 @@ pub fn join_dial_addr(invite: &InviteCode) -> anyhow::Result<EndpointAddr> {
         None => EndpointAddr::new(id),
     };
     Ok(join_handshake_addr(addr))
+}
+
+/// Drop relay URLs the joiner's relay policy does not allow, so a fail-closed
+/// join never contacts a relay outside its network's policy.
+pub fn restrict_dial_relays(mut addr: EndpointAddr, policy: &EffectiveRelayPolicy) -> EndpointAddr {
+    match policy {
+        EffectiveRelayPolicy::N0 => {}
+        EffectiveRelayPolicy::Disabled => addr.addrs.retain(|a| !a.is_relay()),
+        EffectiveRelayPolicy::Custom(relays) => addr.addrs.retain(|a| match a {
+            TransportAddr::Relay(url) => relays
+                .iter()
+                .any(|r| r.url.parse::<iroh::RelayUrl>().is_ok_and(|r| &r == url)),
+            _ => true,
+        }),
+    }
+    addr
 }
 
 /// Drop IP candidates when a relay is present so the handshake can use it.
@@ -282,5 +299,36 @@ mod tests {
         assert!(value.get("relay_config").is_none());
         let decoded = decode_invite(&encode_invite(&inv).unwrap()).unwrap();
         assert!(decoded.relay_config.is_none());
+    }
+
+    #[test]
+    fn restrict_dial_relays_follows_policy() {
+        use tunnet_common::ConnectivityRelayConfig;
+        let id = iroh::SecretKey::generate().public();
+        let ours: iroh::RelayUrl = "https://relay.example.com".parse().unwrap();
+        let n0: iroh::RelayUrl = "https://euc1-1.relay.n0.iroh.link.".parse().unwrap();
+        let lan: SocketAddr = "192.168.1.20:11204".parse().unwrap();
+        let addr = EndpointAddr::new(id)
+            .with_relay_url(ours.clone())
+            .with_relay_url(n0.clone())
+            .with_ip_addr(lan);
+
+        let open = restrict_dial_relays(addr.clone(), &EffectiveRelayPolicy::N0);
+        assert_eq!(open.relay_urls().count(), 2);
+
+        let closed = restrict_dial_relays(addr.clone(), &EffectiveRelayPolicy::Disabled);
+        assert_eq!(closed.relay_urls().count(), 0);
+        assert!(closed.ip_addrs().any(|a| *a == lan));
+
+        let custom = restrict_dial_relays(
+            addr,
+            &EffectiveRelayPolicy::Custom(vec![ConnectivityRelayConfig {
+                url: "https://relay.example.com".into(),
+                region: None,
+                auth_token: None,
+                metering: false,
+            }]),
+        );
+        assert_eq!(custom.relay_urls().collect::<Vec<_>>(), vec![&ours]);
     }
 }

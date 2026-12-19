@@ -37,6 +37,8 @@ pub mod presence;
 #[cfg(feature = "direct")]
 pub mod relay_docs;
 pub mod relay_policy;
+#[cfg(feature = "direct")]
+pub mod relay_runtime;
 
 pub use addrplan::{
     AddressPlan, AddressPlanError, ConflictCategory, NetworkConflict, allocate_peer_ip,
@@ -78,7 +80,7 @@ pub use grants::{
 #[cfg(feature = "direct")]
 pub use invite::{
     InviteAdmission, InviteCode, decode_invite, encode_invite, join_dial_addr,
-    stamp_coordinator_addr,
+    restrict_dial_relays, stamp_coordinator_addr,
 };
 #[cfg(feature = "direct")]
 pub use ip::network_id_from_topic;
@@ -113,6 +115,10 @@ pub use relay_policy::{
     LocalRelayChoice, RelayDivergence, RelayResolveError, apply_network_relay_policy,
     combine_network_relay_policies, describe_relay_policy, relay_policy_within,
     resolve_direct_relay_policy, resolve_managed_relay_policy, validate_relay_policy,
+};
+#[cfg(feature = "direct")]
+pub use relay_runtime::{
+    DirectRelayRuntime, DirectRelayStatus, persisted_network_relay_policy, resolve_startup_relay,
 };
 
 /// ALPNs used by Direct membership (iroh-docs + its gossip transport).

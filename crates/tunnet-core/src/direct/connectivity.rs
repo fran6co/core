@@ -62,23 +62,15 @@ impl ConnectivityOptions {
         })
     }
 
-    /// Shared Direct path for the daemon runtime and `tunnet join`.
-    pub fn from_direct_config(
-        cfg: &crate::TunnetConfig,
-        credentials: std::collections::BTreeMap<String, String>,
-        mode_override: Option<&str>,
-        urls_override: Option<&str>,
-    ) -> Result<Self, RelayResolveError> {
-        let input = cfg
-            .direct_relay_input(credentials)
-            .overlay_process_env()?
-            .overlay_mode_and_urls(mode_override, urls_override)?;
-        Self::direct_from_input(
-            &input,
-            cfg.effective_dht_default(),
-            cfg.effective_mdns_default(),
-            cfg.effective_lan_discovery_default(),
-        )
+    /// Direct discovery flags from local config, with an already resolved
+    /// relay policy (see [`DirectRelayInput::resolve`]).
+    pub fn direct_with_relay(cfg: &crate::TunnetConfig, relay: EffectiveRelayPolicy) -> Self {
+        Self {
+            relay,
+            enable_dht: cfg.effective_dht_default(),
+            enable_mdns: cfg.effective_mdns_default(),
+            enable_lan_discovery: cfg.effective_lan_discovery_default(),
+        }
     }
 
     /// Direct defaults: `auto` with no custom relays → N0.

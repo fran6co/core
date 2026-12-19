@@ -69,6 +69,7 @@ pub async fn test_node() -> (tunnet_core::CoreNode, tempfile::TempDir) {
         control_link: None,
         direct_auth: None,
         direct: HashMap::new(),
+        direct_relay: None,
         gossip: None,
         docs_engine: None,
         presence_tables: Arc::new(std::sync::Mutex::new(HashMap::new())),

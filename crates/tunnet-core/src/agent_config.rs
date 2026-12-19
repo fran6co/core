@@ -594,6 +594,22 @@ impl TunnetConfig {
         self.network.relay_mode != DirectRelayMode::Auto || !self.network.relay_urls.is_empty()
     }
 
+    /// Shared Direct relay input for the daemon runtime and `tunnet join`:
+    /// config, then process env, then explicit overrides (CLI flags).
+    pub fn direct_relay_input_with_overrides(
+        &self,
+        credentials: std::collections::BTreeMap<String, String>,
+        mode: Option<&str>,
+        urls: Option<&str>,
+        allow_divergence: bool,
+    ) -> Result<DirectRelayInput, crate::direct::RelayResolveError> {
+        Ok(self
+            .direct_relay_input(credentials)
+            .overlay_process_env()?
+            .overlay_mode_and_urls(mode, urls)?
+            .allow_network_divergence(allow_divergence))
+    }
+
     pub fn direct_relay_input(
         &self,
         credentials: std::collections::BTreeMap<String, String>,
