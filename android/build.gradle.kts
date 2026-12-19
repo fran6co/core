@@ -35,7 +35,9 @@ val abiOverride: List<String>? = providers.gradleProperty("tunnet.abis").orNull
     ?.split(',')?.map(String::trim)?.filter(String::isNotEmpty)
 
 android {
-    namespace = "io.tunnet.android"
+    // Distinct from the io.tunnet.android package so the Expo app, whose
+    // namespace is io.tunnet.android, can host these sources without an R clash.
+    namespace = "io.tunnet.mobile"
     compileSdk {
         version = release(37) {
             minorApiLevel = 0

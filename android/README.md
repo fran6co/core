@@ -1,6 +1,6 @@
 # tunnet-android
 
-The Android host for `tunnet-mobile`: an Android library (`io.tunnet:tunnet-android`, package `io.tunnet.android`) with the `VpnService`, the JNI facade (`TunnetNative`), Keystore sealing, LAN and multicast handling, and the agent `.so` built from this workspace with cargo-ndk. An app supplies only its UI.
+The Android host for `tunnet-mobile`: an Android library (`io.tunnet:tunnet-android`, package `io.tunnet.android`, resources under `io.tunnet.mobile.R`) with the `VpnService`, the JNI facade (`TunnetNative`), Keystore sealing, LAN and multicast handling, and the agent `.so` built from this workspace with cargo-ndk. An app supplies only its UI.
 
 ## Use from an app
 
