@@ -693,3 +693,100 @@ mod join_identity {
         assert!(PersistedState::try_load(&paths).unwrap().is_none());
     }
 }
+
+#[cfg(test)]
+mod network_relay_config {
+    use super::*;
+    use tunnet_core::direct::{DirectRelayInput, DirectRelayMode, EffectiveRelayPolicy};
+    use tunnet_core::{CoreNode, CoreNodeConfig};
+
+    fn custom(url: &str, token: Option<&str>) -> EffectiveRelayPolicy {
+        EffectiveRelayPolicy::Custom(vec![tunnet_common::ConnectivityRelayConfig {
+            url: url.into(),
+            region: None,
+            auth_token: token.map(str::to_string),
+            metering: false,
+        }])
+    }
+
+    async fn boot(paths: &StatePaths, direct_relay: DirectRelayInput) -> anyhow::Result<CoreNode> {
+        let policy = SealPolicy::from_env_and_flag(true);
+        let (identity, persisted, _) = load_agent(paths, policy)?;
+        let cfg = CoreNodeConfig {
+            connectivity: ConnectivityOptions {
+                relay: EffectiveRelayPolicy::Disabled,
+                enable_dht: false,
+                enable_mdns: false,
+                enable_lan_discovery: false,
+            },
+            enable_gossip: true,
+            direct_relay,
+            ..Default::default()
+        };
+        let node = CoreNode::bootstrap(identity, persisted, paths.clone(), cfg).await?;
+        #[cfg(feature = "managed")]
+        let node = node.0;
+        Ok(node)
+    }
+
+    #[tokio::test]
+    async fn published_config_is_applied_persisted_and_enforced_at_startup() {
+        let dir = tempfile::tempdir().unwrap();
+        let state_dir = dir.path().to_str().unwrap().to_string();
+        let created = persist_direct_create(
+            CreateArgs {
+                hostname: Some("coord".into()),
+                open: false,
+                network_name: Some("relaytest".into()),
+                secret: None,
+                cidr: None,
+                no_encrypt_state: true,
+            },
+            Some(&state_dir),
+        )
+        .await
+        .unwrap();
+        let paths = StatePaths::resolve(Some(&state_dir));
+
+        // Default config follows the network; no network policy yet means n0.
+        let node = boot(&paths, DirectRelayInput::default()).await.unwrap();
+        let relay = node.direct_relay.clone().unwrap();
+        assert_eq!(relay.status().policy, EffectiveRelayPolicy::N0);
+
+        let docs = node.docs_for(created.network_id).unwrap();
+        let published = custom("https://relay.example.com", Some("tok"));
+        let record = docs.publish_relay_config(published.clone()).await.unwrap();
+        assert_eq!(record.sequence, 1);
+        docs.rebuild_from_doc().await.unwrap();
+        assert_eq!(docs.relay_config().unwrap().sequence, 1);
+        node.reapply_direct_relays().await;
+        let status = relay.status();
+        assert_eq!(status.policy, published);
+        assert!(status.restart_required, "built with the n0 preset");
+        assert!(paths.relay_config_file(created.network_id).is_file());
+        node.shutdown().await;
+
+        // A restart is another process (the docs store is locked by this one),
+        // so check the inputs `CoreNode::bootstrap` resolves at startup.
+        let (_, persisted, _) = load_agent(&paths, SealPolicy::from_env_and_flag(true)).unwrap();
+        let network = tunnet_core::direct::persisted_network_relay_policy(
+            &paths,
+            persisted.direct_networks(),
+        );
+        assert_eq!(network.as_ref(), Some(&published));
+        let follow = resolve_startup_relay(&DirectRelayInput::default(), network.as_ref()).unwrap();
+        assert_eq!(follow.policy, published);
+
+        let looser = DirectRelayInput {
+            mode: DirectRelayMode::N0,
+            ..Default::default()
+        };
+        let err = resolve_startup_relay(&looser, network.as_ref()).unwrap_err();
+        assert!(err.to_string().contains("allow-relay-divergence"), "{err}");
+        let allowed =
+            resolve_startup_relay(&looser.allow_network_divergence(true), network.as_ref())
+                .unwrap();
+        assert_eq!(allowed.policy, EffectiveRelayPolicy::N0);
+        assert!(allowed.divergence.is_some());
+    }
+}
