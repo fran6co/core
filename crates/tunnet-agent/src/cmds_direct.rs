@@ -804,6 +804,12 @@ mod network_relay_config {
 
     #[tokio::test]
     async fn published_config_is_applied_persisted_and_enforced_at_startup() {
+        // The coordinator's first boot re-seals its secrets (new doc ticket)
+        // under the env policy, which defaults to the platform keychain; keep
+        // the whole test, restarts included, off the host keychain.
+        // SAFETY: nextest runs each test in its own process, and this runs
+        // before the test spawns anything that reads the environment.
+        unsafe { std::env::set_var("TUNNET_NO_ENCRYPT_STATE", "1") };
         let dir = tempfile::tempdir().unwrap();
         let state_dir = dir.path().to_str().unwrap().to_string();
         let created = persist_direct_create(
@@ -841,6 +847,12 @@ mod network_relay_config {
         assert!(paths.relay_config_file(created.network_id).is_file());
         node.shutdown().await;
         node.shutdown().await;
+        let (_, _, tier) = load_agent(&paths, SealPolicy::from_env_and_flag(true)).unwrap();
+        assert_eq!(
+            tier,
+            tunnet_core::SealTier::Plaintext,
+            "re-sealed off plaintext"
+        );
         let weak_docs = docs.downgrade();
         drop((node, docs, relay));
         // Nothing keeps the membership alive after shutdown.
