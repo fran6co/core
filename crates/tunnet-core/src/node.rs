@@ -32,8 +32,8 @@ use crate::direct::{
 };
 #[cfg(any(feature = "managed", feature = "direct"))]
 use crate::direct::{
-    ConnectivityOptions, apply_connectivity, apply_overlay_addr_filter, endpoint_builder,
-    relay_auth_denied_detail,
+    ConnectivityOptions, DiscoveryOptions, apply_connectivity, apply_overlay_addr_filter,
+    endpoint_builder, relay_auth_denied_detail,
 };
 use crate::identity::AgentIdentity;
 use crate::iroh_pool::ConnPool;
@@ -80,18 +80,19 @@ pub struct CoreNodeConfig {
     pub kind: &'static str, // "agent" | "sdk"
     /// Shared flag updated by posture status; gates ACL rules with `srcPosture`.
     pub src_posture_ok: Option<Arc<arc_swap::ArcSwap<bool>>>,
-    /// Endpoint connectivity (relay preset, DHT, mDNS).
+    /// Address lookup and LAN flags. The relay policy is resolved per mode:
+    /// Direct from `direct_relay` and the network relay config, Managed from
+    /// the control-plane snapshot.
     #[cfg(any(feature = "managed", feature = "direct"))]
-    pub connectivity: ConnectivityOptions,
+    pub discovery: DiscoveryOptions,
     /// Advertise/run shared iroh-gossip (Managed needs this for presence + service relay).
     pub enable_gossip: bool,
     /// Keep all peer connections open (Managed default: true; Direct default: false = on-demand).
     pub keep_alive: bool,
     /// Optional pre-seeded effective config store (agent shares this with policy hooks).
     pub effective_config: Option<crate::EffectiveConfigStore>,
-    /// Direct mode: the node's own relay choice. The relay policy actually
-    /// used is resolved from it and the network relay config, and replaces
-    /// `connectivity.relay`.
+    /// Direct mode: the node's own relay choice, resolved against the network
+    /// relay config at bootstrap.
     #[cfg(feature = "direct")]
     pub direct_relay: crate::direct::DirectRelayInput,
 }
@@ -106,7 +107,7 @@ impl Default for CoreNodeConfig {
             kind: "sdk",
             src_posture_ok: None,
             #[cfg(any(feature = "managed", feature = "direct"))]
-            connectivity: ConnectivityOptions::default(),
+            discovery: DiscoveryOptions::default(),
             enable_gossip: true,
             keep_alive: true,
             effective_config: None,
@@ -400,14 +401,12 @@ impl CoreNode {
         );
 
         let secret = SecretKey::from_bytes(&identity.secret_bytes);
-        let connectivity = cfg
-            .connectivity
-            .clone()
-            .with_managed_snapshot(
-                snapshot.connectivity_relays.clone(),
-                snapshot.connectivity_relay_fallback,
-            )
-            .context("resolve managed relay policy from control-plane snapshot")?;
+        let connectivity = ConnectivityOptions::managed(
+            cfg.discovery,
+            &snapshot.connectivity_relays,
+            snapshot.connectivity_relay_fallback,
+        )
+        .context("resolve managed relay policy from control-plane snapshot")?;
         tracing::info!(relay = connectivity.relay.kind(), "managed relay policy");
         let builder = endpoint_builder(&connectivity)
             .secret_key(secret)
@@ -608,14 +607,13 @@ impl CoreNode {
         let relay_resolution =
             crate::direct::resolve_startup_relay(&cfg.direct_relay, network_relay.as_ref())
                 .context("resolve Direct relay policy")?;
-        let mut connectivity = cfg.connectivity.clone();
-        connectivity.relay = relay_resolution.policy.clone();
+        let connectivity = ConnectivityOptions::new(relay_resolution.policy.clone(), cfg.discovery);
         tracing::info!(
             relay = %crate::direct::describe_relay_policy(&connectivity.relay),
             network_relay = ?network_relay.as_ref().map(crate::direct::describe_relay_policy),
-            mdns = connectivity.enable_mdns,
-            lan_discovery = connectivity.enable_lan_discovery,
-            dht = connectivity.enable_dht,
+            mdns = connectivity.discovery.enable_mdns,
+            lan_discovery = connectivity.discovery.enable_lan_discovery,
+            dht = connectivity.discovery.enable_dht,
             "direct connectivity"
         );
 

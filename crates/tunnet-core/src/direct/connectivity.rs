@@ -27,19 +27,19 @@ pub use super::relay_policy::{
     resolve_direct_relay_policy, resolve_managed_relay_policy,
 };
 
-/// Endpoint settings after relay policy has already been resolved.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct ConnectivityOptions {
-    pub relay: EffectiveRelayPolicy,
+/// Address lookup and LAN flags. Independent of relay policy, which each
+/// mode resolves on its own (Direct: local input plus network relay config;
+/// Managed: the control-plane snapshot).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DiscoveryOptions {
     pub enable_dht: bool,
     pub enable_mdns: bool,
     pub enable_lan_discovery: bool,
 }
 
-impl Default for ConnectivityOptions {
+impl Default for DiscoveryOptions {
     fn default() -> Self {
         Self {
-            relay: EffectiveRelayPolicy::N0,
             enable_dht: true,
             enable_mdns: true,
             enable_lan_discovery: true,
@@ -47,61 +47,49 @@ impl Default for ConnectivityOptions {
     }
 }
 
-impl ConnectivityOptions {
-    pub fn direct_from_input(
-        input: &DirectRelayInput,
-        enable_dht: bool,
-        enable_mdns: bool,
-        enable_lan_discovery: bool,
-    ) -> Result<Self, RelayResolveError> {
-        Ok(Self {
-            relay: resolve_direct_relay_policy(input)?,
-            enable_dht,
-            enable_mdns,
-            enable_lan_discovery,
-        })
-    }
-
-    /// Direct discovery flags from local config, with an already resolved
-    /// relay policy (see [`DirectRelayInput::resolve`]).
-    pub fn direct_with_relay(cfg: &crate::TunnetConfig, relay: EffectiveRelayPolicy) -> Self {
+impl DiscoveryOptions {
+    /// Direct flags from local config.
+    pub fn direct_from_config(cfg: &crate::TunnetConfig) -> Self {
         Self {
-            relay,
             enable_dht: cfg.effective_dht_default(),
             enable_mdns: cfg.effective_mdns_default(),
             enable_lan_discovery: cfg.effective_lan_discovery_default(),
         }
     }
 
-    /// Direct defaults: `auto` with no custom relays → N0.
-    pub fn direct_default(enable_mdns: bool) -> Self {
-        Self {
-            relay: EffectiveRelayPolicy::N0,
-            enable_dht: true,
-            enable_mdns,
-            enable_lan_discovery: true,
-        }
-    }
-
     /// Fail-closed until the control-plane snapshot is applied.
     pub fn managed_default() -> Self {
         Self {
-            relay: EffectiveRelayPolicy::Disabled,
             enable_dht: false,
             enable_mdns: false,
             enable_lan_discovery: false,
         }
     }
+}
 
-    /// Replace relay policy from the control-plane snapshot. Local Direct
+/// Endpoint settings after relay policy has been resolved.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ConnectivityOptions {
+    pub relay: EffectiveRelayPolicy,
+    pub discovery: DiscoveryOptions,
+}
+
+impl ConnectivityOptions {
+    pub fn new(relay: EffectiveRelayPolicy, discovery: DiscoveryOptions) -> Self {
+        Self { relay, discovery }
+    }
+
+    /// Relay policy from the control-plane snapshot. Local Direct
     /// `relay-mode` is ignored.
-    pub fn with_managed_snapshot(
-        mut self,
-        relays: Vec<ConnectivityRelayConfig>,
+    pub fn managed(
+        discovery: DiscoveryOptions,
+        relays: &[ConnectivityRelayConfig],
         fallback: ConnectivityRelayFallback,
     ) -> Result<Self, RelayResolveError> {
-        self.relay = resolve_managed_relay_policy(&relays, fallback)?;
-        Ok(self)
+        Ok(Self::new(
+            resolve_managed_relay_policy(relays, fallback)?,
+            discovery,
+        ))
     }
 }
 
@@ -288,11 +276,11 @@ pub fn apply_connectivity(builder: Builder, opts: &ConnectivityOptions) -> Build
     #[cfg(feature = "direct")]
     {
         let mut builder = builder;
-        if opts.enable_dht {
+        if opts.discovery.enable_dht {
             tracing::info!("Mainline DHT address lookup enabled");
             builder = builder.address_lookup(DhtAddressLookup::builder());
         }
-        apply_mdns(builder, opts.enable_mdns)
+        apply_mdns(builder, opts.discovery.enable_mdns)
     }
     #[cfg(not(feature = "direct"))]
     {
@@ -325,37 +313,34 @@ pub fn relay_auth_denied_detail(endpoint: &Endpoint) -> Option<(String, String)>
 mod tests {
     use super::*;
 
-    #[test]
-    fn managed_default_is_disabled_until_snapshot() {
-        let opts = ConnectivityOptions::managed_default();
-        assert_eq!(opts.relay, EffectiveRelayPolicy::Disabled);
-        assert!(!opts.enable_mdns);
-        assert!(!opts.enable_lan_discovery);
-        assert!(!opts.enable_dht);
+    fn custom_relay(url: &str, token: Option<&str>, metering: bool) -> ConnectivityRelayConfig {
+        ConnectivityRelayConfig {
+            url: url.into(),
+            region: None,
+            auth_token: token.map(str::to_string),
+            metering,
+        }
     }
 
-    #[cfg(feature = "direct")]
     #[test]
-    fn direct_default_is_n0_with_discovery() {
-        let opts = ConnectivityOptions::direct_default(true);
-        assert_eq!(opts.relay, EffectiveRelayPolicy::N0);
-        assert!(opts.enable_mdns);
-        assert!(opts.enable_dht);
-        assert!(opts.enable_lan_discovery);
-        assert!(relay_uses_n0_preset(&opts.relay));
+    fn managed_discovery_is_off_until_snapshot() {
+        let d = DiscoveryOptions::managed_default();
+        assert!(!d.enable_mdns);
+        assert!(!d.enable_lan_discovery);
+        assert!(!d.enable_dht);
     }
 
     #[cfg(feature = "direct")]
     #[test]
     fn disabled_plus_lan_discovery_is_valid() {
-        let opts = ConnectivityOptions {
-            relay: EffectiveRelayPolicy::Disabled,
-            enable_dht: false,
-            enable_mdns: true,
-            enable_lan_discovery: true,
-        };
-        assert_eq!(opts.relay, EffectiveRelayPolicy::Disabled);
-        assert!(opts.enable_lan_discovery);
+        let opts = ConnectivityOptions::new(
+            EffectiveRelayPolicy::Disabled,
+            DiscoveryOptions {
+                enable_dht: false,
+                ..Default::default()
+            },
+        );
+        assert!(opts.discovery.enable_lan_discovery);
         assert!(!relay_uses_n0_preset(&opts.relay));
         let _builder = apply_connectivity(endpoint_builder(&opts), &opts);
     }
@@ -366,20 +351,20 @@ mod tests {
         for relay in [
             EffectiveRelayPolicy::N0,
             EffectiveRelayPolicy::Disabled,
-            EffectiveRelayPolicy::Custom(vec![ConnectivityRelayConfig {
-                url: "https://relay.example.com".into(),
-                region: None,
-                auth_token: None,
-                metering: false,
-            }]),
+            EffectiveRelayPolicy::Custom(vec![custom_relay(
+                "https://relay.example.com",
+                None,
+                false,
+            )]),
         ] {
-            let opts = ConnectivityOptions {
+            let opts = ConnectivityOptions::new(
                 relay,
-                enable_dht: true,
-                enable_mdns: false,
-                enable_lan_discovery: true,
-            };
-            assert!(opts.enable_lan_discovery);
+                DiscoveryOptions {
+                    enable_mdns: false,
+                    ..Default::default()
+                },
+            );
+            assert!(opts.discovery.enable_lan_discovery);
             let _builder = endpoint_builder(&opts);
         }
     }
@@ -387,15 +372,17 @@ mod tests {
     #[cfg(any(feature = "direct", feature = "managed"))]
     #[test]
     fn custom_relays_builder_uses_custom_map() {
-        let relays = vec![ConnectivityRelayConfig {
-            url: "https://relay.example.com".into(),
-            region: Some("us".into()),
-            auth_token: Some("tok".into()),
-            metering: false,
-        }];
-        let opts = ConnectivityOptions::managed_default()
-            .with_managed_snapshot(relays.clone(), ConnectivityRelayFallback::None)
-            .expect("snapshot");
+        let relays = vec![custom_relay(
+            "https://relay.example.com",
+            Some("tok"),
+            false,
+        )];
+        let opts = ConnectivityOptions::managed(
+            DiscoveryOptions::managed_default(),
+            &relays,
+            ConnectivityRelayFallback::None,
+        )
+        .expect("snapshot");
         assert!(!opts.relay.uses_n0_infrastructure());
         let _builder = endpoint_builder(&opts);
         let map = relay_map_from_configs(opts.relay.custom_relays()).expect("parse");
@@ -404,54 +391,31 @@ mod tests {
 
     #[cfg(any(feature = "direct", feature = "managed"))]
     #[test]
-    fn managed_snapshot_overrides_local_direct_settings() {
-        let local = ConnectivityOptions::direct_from_input(
-            &DirectRelayInput {
-                mode: DirectRelayMode::N0,
-                relay_urls: vec![],
-                ..Default::default()
-            },
-            true,
-            true,
-            true,
+    fn managed_snapshot_decides_the_relays() {
+        let none = ConnectivityOptions::managed(
+            DiscoveryOptions::default(),
+            &[],
+            ConnectivityRelayFallback::None,
         )
         .unwrap();
-        assert_eq!(local.relay, EffectiveRelayPolicy::N0);
+        assert_eq!(none.relay, EffectiveRelayPolicy::Disabled);
+        let _builder = endpoint_builder(&none);
 
-        let from_snapshot = local
-            .with_managed_snapshot(vec![], ConnectivityRelayFallback::None)
-            .unwrap();
-        assert_eq!(from_snapshot.relay, EffectiveRelayPolicy::Disabled);
-
-        let custom = ConnectivityOptions::direct_default(true)
-            .with_managed_snapshot(
-                vec![ConnectivityRelayConfig {
-                    url: "https://org-relay.example.com".into(),
-                    region: None,
-                    auth_token: Some("managed-tok".into()),
-                    metering: true,
-                }],
-                ConnectivityRelayFallback::N0,
-            )
-            .unwrap();
-        match custom.relay {
-            EffectiveRelayPolicy::Custom(ref relays) => {
-                assert_eq!(relays[0].url, "https://org-relay.example.com");
-            }
-            other => panic!("{other:?}"),
-        }
+        let custom = ConnectivityOptions::managed(
+            DiscoveryOptions::default(),
+            &[custom_relay(
+                "https://org-relay.example.com",
+                Some("managed-tok"),
+                true,
+            )],
+            ConnectivityRelayFallback::N0,
+        )
+        .unwrap();
+        assert_eq!(
+            custom.relay.custom_relays()[0].url,
+            "https://org-relay.example.com"
+        );
         assert!(!relay_uses_n0_preset(&custom.relay));
-    }
-
-    #[cfg(any(feature = "direct", feature = "managed"))]
-    #[test]
-    fn snapshot_none_does_not_upgrade_to_n0() {
-        let opts = ConnectivityOptions::managed_default()
-            .with_managed_snapshot(vec![], ConnectivityRelayFallback::None)
-            .unwrap();
-        assert_eq!(opts.relay, EffectiveRelayPolicy::Disabled);
-        assert_ne!(opts.relay, EffectiveRelayPolicy::N0);
-        let _builder = endpoint_builder(&opts);
     }
 
     #[test]
@@ -470,22 +434,16 @@ mod tests {
     }
 
     #[test]
-    fn from_direct_config_disabled_keeps_lan_discovery() {
+    fn direct_discovery_follows_config_not_relay_mode() {
         let mut cfg = crate::TunnetConfig::default();
-        cfg.network.relay_mode = DirectRelayMode::Disabled;
+        cfg.network.relay_mode = crate::direct::DirectRelayMode::Disabled;
         cfg.network.lan_discovery = Some(true);
         cfg.network.mdns = Some(true);
-        let opts = ConnectivityOptions::direct_from_input(
-            &cfg.direct_relay_input(Default::default()),
-            cfg.effective_dht_default(),
-            cfg.effective_mdns_default(),
-            cfg.effective_lan_discovery_default(),
-        )
-        .unwrap();
-        assert_eq!(opts.relay, EffectiveRelayPolicy::Disabled);
-        assert!(opts.enable_lan_discovery);
-        assert!(opts.enable_mdns);
-        assert!(!relay_uses_n0_preset(&opts.relay));
+        cfg.network.dht = Some(false);
+        let d = DiscoveryOptions::direct_from_config(&cfg);
+        assert!(d.enable_lan_discovery);
+        assert!(d.enable_mdns);
+        assert!(!d.enable_dht);
     }
 
     #[test]

@@ -313,12 +313,10 @@ mod tests {
     async fn runtime_with(
         initial: EffectiveRelayPolicy,
     ) -> (Arc<DirectRelayRuntime>, RelayConfigCell, Endpoint) {
-        let opts = crate::direct::ConnectivityOptions {
-            relay: initial.clone(),
-            enable_dht: false,
-            enable_mdns: false,
-            enable_lan_discovery: false,
-        };
+        let opts = crate::direct::ConnectivityOptions::new(
+            initial.clone(),
+            crate::direct::DiscoveryOptions::managed_default(),
+        );
         let endpoint = crate::direct::endpoint_builder(&opts)
             .clear_address_lookup()
             .bind()

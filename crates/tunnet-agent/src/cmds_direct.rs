@@ -2,7 +2,7 @@ use std::collections::HashSet;
 
 use anyhow::Context;
 use tunnet_core::direct::{
-    AddressPlan, ConnectivityOptions, DirectRelayInput, EffectiveRelayPolicy,
+    AddressPlan, ConnectivityOptions, DirectRelayInput, DiscoveryOptions, EffectiveRelayPolicy,
     GENESIS_SCHEMA_VERSION, Genesis, JOIN_ALPN, JoinStatus, KnownRelayConfig,
     MEMBER_SCHEMA_VERSION, MemberRole, NetworkGrant, RelayConfigCell, allocate_peer_ip,
     apply_connectivity, combined_network_policy, decode_and_preflight, describe_relay_policy,
@@ -332,8 +332,9 @@ fn plan_join(
     }
     let resolution = resolve_startup_relay(relay_input, network.as_ref())
         .context("resolve Direct relay policy for join")?;
-    let mut connectivity = ConnectivityOptions::direct_with_relay(agent_cfg, resolution.policy);
-    crate::host_constraints::constrain_lan(&mut connectivity);
+    let mut discovery = DiscoveryOptions::direct_from_config(agent_cfg);
+    crate::host_constraints::constrain_lan(&mut discovery);
+    let mut connectivity = ConnectivityOptions::new(resolution.policy, discovery);
     let dial = tunnet_core::direct::join_dial_addr(invite, &connectivity.relay)
         .context("coordinator dial address")?;
     // `SendDatagram` uses only `selected_path` once an IP path exists.
@@ -342,8 +343,8 @@ fn plan_join(
     // the mesh endpoint created after admission still binds IP + discovery.
     let relay_bootstrap = dial.relay_urls().next().is_some();
     if relay_bootstrap {
-        connectivity.enable_mdns = false;
-        connectivity.enable_dht = false;
+        connectivity.discovery.enable_mdns = false;
+        connectivity.discovery.enable_dht = false;
     }
     Ok(JoinPlan {
         connectivity,
@@ -431,8 +432,8 @@ pub async fn persist_direct_join(
     )?;
     tracing::info!(
         relay = %describe_relay_policy(&connectivity.relay),
-        mdns = connectivity.enable_mdns,
-        dht = connectivity.enable_dht,
+        mdns = connectivity.discovery.enable_mdns,
+        dht = connectivity.discovery.enable_dht,
         "join using Direct relay policy"
     );
     let mut builder = apply_connectivity(
@@ -626,7 +627,13 @@ mod live_join {
             &tunnet_core::direct::EffectiveRelayPolicy::N0,
         )
         .unwrap();
-        let opts = tunnet_core::direct::ConnectivityOptions::direct_default(false);
+        let opts = tunnet_core::direct::ConnectivityOptions::new(
+            tunnet_core::direct::EffectiveRelayPolicy::N0,
+            DiscoveryOptions {
+                enable_mdns: false,
+                ..Default::default()
+            },
+        );
         let ep = apply_connectivity(endpoint_builder(&opts), &opts)
             .alpns(vec![JOIN_ALPN.to_vec()])
             .clear_address_lookup()
@@ -676,12 +683,10 @@ mod live_join {
                 stamped.ip_addrs().next().copied().unwrap(),
             ));
         }
-        let opts = tunnet_core::direct::ConnectivityOptions {
-            relay: tunnet_core::direct::EffectiveRelayPolicy::Disabled,
-            enable_dht: false,
-            enable_mdns: false,
-            enable_lan_discovery: false,
-        };
+        let opts = tunnet_core::direct::ConnectivityOptions::new(
+            tunnet_core::direct::EffectiveRelayPolicy::Disabled,
+            DiscoveryOptions::managed_default(),
+        );
         let ep = apply_connectivity(endpoint_builder(&opts), &opts)
             .alpns(vec![JOIN_ALPN.to_vec()])
             .clear_address_lookup()
@@ -708,7 +713,13 @@ mod live_join {
             .coordinator_addr
             .clone()
             .expect("invite missing coordinator_addr");
-        let opts = tunnet_core::direct::ConnectivityOptions::direct_default(false);
+        let opts = tunnet_core::direct::ConnectivityOptions::new(
+            tunnet_core::direct::EffectiveRelayPolicy::N0,
+            DiscoveryOptions {
+                enable_mdns: false,
+                ..Default::default()
+            },
+        );
         let ep = apply_connectivity(endpoint_builder(&opts), &opts)
             .alpns(vec![JOIN_ALPN.to_vec()])
             .bind()
@@ -765,12 +776,7 @@ mod network_relay_config {
         let policy = SealPolicy::from_env_and_flag(true);
         let (identity, persisted, _) = load_agent(paths, policy)?;
         let cfg = CoreNodeConfig {
-            connectivity: ConnectivityOptions {
-                relay: EffectiveRelayPolicy::Disabled,
-                enable_dht: false,
-                enable_mdns: false,
-                enable_lan_discovery: false,
-            },
+            discovery: DiscoveryOptions::managed_default(),
             enable_gossip: true,
             direct_relay,
             ..Default::default()
