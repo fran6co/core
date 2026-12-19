@@ -430,6 +430,13 @@ pub async fn persist_direct_join(
         &invite,
         &existing_networks,
     )?;
+    // Saved before the join spends the invite: without it the first start
+    // would see no network policy and use n0. Keyed by network id, so a
+    // leftover file from a failed join is harmless.
+    if let Some(relay_config) = &invite.relay_config {
+        persist_relay_config(&paths, relay_config)
+            .context("persist the network relay config from the invite")?;
+    }
     tracing::info!(
         relay = %describe_relay_policy(&connectivity.relay),
         mdns = connectivity.discovery.enable_mdns,
@@ -550,11 +557,6 @@ pub async fn persist_direct_join(
     let ipv4 = admission.ipv4;
     let network_grant = Some(serde_json::to_string(&admission.network_grant)?);
 
-    // Without it the first start would see no network policy and use n0.
-    if let Some(relay_config) = &invite.relay_config {
-        persist_relay_config(&paths, relay_config)
-            .context("persist the network relay config from the invite")?;
-    }
     let mut networks = existing_networks;
     networks.push(DirectState {
         network_name: network_name.clone(),
