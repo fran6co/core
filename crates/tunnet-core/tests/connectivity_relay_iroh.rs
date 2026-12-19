@@ -74,3 +74,72 @@ async fn custom_relay_echo_bi_stream() {
 
     assert_eq!(&echoed[..], PAYLOAD);
 }
+
+/// Endpoints built by `endpoint_builder` with custom relays reach each other
+/// when the client dials by endpoint id alone, as managed agents do.
+///
+/// Ignored by default for the same reason as `custom_relay_echo_bi_stream`.
+/// Run locally with:
+/// `cargo test -p tunnet-core --test connectivity_relay_iroh -- --ignored --nocapture`
+#[cfg(any(feature = "direct", feature = "managed"))]
+#[tokio::test]
+#[ignore = "in-process iroh-relay bind is flaky on Windows CI; run with --ignored locally"]
+async fn custom_relay_dial_by_id() {
+    use tunnet_common::ConnectivityRelayConfig;
+    use tunnet_core::direct::connectivity::{ConnectivityOptions, endpoint_builder};
+    use tunnet_core::direct::relay_policy::EffectiveRelayPolicy;
+
+    let (_relay_map, relay_url, _guard) = run_relay_server()
+        .await
+        .expect("spawn in-process iroh-relay");
+    let opts = ConnectivityOptions {
+        relay: EffectiveRelayPolicy::Custom(vec![ConnectivityRelayConfig {
+            url: relay_url.to_string(),
+            region: None,
+            auth_token: None,
+            metering: false,
+        }]),
+        enable_dht: false,
+        enable_mdns: false,
+        enable_lan_discovery: false,
+    };
+
+    let server = endpoint_builder(&opts)
+        .ca_tls_config(CaTlsConfig::insecure_skip_verify())
+        .alpns(vec![ECHO_ALPN.to_vec()])
+        .clear_ip_transports()
+        .bind()
+        .await
+        .expect("bind server endpoint");
+    server.online().await;
+
+    let client = endpoint_builder(&opts)
+        .ca_tls_config(CaTlsConfig::insecure_skip_verify())
+        .clear_ip_transports()
+        .bind()
+        .await
+        .expect("bind client endpoint");
+
+    let accept = tokio::spawn({
+        let server = server.clone();
+        async move {
+            let conn = server
+                .accept()
+                .await
+                .expect("accept")
+                .await
+                .expect("handshake");
+            let _ = conn.closed().await;
+        }
+    });
+
+    let conn = client
+        .connect(server.id(), ECHO_ALPN)
+        .await
+        .expect("connect by endpoint id via custom relay");
+    conn.close(0u32.into(), b"bye");
+
+    accept.await.expect("accept task");
+    client.close().await;
+    server.close().await;
+}
