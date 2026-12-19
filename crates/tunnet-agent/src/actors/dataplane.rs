@@ -505,7 +505,7 @@ impl Message<ApplyMembershipRoutes> for DataPlaneActor {
                 .copied()
                 .unwrap_or(std::net::Ipv4Addr::LOCALHOST);
             let mut desired = desired_from_membership(
-                &self.cfg.ifname,
+                self.ifname(),
                 &msg.profile,
                 first,
                 32,
