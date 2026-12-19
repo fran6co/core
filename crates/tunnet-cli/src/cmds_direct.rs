@@ -469,12 +469,12 @@ fn print_node_relay(node: &RelayStatusInfo) {
     }
 }
 
-/// One line from stdin; the prompt goes to stderr only for a terminal.
+/// Read a secret: without echo from a terminal, as one line when piped.
 fn read_secret_line(prompt: &str) -> anyhow::Result<String> {
-    use std::io::{BufRead, IsTerminal, Write};
+    use std::io::{BufRead, IsTerminal};
     if std::io::stdin().is_terminal() {
-        eprint!("{prompt}");
-        std::io::stderr().flush().ok();
+        let secret = rpassword::prompt_password(prompt).context("read token from terminal")?;
+        return Ok(secret.trim().to_string());
     }
     let mut line = String::new();
     std::io::stdin()
