@@ -9,7 +9,7 @@ use anyhow::{Context, bail};
 use iroh::EndpointId;
 use tokio::io::{AsyncBufReadExt, BufReader};
 
-use crate::iroh_pool::ConnPool;
+use crate::iroh_pool::{ConnPool, selected_path_kind};
 use crate::stream::{StreamHeader, TUNNEL_STREAM_ALPN};
 
 /// Magic host that stream acceptors treat as a ping, not a TCP proxy target.
@@ -17,7 +17,8 @@ pub const PING_HOST: &str = "__tunnet_ping__";
 
 pub struct PingResult {
     pub latency_ms: f64,
-    /// `"direct"` | `"relayed"` | `"unknown"` when path telemetry is unavailable.
+    /// `"direct"` | `"relay"` | `"unknown"`: the connection's selected path
+    /// once the reply arrived.
     pub path: String,
 }
 
@@ -53,7 +54,7 @@ pub async fn ping_peer(pool: &ConnPool, peer: EndpointId, seq: u32) -> anyhow::R
     let latency_ms = start.elapsed().as_secs_f64() * 1000.0;
     Ok(PingResult {
         latency_ms,
-        path: "unknown".into(),
+        path: selected_path_kind(Some(&conn)),
     })
 }
 
