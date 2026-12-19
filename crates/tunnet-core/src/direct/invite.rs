@@ -15,15 +15,18 @@ use super::relay_docs::verify_relay_config;
 
 pub type InviteCode = Invite<Genesis, EndpointAddr>;
 
-/// Address used to open JOIN_ALPN.
+/// Address used to open JOIN_ALPN under the joiner's relay `policy`.
 ///
 /// Trust is the genesis coordinator [`EndpointId`]. Overlay/TUN IPs are never
-/// dialed. When the snapshot includes a relay, IP candidates are omitted from
+/// dialed, nor relays outside `policy` (see [`restrict_dial_relays`]). When the snapshot includes a relay, IP candidates are omitted from
 /// this handshake address: iroh treats IP as primary and relay as backup,
 /// then `SendDatagram` uses only `selected_path`, so an unreachable IP starves
 /// a working relay for the rest of the QUIC handshake. The invite still stores
 /// the full snapshot. After join, the mesh endpoint discovers current paths.
-pub fn join_dial_addr(invite: &InviteCode) -> anyhow::Result<EndpointAddr> {
+pub fn join_dial_addr(
+    invite: &InviteCode,
+    policy: &EffectiveRelayPolicy,
+) -> anyhow::Result<EndpointAddr> {
     let id: EndpointId = invite
         .genesis
         .coordinator_endpoint_id
@@ -38,7 +41,9 @@ pub fn join_dial_addr(invite: &InviteCode) -> anyhow::Result<EndpointAddr> {
         ),
         None => EndpointAddr::new(id),
     };
-    Ok(join_handshake_addr(addr))
+    // Restrict first: dropping IPs for a relay the policy then removes would
+    // leave nothing to dial.
+    Ok(join_handshake_addr(restrict_dial_relays(addr, policy)))
 }
 
 /// Drop relay URLs the joiner's relay policy does not allow, so a fail-closed
@@ -203,7 +208,7 @@ mod tests {
                 .with_ip_addr("192.168.1.20:11204".parse().unwrap())
                 .with_ip_addr("[2001:db8::1]:11204".parse().unwrap()),
         );
-        let addr = join_dial_addr(&inv).unwrap();
+        let addr = join_dial_addr(&inv, &EffectiveRelayPolicy::N0).unwrap();
         assert_eq!(addr.id, id);
         assert!(addr.relay_urls().any(|u| u == &relay));
         assert_eq!(addr.ip_addrs().count(), 0);
@@ -223,7 +228,7 @@ mod tests {
         let lan: SocketAddr = "192.168.1.20:11204".parse().unwrap();
         let mut inv = signed_invite(Some(id));
         inv.coordinator_addr = Some(EndpointAddr::new(id).with_ip_addr(lan));
-        let addr = join_dial_addr(&inv).unwrap();
+        let addr = join_dial_addr(&inv, &EffectiveRelayPolicy::N0).unwrap();
         assert!(addr.ip_addrs().any(|a| *a == lan));
         assert_eq!(addr.relay_urls().count(), 0);
     }
@@ -231,7 +236,7 @@ mod tests {
     #[test]
     fn join_dial_without_snapshot_is_id_only() {
         let inv = signed_invite(None);
-        let addr = join_dial_addr(&inv).unwrap();
+        let addr = join_dial_addr(&inv, &EffectiveRelayPolicy::N0).unwrap();
         assert!(addr.addrs.is_empty());
         assert_eq!(addr.id.to_string(), inv.genesis.coordinator_endpoint_id);
     }
@@ -241,7 +246,7 @@ mod tests {
         let mut inv = signed_invite(None);
         let other = iroh::SecretKey::generate().public();
         inv.coordinator_addr = Some(EndpointAddr::new(other));
-        let err = join_dial_addr(&inv).unwrap_err();
+        let err = join_dial_addr(&inv, &EffectiveRelayPolicy::N0).unwrap_err();
         assert!(err.to_string().contains("does not match genesis"));
     }
 
@@ -259,7 +264,7 @@ mod tests {
                 .with_ip_addr(overlay)
                 .with_ip_addr(lan),
         );
-        let addr = join_dial_addr(&inv).unwrap();
+        let addr = join_dial_addr(&inv, &EffectiveRelayPolicy::N0).unwrap();
         assert_eq!(addr.ip_addrs().count(), 0);
         assert_eq!(addr.relay_urls().count(), 1);
         let _ = overlay;
@@ -321,6 +326,21 @@ mod tests {
         let closed = restrict_dial_relays(addr.clone(), &EffectiveRelayPolicy::Disabled);
         assert_eq!(closed.relay_urls().count(), 0);
         assert!(closed.ip_addrs().any(|a| *a == lan));
+
+        let joined = join_dial_addr(
+            &{
+                let mut inv = signed_invite(Some(id));
+                inv.coordinator_addr = Some(addr.clone());
+                inv
+            },
+            &EffectiveRelayPolicy::Disabled,
+        )
+        .unwrap();
+        assert_eq!(joined.relay_urls().count(), 0);
+        assert!(
+            joined.ip_addrs().any(|a| *a == lan),
+            "LAN IP kept when relays are dropped"
+        );
 
         let custom = restrict_dial_relays(
             addr,
