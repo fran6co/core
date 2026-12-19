@@ -41,7 +41,7 @@ pub(crate) const SUPERVISOR_MAILBOX: usize = 32;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ControlVersion {
     /// Snapshot-derived state with the snapshot's monotonic version.
-    #[cfg_attr(not(feature = "managed"), allow(dead_code))]
+    #[cfg_attr(any(not(feature = "managed"), target_os = "android"), allow(dead_code))]
     Snapshot(u64),
     /// Explicit local intent (e.g. dataplane BringUp, direct operator
     /// commands): always applies, never touches the watermark.

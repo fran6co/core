@@ -164,6 +164,45 @@ jobs:
       - name: Run P2P-only mobile tests (without managed)
         run: cargo nextest run -p tunnet-mobile --no-default-features
 
+  android:
+    name: Android library
+    runs-on: ubuntu-latest
+    env:
+      ANDROID_NDK_VERSION: "30.0.16248370"
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Set up Rust
+        uses: actions-rust-lang/setup-rust-toolchain@v2
+        with:
+          target: aarch64-linux-android
+          cache-key: android
+
+      - name: Set up JDK
+        uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v4
+        with:
+          packages: ""
+
+      - name: Install Android NDK
+        run: sdkmanager --install "ndk;${ANDROID_NDK_VERSION}"
+
+      - name: Install cargo-ndk
+        run: cargo install cargo-ndk --version 4.1.2 --locked
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v6
+
+      - name: Test, lint and build the AAR
+        working-directory: android
+        run: ./gradlew --console=plain testDebugUnitTest lintDebug assembleRelease -Ptunnet.abis=arm64-v8a
+
   scripts:
     name: Release scripts
     runs-on: ubuntu-latest
@@ -183,7 +222,7 @@ jobs:
   CI:
     name: CI
     if: always()
-    needs: [dco, rust-check, test, scripts]
+    needs: [dco, rust-check, test, android, scripts]
     runs-on: ubuntu-latest
     steps:
       - name: Aggregate job results
