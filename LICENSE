@@ -2,7 +2,8 @@ Tunnet core uses per-crate licensing. Each crate declares its license in the
 `license` field of its Cargo.toml:
 
 - MPL-2.0: tunnet, tunnet-agent, tunnet-core, tunnet-mobile, tunnet-node-napi
-  (with packages/tunnet), tunnet-posture, tunnet-service, tunnet-update.
+  (with packages/tunnet), tunnet-posture, tunnet-service, tunnet-update,
+  and the Android library under android/.
 - Apache-2.0: tunnet-cli, tunnet-client, tunnet-common, tunnet-policy-engine,
   tunnet-policy-napi, and the install scripts under scripts/.
 
