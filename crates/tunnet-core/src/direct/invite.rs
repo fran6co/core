@@ -279,7 +279,9 @@ mod tests {
         let nid = inv.genesis.network_id;
         inv.relay_config =
             Some(sign_relay_config(&sk, nid, 1, EffectiveRelayPolicy::Disabled).unwrap());
-        let decoded = decode_invite(&encode_invite(&inv).unwrap()).unwrap();
+        let code = encode_invite(&inv).unwrap();
+        assert!(code.starts_with(tunnet_common::invite::INVITE_V2_PREFIX));
+        let decoded = decode_invite(&code).unwrap();
         assert_eq!(
             decoded.relay_config.map(|r| r.policy),
             Some(EffectiveRelayPolicy::Disabled)
