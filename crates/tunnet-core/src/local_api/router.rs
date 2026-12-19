@@ -782,7 +782,7 @@ async fn direct_invite(
     Json(body): Json<DirectInviteRequest>,
 ) -> ApiResult<Json<DirectInviteResponse>> {
     peer.require_cap(NETWORK_INVITE)?;
-    let code = handlers::direct_invite(
+    let (code, warning) = handlers::direct_invite(
         &state,
         body.network.as_deref(),
         body.reusable,
@@ -791,7 +791,7 @@ async fn direct_invite(
     )
     .await
     .map_err(map_anyhow)?;
-    Ok(Json(DirectInviteResponse { code }))
+    Ok(Json(DirectInviteResponse { code, warning }))
 }
 
 async fn direct_requests(

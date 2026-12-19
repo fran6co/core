@@ -218,6 +218,9 @@ pub async fn run_invite(args: InviteArgs, state_dir: Option<&str>) -> anyhow::Re
     let require_approval = body.require_approval;
     let resp = client.direct_invite(&body).await?;
     println!("{}", resp.code);
+    if let Some(warning) = &resp.warning {
+        eprintln!("Warning: {warning}");
+    }
     if require_approval {
         eprintln!(
             "Joins with this invite wait for approval: `tunnet requests`, then `tunnet accept <peer-id>`."

@@ -1023,13 +1023,14 @@ fn authority_for(
     )?))
 }
 
+/// Issue an invite: the code, plus a warning when it carries relay tokens.
 pub(crate) async fn direct_invite(
     state: &LocalApiState,
     network: Option<&str>,
     reusable: bool,
     require_approval: bool,
     expires: &str,
-) -> anyhow::Result<String> {
+) -> anyhow::Result<(String, Option<String>)> {
     let direct = require_direct_coord(state, network)?;
     let expires = jiff::fmt::friendly::SpanParser::new()
         .parse_span(expires)
@@ -1048,11 +1049,57 @@ pub(crate) async fn direct_invite(
         )
         .await?;
     crate::direct::stamp_coordinator_addr(&mut invite, &state.node.endpoint);
-    invite.relay_config = state
-        .node
-        .docs_for(direct.network_id)
-        .and_then(|docs| docs.relay_config());
-    crate::direct::encode_invite(&invite)
+    invite.relay_config = invite_relay_config(state, direct)?;
+    let warning = invite
+        .relay_config
+        .as_ref()
+        .and_then(|record| invite_token_warning(&record.policy));
+    Ok((crate::direct::encode_invite(&invite)?, warning))
+}
+
+/// The network relay config to embed: from the live docs, else the persisted
+/// copy. Refuses rather than issuing a code that silently drops the policy.
+fn invite_relay_config(
+    state: &LocalApiState,
+    direct: &crate::state::DirectState,
+) -> anyhow::Result<Option<crate::direct::SignedRelayConfig>> {
+    use crate::direct::KnownRelayConfig;
+
+    if let Some(docs) = state.node.docs_for(direct.network_id) {
+        return Ok(docs.relay_config());
+    }
+    let vk = crate::direct::verifying_key_from_hex(
+        direct
+            .coordinator_verifying_key
+            .as_deref()
+            .unwrap_or_default(),
+    )?;
+    match crate::direct::load_persisted_relay_config(&state.node.paths, direct.network_id, &vk) {
+        KnownRelayConfig::Unpublished => Ok(None),
+        KnownRelayConfig::Signed(record) => Ok(Some(record)),
+        KnownRelayConfig::Unreadable => anyhow::bail!(
+            "the persisted relay config of '{}' is invalid; refusing to issue an invite \
+             without it (republish it with `tunnet relays set`)",
+            direct.network_name
+        ),
+    }
+}
+
+fn invite_token_warning(policy: &crate::direct::EffectiveRelayPolicy) -> Option<String> {
+    let urls: Vec<&str> = policy
+        .custom_relays()
+        .iter()
+        .filter(|r| r.auth_token.as_deref().is_some_and(|t| !t.is_empty()))
+        .map(|r| r.url.as_str())
+        .collect();
+    (!urls.is_empty()).then(|| {
+        format!(
+            "This code carries the relay access token for {}: anyone who sees it can use \
+             the relay, even if the invite expires or the join is denied. Share it like a \
+             password.",
+            urls.join(", ")
+        )
+    })
 }
 
 pub(crate) async fn direct_requests(
@@ -1150,7 +1197,8 @@ fn revoked_relay_token_warning(
     {
         out.push_str(&format!(
             "\nWarning: the network relay config includes an access token for {url}, which \
-             {peer_id} still knows. Change it on the relay, then distribute the new one with \
+             {peer_id} still knows, as does anyone who saw an invite code issued with it. \
+             Change it on the relay, then distribute the new one with \
              `tunnet relays rotate-token {url} --network {network_name}`.",
             url = relay.url,
         ));
@@ -1541,12 +1589,25 @@ mod relay_token_warning_tests {
         assert!(msg.contains("https://a.example.com"), "{msg}");
         assert!(!msg.contains("https://b.example.com"), "{msg}");
         assert!(msg.contains("peer1 still knows"), "{msg}");
+        assert!(msg.contains("invite code"), "{msg}");
         assert!(
             msg.contains("tunnet relays rotate-token https://a.example.com --network home"),
             "{msg}"
         );
         assert!(!msg.contains("secret-token"), "{msg}");
         assert!(revoked_relay_token_warning("p", "home", &EffectiveRelayPolicy::N0).is_empty());
+    }
+
+    #[test]
+    fn invite_warns_only_when_tokens_ride_along() {
+        let with =
+            EffectiveRelayPolicy::Custom(vec![relay("https://a.example.com", Some("s3cret"))]);
+        let msg = super::invite_token_warning(&with).expect("warning");
+        assert!(msg.contains("https://a.example.com"), "{msg}");
+        assert!(!msg.contains("s3cret"), "{msg}");
+        let without = EffectiveRelayPolicy::Custom(vec![relay("https://a.example.com", None)]);
+        assert!(super::invite_token_warning(&without).is_none());
+        assert!(super::invite_token_warning(&EffectiveRelayPolicy::Disabled).is_none());
     }
 }
 

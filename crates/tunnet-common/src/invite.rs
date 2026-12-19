@@ -51,6 +51,8 @@ pub struct Invite<G, A> {
     /// Network relay config at issue time. The joiner verifies it against the
     /// genesis coordinator key and uses it for the join itself, so a
     /// fail-closed network is never joined through relays it does not allow.
+    /// Carries relay access tokens: a joiner may need one to reach the
+    /// coordinator, so anyone holding the code can use those relays.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub relay_config: Option<SignedRelayConfig>,
 }

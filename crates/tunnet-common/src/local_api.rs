@@ -934,6 +934,10 @@ pub struct SshAuthPollResponse {
 #[serde(rename_all = "snake_case")]
 pub struct DirectInviteResponse {
     pub code: String,
+    /// Something the issuer should know before sharing the code, e.g. that it
+    /// carries relay access tokens.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub warning: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
