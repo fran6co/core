@@ -417,7 +417,7 @@ mod tests {
             &DirectRelayInput {
                 mode: DirectRelayMode::N0,
                 relay_urls: vec![],
-                credentials: Default::default(),
+                ..Default::default()
             },
             true,
             true,

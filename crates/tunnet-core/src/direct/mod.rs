@@ -34,6 +34,8 @@ pub mod membership;
 pub mod policy_docs;
 #[cfg(feature = "direct")]
 pub mod presence;
+#[cfg(feature = "direct")]
+pub mod relay_docs;
 pub mod relay_policy;
 
 pub use addrplan::{
@@ -101,9 +103,16 @@ pub use presence::{
     PRESENCE_PUBLISH_INTERVAL, PRESENCE_TTL, PresenceBeacon, PresenceConfig, PresenceHandle,
     PresenceTable, build_beacon, sign_beacon, spawn_presence, verify_beacon,
 };
+#[cfg(feature = "direct")]
+pub use relay_docs::{
+    RELAY_CONFIG_KEY, RELAY_CONFIG_SCHEMA_VERSION, SignedRelayConfig, load_persisted_relay_config,
+    newest_relay_config, persist_relay_config, sign_relay_config, verify_relay_config,
+};
 pub use relay_policy::{
-    DirectRelayInput, DirectRelayMode, EffectiveRelayPolicy, RelayResolveError,
-    resolve_direct_relay_policy, resolve_managed_relay_policy,
+    DirectRelayInput, DirectRelayMode, DirectRelayResolution, EffectiveRelayPolicy,
+    LocalRelayChoice, RelayDivergence, RelayResolveError, apply_network_relay_policy,
+    combine_network_relay_policies, describe_relay_policy, relay_policy_within,
+    resolve_direct_relay_policy, resolve_managed_relay_policy, validate_relay_policy,
 };
 
 /// ALPNs used by Direct membership (iroh-docs + its gossip transport).

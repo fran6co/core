@@ -222,6 +222,14 @@ pub struct NetworkSection {
     /// Public custom relay URLs for Direct `auto` / `custom`. Tokens live in `state.enc`.
     #[serde(default, rename = "relay-urls", skip_serializing_if = "Vec::is_empty")]
     pub relay_urls: Vec<String>,
+    /// Run with a relay policy looser than the Direct network's, instead of
+    /// refusing to start. Status and the log report the divergence.
+    #[serde(
+        default,
+        rename = "allow-relay-divergence",
+        skip_serializing_if = "std::ops::Not::not"
+    )]
+    pub allow_relay_divergence: bool,
     /// Direct Mainline DHT address lookup. Default true when omitted.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dht: Option<bool>,
@@ -594,6 +602,7 @@ impl TunnetConfig {
             mode: self.network.relay_mode,
             relay_urls: self.network.relay_urls.clone(),
             credentials,
+            allow_network_divergence: self.network.allow_relay_divergence,
         }
     }
 }
@@ -947,6 +956,19 @@ relay-mode = "custom"
         .unwrap();
         let errs = cfg.validate().unwrap_err();
         assert!(errs.iter().any(|e| e.contains("relay-mode = custom")));
+    }
+
+    #[test]
+    fn parses_allow_relay_divergence() {
+        let cfg: TunnetConfig = parse_toml("[network]\nallow-relay-divergence = true\n").unwrap();
+        assert!(cfg.network.allow_relay_divergence);
+        assert!(
+            cfg.direct_relay_input(Default::default())
+                .allow_network_divergence
+        );
+        let off: TunnetConfig = parse_toml("[network]\n").unwrap();
+        assert!(!off.network.allow_relay_divergence);
+        assert!(!toml::to_string(&off).unwrap().contains("divergence"));
     }
 
     #[test]

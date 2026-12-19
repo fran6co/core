@@ -11,6 +11,8 @@ use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
 use serde::de::{DeserializeOwned, IgnoredAny};
 use serde::{Deserialize, Serialize};
 
+use crate::relay_config::SignedRelayConfig;
+
 /// How redeeming this invite admits an endpoint.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -40,6 +42,11 @@ pub struct Invite<G, A> {
     /// Informational copy of coordinator admission policy.
     #[serde(default)]
     pub admission: InviteAdmission,
+    /// Network relay config at issue time. The joiner verifies it against the
+    /// genesis coordinator key and uses it for the join itself, so a
+    /// fail-closed network is never joined through relays it does not allow.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub relay_config: Option<SignedRelayConfig>,
 }
 
 /// An invite whose genesis and coordinator address are skipped, for callers
@@ -117,6 +124,7 @@ mod tests {
             expires_at: "2030-01-01T00:00:00Z".parse().unwrap(),
             coordinator_addr: None,
             admission: InviteAdmission::ApprovalRequired,
+            relay_config: None,
         };
         assert!(
             serde_json::to_value(&inv)

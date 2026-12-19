@@ -8,6 +8,7 @@ pub mod persistence;
 pub mod policy;
 pub mod posture;
 pub mod recording;
+pub mod relay_config;
 pub mod send;
 pub mod signing;
 pub mod ws;
@@ -437,6 +438,68 @@ impl std::fmt::Debug for ConnectivityRelayConfig {
             )
             .field("metering", &self.metering)
             .finish()
+    }
+}
+
+/// Resolved relay policy: what an endpoint runs with, and what a Direct
+/// network publishes to its members. No `Auto` or `Managed` variants.
+///
+/// Serialized adjacently tagged: `{"mode":"n0"}`, `{"mode":"disabled"}`,
+/// `{"mode":"custom","relays":[...]}`. The serialized form carries relay
+/// auth tokens; `Debug` does not.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "mode", content = "relays", rename_all = "lowercase")]
+pub enum EffectiveRelayPolicy {
+    N0,
+    Custom(Vec<ConnectivityRelayConfig>),
+    Disabled,
+}
+
+impl EffectiveRelayPolicy {
+    pub fn kind(&self) -> &'static str {
+        match self {
+            Self::N0 => "n0",
+            Self::Custom(_) => "custom",
+            Self::Disabled => "disabled",
+        }
+    }
+
+    pub fn uses_n0_infrastructure(&self) -> bool {
+        matches!(self, Self::N0)
+    }
+
+    pub fn custom_relays(&self) -> &[ConnectivityRelayConfig] {
+        match self {
+            Self::Custom(relays) => relays,
+            Self::N0 | Self::Disabled => &[],
+        }
+    }
+
+    /// True when any custom relay carries an auth token.
+    pub fn has_auth_token(&self) -> bool {
+        self.custom_relays()
+            .iter()
+            .any(|r| r.auth_token.as_deref().is_some_and(|t| !t.is_empty()))
+    }
+}
+
+impl std::fmt::Debug for EffectiveRelayPolicy {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::N0 => f.write_str("N0"),
+            Self::Disabled => f.write_str("Disabled"),
+            Self::Custom(relays) => f
+                .debug_tuple("Custom")
+                .field(&relays.iter().map(public_relay_debug).collect::<Vec<_>>())
+                .finish(),
+        }
+    }
+}
+
+fn public_relay_debug(relay: &ConnectivityRelayConfig) -> String {
+    match relay.region.as_deref() {
+        Some(region) => format!("{} ({region})", relay.url),
+        None => relay.url.clone(),
     }
 }
 

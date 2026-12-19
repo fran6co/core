@@ -10,6 +10,7 @@ pub use tunnet_common::invite::{InviteAdmission, encode_invite};
 
 use super::connectivity::strip_overlay_addrs;
 use super::grants::{Genesis, verify_genesis, verifying_key_from_hex};
+use super::relay_docs::verify_relay_config;
 
 pub type InviteCode = Invite<Genesis, EndpointAddr>;
 
@@ -67,7 +68,7 @@ pub fn stamp_coordinator_addr(invite: &mut InviteCode, endpoint: &iroh::Endpoint
 }
 
 /// Decode and validate an invite: genesis signature, coordinator identity,
-/// secret length and expiry.
+/// secret length, expiry, and the relay config signature when present.
 pub fn decode_invite(code: &str) -> anyhow::Result<InviteCode> {
     let invite: InviteCode = decode_invite_payload(code)?;
     let vk = verifying_key_from_hex(&invite.genesis.coordinator_verifying_key)
@@ -87,6 +88,10 @@ pub fn decode_invite(code: &str) -> anyhow::Result<InviteCode> {
     }
     if invite.expires_at < jiff::Timestamp::now() {
         anyhow::bail!("invite code expired at {}", invite.expires_at);
+    }
+    if let Some(relay_config) = &invite.relay_config {
+        verify_relay_config(&vk, invite.genesis.network_id, relay_config)
+            .context("invite relay config invalid")?;
     }
     Ok(invite)
 }
@@ -128,6 +133,7 @@ mod tests {
             expires_at: jiff::Timestamp::now() + jiff::SignedDuration::from_hours(24),
             coordinator_addr: None,
             admission: InviteAdmission::Immediate,
+            relay_config: None,
         }
     }
 
@@ -241,5 +247,40 @@ mod tests {
         assert_eq!(addr.relay_urls().count(), 1);
         let _ = overlay;
         let _ = lan;
+    }
+
+    #[test]
+    fn relay_config_roundtrips_and_is_verified() {
+        use crate::direct::relay_docs::sign_relay_config;
+        use tunnet_common::EffectiveRelayPolicy;
+
+        let (sk, vk) = generate_coordinator_keypair();
+        let mut inv = signed_invite(None);
+        // Re-sign genesis with a key we hold so the relay config can be signed by it.
+        inv.genesis.coordinator_verifying_key = hex::encode(vk.to_bytes());
+        inv.genesis = sign_genesis(&sk, inv.genesis.clone()).unwrap();
+        let nid = inv.genesis.network_id;
+        inv.relay_config =
+            Some(sign_relay_config(&sk, nid, 1, EffectiveRelayPolicy::Disabled).unwrap());
+        let decoded = decode_invite(&encode_invite(&inv).unwrap()).unwrap();
+        assert_eq!(
+            decoded.relay_config.map(|r| r.policy),
+            Some(EffectiveRelayPolicy::Disabled)
+        );
+
+        let (other_sk, _) = generate_coordinator_keypair();
+        inv.relay_config =
+            Some(sign_relay_config(&other_sk, nid, 1, EffectiveRelayPolicy::N0).unwrap());
+        let err = decode_invite(&encode_invite(&inv).unwrap()).unwrap_err();
+        assert!(format!("{err:#}").contains("relay config"), "{err:#}");
+    }
+
+    #[test]
+    fn invite_without_relay_config_decodes() {
+        let inv = signed_invite(None);
+        let value = serde_json::to_value(&inv).unwrap();
+        assert!(value.get("relay_config").is_none());
+        let decoded = decode_invite(&encode_invite(&inv).unwrap()).unwrap();
+        assert!(decoded.relay_config.is_none());
     }
 }

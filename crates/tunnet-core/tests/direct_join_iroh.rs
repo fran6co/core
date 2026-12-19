@@ -669,6 +669,7 @@ async fn decode_rejects_unsigned_genesis_in_invite() {
         expires_at: jiff::Timestamp::now() + jiff::SignedDuration::from_hours(1),
         coordinator_addr: None,
         admission: tunnet_core::direct::InviteAdmission::Immediate,
+        relay_config: None,
     };
     let code = tunnet_core::direct::encode_invite(&invite).unwrap();
     assert!(tunnet_core::direct::decode_invite(&code).is_err());

@@ -1,7 +1,9 @@
 //! Direct and Managed relay policy resolution.
 //!
 //! User-facing Direct input (`DirectRelayMode`) and the control-plane snapshot
-//! both resolve here into [`EffectiveRelayPolicy`]. Endpoint construction only
+//! both resolve here into [`EffectiveRelayPolicy`]. In Direct mode the node's
+//! input is then applied to the network relay policy published by the
+//! coordinator ([`apply_network_relay_policy`]). Endpoint construction only
 //! consumes the resolved policy.
 
 use std::collections::BTreeMap;
@@ -9,6 +11,7 @@ use std::fmt;
 
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
+pub use tunnet_common::EffectiveRelayPolicy;
 use tunnet_common::{ConnectivityRelayConfig, ConnectivityRelayFallback};
 
 /// Direct-mode relay selection from local config / CLI / env.
@@ -56,55 +59,6 @@ impl fmt::Display for DirectRelayMode {
     }
 }
 
-/// Runtime relay policy after resolution. No `Auto` or `Managed` variants.
-#[derive(Clone, PartialEq, Eq)]
-pub enum EffectiveRelayPolicy {
-    N0,
-    Custom(Vec<ConnectivityRelayConfig>),
-    Disabled,
-}
-
-impl EffectiveRelayPolicy {
-    pub fn kind(&self) -> &'static str {
-        match self {
-            Self::N0 => "n0",
-            Self::Custom(_) => "custom",
-            Self::Disabled => "disabled",
-        }
-    }
-
-    pub fn uses_n0_infrastructure(&self) -> bool {
-        matches!(self, Self::N0)
-    }
-
-    pub fn custom_relays(&self) -> &[ConnectivityRelayConfig] {
-        match self {
-            Self::Custom(relays) => relays,
-            Self::N0 | Self::Disabled => &[],
-        }
-    }
-}
-
-impl fmt::Debug for EffectiveRelayPolicy {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::N0 => f.write_str("N0"),
-            Self::Disabled => f.write_str("Disabled"),
-            Self::Custom(relays) => f
-                .debug_tuple("Custom")
-                .field(&relays.iter().map(public_relay_debug).collect::<Vec<_>>())
-                .finish(),
-        }
-    }
-}
-
-fn public_relay_debug(relay: &ConnectivityRelayConfig) -> String {
-    match relay.region.as_deref() {
-        Some(region) => format!("{} ({region})", relay.url),
-        None => relay.url.clone(),
-    }
-}
-
 #[derive(Debug, Error, PartialEq, Eq)]
 pub enum RelayResolveError {
     #[error(
@@ -119,6 +73,12 @@ pub enum RelayResolveError {
     InvalidUrl { url: String, detail: String },
     #[error("TUNNET_RELAY_AUTH_JSON is not a JSON object of url -> token")]
     InvalidAuthJson,
+    #[error(
+        "local relay policy ({local}) is looser than the network relay policy ({network}); \
+         make the local config stricter, or set `network.allow-relay-divergence = true` in \
+         tunnet.toml (or pass --allow-relay-divergence) to run diverging from the network"
+    )]
+    LooserThanNetwork { local: String, network: String },
 }
 
 /// Direct-mode resolution inputs (local config + encrypted credentials).
@@ -128,9 +88,38 @@ pub struct DirectRelayInput {
     pub relay_urls: Vec<String>,
     /// Auth tokens keyed by relay URL. Never log or serialize to public config.
     pub credentials: BTreeMap<String, String>,
+    /// Allow a local policy looser than the network policy (reported, not refused).
+    pub allow_network_divergence: bool,
 }
 
 impl DirectRelayInput {
+    /// OR in the one-off CLI opt-in on top of the config key.
+    pub fn allow_network_divergence(mut self, allow: bool) -> Self {
+        self.allow_network_divergence |= allow;
+        self
+    }
+
+    /// What the node asks for on its own, before any network policy applies.
+    pub fn local_choice(&self) -> Result<LocalRelayChoice, RelayResolveError> {
+        if self.mode == DirectRelayMode::Auto && self.relay_urls.iter().all(|u| u.trim().is_empty())
+        {
+            return Ok(LocalRelayChoice::FollowNetwork);
+        }
+        resolve_direct_relay_policy(self).map(LocalRelayChoice::Explicit)
+    }
+
+    /// Resolve against the network policy (see [`apply_network_relay_policy`]).
+    pub fn resolve(
+        &self,
+        network: Option<&EffectiveRelayPolicy>,
+    ) -> Result<DirectRelayResolution, RelayResolveError> {
+        apply_network_relay_policy(
+            &self.local_choice()?,
+            network,
+            self.allow_network_divergence,
+        )
+    }
+
     pub fn overlay_mode_and_urls(
         mut self,
         mode: Option<&str>,
@@ -187,6 +176,198 @@ pub fn resolve_direct_relay_policy(
             }
         }
     }
+}
+
+/// A node's own relay choice, before the network policy applies.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum LocalRelayChoice {
+    /// `auto` without custom relays: adopt the network policy, N0 when none is known.
+    FollowNetwork,
+    /// Any explicit `relay-mode` or custom relay list.
+    Explicit(EffectiveRelayPolicy),
+}
+
+/// Outcome of resolving a node's choice against its network policy.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DirectRelayResolution {
+    pub policy: EffectiveRelayPolicy,
+    /// Set when the node runs a looser policy than the network, by opt-in.
+    pub divergence: Option<RelayDivergence>,
+}
+
+/// A local relay policy looser than the network policy.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RelayDivergence {
+    pub local: EffectiveRelayPolicy,
+    pub network: EffectiveRelayPolicy,
+}
+
+impl fmt::Display for RelayDivergence {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "local relay policy {} diverges from network relay policy {}",
+            describe_relay_policy(&self.local),
+            describe_relay_policy(&self.network)
+        )
+    }
+}
+
+/// Public one-line rendering (no tokens): `n0`, `disabled`, `custom [url, ...]`.
+pub fn describe_relay_policy(policy: &EffectiveRelayPolicy) -> String {
+    match policy {
+        EffectiveRelayPolicy::Custom(relays) => format!(
+            "custom [{}]",
+            relays
+                .iter()
+                .map(|r| r.url.as_str())
+                .collect::<Vec<_>>()
+                .join(", ")
+        ),
+        other => other.kind().to_string(),
+    }
+}
+
+/// Apply the network relay policy to a node's own choice.
+///
+/// The network policy is the default. A local policy may be stricter: it may
+/// only contact relay infrastructure the network also allows (see
+/// [`relay_policy_within`]). A looser local policy is an error unless
+/// `allow_divergence` is set, in which case it is used and reported. Custom
+/// relays without a local token take the network's token for the same URL.
+pub fn apply_network_relay_policy(
+    local: &LocalRelayChoice,
+    network: Option<&EffectiveRelayPolicy>,
+    allow_divergence: bool,
+) -> Result<DirectRelayResolution, RelayResolveError> {
+    let (local, network) = match (local, network) {
+        (LocalRelayChoice::FollowNetwork, None) => {
+            return Ok(DirectRelayResolution {
+                policy: EffectiveRelayPolicy::N0,
+                divergence: None,
+            });
+        }
+        (LocalRelayChoice::FollowNetwork, Some(network)) => {
+            return Ok(DirectRelayResolution {
+                policy: network.clone(),
+                divergence: None,
+            });
+        }
+        (LocalRelayChoice::Explicit(local), None) => {
+            return Ok(DirectRelayResolution {
+                policy: local.clone(),
+                divergence: None,
+            });
+        }
+        (LocalRelayChoice::Explicit(local), Some(network)) => (local, network),
+    };
+    let policy = fill_tokens_from(local, network);
+    if relay_policy_within(local, network) {
+        return Ok(DirectRelayResolution {
+            policy,
+            divergence: None,
+        });
+    }
+    if !allow_divergence {
+        return Err(RelayResolveError::LooserThanNetwork {
+            local: describe_relay_policy(local),
+            network: describe_relay_policy(network),
+        });
+    }
+    Ok(DirectRelayResolution {
+        policy,
+        divergence: Some(RelayDivergence {
+            local: local.clone(),
+            network: network.clone(),
+        }),
+    })
+}
+
+/// Whether `local` contacts only relay infrastructure `network` allows.
+///
+/// `disabled` is within everything. `n0` is within `n0` only. `custom` is
+/// within `custom` when every local URL is a network URL; it is not within
+/// `n0`, since it contacts relays the network did not choose.
+pub fn relay_policy_within(local: &EffectiveRelayPolicy, network: &EffectiveRelayPolicy) -> bool {
+    match (local, network) {
+        (EffectiveRelayPolicy::Disabled, _) => true,
+        (EffectiveRelayPolicy::N0, EffectiveRelayPolicy::N0) => true,
+        (EffectiveRelayPolicy::Custom(local), EffectiveRelayPolicy::Custom(network)) => local
+            .iter()
+            .all(|l| network.iter().any(|n| same_relay_url(&l.url, &n.url))),
+        _ => false,
+    }
+}
+
+/// Policy a node in several networks must satisfy: the relays all of them
+/// allow. Conflicting networks (e.g. `n0` and `custom`) intersect to
+/// `disabled`. `None` when no network publishes a policy.
+pub fn combine_network_relay_policies<'a>(
+    policies: impl IntoIterator<Item = &'a EffectiveRelayPolicy>,
+) -> Option<EffectiveRelayPolicy> {
+    policies.into_iter().fold(None, |acc, next| {
+        let Some(acc) = acc else {
+            return Some(next.clone());
+        };
+        Some(match (&acc, next) {
+            (EffectiveRelayPolicy::N0, EffectiveRelayPolicy::N0) => EffectiveRelayPolicy::N0,
+            (EffectiveRelayPolicy::Custom(a), EffectiveRelayPolicy::Custom(b)) => {
+                let common: Vec<_> = a
+                    .iter()
+                    .filter(|x| b.iter().any(|y| same_relay_url(&x.url, &y.url)))
+                    .cloned()
+                    .collect();
+                if common.is_empty() {
+                    EffectiveRelayPolicy::Disabled
+                } else {
+                    fill_tokens_from(&EffectiveRelayPolicy::Custom(common), next)
+                }
+            }
+            _ => EffectiveRelayPolicy::Disabled,
+        })
+    })
+}
+
+fn fill_tokens_from(
+    local: &EffectiveRelayPolicy,
+    network: &EffectiveRelayPolicy,
+) -> EffectiveRelayPolicy {
+    let EffectiveRelayPolicy::Custom(relays) = local else {
+        return local.clone();
+    };
+    let filled = relays
+        .iter()
+        .map(|relay| {
+            let mut relay = relay.clone();
+            if relay.auth_token.as_deref().is_none_or(str::is_empty) {
+                relay.auth_token = network
+                    .custom_relays()
+                    .iter()
+                    .find(|n| same_relay_url(&relay.url, &n.url))
+                    .and_then(|n| n.auth_token.clone());
+            }
+            relay
+        })
+        .collect();
+    EffectiveRelayPolicy::Custom(filled)
+}
+
+fn same_relay_url(a: &str, b: &str) -> bool {
+    match (a.parse::<iroh::RelayUrl>(), b.parse::<iroh::RelayUrl>()) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => a.trim_end_matches('/') == b.trim_end_matches('/'),
+    }
+}
+
+/// Reject relay URLs that do not parse; used on policies read off the wire.
+pub fn validate_relay_policy(policy: &EffectiveRelayPolicy) -> Result<(), RelayResolveError> {
+    for relay in policy.custom_relays() {
+        validate_relay_url(&relay.url)?;
+    }
+    if matches!(policy, EffectiveRelayPolicy::Custom(r) if r.is_empty()) {
+        return Err(RelayResolveError::CustomRequiresRelays);
+    }
+    Ok(())
 }
 
 /// Control-plane snapshot is authoritative. Empty list + `None` stays disabled.
@@ -267,6 +448,7 @@ mod tests {
             mode: DirectRelayMode::Auto,
             relay_urls: vec!["https://relay.example.com".into()],
             credentials: BTreeMap::new(),
+            ..Default::default()
         })
         .unwrap();
         match policy {
@@ -285,6 +467,7 @@ mod tests {
             mode: DirectRelayMode::Custom,
             relay_urls: vec![],
             credentials: BTreeMap::new(),
+            ..Default::default()
         })
         .unwrap_err();
         assert_eq!(err, RelayResolveError::CustomRequiresRelays);
@@ -296,6 +479,7 @@ mod tests {
             mode: DirectRelayMode::Custom,
             relay_urls: vec![],
             credentials: creds(&[("https://relay.example.com", "tok")]),
+            ..Default::default()
         })
         .unwrap_err();
         assert_ne!(
@@ -315,6 +499,7 @@ mod tests {
             mode: DirectRelayMode::N0,
             relay_urls: vec!["https://relay.example.com".into()],
             credentials: BTreeMap::new(),
+            ..Default::default()
         })
         .unwrap();
         assert_eq!(policy, EffectiveRelayPolicy::N0);
@@ -326,6 +511,7 @@ mod tests {
             mode: DirectRelayMode::Disabled,
             relay_urls: vec!["https://relay.example.com".into()],
             credentials: BTreeMap::new(),
+            ..Default::default()
         })
         .unwrap();
         assert_eq!(policy, EffectiveRelayPolicy::Disabled);
@@ -339,6 +525,7 @@ mod tests {
             mode: DirectRelayMode::Custom,
             relay_urls: vec![url.into()],
             credentials: creds(&[(url, "super-secret-token")]),
+            ..Default::default()
         })
         .unwrap();
         let EffectiveRelayPolicy::Custom(relays) = policy else {
@@ -396,5 +583,163 @@ mod tests {
             DirectRelayMode::parse_str("managed"),
             Err(RelayResolveError::ManagedNotSelectable)
         );
+    }
+
+    fn relay(url: &str, token: Option<&str>) -> ConnectivityRelayConfig {
+        ConnectivityRelayConfig {
+            url: url.into(),
+            region: None,
+            auth_token: token.map(str::to_string),
+            metering: false,
+        }
+    }
+
+    fn custom(urls: &[&str]) -> EffectiveRelayPolicy {
+        EffectiveRelayPolicy::Custom(urls.iter().map(|u| relay(u, None)).collect())
+    }
+
+    const A: &str = "https://a.example.com";
+    const B: &str = "https://b.example.com";
+
+    #[test]
+    fn wire_format_is_mode_tagged() {
+        let json = serde_json::to_value(EffectiveRelayPolicy::Disabled).unwrap();
+        assert_eq!(json, serde_json::json!({"mode": "disabled"}));
+        let json = serde_json::to_value(custom(&[A])).unwrap();
+        assert_eq!(json["mode"], "custom");
+        assert_eq!(json["relays"][0]["url"], A);
+        let back: EffectiveRelayPolicy = serde_json::from_value(json).unwrap();
+        assert_eq!(back, custom(&[A]));
+        let n0: EffectiveRelayPolicy =
+            serde_json::from_value(serde_json::json!({"mode": "n0"})).unwrap();
+        assert_eq!(n0, EffectiveRelayPolicy::N0);
+    }
+
+    #[test]
+    fn default_config_follows_network() {
+        let input = DirectRelayInput::default();
+        assert_eq!(
+            input.local_choice().unwrap(),
+            LocalRelayChoice::FollowNetwork
+        );
+        let r = input
+            .resolve(Some(&EffectiveRelayPolicy::Disabled))
+            .unwrap();
+        assert_eq!(r.policy, EffectiveRelayPolicy::Disabled);
+        assert!(r.divergence.is_none());
+        let r = input.resolve(None).unwrap();
+        assert_eq!(r.policy, EffectiveRelayPolicy::N0);
+    }
+
+    #[test]
+    fn stricter_local_needs_no_opt_in() {
+        let input = DirectRelayInput {
+            mode: DirectRelayMode::Disabled,
+            ..Default::default()
+        };
+        for network in [EffectiveRelayPolicy::N0, custom(&[A])] {
+            let r = input.resolve(Some(&network)).unwrap();
+            assert_eq!(r.policy, EffectiveRelayPolicy::Disabled);
+            assert!(r.divergence.is_none());
+        }
+    }
+
+    #[test]
+    fn custom_subset_is_stricter_and_takes_network_token() {
+        let input = DirectRelayInput {
+            mode: DirectRelayMode::Custom,
+            relay_urls: vec![A.into()],
+            ..Default::default()
+        };
+        let network = EffectiveRelayPolicy::Custom(vec![
+            relay(&format!("{A}/"), Some("net-token")),
+            relay(B, None),
+        ]);
+        let r = input.resolve(Some(&network)).unwrap();
+        assert!(r.divergence.is_none());
+        assert_eq!(
+            r.policy.custom_relays()[0].auth_token.as_deref(),
+            Some("net-token")
+        );
+    }
+
+    #[test]
+    fn local_token_wins_over_network_token() {
+        let input = DirectRelayInput {
+            mode: DirectRelayMode::Custom,
+            relay_urls: vec![A.into()],
+            credentials: creds(&[(A, "local")]),
+            ..Default::default()
+        };
+        let network = EffectiveRelayPolicy::Custom(vec![relay(A, Some("net"))]);
+        let r = input.resolve(Some(&network)).unwrap();
+        assert_eq!(
+            r.policy.custom_relays()[0].auth_token.as_deref(),
+            Some("local")
+        );
+    }
+
+    #[test]
+    fn looser_local_refuses_without_opt_in() {
+        let n0 = DirectRelayInput {
+            mode: DirectRelayMode::N0,
+            ..Default::default()
+        };
+        let err = n0.resolve(Some(&custom(&[A]))).unwrap_err();
+        assert!(matches!(err, RelayResolveError::LooserThanNetwork { .. }));
+        assert!(err.to_string().contains("allow-relay-divergence"), "{err}");
+        assert!(n0.resolve(Some(&EffectiveRelayPolicy::Disabled)).is_err());
+
+        let extra = DirectRelayInput {
+            mode: DirectRelayMode::Custom,
+            relay_urls: vec![A.into(), B.into()],
+            ..Default::default()
+        };
+        assert!(extra.resolve(Some(&custom(&[A]))).is_err());
+        assert!(extra.resolve(Some(&EffectiveRelayPolicy::N0)).is_err());
+    }
+
+    #[test]
+    fn looser_local_with_opt_in_reports_divergence() {
+        let input = DirectRelayInput {
+            mode: DirectRelayMode::N0,
+            ..Default::default()
+        }
+        .allow_network_divergence(true);
+        let r = input
+            .resolve(Some(&EffectiveRelayPolicy::Disabled))
+            .unwrap();
+        assert_eq!(r.policy, EffectiveRelayPolicy::N0);
+        let d = r.divergence.expect("divergence");
+        assert_eq!(d.network, EffectiveRelayPolicy::Disabled);
+        assert!(d.to_string().contains("n0"), "{d}");
+    }
+
+    #[test]
+    fn combine_networks_intersects() {
+        assert_eq!(combine_network_relay_policies([]), None);
+        assert_eq!(
+            combine_network_relay_policies([&EffectiveRelayPolicy::N0, &EffectiveRelayPolicy::N0]),
+            Some(EffectiveRelayPolicy::N0)
+        );
+        assert_eq!(
+            combine_network_relay_policies([&EffectiveRelayPolicy::N0, &custom(&[A])]),
+            Some(EffectiveRelayPolicy::Disabled)
+        );
+        let tokened = EffectiveRelayPolicy::Custom(vec![relay(A, Some("t"))]);
+        let combined = combine_network_relay_policies([&custom(&[A, B]), &tokened]).unwrap();
+        assert_eq!(combined.custom_relays().len(), 1);
+        assert_eq!(combined.custom_relays()[0].auth_token.as_deref(), Some("t"));
+        assert_eq!(
+            combine_network_relay_policies([&custom(&[A]), &custom(&[B])]),
+            Some(EffectiveRelayPolicy::Disabled)
+        );
+    }
+
+    #[test]
+    fn validate_rejects_bad_wire_policies() {
+        assert!(validate_relay_policy(&custom(&["not a url"])).is_err());
+        assert!(validate_relay_policy(&EffectiveRelayPolicy::Custom(vec![])).is_err());
+        assert!(validate_relay_policy(&custom(&[A])).is_ok());
     }
 }
