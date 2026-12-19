@@ -753,40 +753,75 @@ mod network_relay_config {
         let relay = node.direct_relay.clone().unwrap();
         assert_eq!(relay.status().policy, EffectiveRelayPolicy::N0);
 
-        let docs = node.docs_for(created.network_id).unwrap();
+        let docs = node.docs_for(created.network_id).unwrap().clone();
+        // Hook as the agent installs it: it must not own the node.
+        let hook_relay = node.direct_relay.clone();
+        docs.set_change_hook(std::sync::Arc::new(move || {
+            let relay = hook_relay.clone();
+            tokio::spawn(async move {
+                if let Some(relay) = relay {
+                    relay.reapply().await;
+                }
+            });
+        }));
         let published = custom("https://relay.example.com", Some("tok"));
         let record = docs.publish_relay_config(published.clone()).await.unwrap();
-        assert_eq!(record.sequence, 1);
+        let again = docs.publish_relay_config(published.clone()).await.unwrap();
+        assert!(again.sequence > record.sequence);
         docs.rebuild_from_doc().await.unwrap();
-        assert_eq!(docs.relay_config().unwrap().sequence, 1);
+        assert_eq!(docs.relay_config().unwrap().sequence, again.sequence);
         node.reapply_direct_relays().await;
         let status = relay.status();
         assert_eq!(status.policy, published);
         assert!(status.restart_required, "built with the n0 preset");
         assert!(paths.relay_config_file(created.network_id).is_file());
         node.shutdown().await;
+        let weak_docs = docs.downgrade();
+        drop((node, docs, relay));
+        // Nothing (the change hook in particular) keeps the membership alive.
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            while weak_docs.upgrade().is_some() {
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("docs membership leaked after shutdown");
 
-        // A restart is another process (the docs store is locked by this one),
-        // so check the inputs `CoreNode::bootstrap` resolves at startup.
-        let (_, persisted, _) = load_agent(&paths, SealPolicy::from_env_and_flag(true)).unwrap();
-        let network = tunnet_core::direct::persisted_network_relay_policy(
-            &paths,
-            persisted.direct_networks(),
+        // Stop then start in one process: the store must have been released,
+        // and startup without sync uses the persisted config.
+        let restart = |input| {
+            let paths = paths.clone();
+            async move {
+                tokio::time::timeout(std::time::Duration::from_secs(30), boot(&paths, input))
+                    .await
+                    .expect("restart in the same process hung")
+            }
+        };
+        let node = restart(DirectRelayInput::default()).await.unwrap();
+        assert_eq!(
+            node.direct_relay.as_ref().unwrap().status().policy,
+            published
         );
-        assert_eq!(network.as_ref(), Some(&published));
-        let follow = resolve_startup_relay(&DirectRelayInput::default(), network.as_ref()).unwrap();
-        assert_eq!(follow.policy, published);
+        node.shutdown().await;
+        drop(node);
 
+        // A looser local config refuses to start without the opt-in.
         let looser = DirectRelayInput {
             mode: DirectRelayMode::N0,
             ..Default::default()
         };
-        let err = resolve_startup_relay(&looser, network.as_ref()).unwrap_err();
-        assert!(err.to_string().contains("allow-relay-divergence"), "{err}");
-        let allowed =
-            resolve_startup_relay(&looser.allow_network_divergence(true), network.as_ref())
-                .unwrap();
-        assert_eq!(allowed.policy, EffectiveRelayPolicy::N0);
-        assert!(allowed.divergence.is_some());
+        let err = restart(looser.clone()).await.err().expect("refused");
+        assert!(
+            format!("{err:#}").contains("allow-relay-divergence"),
+            "{err:#}"
+        );
+
+        let node = restart(looser.allow_network_divergence(true))
+            .await
+            .unwrap();
+        let status = node.direct_relay.as_ref().unwrap().status();
+        assert_eq!(status.policy, EffectiveRelayPolicy::N0);
+        assert!(status.divergence.is_some());
+        node.shutdown().await;
     }
 }

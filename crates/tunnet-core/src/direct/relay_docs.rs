@@ -79,15 +79,64 @@ pub fn verify_relay_config(
     Ok(())
 }
 
-/// Keep the highest-sequence verified record.
-pub fn newest_relay_config(
-    current: Option<SignedRelayConfig>,
-    candidate: SignedRelayConfig,
-) -> SignedRelayConfig {
-    match current {
-        Some(current) if current.sequence >= candidate.sequence => current,
-        _ => candidate,
+/// What a node knows about one network's relay config.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum KnownRelayConfig {
+    /// The coordinator never published one: the network imposes no policy.
+    Unpublished,
+    /// A saved record exists but does not verify. Fails closed (`disabled`)
+    /// until a valid record syncs, rather than reading as "no policy".
+    Unreadable,
+    Signed(SignedRelayConfig),
+}
+
+impl KnownRelayConfig {
+    pub fn signed(&self) -> Option<&SignedRelayConfig> {
+        match self {
+            Self::Signed(record) => Some(record),
+            Self::Unpublished | Self::Unreadable => None,
+        }
     }
+
+    /// Policy this network imposes on its members.
+    pub fn network_policy(&self) -> Option<EffectiveRelayPolicy> {
+        match self {
+            Self::Unpublished => None,
+            Self::Unreadable => Some(EffectiveRelayPolicy::Disabled),
+            Self::Signed(record) => Some(record.policy.clone()),
+        }
+    }
+}
+
+/// Shared between a network's membership doc (writer) and the relay runtime
+/// (reader), without either owning the other.
+pub type RelayConfigCell = std::sync::Arc<parking_lot::RwLock<KnownRelayConfig>>;
+
+/// Newest record among `current` and the verified `candidates` (raw doc
+/// values). Lower or equal sequences never replace a known signed record.
+pub fn select_relay_config(
+    current: &KnownRelayConfig,
+    candidates: impl IntoIterator<Item = impl AsRef<[u8]>>,
+    vk: &VerifyingKey,
+    network_id: Uuid,
+) -> Option<SignedRelayConfig> {
+    let mut newest = current.signed().cloned();
+    for bytes in candidates {
+        let Ok(candidate) = serde_json::from_slice::<SignedRelayConfig>(bytes.as_ref()) else {
+            continue;
+        };
+        if let Err(error) = verify_relay_config(vk, network_id, &candidate) {
+            tracing::debug!(%error, "ignoring invalid network relay config record");
+            continue;
+        }
+        if newest
+            .as_ref()
+            .is_none_or(|n| candidate.sequence > n.sequence)
+        {
+            newest = Some(candidate);
+        }
+    }
+    newest.filter(|n| current.signed().is_none_or(|c| n.sequence > c.sequence))
 }
 
 /// Persist a verified record. The file carries relay tokens: owner-only.
@@ -100,25 +149,30 @@ pub fn persist_relay_config(paths: &StatePaths, record: &SignedRelayConfig) -> a
         .with_context(|| format!("write {}", path.display()))
 }
 
-/// Last persisted record, re-verified. `None` when missing or invalid.
+/// Last persisted record, re-verified.
 pub fn load_persisted_relay_config(
     paths: &StatePaths,
     network_id: Uuid,
     vk: &VerifyingKey,
-) -> Option<SignedRelayConfig> {
-    let bytes = std::fs::read(paths.relay_config_file(network_id)).ok()?;
-    let record: SignedRelayConfig = match serde_json::from_slice(&bytes) {
-        Ok(record) => record,
+) -> KnownRelayConfig {
+    let bytes = match std::fs::read(paths.relay_config_file(network_id)) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return KnownRelayConfig::Unpublished;
+        }
         Err(error) => {
-            tracing::warn!(%network_id, %error, "ignoring unreadable persisted relay config");
-            return None;
+            tracing::error!(%network_id, %error, "persisted relay config unreadable; failing closed");
+            return KnownRelayConfig::Unreadable;
         }
     };
-    match verify_relay_config(vk, network_id, &record) {
-        Ok(()) => Some(record),
+    let verified = serde_json::from_slice::<SignedRelayConfig>(&bytes)
+        .map_err(anyhow::Error::from)
+        .and_then(|record| verify_relay_config(vk, network_id, &record).map(|()| record));
+    match verified {
+        Ok(record) => KnownRelayConfig::Signed(record),
         Err(error) => {
-            tracing::warn!(%network_id, %error, "ignoring invalid persisted relay config");
-            None
+            tracing::error!(%network_id, %error, "persisted relay config invalid; failing closed");
+            KnownRelayConfig::Unreadable
         }
     }
 }
@@ -183,12 +237,38 @@ mod tests {
     }
 
     #[test]
-    fn newest_keeps_highest_sequence() {
-        let (sk, _) = generate_coordinator_keypair();
-        let a = sign_relay_config(&sk, Uuid::nil(), 1, EffectiveRelayPolicy::N0).unwrap();
-        let b = sign_relay_config(&sk, Uuid::nil(), 2, EffectiveRelayPolicy::Disabled).unwrap();
-        assert_eq!(newest_relay_config(Some(b.clone()), a.clone()), b);
-        assert_eq!(newest_relay_config(Some(a), b.clone()), b);
+    fn select_ignores_lower_sequences_and_invalid_records() {
+        let (sk, vk) = generate_coordinator_keypair();
+        let (other_sk, _) = generate_coordinator_keypair();
+        let nid = Uuid::nil();
+        let json = |r: &SignedRelayConfig| serde_json::to_vec(r).unwrap();
+        let low = sign_relay_config(&sk, nid, 1, EffectiveRelayPolicy::N0).unwrap();
+        let high = sign_relay_config(&sk, nid, 2, EffectiveRelayPolicy::Disabled).unwrap();
+        let forged = sign_relay_config(&other_sk, nid, 9, EffectiveRelayPolicy::N0).unwrap();
+
+        let picked = select_relay_config(
+            &KnownRelayConfig::Unpublished,
+            [json(&low), json(&high), json(&forged), b"garbage".to_vec()],
+            &vk,
+            nid,
+        );
+        assert_eq!(picked, Some(high.clone()));
+        let known = KnownRelayConfig::Signed(high.clone());
+        assert_eq!(select_relay_config(&known, [json(&low)], &vk, nid), None);
+        assert_eq!(select_relay_config(&known, [json(&high)], &vk, nid), None);
+        assert_eq!(
+            select_relay_config(&KnownRelayConfig::Unreadable, [json(&low)], &vk, nid),
+            Some(low)
+        );
+    }
+
+    #[test]
+    fn known_config_policies() {
+        assert_eq!(KnownRelayConfig::Unpublished.network_policy(), None);
+        assert_eq!(
+            KnownRelayConfig::Unreadable.network_policy(),
+            Some(EffectiveRelayPolicy::Disabled)
+        );
     }
 
     #[test]
@@ -197,12 +277,21 @@ mod tests {
         let paths = StatePaths::from_dir(dir.path().to_path_buf());
         let (sk, vk) = generate_coordinator_keypair();
         let nid = Uuid::from_u128(3);
-        assert!(load_persisted_relay_config(&paths, nid, &vk).is_none());
+        assert_eq!(
+            load_persisted_relay_config(&paths, nid, &vk),
+            KnownRelayConfig::Unpublished
+        );
         let record = sign_relay_config(&sk, nid, 4, custom()).unwrap();
         persist_relay_config(&paths, &record).unwrap();
-        assert_eq!(load_persisted_relay_config(&paths, nid, &vk), Some(record));
+        assert_eq!(
+            load_persisted_relay_config(&paths, nid, &vk),
+            KnownRelayConfig::Signed(record)
+        );
         let (_, other_vk) = generate_coordinator_keypair();
-        assert!(load_persisted_relay_config(&paths, nid, &other_vk).is_none());
+        assert_eq!(
+            load_persisted_relay_config(&paths, nid, &other_vk),
+            KnownRelayConfig::Unreadable
+        );
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt as _;
@@ -212,5 +301,10 @@ mod tests {
                 .mode();
             assert_eq!(mode & 0o777, 0o600);
         }
+        std::fs::write(paths.relay_config_file(nid), b"{corrupt").unwrap();
+        assert_eq!(
+            load_persisted_relay_config(&paths, nid, &vk),
+            KnownRelayConfig::Unreadable
+        );
     }
 }

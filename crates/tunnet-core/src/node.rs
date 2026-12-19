@@ -179,23 +179,11 @@ impl CoreNode {
         self.direct.get(&network_id).map(|r| &r.firewall)
     }
 
-    /// Combined relay policy of the joined networks, from their synced (or
-    /// last persisted) `config/relays`.
-    #[cfg(feature = "direct")]
-    pub fn network_relay_policy(&self) -> Option<crate::direct::EffectiveRelayPolicy> {
-        let records: Vec<_> = self
-            .direct
-            .values()
-            .filter_map(|rt| rt.docs.relay_config())
-            .collect();
-        crate::direct::combine_network_relay_policies(records.iter().map(|r| &r.policy))
-    }
-
     /// Re-apply the network relay policy after a membership sync.
     #[cfg(feature = "direct")]
     pub async fn reapply_direct_relays(&self) {
         if let Some(relay) = &self.direct_relay {
-            relay.reapply(self.network_relay_policy()).await;
+            relay.reapply().await;
         }
     }
 
@@ -615,7 +603,8 @@ impl CoreNode {
             auth.insert(my_id_hex.clone(), d.network_id);
         }
 
-        let network_relay = crate::direct::persisted_network_relay_policy(&paths, &networks);
+        let relay_cells = crate::direct::load_relay_config_cells(&paths, &networks);
+        let network_relay = crate::direct::combined_network_policy(relay_cells.values());
         let relay_resolution =
             crate::direct::resolve_startup_relay(&cfg.direct_relay, network_relay.as_ref())
                 .context("resolve Direct relay policy")?;
@@ -647,7 +636,7 @@ impl CoreNode {
         let direct_relay = crate::direct::DirectRelayRuntime::new(
             cfg.direct_relay.clone(),
             endpoint.clone(),
-            network_relay,
+            relay_cells.clone(),
             relay_resolution,
         );
 
@@ -730,6 +719,10 @@ impl CoreNode {
                     auth: &auth,
                     endpoint: &endpoint,
                     endpoint_signing_key: &identity.signing_key,
+                    relay_config: relay_cells
+                        .get(&direct.network_id)
+                        .cloned()
+                        .expect("a relay config cell per network"),
                 },
                 &mut direct,
             )
@@ -849,7 +842,17 @@ impl CoreNode {
         )
     }
 
+    /// Close the endpoint and stop the docs engine and blob store, so their
+    /// on-disk stores are released and the node can start again in the same
+    /// process. An iroh `Router` shutdown does the same for registered
+    /// protocols; repeating it is harmless.
     pub async fn shutdown(&self) {
+        #[cfg(feature = "direct")]
+        if let Some(docs) = &self.docs_engine {
+            iroh::protocol::ProtocolHandler::shutdown(docs).await;
+        }
+        #[cfg(feature = "send")]
+        iroh::protocol::ProtocolHandler::shutdown(&self.send.blobs_protocol()).await;
         self.endpoint.close().await;
     }
 }
@@ -898,6 +901,7 @@ struct BootstrapOneArgs<'a> {
     auth: &'a AuthCache,
     endpoint: &'a Endpoint,
     endpoint_signing_key: &'a ed25519_dalek::SigningKey,
+    relay_config: crate::direct::RelayConfigCell,
 }
 
 #[cfg(feature = "direct")]
@@ -993,6 +997,7 @@ async fn bootstrap_one_direct_network(
         firewall: Some(firewall.clone()),
         dns: crate::load_dns(args.paths),
         seed_peers: seed_peers.clone(),
+        relay_config: args.relay_config,
     })
     .await
     .with_context(|| {

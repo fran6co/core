@@ -559,14 +559,18 @@ pub(crate) async fn start_mesh(
         let stream_pool = node.pool.clone();
         let dgram_pool = node.tunnel_pool.clone();
         let dataplane = dataplane_ref.clone();
-        let relay_node = node.clone();
+        // Not the node: the docs own this hook, so capturing the node would
+        // keep the node and its docs store alive forever.
+        let relay = node.direct_relay.clone();
         docs.set_change_hook(Arc::new(move || {
             let stream_pool = stream_pool.clone();
             let dgram_pool = dgram_pool.clone();
             let dataplane = dataplane.clone();
-            let relay_node = relay_node.clone();
+            let relay = relay.clone();
             tokio::spawn(async move {
-                relay_node.reapply_direct_relays().await;
+                if let Some(relay) = &relay {
+                    relay.reapply().await;
+                }
                 stream_pool.reconcile().await;
                 dgram_pool.reconcile().await;
                 if let Err(error) = dataplane

@@ -94,7 +94,7 @@ pub use join::{
 #[cfg(feature = "direct")]
 pub use mdns::apply_mdns;
 #[cfg(feature = "direct")]
-pub use membership::{DocsBootstrap, DocsMembership, MembershipEntry};
+pub use membership::{DocsBootstrap, DocsMembership, MembershipEntry, WeakDocsMembership};
 #[cfg(feature = "direct")]
 pub use policy_docs::{
     POLICY_BUNDLE_KEY, PendingSuggestion, PolicyBundleDoc, SuggestedPolicy, effective_suggested,
@@ -107,8 +107,9 @@ pub use presence::{
 };
 #[cfg(feature = "direct")]
 pub use relay_docs::{
-    RELAY_CONFIG_KEY, RELAY_CONFIG_SCHEMA_VERSION, SignedRelayConfig, load_persisted_relay_config,
-    newest_relay_config, persist_relay_config, sign_relay_config, verify_relay_config,
+    KnownRelayConfig, RELAY_CONFIG_KEY, RELAY_CONFIG_SCHEMA_VERSION, RelayConfigCell,
+    SignedRelayConfig, load_persisted_relay_config, persist_relay_config, select_relay_config,
+    sign_relay_config, verify_relay_config,
 };
 pub use relay_policy::{
     DirectRelayInput, DirectRelayMode, DirectRelayResolution, EffectiveRelayPolicy,
@@ -119,7 +120,8 @@ pub use relay_policy::{
 };
 #[cfg(feature = "direct")]
 pub use relay_runtime::{
-    DirectRelayRuntime, DirectRelayStatus, persisted_network_relay_policy, resolve_startup_relay,
+    DirectRelayRuntime, DirectRelayStatus, combined_network_policy, load_relay_config_cells,
+    resolve_startup_relay,
 };
 
 /// ALPNs used by Direct membership (iroh-docs + its gossip transport).

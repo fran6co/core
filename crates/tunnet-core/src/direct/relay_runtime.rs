@@ -2,14 +2,16 @@
 //! relay config, then re-applied to the endpoint whenever a membership sync
 //! changes `config/relays`.
 
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use iroh::{Endpoint, RelayMap, RelayUrl};
-use parking_lot::Mutex;
+use parking_lot::{Mutex, RwLock};
 use tunnet_common::EffectiveRelayPolicy;
+use uuid::Uuid;
 
 use super::connectivity::relay_map_from_configs;
-use super::relay_docs::{SignedRelayConfig, load_persisted_relay_config};
+use super::relay_docs::{KnownRelayConfig, RelayConfigCell, load_persisted_relay_config};
 use super::relay_policy::{
     DirectRelayInput, DirectRelayResolution, RelayDivergence, RelayResolveError,
     apply_network_relay_policy, combine_network_relay_policies, describe_relay_policy,
@@ -33,22 +35,38 @@ pub struct DirectRelayStatus {
     pub restart_required: bool,
 }
 
-/// Network policy from the last persisted relay config of each network.
-pub fn persisted_network_relay_policy(
+/// One relay config cell per joined network, seeded from the persisted
+/// record, ordered by network id so the combined policy is deterministic.
+pub fn load_relay_config_cells(
     paths: &StatePaths,
     networks: &[DirectState],
-) -> Option<EffectiveRelayPolicy> {
-    let records: Vec<SignedRelayConfig> = networks
+) -> BTreeMap<Uuid, RelayConfigCell> {
+    networks
         .iter()
-        .filter_map(|d| {
-            let vk = super::grants::verifying_key_from_hex(
+        .map(|d| {
+            let known = match super::grants::verifying_key_from_hex(
                 d.coordinator_verifying_key.as_deref().unwrap_or_default(),
-            )
-            .ok()?;
-            load_persisted_relay_config(paths, d.network_id, &vk)
+            ) {
+                Ok(vk) => load_persisted_relay_config(paths, d.network_id, &vk),
+                Err(error) => {
+                    tracing::error!(network = %d.network_name, %error, "coordinator key invalid; relay config fails closed");
+                    KnownRelayConfig::Unreadable
+                }
+            };
+            (d.network_id, Arc::new(RwLock::new(known)))
         })
+        .collect()
+}
+
+/// Policy a node in all these networks must satisfy (their intersection).
+pub fn combined_network_policy<'a>(
+    cells: impl IntoIterator<Item = &'a RelayConfigCell>,
+) -> Option<EffectiveRelayPolicy> {
+    let policies: Vec<_> = cells
+        .into_iter()
+        .filter_map(|cell| cell.read().network_policy())
         .collect();
-    combine_network_relay_policies(records.iter().map(|r| &r.policy))
+    combine_network_relay_policies(policies.iter())
 }
 
 /// Startup resolution. A local policy looser than the network refuses to start
@@ -72,20 +90,28 @@ pub struct DirectRelayRuntime {
     endpoint: Endpoint,
     /// Relay kind the endpoint was built with (fixes the builder preset).
     built_with_n0: bool,
+    /// Every joined network, including ones whose runtime did not start.
+    sources: Vec<RelayConfigCell>,
     status: Mutex<DirectRelayStatus>,
+    /// Serialises re-applies: each computes the policy and rewrites the relay
+    /// map as one step, so interleaved syncs cannot leave stale relays.
+    apply: tokio::sync::Mutex<()>,
 }
 
 impl DirectRelayRuntime {
     pub fn new(
         input: DirectRelayInput,
         endpoint: Endpoint,
-        network: Option<EffectiveRelayPolicy>,
+        sources: BTreeMap<Uuid, RelayConfigCell>,
         resolution: DirectRelayResolution,
     ) -> Arc<Self> {
+        let sources: Vec<_> = sources.into_values().collect();
+        let network = combined_network_policy(&sources);
         Arc::new(Self {
             input,
             endpoint,
             built_with_n0: resolution.policy.uses_n0_infrastructure(),
+            sources,
             status: Mutex::new(DirectRelayStatus {
                 policy: resolution.policy,
                 network,
@@ -93,6 +119,7 @@ impl DirectRelayRuntime {
                 local_config_conflict: false,
                 restart_required: false,
             }),
+            apply: tokio::sync::Mutex::new(()),
         })
     }
 
@@ -100,14 +127,15 @@ impl DirectRelayRuntime {
         self.status.lock().clone()
     }
 
-    /// Re-resolve against a (possibly changed) network policy and update the
+    /// Re-resolve against the current network relay configs and update the
     /// endpoint's relay map in place.
-    pub async fn reapply(&self, network: Option<EffectiveRelayPolicy>) {
+    pub async fn reapply(&self) {
+        let _apply = self.apply.lock().await;
+        let network = combined_network_policy(&self.sources);
         if self.status.lock().network == network {
             return;
         }
-        let next = next_status(&self.input, network, self.built_with_n0);
-        let Some(next) = next else {
+        let Some(next) = next_status(&self.input, network, self.built_with_n0) else {
             return;
         };
         let previous = self.status.lock().policy.clone();
@@ -282,10 +310,11 @@ mod tests {
         assert!(target.is_empty());
     }
 
-    #[tokio::test]
-    async fn reapply_updates_status() {
+    async fn runtime_with(
+        initial: EffectiveRelayPolicy,
+    ) -> (Arc<DirectRelayRuntime>, RelayConfigCell, Endpoint) {
         let opts = crate::direct::ConnectivityOptions {
-            relay: custom("https://a.example.com"),
+            relay: initial.clone(),
             enable_dht: false,
             enable_mdns: false,
             enable_lan_discovery: false,
@@ -295,20 +324,60 @@ mod tests {
             .bind()
             .await
             .unwrap();
+        let cell: RelayConfigCell = Arc::new(RwLock::new(KnownRelayConfig::Unpublished));
         let rt = DirectRelayRuntime::new(
             DirectRelayInput::default(),
             endpoint.clone(),
-            Some(opts.relay.clone()),
+            BTreeMap::from([(Uuid::nil(), cell.clone())]),
             DirectRelayResolution {
-                policy: opts.relay.clone(),
+                policy: initial,
                 divergence: None,
             },
         );
-        rt.reapply(Some(custom("https://b.example.com"))).await;
+        (rt, cell, endpoint)
+    }
+
+    fn signed(policy: EffectiveRelayPolicy, sequence: u64) -> KnownRelayConfig {
+        let (sk, _) = crate::direct::grants::generate_coordinator_keypair();
+        KnownRelayConfig::Signed(
+            crate::direct::relay_docs::sign_relay_config(&sk, Uuid::nil(), sequence, policy)
+                .unwrap(),
+        )
+    }
+
+    #[tokio::test]
+    async fn reapply_follows_the_cells() {
+        let (rt, cell, endpoint) = runtime_with(custom("https://a.example.com")).await;
+        *cell.write() = signed(custom("https://b.example.com"), 1);
+        rt.reapply().await;
         assert_eq!(rt.status().policy, custom("https://b.example.com"));
         assert!(!rt.status().restart_required);
-        rt.reapply(Some(EffectiveRelayPolicy::Disabled)).await;
+        *cell.write() = KnownRelayConfig::Unreadable;
+        rt.reapply().await;
         assert_eq!(rt.status().policy, EffectiveRelayPolicy::Disabled);
+        endpoint.close().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn concurrent_reapplies_settle_on_the_latest_config() {
+        let (rt, cell, endpoint) = runtime_with(EffectiveRelayPolicy::Disabled).await;
+        let mut tasks = Vec::new();
+        for i in 0..32u64 {
+            let rt = rt.clone();
+            let cell = cell.clone();
+            tasks.push(tokio::spawn(async move {
+                *cell.write() = signed(custom(&format!("https://r{i}.example.com")), i + 1);
+                rt.reapply().await;
+            }));
+        }
+        for task in tasks {
+            task.await.unwrap();
+        }
+        rt.reapply().await;
+        let status = rt.status();
+        let expected = cell.read().network_policy();
+        assert_eq!(status.network, expected);
+        assert_eq!(Some(status.policy), expected);
         endpoint.close().await;
     }
 }
