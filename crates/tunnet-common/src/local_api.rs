@@ -224,8 +224,7 @@ pub struct NodeSummary {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub struct RelayPolicyInfo {
-    /// n0 | custom | disabled
-    pub mode: String,
+    pub mode: crate::RelayPolicyMode,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub relays: Vec<RelayEntryInfo>,
 }
@@ -240,7 +239,7 @@ pub struct RelayEntryInfo {
 impl From<&crate::EffectiveRelayPolicy> for RelayPolicyInfo {
     fn from(policy: &crate::EffectiveRelayPolicy) -> Self {
         Self {
-            mode: policy.kind().to_string(),
+            mode: policy.mode(),
             relays: policy
                 .custom_relays()
                 .iter()
@@ -255,7 +254,7 @@ impl From<&crate::EffectiveRelayPolicy> for RelayPolicyInfo {
 
 impl std::fmt::Display for RelayPolicyInfo {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(&self.mode)?;
+        write!(f, "{}", self.mode)?;
         if !self.relays.is_empty() {
             let urls: Vec<_> = self.relays.iter().map(|r| r.url.as_str()).collect();
             write!(f, " [{}]", urls.join(", "))?;
@@ -823,21 +822,30 @@ pub struct DirectPolicySetRequest {
 pub struct DirectRelaysSetRequest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub network: Option<String>,
-    /// n0 | custom | disabled
-    pub mode: String,
+    pub mode: crate::RelayPolicyMode,
     /// Relay URLs for `custom`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub urls: Vec<String>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub struct DirectRelayTokenRequest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub network: Option<String>,
     pub url: String,
-    /// New access token. Empty removes the token.
-    pub token: String,
+    /// New access token. `None` removes the relay's token.
+    pub token: Option<String>,
+}
+
+impl std::fmt::Debug for DirectRelayTokenRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DirectRelayTokenRequest")
+            .field("network", &self.network)
+            .field("url", &self.url)
+            .field("token", &self.token.as_ref().map(|_| "[redacted]"))
+            .finish()
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

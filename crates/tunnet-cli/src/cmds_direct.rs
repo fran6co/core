@@ -121,18 +121,20 @@ pub enum RelaysCommand {
     /// Publish the network relay policy (coordinator).
     Set {
         /// n0 | custom | disabled
-        mode: String,
+        mode: tunnet_common::RelayPolicyMode,
         /// Relay URLs (custom only).
         urls: Vec<String>,
         #[arg(long)]
         network: Option<String>,
     },
     /// Replace a network relay's access token, read from stdin (coordinator).
-    /// An empty token removes it.
     RotateToken {
         url: String,
         #[arg(long)]
         network: Option<String>,
+        /// Remove the relay's token instead of replacing it.
+        #[arg(long)]
+        remove: bool,
     },
 }
 
@@ -437,8 +439,20 @@ pub async fn run_relays(cmd: RelaysCommand, state_dir: Option<&str>) -> anyhow::
                 .await?;
             println!("{}", resp.message);
         }
-        RelaysCommand::RotateToken { url, network } => {
-            let token = read_secret_line(&format!("New access token for {url}: "))?;
+        RelaysCommand::RotateToken {
+            url,
+            network,
+            remove,
+        } => {
+            let token = if remove {
+                None
+            } else {
+                let token = read_secret_line(&format!("New access token for {url}: "))?;
+                if token.is_empty() {
+                    anyhow::bail!("empty token; pass --remove to remove the relay's token");
+                }
+                Some(token)
+            };
             let resp = client
                 .direct_relays_rotate_token(&DirectRelayTokenRequest {
                     network,

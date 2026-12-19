@@ -12,7 +12,7 @@ use std::fmt;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 pub use tunnet_common::EffectiveRelayPolicy;
-use tunnet_common::{ConnectivityRelayConfig, ConnectivityRelayFallback};
+use tunnet_common::{ConnectivityRelayConfig, ConnectivityRelayFallback, RelayPolicyMode};
 
 /// Direct-mode relay selection from local config / CLI / env.
 ///
@@ -73,6 +73,14 @@ pub enum RelayResolveError {
     InvalidUrl { url: String, detail: String },
     #[error("TUNNET_RELAY_AUTH_JSON is not a JSON object of url -> token")]
     InvalidAuthJson,
+    #[error("relay URLs only apply to the custom relay mode")]
+    UrlsRequireCustom,
+    #[error("the network relay policy is not custom; relay tokens only apply to custom relays")]
+    NotCustom,
+    #[error("{0} is not one of the network relays")]
+    UnknownRelay(String),
+    #[error("relay token is empty; use --remove to remove a token")]
+    EmptyToken,
     #[error(
         "local relay policy ({local}) is looser than the network relay policy ({network}); \
          make the local config stricter, or set `network.allow-relay-divergence = true` in \
@@ -233,8 +241,9 @@ pub fn describe_relay_policy(policy: &EffectiveRelayPolicy) -> String {
 /// The network policy is the default. A local policy may be stricter: it may
 /// only contact relay infrastructure the network also allows (see
 /// [`relay_policy_within`]). A looser local policy is an error unless
-/// `allow_divergence` is set, in which case it is used and reported. Custom
-/// relays without a local token take the network's token for the same URL.
+/// `allow_divergence` is set, in which case it is used and reported. A
+/// network token for the same URL replaces the local one, so a rotation by
+/// the coordinator reaches nodes that also hold an older local token.
 pub fn apply_network_relay_policy(
     local: &LocalRelayChoice,
     network: Option<&EffectiveRelayPolicy>,
@@ -261,7 +270,7 @@ pub fn apply_network_relay_policy(
         }
         (LocalRelayChoice::Explicit(local), Some(network)) => (local, network),
     };
-    let policy = fill_tokens_from(local, network);
+    let policy = merge_tokens(local, network, TokenPrecedence::Theirs);
     if relay_policy_within(local, network) {
         return Ok(DirectRelayResolution {
             policy,
@@ -320,7 +329,11 @@ pub fn combine_network_relay_policies<'a>(
                 if common.is_empty() {
                     EffectiveRelayPolicy::Disabled
                 } else {
-                    fill_tokens_from(&EffectiveRelayPolicy::Custom(common), next)
+                    merge_tokens(
+                        &EffectiveRelayPolicy::Custom(common),
+                        next,
+                        TokenPrecedence::Ours,
+                    )
                 }
             }
             _ => EffectiveRelayPolicy::Disabled,
@@ -328,28 +341,43 @@ pub fn combine_network_relay_policies<'a>(
     })
 }
 
-fn fill_tokens_from(
-    local: &EffectiveRelayPolicy,
-    network: &EffectiveRelayPolicy,
+/// Which side's token wins when both carry one for the same URL.
+#[derive(Clone, Copy)]
+enum TokenPrecedence {
+    /// The other policy's token replaces ours (network over local).
+    Theirs,
+    /// Ours is kept; theirs only fills URLs without one.
+    Ours,
+}
+
+fn merge_tokens(
+    policy: &EffectiveRelayPolicy,
+    other: &EffectiveRelayPolicy,
+    precedence: TokenPrecedence,
 ) -> EffectiveRelayPolicy {
-    let EffectiveRelayPolicy::Custom(relays) = local else {
-        return local.clone();
+    let EffectiveRelayPolicy::Custom(relays) = policy else {
+        return policy.clone();
     };
-    let filled = relays
+    let merged = relays
         .iter()
         .map(|relay| {
             let mut relay = relay.clone();
-            if relay.auth_token.as_deref().is_none_or(str::is_empty) {
-                relay.auth_token = network
-                    .custom_relays()
-                    .iter()
-                    .find(|n| same_relay_url(&relay.url, &n.url))
-                    .and_then(|n| n.auth_token.clone());
+            let theirs = other
+                .custom_relays()
+                .iter()
+                .find(|o| same_relay_url(&relay.url, &o.url))
+                .and_then(|o| o.auth_token.clone())
+                .filter(|t| !t.is_empty());
+            let ours_set = relay.auth_token.as_deref().is_some_and(|t| !t.is_empty());
+            match precedence {
+                TokenPrecedence::Theirs if theirs.is_some() => relay.auth_token = theirs,
+                TokenPrecedence::Ours if !ours_set => relay.auth_token = theirs,
+                _ => {}
             }
             relay
         })
         .collect();
-    EffectiveRelayPolicy::Custom(filled)
+    EffectiveRelayPolicy::Custom(merged)
 }
 
 fn same_relay_url(a: &str, b: &str) -> bool {
@@ -368,6 +396,56 @@ pub fn validate_relay_policy(policy: &EffectiveRelayPolicy) -> Result<(), RelayR
         return Err(RelayResolveError::CustomRequiresRelays);
     }
     Ok(())
+}
+
+/// Policy a coordinator publishes with `relays set`. Tokens the network
+/// config already has win; local credentials only fill URLs it has none for,
+/// so republishing never brings back a token rotated away.
+pub fn network_policy_for_set(
+    mode: RelayPolicyMode,
+    urls: &[String],
+    current: Option<&EffectiveRelayPolicy>,
+    local_credentials: BTreeMap<String, String>,
+) -> Result<EffectiveRelayPolicy, RelayResolveError> {
+    if mode != RelayPolicyMode::Custom && !urls.is_empty() {
+        return Err(RelayResolveError::UrlsRequireCustom);
+    }
+    let policy = resolve_direct_relay_policy(&DirectRelayInput {
+        mode: match mode {
+            RelayPolicyMode::N0 => DirectRelayMode::N0,
+            RelayPolicyMode::Custom => DirectRelayMode::Custom,
+            RelayPolicyMode::Disabled => DirectRelayMode::Disabled,
+        },
+        relay_urls: urls.to_vec(),
+        credentials: local_credentials,
+        allow_network_divergence: false,
+    })?;
+    Ok(match current {
+        Some(current) => merge_tokens(&policy, current, TokenPrecedence::Theirs),
+        None => policy,
+    })
+}
+
+/// Network policy with one relay's token replaced (`Some`) or removed (`None`).
+pub fn network_policy_with_token(
+    current: &EffectiveRelayPolicy,
+    url: &str,
+    token: Option<&str>,
+) -> Result<EffectiveRelayPolicy, RelayResolveError> {
+    let EffectiveRelayPolicy::Custom(relays) = current else {
+        return Err(RelayResolveError::NotCustom);
+    };
+    let token = match token.map(str::trim) {
+        Some("") => return Err(RelayResolveError::EmptyToken),
+        other => other.map(str::to_string),
+    };
+    let mut relays = relays.clone();
+    let relay = relays
+        .iter_mut()
+        .find(|r| same_relay_url(&r.url, url))
+        .ok_or_else(|| RelayResolveError::UnknownRelay(url.to_string()))?;
+    relay.auth_token = token;
+    Ok(EffectiveRelayPolicy::Custom(relays))
 }
 
 /// Control-plane snapshot is authoritative. Empty list + `None` stays disabled.
@@ -664,7 +742,7 @@ mod tests {
     }
 
     #[test]
-    fn local_token_wins_over_network_token() {
+    fn network_token_wins_over_local_token() {
         let input = DirectRelayInput {
             mode: DirectRelayMode::Custom,
             relay_urls: vec![A.into()],
@@ -673,6 +751,12 @@ mod tests {
         };
         let network = EffectiveRelayPolicy::Custom(vec![relay(A, Some("net"))]);
         let r = input.resolve(Some(&network)).unwrap();
+        assert_eq!(
+            r.policy.custom_relays()[0].auth_token.as_deref(),
+            Some("net")
+        );
+        let untokened = EffectiveRelayPolicy::Custom(vec![relay(A, None)]);
+        let r = input.resolve(Some(&untokened)).unwrap();
         assert_eq!(
             r.policy.custom_relays()[0].auth_token.as_deref(),
             Some("local")
@@ -741,5 +825,63 @@ mod tests {
         assert!(validate_relay_policy(&custom(&["not a url"])).is_err());
         assert!(validate_relay_policy(&EffectiveRelayPolicy::Custom(vec![])).is_err());
         assert!(validate_relay_policy(&custom(&[A])).is_ok());
+    }
+
+    #[test]
+    fn set_rotate_set_keeps_the_rotated_token() {
+        let local = creds(&[(A, "t1")]);
+        let set1 =
+            network_policy_for_set(RelayPolicyMode::Custom, &[A.into()], None, local.clone())
+                .unwrap();
+        assert_eq!(set1.custom_relays()[0].auth_token.as_deref(), Some("t1"));
+
+        let rotated = network_policy_with_token(&set1, A, Some("t2")).unwrap();
+        assert_eq!(rotated.custom_relays()[0].auth_token.as_deref(), Some("t2"));
+
+        // Adding a relay must not bring back the coordinator's local t1.
+        let set2 = network_policy_for_set(
+            RelayPolicyMode::Custom,
+            &[A.into(), B.into()],
+            Some(&rotated),
+            local,
+        )
+        .unwrap();
+        assert_eq!(set2.custom_relays()[0].auth_token.as_deref(), Some("t2"));
+        assert_eq!(set2.custom_relays()[1].auth_token, None);
+    }
+
+    #[test]
+    fn set_rejects_urls_outside_custom() {
+        let err = network_policy_for_set(
+            RelayPolicyMode::Disabled,
+            &[A.into()],
+            None,
+            BTreeMap::new(),
+        )
+        .unwrap_err();
+        assert_eq!(err, RelayResolveError::UrlsRequireCustom);
+        assert_eq!(
+            network_policy_for_set(RelayPolicyMode::N0, &[], None, BTreeMap::new()).unwrap(),
+            EffectiveRelayPolicy::N0
+        );
+    }
+
+    #[test]
+    fn rotate_token_rules() {
+        let policy = EffectiveRelayPolicy::Custom(vec![relay(A, Some("t"))]);
+        assert_eq!(
+            network_policy_with_token(&policy, A, Some("  ")),
+            Err(RelayResolveError::EmptyToken)
+        );
+        let removed = network_policy_with_token(&policy, &format!("{A}/"), None).unwrap();
+        assert_eq!(removed.custom_relays()[0].auth_token, None);
+        assert!(matches!(
+            network_policy_with_token(&policy, B, Some("x")),
+            Err(RelayResolveError::UnknownRelay(_))
+        ));
+        assert_eq!(
+            network_policy_with_token(&EffectiveRelayPolicy::N0, A, Some("x")),
+            Err(RelayResolveError::NotCustom)
+        );
     }
 }

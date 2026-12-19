@@ -1009,7 +1009,7 @@ async fn direct_relays_set(
 ) -> ApiResult<Json<OkResponse>> {
     peer.require_cap(POLICY_WRITE)?;
     let message =
-        handlers::direct_relays_set(&state, body.network.as_deref(), &body.mode, &body.urls)
+        handlers::direct_relays_set(&state, body.network.as_deref(), body.mode, &body.urls)
             .await
             .map_err(map_anyhow)?;
     Ok(Json(result_ok(message)))
@@ -1025,7 +1025,7 @@ async fn direct_relays_rotate_token(
         &state,
         body.network.as_deref(),
         &body.url,
-        &body.token,
+        body.token.as_deref(),
     )
     .await
     .map_err(map_anyhow)?;

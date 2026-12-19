@@ -113,8 +113,9 @@ pub use relay_docs::{
 pub use relay_policy::{
     DirectRelayInput, DirectRelayMode, DirectRelayResolution, EffectiveRelayPolicy,
     LocalRelayChoice, RelayDivergence, RelayResolveError, apply_network_relay_policy,
-    combine_network_relay_policies, describe_relay_policy, relay_policy_within,
-    resolve_direct_relay_policy, resolve_managed_relay_policy, validate_relay_policy,
+    combine_network_relay_policies, describe_relay_policy, network_policy_for_set,
+    network_policy_with_token, relay_policy_within, resolve_direct_relay_policy,
+    resolve_managed_relay_policy, validate_relay_policy,
 };
 #[cfg(feature = "direct")]
 pub use relay_runtime::{

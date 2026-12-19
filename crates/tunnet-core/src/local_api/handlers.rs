@@ -1192,41 +1192,20 @@ pub(crate) fn direct_relays_show(
 }
 
 /// Coordinator publishes the network relay policy. Tokens already in the
-/// network config, or in this node's relay credentials, are kept per URL.
+/// network config win; this node's relay credentials only fill new URLs.
 pub(crate) async fn direct_relays_set(
     state: &LocalApiState,
     network: Option<&str>,
-    mode: &str,
+    mode: tunnet_common::RelayPolicyMode,
     urls: &[String],
 ) -> anyhow::Result<String> {
-    use crate::direct::{DirectRelayInput, DirectRelayMode, EffectiveRelayPolicy};
-
     let direct = require_direct_coord(state, network)?;
     let Some(docs) = state.node.docs_for(direct.network_id) else {
         anyhow::bail!("docs membership not ready");
     };
-    let mode = DirectRelayMode::parse_str(mode)?;
-    if mode == DirectRelayMode::Auto {
-        anyhow::bail!("network relay mode must be n0, custom or disabled");
-    }
-    let mut credentials =
-        crate::secret_store::load_relay_auth(&state.node.paths).unwrap_or_default();
-    if let Some(current) = docs.relay_config() {
-        for relay in current.policy.custom_relays() {
-            if let Some(token) = relay.auth_token.clone().filter(|t| !t.is_empty()) {
-                credentials.entry(relay.url.clone()).or_insert(token);
-            }
-        }
-    }
-    if mode != DirectRelayMode::Custom && !urls.is_empty() {
-        anyhow::bail!("relay URLs only apply to custom");
-    }
-    let policy = crate::direct::resolve_direct_relay_policy(&DirectRelayInput {
-        mode,
-        relay_urls: urls.to_vec(),
-        credentials,
-        allow_network_divergence: false,
-    })?;
+    let credentials = crate::secret_store::load_relay_auth(&state.node.paths).unwrap_or_default();
+    let current = docs.relay_config().map(|r| r.policy);
+    let policy = crate::direct::network_policy_for_set(mode, urls, current.as_ref(), credentials)?;
     let record = docs.publish_relay_config(policy).await?;
     let mut message = format!(
         "Published relay policy {} for '{}' (sequence {}).",
@@ -1234,29 +1213,25 @@ pub(crate) async fn direct_relays_set(
         direct.network_name,
         record.sequence
     );
-    if matches!(record.policy, EffectiveRelayPolicy::Custom(_)) {
-        for relay in record.policy.custom_relays() {
-            if relay.auth_token.as_deref().is_none_or(str::is_empty) {
-                message.push_str(&format!(
-                    "\nNo access token for {url}. If the relay requires one: \
-                     `tunnet relays rotate-token {url}`.",
-                    url = relay.url
-                ));
-            }
+    for relay in record.policy.custom_relays() {
+        if relay.auth_token.as_deref().is_none_or(str::is_empty) {
+            message.push_str(&format!(
+                "\nNo access token for {url}. If the relay requires one: \
+                 `tunnet relays rotate-token {url}`.",
+                url = relay.url
+            ));
         }
     }
     Ok(message)
 }
 
-/// Coordinator replaces (or removes) the access token of one network relay.
+/// Coordinator replaces (`Some`) or removes (`None`) one network relay's token.
 pub(crate) async fn direct_relays_rotate_token(
     state: &LocalApiState,
     network: Option<&str>,
     url: &str,
-    token: &str,
+    token: Option<&str>,
 ) -> anyhow::Result<String> {
-    use crate::direct::EffectiveRelayPolicy;
-
     let direct = require_direct_coord(state, network)?;
     let Some(docs) = state.node.docs_for(direct.network_id) else {
         anyhow::bail!("docs membership not ready");
@@ -1267,27 +1242,14 @@ pub(crate) async fn direct_relays_rotate_token(
             direct.network_name
         );
     };
-    let EffectiveRelayPolicy::Custom(mut relays) = current.policy else {
-        anyhow::bail!("network relay policy is not custom; relay tokens only apply to custom");
-    };
-    let wanted: iroh::RelayUrl = url.parse().context("invalid relay URL")?;
-    let Some(relay) = relays
-        .iter_mut()
-        .find(|r| r.url.parse::<iroh::RelayUrl>().is_ok_and(|u| u == wanted))
-    else {
-        anyhow::bail!("{url} is not one of the network relays");
-    };
-    let token = token.trim();
-    relay.auth_token = (!token.is_empty()).then(|| token.to_string());
-    let record = docs
-        .publish_relay_config(EffectiveRelayPolicy::Custom(relays))
-        .await?;
+    let policy = crate::direct::network_policy_with_token(&current.policy, url, token)?;
+    let record = docs.publish_relay_config(policy).await?;
     Ok(format!(
         "{} access token for {url} in '{}' (sequence {}). Members pick it up on their next sync.",
-        if token.is_empty() {
-            "Removed"
-        } else {
+        if token.is_some() {
             "Rotated"
+        } else {
+            "Removed"
         },
         direct.network_name,
         record.sequence

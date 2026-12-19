@@ -455,13 +455,57 @@ pub enum EffectiveRelayPolicy {
     Disabled,
 }
 
-impl EffectiveRelayPolicy {
-    pub fn kind(&self) -> &'static str {
+/// Kind of [`EffectiveRelayPolicy`], without its relays.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum RelayPolicyMode {
+    N0,
+    Custom,
+    Disabled,
+}
+
+impl RelayPolicyMode {
+    pub fn as_str(self) -> &'static str {
         match self {
             Self::N0 => "n0",
-            Self::Custom(_) => "custom",
+            Self::Custom => "custom",
             Self::Disabled => "disabled",
         }
+    }
+}
+
+impl std::fmt::Display for RelayPolicyMode {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl std::str::FromStr for RelayPolicyMode {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "n0" => Ok(Self::N0),
+            "custom" => Ok(Self::Custom),
+            "disabled" => Ok(Self::Disabled),
+            other => Err(format!(
+                "unknown relay mode {other:?}; want n0, custom, or disabled"
+            )),
+        }
+    }
+}
+
+impl EffectiveRelayPolicy {
+    pub fn mode(&self) -> RelayPolicyMode {
+        match self {
+            Self::N0 => RelayPolicyMode::N0,
+            Self::Custom(_) => RelayPolicyMode::Custom,
+            Self::Disabled => RelayPolicyMode::Disabled,
+        }
+    }
+
+    pub fn kind(&self) -> &'static str {
+        self.mode().as_str()
     }
 
     pub fn uses_n0_infrastructure(&self) -> bool {
