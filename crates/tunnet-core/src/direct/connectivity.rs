@@ -109,18 +109,6 @@ pub fn relay_map_from_configs(
     Ok(map)
 }
 
-fn apply_relay_policy(builder: Builder, policy: &EffectiveRelayPolicy) -> Builder {
-    match policy {
-        EffectiveRelayPolicy::N0 => builder,
-        EffectiveRelayPolicy::Custom(relays) => {
-            let map =
-                relay_map_from_configs(relays).expect("resolver already validated relay URLs");
-            builder.relay_mode(RelayMode::Custom(map))
-        }
-        EffectiveRelayPolicy::Disabled => builder.relay_mode(RelayMode::Disabled),
-    }
-}
-
 /// DNS that omits AAAA when A exists.
 ///
 /// iroh picks the relay TCP family from `udp_v6` in net report (IPv6 first when
@@ -214,14 +202,58 @@ impl Resolver for Ipv4PreferredDns {
 ///
 /// N0 uses the n0 preset (relays + n0 DNS lookup). Custom and Disabled use
 /// [`presets::Minimal`] so n0 DNS discovery is not pulled in as a side effect.
+/// Custom also installs [`CustomRelayLookup`]; this builder is shared, so it
+/// applies to Direct nodes with custom relays as well as managed agents.
 pub fn endpoint_builder(opts: &ConnectivityOptions) -> Builder {
     let builder = match &opts.relay {
         EffectiveRelayPolicy::N0 => Endpoint::builder(presets::N0),
-        EffectiveRelayPolicy::Custom(_) | EffectiveRelayPolicy::Disabled => {
+        EffectiveRelayPolicy::Custom(relays) => {
+            let map =
+                relay_map_from_configs(relays).expect("resolver already validated relay URLs");
             Endpoint::builder(presets::Minimal)
+                .address_lookup(CustomRelayLookup(map.clone()))
+                .relay_mode(RelayMode::Custom(map))
+        }
+        EffectiveRelayPolicy::Disabled => {
+            Endpoint::builder(presets::Minimal).relay_mode(RelayMode::Disabled)
         }
     };
-    apply_relay_policy(builder.dns_resolver(ipv4_preferred_dns()), &opts.relay)
+    builder.dns_resolver(ipv4_preferred_dns())
+}
+
+/// Address lookup for custom relays.
+///
+/// Peers are dialed by endpoint id only, and without n0 DNS nothing maps an id
+/// to its home relay. Offer every configured relay; the one the peer is
+/// connected to carries the handshake, and hole punching takes over from there.
+///
+/// Holds a clone of the endpoint's [`RelayMap`], which shares its storage, so
+/// live relay changes (Direct's relay runtime) apply here too. iroh does not
+/// restrict relay addresses to the map, so a removed relay must not be offered.
+#[derive(Debug, Clone)]
+struct CustomRelayLookup(RelayMap);
+
+impl iroh::address_lookup::AddressLookup for CustomRelayLookup {
+    fn resolve(
+        &self,
+        endpoint_id: iroh::EndpointId,
+    ) -> Option<
+        futures_util::stream::BoxStream<
+            'static,
+            Result<iroh::address_lookup::Item, iroh::address_lookup::Error>,
+        >,
+    > {
+        let urls: Vec<iroh::RelayUrl> = self.0.urls();
+        if urls.is_empty() {
+            return None;
+        }
+        let data = iroh::address_lookup::EndpointData::new(
+            urls.into_iter().map(TransportAddr::Relay).collect(),
+        );
+        let info = iroh::address_lookup::EndpointInfo::from_parts(endpoint_id, data);
+        let item = iroh::address_lookup::Item::new(info, "custom-relays", None);
+        Some(Box::pin(futures_util::stream::iter([Ok(item)])))
+    }
 }
 
 /// True when an IPv4 address belongs to a Tunnet overlay or the in-TUN resolver.
@@ -387,6 +419,37 @@ mod tests {
         let _builder = endpoint_builder(&opts);
         let map = relay_map_from_configs(opts.relay.custom_relays()).expect("parse");
         assert_eq!(map.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn custom_relay_lookup_offers_every_relay() {
+        use futures_util::StreamExt;
+        use iroh::address_lookup::AddressLookup;
+        let lookup = CustomRelayLookup(
+            RelayMap::try_from_iter(["https://a.example.com", "https://b.example.com"]).unwrap(),
+        );
+        let peer = iroh::SecretKey::generate().public();
+        let item = lookup
+            .resolve(peer)
+            .expect("resolves any peer")
+            .next()
+            .await
+            .expect("one item")
+            .expect("ok");
+        assert_eq!(item.endpoint_id(), peer);
+        assert_eq!(item.endpoint_info().relay_urls().count(), 2);
+        assert!(CustomRelayLookup(RelayMap::empty()).resolve(peer).is_none());
+    }
+
+    #[test]
+    fn custom_relay_lookup_follows_live_relay_map() {
+        use iroh::address_lookup::AddressLookup;
+        let map = RelayMap::try_from_iter(["https://a.example.com"]).unwrap();
+        let lookup = CustomRelayLookup(map.clone());
+        let peer = iroh::SecretKey::generate().public();
+        assert!(lookup.resolve(peer).is_some());
+        map.remove(&"https://a.example.com".parse().unwrap());
+        assert!(lookup.resolve(peer).is_none());
     }
 
     #[cfg(any(feature = "direct", feature = "managed"))]
