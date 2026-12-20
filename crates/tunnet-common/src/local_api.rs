@@ -1116,10 +1116,12 @@ pub struct LookupStatusInfo {
     pub lookups: u64,
     /// Lookups that ended without a single result. This, not `service_errors`,
     /// is the signal that discovery is failing: a service that simply has no
-    /// answer for a peer yields nothing and reports no error.
+    /// answer for a peer yields nothing and reports no error. With custom
+    /// relays, `custom-relays` answers every lookup, so this stays at zero even
+    /// when the other services find nothing.
     pub lookups_failed: u64,
     /// Results yielded per service, keyed by iroh provenance (`mdns`, `pkarr`,
-    /// `dns`). Always carries the known services, so a zero reads as
+    /// `dns`, `custom-relays`). Always carries the known services, so a zero reads as
     /// "contributed nothing" rather than "not configured".
     pub service_results: BTreeMap<String, u64>,
     /// Hard errors raised per service, keyed as in `service_results`. Stays at

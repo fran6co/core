@@ -344,11 +344,12 @@ pub(super) fn iroh_relay_status(endpoint: &iroh::Endpoint) -> String {
 /// Address-lookup counters for the services this endpoint can attach.
 ///
 /// iroh labels results by service provenance. The keys below cover every
-/// service Tunnet configures: `mdns` from `MdnsAddressLookup`, and `pkarr` /
-/// `dns` from the mainline DHT lookup and the n0 preset. A service outside the
-/// list still counts toward the totals; it just gets no per-service entry.
+/// service Tunnet configures: `mdns` from `MdnsAddressLookup`, `pkarr` / `dns`
+/// from the mainline DHT lookup and the n0 preset, and `custom-relays` from
+/// the custom relay lookup. A service outside the list still counts toward the
+/// totals; it just gets no per-service entry.
 fn iroh_lookup_status(endpoint: &iroh::Endpoint) -> LookupStatusInfo {
-    const SERVICES: [&str; 3] = ["mdns", "pkarr", "dns"];
+    const SERVICES: [&str; 4] = ["mdns", "pkarr", "dns", "custom-relays"];
 
     use iroh::address_lookup::ServiceLabels;
     let metrics = &endpoint.metrics().address_lookup;
