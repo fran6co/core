@@ -4,6 +4,7 @@ use anyhow::Context;
 use jiff::{SignedDuration, Timestamp};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
+use zeroize::{Zeroize, ZeroizeOnDrop};
 
 /// Filesystem layout for all agent state. Single boundary between the agent
 /// and disk: every state path is derived here, never constructed ad hoc.
@@ -61,17 +62,13 @@ impl StatePaths {
     pub fn config_toml_file(&self) -> PathBuf {
         self.dir.join("tunnet.toml")
     }
-    /// Encrypted secrets (identity, network PSK, tickets, auth).
+    /// Sealed secrets (identity, network PSK, tickets, auth) and their seal header.
     pub fn secrets_file(&self) -> PathBuf {
         self.dir.join("state.enc")
     }
     /// Plain hex identity seed projected from an operator Secret.
     pub fn identity_hex_file(&self) -> PathBuf {
         self.dir.join("identity.hex")
-    }
-    /// Seal metadata for `state.enc` (tier, wrapped DEK / salt).
-    pub fn secrets_meta_file(&self) -> PathBuf {
-        self.dir.join("state.enc.meta")
     }
     /// Core update staging, pending marker, and rollback of the Core unit.
     pub fn update_dir(&self) -> PathBuf {
@@ -482,14 +479,16 @@ impl PersistedState {
 }
 
 /// Tokens from `tunnet login` (OAuth PKCE against management).
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]
 pub struct CliAuthTokens {
     pub management_url: String,
     pub access_token: String,
     pub refresh_token: Option<String>,
     pub token_type: String,
     pub scope: Option<String>,
+    #[zeroize(skip)]
     pub expires_at: Option<Timestamp>,
+    #[zeroize(skip)]
     pub obtained_at: Timestamp,
 }
 
