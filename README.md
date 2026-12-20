@@ -40,7 +40,7 @@ Then create a network on one machine and join it from another:
 # first machine
 sudo tunnet create --name home
 sudo tunnet service start
-tunnet invite home         # prints an invite code
+sudo tunnet invite home    # prints an invite code
 
 # other machine
 sudo tunnet join <INVITE_CODE>
