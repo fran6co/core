@@ -162,6 +162,7 @@ pub async fn run_with_shutdown(
             events: events_tx,
         },
         handle.watch_mesh_api(),
+        tunnet_core::local_api::AdminUsers::from_config_file(paths.config_toml_file()),
     )
     .await
     .context("start Local Management API")?;

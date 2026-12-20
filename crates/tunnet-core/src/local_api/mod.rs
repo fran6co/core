@@ -29,6 +29,8 @@ pub mod state;
 pub mod transport;
 
 #[cfg(feature = "local_api")]
+pub use auth::AdminUsers;
+#[cfg(feature = "local_api")]
 pub use bootstrap::BootstrapOps;
 #[cfg(all(feature = "local_api", feature = "managed"))]
 pub use bootstrap::ManagedOps;

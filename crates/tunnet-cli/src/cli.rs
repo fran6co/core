@@ -102,7 +102,7 @@ pub enum RouteCommand {
 
 #[derive(Subcommand, Debug)]
 pub enum ServiceCommand {
-    Install,
+    Install(crate::cmds::ServiceInstallArgs),
     Uninstall,
     Start,
     Stop,

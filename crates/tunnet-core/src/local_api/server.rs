@@ -13,6 +13,7 @@ use tower::Service;
 
 use tunnet_common::local_api::LocalEvent;
 
+use super::auth::{AdminUsers, PeerIdentity};
 use super::bootstrap_router::{self, BootstrapApiState};
 use super::router;
 use super::state::LocalApiState;
@@ -21,14 +22,23 @@ use super::transport::{ApiListener, ApiStream};
 /// Spawn the Local Management API listener (full mesh runtime).
 ///
 /// Binds before returning so callers can treat the API as ready.
-pub async fn spawn(state: Arc<LocalApiState>) -> anyhow::Result<LocalApiServer> {
-    spawn_listener(move |peer| router::app(state.clone()).layer(Extension(peer))).await
+pub async fn spawn(
+    state: Arc<LocalApiState>,
+    admin_users: AdminUsers,
+) -> anyhow::Result<LocalApiServer> {
+    spawn_listener(admin_users, move |peer| {
+        router::app(state.clone()).layer(Extension(peer))
+    })
+    .await
 }
 
 /// Spawn a bootstrap-only API (idle agent waiting for create / enroll / join).
-pub async fn spawn_bootstrap(state: BootstrapApiState) -> anyhow::Result<LocalApiServer> {
+pub async fn spawn_bootstrap(
+    state: BootstrapApiState,
+    admin_users: AdminUsers,
+) -> anyhow::Result<LocalApiServer> {
     let events = state.events.clone();
-    let handle = spawn_listener(move |peer| {
+    let handle = spawn_listener(admin_users, move |peer| {
         bootstrap_router::bootstrap_app(state.clone()).layer(Extension(peer))
     })
     .await?;
@@ -41,9 +51,10 @@ pub async fn spawn_bootstrap(state: BootstrapApiState) -> anyhow::Result<LocalAp
 pub async fn spawn_switching(
     idle: BootstrapApiState,
     mesh: tokio::sync::watch::Receiver<Option<Arc<LocalApiState>>>,
+    admin_users: AdminUsers,
 ) -> anyhow::Result<LocalApiServer> {
     let events = idle.events.clone();
-    let handle = spawn_listener(move |peer| match mesh.borrow().clone() {
+    let handle = spawn_listener(admin_users, move |peer| match mesh.borrow().clone() {
         Some(state) => router::app(state).layer(Extension(peer)),
         None => bootstrap_router::bootstrap_app(idle.clone()).layer(Extension(peer)),
     })
@@ -64,23 +75,24 @@ impl LocalApiServer {
     }
 }
 
-async fn spawn_listener<F>(make_app: F) -> anyhow::Result<LocalApiServer>
+async fn spawn_listener<F>(admin_users: AdminUsers, make_app: F) -> anyhow::Result<LocalApiServer>
 where
-    F: Fn(super::auth::PeerIdentity) -> Router + Send + Sync + 'static,
+    F: Fn(PeerIdentity) -> Router + Send + Sync + 'static,
 {
     let (listener, path) = ApiListener::bind()
         .await
         .context("bind Local Management API listener")?;
-    Ok(spawn_bound_listener(listener, path, make_app))
+    Ok(spawn_bound_listener(listener, path, admin_users, make_app))
 }
 
 fn spawn_bound_listener<F>(
     listener: ApiListener,
     path: std::path::PathBuf,
+    admin_users: AdminUsers,
     make_app: F,
 ) -> LocalApiServer
 where
-    F: Fn(super::auth::PeerIdentity) -> Router + Send + Sync + 'static,
+    F: Fn(PeerIdentity) -> Router + Send + Sync + 'static,
 {
     tracing::info!(path = %path.display(), "Local Management API ready");
     let make_app = Arc::new(make_app);
@@ -96,8 +108,11 @@ where
             match accepted {
                 Ok(stream) => {
                     let make_app = make_app.clone();
+                    let admin_users = admin_users.clone();
                     connections.spawn(async move {
-                        if let Err(e) = serve_connection(stream, make_app.as_ref()).await {
+                        if let Err(e) =
+                            serve_connection(stream, &admin_users, make_app.as_ref()).await
+                        {
                             tracing::debug!(?e, "Local API client session ended");
                         }
                     });
@@ -120,17 +135,21 @@ where
     LocalApiServer { cancel, task }
 }
 
-async fn serve_connection<F>(stream: ApiStream, make_app: &F) -> anyhow::Result<()>
+async fn serve_connection<F>(
+    stream: ApiStream,
+    admin_users: &AdminUsers,
+    make_app: &F,
+) -> anyhow::Result<()>
 where
-    F: Fn(super::auth::PeerIdentity) -> Router,
+    F: Fn(PeerIdentity) -> Router,
 {
     #[cfg(unix)]
     let peer = match &stream {
-        ApiStream::Unix(s) => super::auth::peer_identity_from_unix(s),
+        ApiStream::Unix(s) => super::auth::peer_identity_from_unix(s, admin_users),
     };
     #[cfg(windows)]
     let peer = match &stream {
-        ApiStream::Windows(p) => super::auth::peer_identity_from_windows(p),
+        ApiStream::Windows(p) => super::auth::peer_identity_from_windows(p, admin_users),
     };
 
     let app = make_app(peer);
@@ -202,10 +221,11 @@ mod tests {
         let marker = temp.path().join("api.pipe");
         let pipe = format!(r"\\.\pipe\tunnet-test-{}", uuid::Uuid::new_v4());
         let (listener, path) = ApiListener::bind_test(marker.clone(), &pipe).unwrap();
-        let first = spawn_bound_listener(listener, path, |_| Router::new());
+        let admins = AdminUsers::from_config_file(temp.path().join("tunnet.toml"));
+        let first = spawn_bound_listener(listener, path, admins.clone(), |_| Router::new());
         first.shutdown().await;
         let (listener, path) = ApiListener::bind_test(marker, &pipe).unwrap();
-        let second = spawn_bound_listener(listener, path, |_| Router::new());
+        let second = spawn_bound_listener(listener, path, admins, |_| Router::new());
         second.shutdown().await;
     }
 }

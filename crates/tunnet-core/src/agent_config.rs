@@ -41,6 +41,9 @@ pub struct TunnetConfig {
     /// Local-only device posture settings.
     #[serde(default)]
     pub posture: PostureSection,
+    /// Local Management API access. Local-only.
+    #[serde(default)]
+    pub local_api: LocalApiSection,
 }
 
 /// Local-only posture settings. The control plane cannot change these.
@@ -54,6 +57,16 @@ pub struct PostureSection {
         skip_serializing_if = "std::ops::Not::not"
     )]
     pub custom_scripts: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq, Eq)]
+pub struct LocalApiSection {
+    /// Local OS accounts granted the network-admin role (invite, admit,
+    /// firewall and policy writes) without elevation. Lifecycle commands
+    /// still need root / an elevated token. Unix: username or numeric UID.
+    /// Windows: `user` or `DOMAIN\user`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub admin_users: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -454,8 +467,26 @@ impl TunnetConfig {
         self.connect.allow.dedup();
     }
 
+    /// Add accounts to `[local_api] admin_users`, keeping the list sorted and unique.
+    pub fn add_local_api_admin_users<'a>(&mut self, users: impl IntoIterator<Item = &'a str>) {
+        let list = &mut self.local_api.admin_users;
+        list.extend(users.into_iter().map(|u| u.trim().to_string()));
+        list.sort();
+        list.dedup();
+    }
+
     pub fn validate(&self) -> Result<(), Vec<String>> {
         let mut errs = Vec::new();
+
+        for (i, user) in self.local_api.admin_users.iter().enumerate() {
+            if user.trim().is_empty() {
+                errs.push(format!("local_api.admin_users[{i}]: username is empty"));
+            } else if user.trim() != user {
+                errs.push(format!(
+                    "local_api.admin_users[{i}]: username has surrounding whitespace"
+                ));
+            }
+        }
 
         if !self.node.hostname.is_empty() {
             let h = self.node.hostname.as_str();
@@ -911,6 +942,42 @@ pub fn save_connect_allowlist(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn local_api_admin_users_default_empty_and_omitted() {
+        let cfg: TunnetConfig = parse_toml("[node]\nhostname = \"laptop\"\n").unwrap();
+        assert!(cfg.local_api.admin_users.is_empty());
+        let out = toml::to_string_pretty(&cfg).unwrap();
+        assert!(!out.contains("admin_users"), "{out}");
+    }
+
+    #[test]
+    fn local_api_admin_users_round_trip() {
+        let cfg: TunnetConfig =
+            parse_toml("[local_api]\nadmin_users = [\"alice\", \"bob\"]\n").unwrap();
+        assert_eq!(cfg.local_api.admin_users, ["alice", "bob"]);
+        assert!(cfg.validate().is_ok());
+        let back: TunnetConfig = parse_toml(&toml::to_string_pretty(&cfg).unwrap()).unwrap();
+        assert_eq!(back.local_api, cfg.local_api);
+    }
+
+    #[test]
+    fn local_api_admin_users_rejects_blank_and_padded_names() {
+        let mut cfg = TunnetConfig::default();
+        cfg.local_api.admin_users = vec!["".into(), " alice".into(), "bob".into()];
+        let errs = cfg.validate().unwrap_err();
+        assert_eq!(errs.len(), 2, "{errs:?}");
+        assert!(errs[0].contains("admin_users[0]"));
+        assert!(errs[1].contains("admin_users[1]"));
+    }
+
+    #[test]
+    fn add_local_api_admin_users_trims_sorts_dedups() {
+        let mut cfg = TunnetConfig::default();
+        cfg.add_local_api_admin_users(["bob", " alice "]);
+        cfg.add_local_api_admin_users(["alice"]);
+        assert_eq!(cfg.local_api.admin_users, ["alice", "bob"]);
+    }
 
     #[test]
     fn validate_ok_minimal() {
