@@ -202,8 +202,10 @@ mod tests {
 
     #[test]
     fn starting_against_an_unwritable_path_fails_rather_than_panicking() {
-        let file = tempfile::NamedTempFile::new().expect("temp file");
-        let under_a_file = file.path().join("tunnet-state");
+        let dir = tempfile::tempdir().expect("tempdir");
+        let blocker = dir.path().join("blocker");
+        std::fs::write(&blocker, b"").expect("blocker file");
+        let under_a_file = blocker.join("tunnet-state");
         let err = match AgentSession::start(under_a_file, "test-device") {
             Ok(_) => panic!("creating a state dir beneath a file must fail"),
             Err(e) => e,
