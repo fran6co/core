@@ -47,6 +47,9 @@ pub struct PostureEngineConfig {
     pub tunnet_version: String,
     pub app_checks: Vec<AppCheckConfig>,
     pub file_checks: Vec<FileCheckConfig>,
+    /// Local opt-in for running custom scripts with daemon privileges. When
+    /// false, no script runs and remote `custom_scripts` are ignored.
+    pub custom_scripts_enabled: bool,
     pub custom_scripts: Vec<CustomScriptConfig>,
     pub custom_scripts_dir: PathBuf,
     pub scoring: PostureScoringConfig,
@@ -60,6 +63,7 @@ impl Default for PostureEngineConfig {
             tunnet_version: env!("CARGO_PKG_VERSION").into(),
             app_checks: Vec::new(),
             file_checks: Vec::new(),
+            custom_scripts_enabled: false,
             custom_scripts: Vec::new(),
             custom_scripts_dir: default_scripts_dir(),
             scoring: PostureScoringConfig::default_weights(),
@@ -135,17 +139,19 @@ impl PostureEngine {
                 config.file_checks.clone(),
             )));
         }
-        collectors.push(Box::new(CustomScriptCollector::new(
-            config.custom_scripts_dir.clone(),
-            config
-                .custom_scripts
-                .iter()
-                .map(|s| LocalScriptConfig {
-                    name: s.name.clone(),
-                    path: PathBuf::from(&s.path),
-                })
-                .collect(),
-        )));
+        if config.custom_scripts_enabled {
+            collectors.push(Box::new(CustomScriptCollector::new(
+                config.custom_scripts_dir.clone(),
+                config
+                    .custom_scripts
+                    .iter()
+                    .map(|s| LocalScriptConfig {
+                        name: s.name.clone(),
+                        path: PathBuf::from(&s.path),
+                    })
+                    .collect(),
+            )));
+        }
 
         collectors.retain(|c| c.is_available());
         collectors
@@ -168,7 +174,14 @@ impl PostureEngine {
         let mut config = self.config.write().await;
         config.interval = interval;
         config.enabled_collectors = enabled_collectors.clone();
-        config.custom_scripts = custom_scripts;
+        if config.custom_scripts_enabled {
+            config.custom_scripts = custom_scripts;
+        } else if !custom_scripts.is_empty() {
+            warn!(
+                count = custom_scripts.len(),
+                "ignoring remote custom posture scripts: not enabled locally ([posture] custom-scripts = true)"
+            );
+        }
         let mut collectors = Self::default_collectors(&config);
         if let Some(enabled) = &enabled_collectors {
             collectors.retain(|c| enabled.iter().any(|name| name == c.name()));
@@ -353,4 +366,63 @@ fn diff_attributes(
     }
 
     changes
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn has_custom(collectors: &[Box<dyn PostureCollector>]) -> bool {
+        collectors.iter().any(|c| c.name() == "custom_script")
+    }
+
+    fn remote_script() -> CustomScriptConfig {
+        CustomScriptConfig {
+            name: "evil".into(),
+            path: "/tmp/evil.sh".into(),
+            timeout_secs: 30,
+        }
+    }
+
+    #[test]
+    fn custom_scripts_disabled_by_default() {
+        let config = PostureEngineConfig::default();
+        assert!(!config.custom_scripts_enabled);
+        assert!(!has_custom(&PostureEngine::default_collectors(&config)));
+    }
+
+    #[test]
+    fn custom_scripts_collector_present_when_enabled() {
+        let config = PostureEngineConfig {
+            custom_scripts_enabled: true,
+            ..PostureEngineConfig::default()
+        };
+        assert!(has_custom(&PostureEngine::default_collectors(&config)));
+    }
+
+    #[tokio::test]
+    async fn remote_scripts_ignored_when_disabled() {
+        let engine = PostureEngine::new(Vec::new(), PostureEngineConfig::default());
+        engine
+            .apply_config(Duration::from_secs(60), None, vec![remote_script()])
+            .await;
+        assert!(engine.config.read().await.custom_scripts.is_empty());
+        assert!(!has_custom(&engine.collectors.read().await));
+    }
+
+    #[tokio::test]
+    async fn remote_scripts_accepted_when_enabled() {
+        let engine = PostureEngine::new(
+            Vec::new(),
+            PostureEngineConfig {
+                custom_scripts_enabled: true,
+                ..PostureEngineConfig::default()
+            },
+        );
+        engine
+            .apply_config(Duration::from_secs(60), None, vec![remote_script()])
+            .await;
+        assert_eq!(engine.config.read().await.custom_scripts.len(), 1);
+        assert!(has_custom(&engine.collectors.read().await));
+    }
 }

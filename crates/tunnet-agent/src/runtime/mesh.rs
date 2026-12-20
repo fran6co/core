@@ -362,6 +362,7 @@ pub(crate) async fn start_mesh(
     } else {
         Some(PostureSpawnConfig {
             agent_version: env!("CARGO_PKG_VERSION").to_string(),
+            custom_scripts_enabled: agent_cfg.posture.custom_scripts,
             src_posture_ok: src_posture_ok.clone(),
         })
     };
