@@ -14,6 +14,7 @@ pub mod inspect;
 pub mod iroh_pool;
 pub mod known_hosts;
 pub mod leave;
+pub mod local_account;
 pub mod local_api;
 #[cfg(feature = "direct")]
 pub mod mdns_relay;

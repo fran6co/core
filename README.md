@@ -47,6 +47,14 @@ sudo tunnet join <INVITE_CODE>
 sudo tunnet service start
 ```
 
+On a single-user machine, let your account run `tunnet invite`, admit peers and manage the firewall and policy without `sudo`:
+
+```bash
+sudo tunnet service install --operator "$USER"   # or: curl -fsSL https://get.tunnet.io | sh -s -- --operator "$USER"
+```
+
+This adds the account to `[local_api] admin_users` in `tunnet.toml`. Create, join, enroll and reset still need elevation.
+
 See the [Direct quick start](https://docs.tunnet.io/guide/quickstart-direct) and the [CLI reference](https://docs.tunnet.io/cli/).
 
 ## Build from source

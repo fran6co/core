@@ -19,6 +19,7 @@ INSTALL_SERVICE="${TUNNET_NO_SERVICE:+0}"
 INSTALL_SERVICE="${INSTALL_SERVICE:-1}"
 VERIFY="${TUNNET_VERIFY:-1}"
 BINS="tunnet tunnetd"
+OPERATORS=""
 GITHUB_API="${GITHUB_API:-https://api.github.com}"
 GITHUB_DOWNLOAD="${GITHUB_DOWNLOAD:-https://github.com}"
 CORE_CHANNEL_URL="${TUNNET_CORE_CHANNEL_URL:-https://get.tunnet.io/core/latest.json}"
@@ -57,6 +58,8 @@ Options:
   --no-service      Skip systemd / launchd service unit
   --no-verify       Skip checksum and attestation verification
   --bins <list>     Space-separated binaries to install (default: tunnet tunnetd)
+  --operator <user> Let this local account invite, admit peers and manage
+                    firewall / policy without sudo (repeatable)
   -h, --help        Show this help
 
 Environment:
@@ -90,6 +93,14 @@ while [ $# -gt 0 ]; do
     --bins)
       [ $# -ge 2 ] || die "--bins requires a value"
       BINS="$2"
+      shift 2
+      ;;
+    --operator)
+      [ $# -ge 2 ] || die "--operator requires a value"
+      case "$2" in
+        ""|*[!A-Za-z0-9._@-]*) die "--operator: invalid username: $2" ;;
+      esac
+      OPERATORS="${OPERATORS} $2"
       shift 2
       ;;
     -h|--help)
@@ -180,6 +191,9 @@ if command -v tunnet >/dev/null 2>&1; then
   INSTALLED="$(tunnet --version 2>/dev/null | sed -n 's/.*[[:space:]]\([0-9][0-9]*\.[0-9][0-9]*\.[0-9][0-9]*\).*/\1/p' | head -1)"
   if [ "$INSTALLED" = "$VERSION" ]; then
     info "Tunnet v${VERSION} is already installed"
+    for op in $OPERATORS; do
+      info "To add operator ${op}: sudo tunnet service install --operator ${op}"
+    done
     exit 0
   fi
   if [ -n "$INSTALLED" ]; then
@@ -266,17 +280,24 @@ done
 [ "$INSTALLED_COUNT" -gt 0 ] || die "no binaries were installed"
 
 if [ "$INSTALL_SERVICE" -eq 1 ] && [ -x "${INSTALL_DIR}/tunnet" ]; then
+  # Usernames were validated to [A-Za-z0-9._@-], so word splitting is safe.
+  set --
+  OP_FLAGS=""
+  for op in $OPERATORS; do
+    set -- "$@" --operator "$op"
+    OP_FLAGS="${OP_FLAGS} --operator ${op}"
+  done
   if [ "$OS" = "linux" ] && command -v systemctl >/dev/null 2>&1 && [ -d /run/systemd/system ]; then
-    if $SUDO "${INSTALL_DIR}/tunnet" service install 2>/dev/null; then
+    if $SUDO "${INSTALL_DIR}/tunnet" service install "$@" 2>/dev/null; then
       info "systemd service installed"
     else
-      warn "could not install systemd service (run: sudo tunnet service install)"
+      warn "could not install systemd service (run: sudo tunnet service install${OP_FLAGS})"
     fi
   elif [ "$OS" = "darwin" ]; then
-    if $SUDO "${INSTALL_DIR}/tunnet" service install 2>/dev/null; then
+    if $SUDO "${INSTALL_DIR}/tunnet" service install "$@" 2>/dev/null; then
       info "launchd service installed"
     else
-      warn "could not install launchd service (run: sudo tunnet service install)"
+      warn "could not install launchd service (run: sudo tunnet service install${OP_FLAGS})"
     fi
   fi
 fi

@@ -12,6 +12,54 @@ use tunnet_common::local_api::{ServeStartRequest, TunnelStartRequest};
 use crate::output::{self, Output};
 
 #[derive(Args, Debug)]
+pub struct ServiceInstallArgs {
+    /// Let this local account invite, admit peers and manage firewall / policy
+    /// without sudo or elevation (repeatable). Added to `[local_api]
+    /// admin_users` in tunnet.toml. Lifecycle commands still need elevation.
+    #[arg(long = "operator", value_name = "USER")]
+    pub operators: Vec<String>,
+}
+
+/// `tunnet service install`: install the service, then record `--operator`
+/// accounts in `tunnet.toml`. The running daemon picks the change up on the
+/// next Local API connection.
+pub fn run_service_install(
+    args: ServiceInstallArgs,
+    state_dir: Option<&str>,
+) -> anyhow::Result<()> {
+    let operators: Vec<&str> = args.operators.iter().map(|u| u.trim()).collect();
+    for user in &operators {
+        anyhow::ensure!(!user.is_empty(), "--operator: username is empty");
+        anyhow::ensure!(
+            tunnet_core::local_account::exists(user),
+            "--operator {user}: no such local account"
+        );
+    }
+    tunnet_service::install(state_dir)?;
+    if operators.is_empty() {
+        return Ok(());
+    }
+    let paths = tunnet_core::StatePaths::resolve(state_dir);
+    let mut cfg = tunnet_core::TunnetConfig::ensure(&paths)?;
+    cfg.add_local_api_admin_users(operators);
+    cfg.save(&paths)?;
+    #[cfg(unix)]
+    {
+        // tunnetd ignores admin_users in a group- or world-writable tunnet.toml.
+        use std::os::unix::fs::PermissionsExt;
+        let file = paths.config_toml_file();
+        let mode = std::fs::metadata(&file)?.permissions().mode();
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(mode & !0o022))?;
+    }
+    println!(
+        "Local API admin users: {} ({})",
+        cfg.local_api.admin_users.join(", "),
+        paths.config_toml_file().display()
+    );
+    Ok(())
+}
+
+#[derive(Args, Debug)]
 pub struct StatusArgs {
     /// Include peer table
     #[arg(long)]
