@@ -1,27 +1,23 @@
 //! Peer identity and role checks for Local Management API connections.
 
 use tunnet_common::local_api::permissions::{
-    self, DATA_PLANE_WRITE, DIAG_READ, DNS_READ, EVENTS_READ, FIREWALL_WRITE, LIFECYCLE,
-    NETWORK_ADMIT, NETWORK_INVITE, POLICY_WRITE, ROUTES_READ, SEND, SERVE, SSH, STATUS_READ,
-    TUNNEL,
+    DATA_PLANE_WRITE, DIAG_READ, DNS_READ, EVENTS_READ, FIREWALL_WRITE, LIFECYCLE, NETWORK_ADMIT,
+    NETWORK_INVITE, POLICY_WRITE, ROUTES_READ, SEND, SERVE, SSH, STATUS_READ, TUNNEL,
 };
 use tunnet_common::local_api::{ApiError, ApiErrorCode};
 
-/// OS-level identity of the connecting peer.
-#[derive(Debug, Clone)]
-pub struct PeerIdentity {
-    #[cfg(unix)]
-    pub uid: u32,
-    #[cfg(unix)]
-    pub gid: u32,
-    #[cfg(unix)]
-    pub pid: u32,
-    /// True when the peer is Administrators / SYSTEM (Windows) or root (Unix).
-    pub elevated: bool,
-    /// True when the peer is the same OS user as the daemon process.
-    /// Lets a user-mode `tunnetd` accept lifecycle commands from its owner
-    /// without requiring a second elevation step.
-    pub same_user: bool,
+/// OS-level identity of the connecting peer, as verified from the transport.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PeerIdentity {
+    /// root (Unix), or Administrators / SYSTEM with an elevated token (Windows).
+    Elevated,
+    /// The same OS user as the daemon process. Lets a user-mode `tunnetd`
+    /// accept lifecycle commands from its owner without a second elevation.
+    Owner,
+    /// A verified, unprivileged local user other than the daemon's owner.
+    OtherUser,
+    /// The peer's credentials could not be read. Treated as least privileged.
+    Unverified,
 }
 
 /// Authorization role derived from [`PeerIdentity`].
@@ -29,7 +25,6 @@ pub struct PeerIdentity {
 pub enum LocalRole {
     Observer,
     Operator,
-    NetworkAdmin,
     SystemAdmin,
 }
 
@@ -40,19 +35,6 @@ impl LocalRole {
             LocalRole::Observer => {}
             LocalRole::Operator => {
                 caps.extend([DATA_PLANE_WRITE, SEND, SSH, SERVE, TUNNEL]);
-            }
-            LocalRole::NetworkAdmin => {
-                caps.extend([
-                    DATA_PLANE_WRITE,
-                    SEND,
-                    SSH,
-                    SERVE,
-                    TUNNEL,
-                    NETWORK_INVITE,
-                    NETWORK_ADMIT,
-                    FIREWALL_WRITE,
-                    POLICY_WRITE,
-                ]);
             }
             LocalRole::SystemAdmin => {
                 caps.extend([
@@ -74,11 +56,22 @@ impl LocalRole {
 }
 
 impl PeerIdentity {
-    pub fn role(&self) -> LocalRole {
-        if self.elevated || self.same_user {
-            LocalRole::SystemAdmin
+    /// Classify a peer whose OS credentials were read successfully.
+    fn verified(elevated: bool, same_user: bool) -> Self {
+        if elevated {
+            PeerIdentity::Elevated
+        } else if same_user {
+            PeerIdentity::Owner
         } else {
-            LocalRole::NetworkAdmin
+            PeerIdentity::OtherUser
+        }
+    }
+
+    pub fn role(&self) -> LocalRole {
+        match self {
+            PeerIdentity::Elevated | PeerIdentity::Owner => LocalRole::SystemAdmin,
+            PeerIdentity::OtherUser => LocalRole::Operator,
+            PeerIdentity::Unverified => LocalRole::Observer,
         }
     }
 
@@ -90,14 +83,10 @@ impl PeerIdentity {
         if self.capabilities().contains(&cap) {
             return Ok(());
         }
-        let message = if cap == permissions::LIFECYCLE {
-            elevated_required_message().into()
-        } else {
-            format!("missing capability: {cap}")
-        };
+        // SystemAdmin holds every capability, so elevation always resolves a denial.
         Err(ApiError {
             code: ApiErrorCode::Denied,
-            message,
+            message: elevated_required_message(cap),
         })
     }
 
@@ -112,50 +101,32 @@ impl PeerIdentity {
     }
 }
 
-fn elevated_required_message() -> &'static str {
+fn elevated_required_message(cap: &str) -> String {
     #[cfg(windows)]
-    {
-        "elevated privileges required (re-run from an elevated prompt, or approve UAC)"
-    }
+    let hint = "re-run from an elevated prompt, or approve UAC";
     #[cfg(not(windows))]
-    {
-        "elevated privileges required (re-run with sudo)"
-    }
+    let hint = "re-run with sudo";
+    format!("elevated privileges required for {cap} ({hint})")
 }
 
 /// Extract peer credentials from an accepted Unix stream (`SO_PEERCRED`).
 #[cfg(unix)]
 pub fn peer_identity_from_unix(stream: &tokio::net::UnixStream) -> PeerIdentity {
+    // SAFETY: geteuid has no preconditions and cannot fail.
     let daemon_uid = unsafe { libc::geteuid() };
     match stream.peer_cred() {
         Ok(cred) => {
             let uid = cred.uid();
-            PeerIdentity {
-                uid,
-                gid: cred.gid(),
-                pid: cred.pid().unwrap_or(0) as u32,
-                elevated: uid == 0,
-                same_user: uid == daemon_uid,
-            }
+            PeerIdentity::verified(uid == 0, uid == daemon_uid)
         }
         Err(e) => {
-            tracing::warn!(?e, "failed to read SO_PEERCRED; treating as observer");
-            PeerIdentity {
-                uid: u32::MAX,
-                gid: u32::MAX,
-                pid: 0,
-                elevated: false,
-                same_user: false,
-            }
+            tracing::warn!(?e, "failed to read SO_PEERCRED; treating as unverified");
+            PeerIdentity::Unverified
         }
     }
 }
 
-/// Classify a Windows named-pipe peer.
-///
-/// Uses the client process token when available. Administrators and SYSTEM are
-/// elevated; other Authenticated Users are standard unless they match the
-/// daemon's user (user-mode `tunnetd`).
+/// Classify a Windows named-pipe peer from its client process token.
 #[cfg(windows)]
 pub fn peer_identity_from_windows(
     pipe: &tokio::net::windows::named_pipe::NamedPipeServer,
@@ -165,12 +136,9 @@ pub fn peer_identity_from_windows(
         Err(e) => {
             tracing::warn!(
                 ?e,
-                "failed to classify named-pipe peer; treating as observer"
+                "failed to classify named-pipe peer; treating as unverified"
             );
-            PeerIdentity {
-                elevated: false,
-                same_user: false,
-            }
+            PeerIdentity::Unverified
         }
     }
 }
@@ -197,10 +165,7 @@ fn windows_peer_identity(
             .map_err(|e| std::io::Error::other(format!("GetNamedPipeClientProcessId: {e}")))?;
     }
     if pid == 0 {
-        return Ok(PeerIdentity {
-            elevated: false,
-            same_user: false,
-        });
+        return Err(std::io::Error::other("named-pipe client process id is 0"));
     }
 
     unsafe {
@@ -264,10 +229,7 @@ fn windows_peer_identity(
         // windows-rs EqualSid: Ok(()) means SIDs are equal.
         let same_user = EqualSid(peer_sid, self_user.User.Sid).is_ok();
 
-        Ok(PeerIdentity {
-            elevated,
-            same_user,
-        })
+        Ok(PeerIdentity::verified(elevated, same_user))
     }
 }
 
@@ -276,19 +238,74 @@ mod tests {
     use super::*;
 
     #[test]
-    fn standard_user_can_read_but_cannot_install_updates() {
-        let peer = PeerIdentity {
-            #[cfg(unix)]
-            uid: 1000,
-            #[cfg(unix)]
-            gid: 1000,
-            #[cfg(unix)]
-            pid: 1,
-            elevated: false,
-            same_user: false,
-        };
+    fn verified_classification() {
+        assert_eq!(PeerIdentity::verified(true, false), PeerIdentity::Elevated);
+        assert_eq!(PeerIdentity::verified(true, true), PeerIdentity::Elevated);
+        assert_eq!(PeerIdentity::verified(false, true), PeerIdentity::Owner);
+        assert_eq!(
+            PeerIdentity::verified(false, false),
+            PeerIdentity::OtherUser
+        );
+    }
 
-        assert!(peer.require_cap(STATUS_READ).is_ok());
+    #[test]
+    fn elevated_and_owner_are_system_admin() {
+        for peer in [PeerIdentity::Elevated, PeerIdentity::Owner] {
+            assert_eq!(peer.role(), LocalRole::SystemAdmin);
+            assert!(peer.require_elevated().is_ok());
+            assert!(peer.require_cap(NETWORK_INVITE).is_ok());
+            assert!(peer.require_cap(POLICY_WRITE).is_ok());
+        }
+    }
+
+    #[test]
+    fn other_user_is_operator_without_admin_capabilities() {
+        let peer = PeerIdentity::OtherUser;
+        assert_eq!(peer.role(), LocalRole::Operator);
+        assert!(peer.require_standard().is_ok());
+        for cap in [DATA_PLANE_WRITE, SEND, SSH, SERVE, TUNNEL] {
+            assert!(peer.require_cap(cap).is_ok(), "{cap}");
+        }
+        for cap in [NETWORK_INVITE, NETWORK_ADMIT, FIREWALL_WRITE, POLICY_WRITE] {
+            assert!(peer.require_cap(cap).is_err(), "{cap}");
+        }
         assert!(peer.require_elevated().is_err());
+    }
+
+    #[test]
+    fn unverified_peer_is_read_only_observer() {
+        let peer = PeerIdentity::Unverified;
+        assert_eq!(peer.role(), LocalRole::Observer);
+        for cap in [STATUS_READ, EVENTS_READ, DNS_READ, ROUTES_READ, DIAG_READ] {
+            assert!(peer.require_cap(cap).is_ok(), "{cap}");
+        }
+        for cap in [
+            DATA_PLANE_WRITE,
+            SEND,
+            SSH,
+            SERVE,
+            TUNNEL,
+            NETWORK_INVITE,
+            NETWORK_ADMIT,
+            FIREWALL_WRITE,
+            POLICY_WRITE,
+            LIFECYCLE,
+        ] {
+            assert!(peer.require_cap(cap).is_err(), "{cap}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn unix_socket_peer_is_classified_from_peer_cred() {
+        let (a, _b) = tokio::net::UnixStream::pair().unwrap();
+        // SAFETY: geteuid has no preconditions and cannot fail.
+        let uid = unsafe { libc::geteuid() };
+        let expected = if uid == 0 {
+            PeerIdentity::Elevated
+        } else {
+            PeerIdentity::Owner
+        };
+        assert_eq!(peer_identity_from_unix(&a), expected);
     }
 }
