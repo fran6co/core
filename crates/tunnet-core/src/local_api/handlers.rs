@@ -12,8 +12,8 @@ use tunnet_common::local_api::{
     DirectFirewallResponse, DirectFirewallRuleInfo, DirectPendingInfo, DirectPolicyResponse,
     DnsStatusInfo, ExitNodeRouteInfo, HostnameRouteInfo, LocalEvent, LookupStatusInfo, MetaInfo,
     NetcheckInfo, NetcheckItem, NetworkSummary, NodeModeApi, NodeSummary, OkResponse,
-    OnDemandStatusInfo, PeerSummary, PingEvent, PingProbe, PingSummary, RoutesInfo, ServeInfo,
-    SubnetRouteInfo, TransferInfo, TunnelInfo,
+    OnDemandStatusInfo, PeerSummary, PingEvent, PingLost, PingProbe, PingSummary, RoutesInfo,
+    ServeInfo, SubnetRouteInfo, TransferInfo, TunnelInfo,
 };
 
 use super::auth::PeerIdentity;
@@ -828,7 +828,8 @@ pub(crate) async fn build_netcheck(state: &LocalApiState) -> NetcheckInfo {
     NetcheckInfo { ok, checks }
 }
 
-/// Run ping probes and send [`PingEvent`]s on `tx`. Errors are reported as channel closes / early return.
+/// Run ping probes and send [`PingEvent`]s on `tx`. Only a peer that cannot be
+/// pinged at all is an `Err`; a failed probe is a [`PingEvent::Lost`].
 pub(crate) async fn run_ping(
     peer: String,
     count: u32,
@@ -893,10 +894,10 @@ pub(crate) async fn run_ping(
             }
             Err(e) => {
                 if tx
-                    .send(Err(api_err(
-                        ApiErrorCode::Internal,
-                        format!("seq={seq} timeout/error: {e}"),
-                    )))
+                    .send(Ok(PingEvent::Lost(PingLost {
+                        seq,
+                        reason: format!("{e:#}"),
+                    })))
                     .await
                     .is_err()
                 {

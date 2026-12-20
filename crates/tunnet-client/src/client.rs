@@ -889,6 +889,22 @@ mod tests {
     }
 
     #[test]
+    fn ping_lost_probe_does_not_end_the_stream() {
+        let mut seen = Vec::new();
+        let done = dispatch_sse_block::<PingEvent, _>(
+            r#"data: {"type":"lost","seq":4,"reason":"ping timeout"}"#,
+            &mut |event| {
+                seen.push(event);
+                Ok(())
+            },
+            &|event| matches!(event, PingEvent::Summary(_)),
+        )
+        .unwrap();
+        assert!(!done);
+        assert!(matches!(seen.as_slice(), [PingEvent::Lost(l)] if l.seq == 4));
+    }
+
+    #[test]
     fn dispatch_surfaces_api_errors() {
         let err = dispatch_sse_block::<u32, _>(
             r#"data: {"code":"internal","message":"seq=1 timeout"}"#,

@@ -4,8 +4,8 @@ use crate::state::{PersistedState, StatePaths};
 use anyhow::Context;
 use clap::Args;
 use tunnet_client::{
-    ApiErrorCode, NetworkSummary, NodeSummary, PeerSummary, PingEvent, PingProbe, PingSummary,
-    TunnetClient, format_api_error,
+    ApiErrorCode, NetworkSummary, NodeSummary, PeerSummary, PingEvent, PingLost, PingProbe,
+    PingSummary, TunnetClient, format_api_error,
 };
 use tunnet_common::local_api::{ServeStartRequest, TunnelStartRequest};
 
@@ -733,6 +733,7 @@ pub async fn run_ping(args: PingArgs) -> anyhow::Result<()> {
     }
 
     let mut probes: Vec<PingProbe> = Vec::new();
+    let mut lost: Vec<PingLost> = Vec::new();
     let mut summary: Option<PingSummary> = None;
 
     match client
@@ -746,6 +747,13 @@ pub async fn run_ping(args: PingArgs) -> anyhow::Result<()> {
                             "{} bytes from {} ({}): seq={} time={:.2} ms path={}",
                             8, p.peer, p.peer_ip, p.seq, p.latency_ms, p.path
                         ));
+                    }
+                }
+                PingEvent::Lost(l) => {
+                    if out.json {
+                        lost.push(l);
+                    } else {
+                        out.writeln(out.red(&format!("seq={} lost: {}", l.seq, l.reason)));
                     }
                 }
                 PingEvent::Summary(s) => {
@@ -766,6 +774,7 @@ pub async fn run_ping(args: PingArgs) -> anyhow::Result<()> {
     if out.json {
         let payload = serde_json::json!({
             "probes": probes,
+            "lost": lost,
             "summary": summary,
         });
         return out.print_json(&payload);
