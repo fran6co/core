@@ -7,7 +7,7 @@
 #   TUNNET_REPO          Override repository (default: tunnetio/core)
 #   TUNNET_INSTALL_DIR   Override install path (default: /usr/local/bin)
 #   TUNNET_NO_SERVICE    Set to 1 to skip service installation
-#   TUNNET_VERIFY        Set to 0 to skip attestation verification
+#   TUNNET_VERIFY        Set to 0 to skip checksum and attestation verification
 set -eu
 
 main() {
@@ -55,7 +55,7 @@ Options:
   --version <tag>   Install a specific Core release (e.g. v1.0.0). Default: stable Core channel
   --install-dir <d> Binary install directory (default: ${INSTALL_DIR})
   --no-service      Skip systemd / launchd service unit
-  --no-verify       Skip attestation verification
+  --no-verify       Skip checksum and attestation verification
   --bins <list>     Space-separated binaries to install (default: tunnet tunnetd)
   -h, --help        Show this help
 
@@ -63,7 +63,7 @@ Environment:
   TUNNET_REPO         Repository to download from (default: tunnetio/core)
   TUNNET_INSTALL_DIR  Override install directory
   TUNNET_NO_SERVICE   Set to 1 to skip service installation
-  TUNNET_VERIFY       Set to 0 to skip attestation verification
+  TUNNET_VERIFY       Set to 0 to skip checksum and attestation verification
 EOF
 }
 
@@ -215,31 +215,34 @@ info "Installing Tunnet ${TAG} (${TARGET})"
 
 info "Downloading ${ARCHIVE}…"
 
-if $FETCH_TO_FILE "${TMP}/${ARCHIVE}.sha256" "$CHECKSUM_URL" 2>/dev/null; then
+if [ "$VERIFY" = "1" ]; then
+  if command -v sha256sum >/dev/null 2>&1; then
+    SHA256_CHECK="sha256sum -c"
+  elif command -v shasum >/dev/null 2>&1; then
+    SHA256_CHECK="shasum -a 256 -c"
+  else
+    die "no sha256 tool found (install sha256sum or shasum, or re-run with --no-verify)"
+  fi
+
+  $FETCH_TO_FILE "${TMP}/${ARCHIVE}.sha256" "$CHECKSUM_URL" 2>/dev/null \
+    || die "could not download checksum file ${CHECKSUM_URL} (re-run with --no-verify to skip)"
   HASH="$(awk '{print $1}' "${TMP}/${ARCHIVE}.sha256" | head -n 1)"
   [ -n "$HASH" ] || die "empty checksum file"
   printf '%s  %s\n' "$HASH" "$ARCHIVE" > "${TMP}/SHA256SUMS"
   cd "$TMP"
-  if command -v sha256sum >/dev/null 2>&1; then
-    sha256sum -c SHA256SUMS >/dev/null 2>&1 || die "checksum verification failed"
-  elif command -v shasum >/dev/null 2>&1; then
-    shasum -a 256 -c SHA256SUMS >/dev/null 2>&1 || die "checksum verification failed"
-  else
-    warn "no sha256 tool found; skipping checksum verification"
-  fi
+  $SHA256_CHECK SHA256SUMS >/dev/null 2>&1 || die "checksum verification failed"
   info "Checksum verified"
-else
-  warn "checksum file not available; skipping verification"
-fi
 
-if [ "$VERIFY" = "1" ] && command -v gh >/dev/null 2>&1; then
-  info "Verifying build provenance…"
-  cd "$TMP"
-  if gh attestation verify "$ARCHIVE" --repo "$REPO" >/dev/null 2>&1; then
+  if command -v gh >/dev/null 2>&1; then
+    info "Verifying build provenance…"
+    gh attestation verify "$ARCHIVE" --repo "$REPO" >/dev/null 2>&1 \
+      || die "attestation verification failed for ${ARCHIVE} (re-run with --no-verify to skip)"
     info "Attestation verified"
   else
-    warn "attestation verification failed (the binary is still checksum-verified)"
+    warn "gh not found; skipping build provenance attestation"
   fi
+else
+  warn "verification disabled; skipping checksum and attestation verification"
 fi
 
 cd "$TMP"
