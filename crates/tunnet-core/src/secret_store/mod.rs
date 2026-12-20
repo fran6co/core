@@ -189,7 +189,12 @@ enum SealHeader {
         wrapped_dek_hex: String,
     },
     /// The DEK lives in the Keychain.
-    Keychain,
+    Keychain {
+        /// Per-state-directory account name. Absent in envelopes written before
+        /// per-directory accounts were introduced (which used `"state-dek"`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        account: Option<String>,
+    },
     Derived {
         salt_hex: String,
         wrapped_dek_hex: String,
@@ -204,7 +209,7 @@ impl SealHeader {
         match self {
             Self::Tpm { .. } => SealTier::Tpm,
             Self::Keystore { .. } => SealTier::Keystore,
-            Self::Keychain => SealTier::Keychain,
+            Self::Keychain { .. } => SealTier::Keychain,
             Self::Derived { .. } => SealTier::Derived,
             Self::Plaintext { .. } => SealTier::Plaintext,
         }
@@ -289,14 +294,35 @@ pub fn secrets_exist(paths: &StatePaths) -> bool {
     paths.secrets_file().exists()
 }
 
-/// Save secrets using the best available tier (or plaintext if policy says so).
+fn read_existing_header(paths: &StatePaths) -> Option<SealHeader> {
+    let blob = std::fs::read(paths.secrets_file()).ok()?;
+    parse_envelope(&blob).ok().map(|env| env.header)
+}
+
+fn delete_keychain_if_owned(header: &SealHeader) {
+    if let SealHeader::Keychain { account } = header {
+        let acct = account
+            .as_deref()
+            .unwrap_or(platform::LEGACY_KEYCHAIN_ACCOUNT);
+        let _ = platform::delete_dek_keychain(acct);
+    }
+}
+
+/// Save secrets, preserving the existing seal tier unless plaintext is
+/// explicitly requested.
 pub fn save_secrets(
     paths: &StatePaths,
     secrets: &AgentSecrets,
     policy: SealPolicy,
 ) -> anyhow::Result<SealTier> {
     paths.ensure()?;
-    let tier = policy.pick_tier();
+    let tier = if !policy.allow_encrypt {
+        SealTier::Plaintext
+    } else if let Some(existing) = read_existing_header(paths).map(|h| h.tier()) {
+        existing
+    } else {
+        policy.pick_tier()
+    };
     seal_secrets(paths, secrets, tier)
 }
 
@@ -330,6 +356,7 @@ fn seal_secrets(
     secrets: &AgentSecrets,
     tier: SealTier,
 ) -> anyhow::Result<SealTier> {
+    let previous = read_existing_header(paths);
     let identity_seed_hex = Zeroizing::new(hex::encode(secrets.identity_seed));
     let payload = SensitivePayloadRef {
         version: PAYLOAD_VERSION,
@@ -342,7 +369,7 @@ fn seal_secrets(
         Zeroizing::new(serde_json::to_vec(&payload).context("serialize sensitive payload")?);
 
     let dek: Zeroizing<[u8; 32]> = Zeroizing::new(rand::random());
-    let header = seal_header(tier, dek.as_slice())?;
+    let header = seal_header(paths, tier, dek.as_slice())?;
     let mut blob = envelope_prefix(&header)?;
     let cipher =
         Aes256Gcm::new_from_slice(dek.as_slice()).map_err(|_| anyhow::anyhow!("invalid DEK"))?;
@@ -363,6 +390,12 @@ fn seal_secrets(
     tunnet_common::persistence::atomic_write_private(paths.secrets_file(), &blob)
         .with_context(|| format!("write {}", paths.secrets_file().display()))?;
 
+    if tier != SealTier::Keychain
+        && let Some(prev) = previous.as_ref()
+    {
+        delete_keychain_if_owned(prev);
+    }
+
     tracing::info!(tier = %tier.as_str(), "agent secrets sealed");
     Ok(tier)
 }
@@ -374,7 +407,7 @@ pub fn load_secrets(paths: &StatePaths) -> anyhow::Result<(AgentSecrets, SealTie
     let envelope = parse_envelope(&blob)?;
     let tier = envelope.header.tier();
     refuse_mobile_derived(tier)?;
-    let dek = resolve_dek(&envelope.header)?;
+    let dek = resolve_dek(paths, &envelope.header)?;
     let cipher =
         Aes256Gcm::new_from_slice(dek.as_slice()).map_err(|_| anyhow::anyhow!("invalid DEK"))?;
     let nonce = nonce_from_bytes(envelope.nonce)?;
@@ -412,7 +445,7 @@ pub fn load_secrets(paths: &StatePaths) -> anyhow::Result<(AgentSecrets, SealTie
     Ok((secrets, tier))
 }
 
-fn seal_header(tier: SealTier, dek: &[u8]) -> anyhow::Result<SealHeader> {
+fn seal_header(paths: &StatePaths, tier: SealTier, dek: &[u8]) -> anyhow::Result<SealHeader> {
     Ok(match tier {
         SealTier::Plaintext => SealHeader::Plaintext {
             dek_hex: hex::encode(dek),
@@ -431,8 +464,11 @@ fn seal_header(tier: SealTier, dek: &[u8]) -> anyhow::Result<SealHeader> {
             ),
         },
         SealTier::Keychain => {
-            platform::store_dek_keychain(dek)?;
-            SealHeader::Keychain
+            let account = platform::keychain_account(paths.root());
+            platform::store_dek_keychain(&account, dek)?;
+            SealHeader::Keychain {
+                account: Some(account),
+            }
         }
         SealTier::Tpm => SealHeader::Tpm {
             wrapped_dek_hex: hex::encode(platform::wrap_dek_tpm(dek)?),
@@ -457,7 +493,7 @@ fn mobile_refuses_derived_tier(tier: SealTier) -> Result<(), SealError> {
     Ok(())
 }
 
-fn resolve_dek(header: &SealHeader) -> anyhow::Result<Zeroizing<[u8; 32]>> {
+fn resolve_dek(paths: &StatePaths, header: &SealHeader) -> anyhow::Result<Zeroizing<[u8; 32]>> {
     match header {
         SealHeader::Plaintext { dek_hex } => decode_dek32(dek_hex),
         SealHeader::Derived {
@@ -475,7 +511,15 @@ fn resolve_dek(header: &SealHeader) -> anyhow::Result<Zeroizing<[u8; 32]>> {
                 Zeroizing::new(sealer::unwrap_with_platform(&wrapped).map_err(anyhow::Error::new)?);
             dek_from_slice(&plain)
         }
-        SealHeader::Keychain => Ok(Zeroizing::new(platform::load_dek_keychain()?)),
+        SealHeader::Keychain { account } => match account.as_deref() {
+            Some(acct) => Ok(Zeroizing::new(platform::load_dek_keychain(acct)?)),
+            None => {
+                let scoped = platform::keychain_account(paths.root());
+                let dek = platform::load_dek_keychain(&scoped)
+                    .or_else(|_| platform::load_dek_keychain(platform::LEGACY_KEYCHAIN_ACCOUNT))?;
+                Ok(Zeroizing::new(dek))
+            }
+        },
         SealHeader::Tpm { wrapped_dek_hex } => {
             let wrapped = hex::decode(wrapped_dek_hex).context("wrapped dek hex")?;
             Ok(Zeroizing::new(platform::unwrap_dek_tpm(&wrapped)?))
@@ -534,13 +578,16 @@ fn nonce_from_bytes(bytes: &[u8]) -> anyhow::Result<Nonce<aes_gcm::aead::consts:
     Ok(Nonce::from(arr))
 }
 
-/// Delete the sealed secrets file and any platform-held DEK.
+/// Delete the sealed secrets file and any platform-held DEK it owns.
 pub fn clear_secrets(paths: &StatePaths) -> anyhow::Result<()> {
+    let previous = read_existing_header(paths);
     let path = paths.secrets_file();
     if path.exists() {
         std::fs::remove_file(&path).with_context(|| format!("remove {}", path.display()))?;
     }
-    let _ = platform::delete_dek_keychain();
+    if let Some(header) = previous.as_ref() {
+        delete_keychain_if_owned(header);
+    }
     Ok(())
 }
 
@@ -1100,5 +1147,117 @@ mod tests {
         let err = mobile_refuses_derived_tier(SealTier::Derived).unwrap_err();
         assert_eq!(err.kind, SealErrorKind::Unsupported);
         assert!(mobile_refuses_derived_tier(SealTier::Keystore).is_ok());
+    }
+
+    #[test]
+    fn re_persisting_preserves_plaintext_tier() {
+        let (_tmp, paths) = test_paths();
+        let secrets = full_secrets();
+        let plaintext = SealPolicy {
+            allow_encrypt: false,
+        };
+        assert_eq!(
+            save_secrets(&paths, &secrets, plaintext).unwrap(),
+            SealTier::Plaintext
+        );
+
+        // Re-persisting under the default policy keeps Plaintext.
+        let default = SealPolicy {
+            allow_encrypt: true,
+        };
+        assert_eq!(
+            save_secrets(&paths, &secrets, default).unwrap(),
+            SealTier::Plaintext
+        );
+        let (_, tier) = load_secrets(&paths).unwrap();
+        assert_eq!(tier, SealTier::Plaintext);
+
+        // store_auth / clear_auth / store_relay_auth / clear_relay_auth also keep Plaintext.
+        store_auth(&paths, secrets.auth.clone().unwrap()).unwrap();
+        assert_eq!(load_secrets(&paths).unwrap().1, SealTier::Plaintext);
+
+        clear_auth(&paths).unwrap();
+        assert_eq!(load_secrets(&paths).unwrap().1, SealTier::Plaintext);
+
+        store_relay_auth(&paths, "https://r.example.com", "tok").unwrap();
+        assert_eq!(load_secrets(&paths).unwrap().1, SealTier::Plaintext);
+
+        clear_relay_auth(&paths).unwrap();
+        assert_eq!(load_secrets(&paths).unwrap().1, SealTier::Plaintext);
+    }
+
+    #[test]
+    fn re_persisting_preserves_sealed_tier() {
+        let (_tmp, paths) = test_paths();
+        paths.ensure().unwrap();
+        let secrets = full_secrets();
+
+        // Derived stays Derived even if the platform best_tier() differs.
+        assert_eq!(
+            seal_secrets(&paths, &secrets, SealTier::Derived).unwrap(),
+            SealTier::Derived
+        );
+        let default = SealPolicy {
+            allow_encrypt: true,
+        };
+        assert_eq!(
+            save_secrets(&paths, &secrets, default).unwrap(),
+            SealTier::Derived
+        );
+        assert_eq!(load_secrets(&paths).unwrap().1, SealTier::Derived);
+
+        // Keystore stays Keystore across re-persists.
+        let sealer = std::sync::Arc::new(MemorySealer { key: [9u8; 32] });
+        with_sealer(sealer, || {
+            let (_tmp2, paths2) = test_paths();
+            paths2.ensure().unwrap();
+            assert_eq!(
+                seal_secrets(&paths2, &secrets, SealTier::Keystore).unwrap(),
+                SealTier::Keystore
+            );
+            assert_eq!(
+                save_secrets(&paths2, &secrets, default).unwrap(),
+                SealTier::Keystore
+            );
+            assert_eq!(load_secrets(&paths2).unwrap().1, SealTier::Keystore);
+        });
+    }
+
+    #[test]
+    fn explicit_no_encrypt_overrides_existing_sealed_tier() {
+        let (_tmp, paths) = test_paths();
+        paths.ensure().unwrap();
+        let secrets = full_secrets();
+        assert_eq!(
+            seal_secrets(&paths, &secrets, SealTier::Derived).unwrap(),
+            SealTier::Derived
+        );
+
+        let plaintext = SealPolicy {
+            allow_encrypt: false,
+        };
+        assert_eq!(
+            save_secrets(&paths, &secrets, plaintext).unwrap(),
+            SealTier::Plaintext
+        );
+        assert_eq!(load_secrets(&paths).unwrap().1, SealTier::Plaintext);
+    }
+
+    #[test]
+    fn legacy_keychain_header_deserializes_without_account() {
+        let header: SealHeader = serde_json::from_str(r#"{"tier":"keychain"}"#).unwrap();
+        match header {
+            SealHeader::Keychain { account } => assert_eq!(account, None),
+            _ => panic!("expected keychain header"),
+        }
+
+        let scoped: SealHeader =
+            serde_json::from_str(r#"{"tier":"keychain","account":"state-dek-0123"}"#).unwrap();
+        match scoped {
+            SealHeader::Keychain { account } => {
+                assert_eq!(account.as_deref(), Some("state-dek-0123"))
+            }
+            _ => panic!("expected keychain header"),
+        }
     }
 }
