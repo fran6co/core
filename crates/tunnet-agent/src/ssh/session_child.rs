@@ -53,6 +53,8 @@ fn run_unix() -> anyhow::Result<()> {
     let sftp = std::env::var_os("TUNNET_SSH_SFTP").is_some();
     let login = std::env::var_os("TUNNET_SSH_LOGIN").is_some();
     let command = std::env::var("TUNNET_SSH_EXEC").ok();
+    let user = std::env::var("TUNNET_SSH_USER").unwrap_or_else(|_| "user".into());
+    clear_handoff_env();
 
     if !sftp {
         become_session()?;
@@ -67,22 +69,49 @@ fn run_unix() -> anyhow::Result<()> {
         }
     }
     if sftp {
-        return run_sftp();
+        return run_sftp(user, home);
     }
     exec_shell(login, command.as_deref(), &shell)
+}
+
+#[cfg(unix)]
+const HANDOFF_PREFIX: &str = "TUNNET_SSH_";
+
+#[cfg(unix)]
+fn is_handoff_var(key: &std::ffi::OsStr) -> bool {
+    key.as_encoded_bytes()
+        .starts_with(HANDOFF_PREFIX.as_bytes())
+}
+
+/// Keeps the parent-to-child handoff variables out of the user's shell.
+#[cfg(unix)]
+fn clear_handoff_env() {
+    let keys: Vec<_> = std::env::vars_os()
+        .map(|(k, _)| k)
+        .filter(|k| is_handoff_var(k))
+        .collect();
+    for key in keys {
+        // SAFETY: this process is the dedicated SSH session child; no other
+        // threads exist yet and the environment is owned by this process.
+        unsafe {
+            std::env::remove_var(key);
+        }
+    }
 }
 
 #[cfg(windows)]
 fn run_windows() -> anyhow::Result<()> {
     if std::env::var_os("TUNNET_SSH_SFTP").is_some() {
-        return run_sftp();
+        let home = std::env::var("TUNNET_SSH_HOME").unwrap_or_else(|_| "/".into());
+        let user = std::env::var("TUNNET_SSH_USER").unwrap_or_else(|_| "user".into());
+        return run_sftp(user, home.into());
     }
     anyhow::bail!(
         "Windows interactive sessions are launched with CreateProcessAsUser, not this child"
     )
 }
 
-fn run_sftp() -> anyhow::Result<()> {
+fn run_sftp(user: String, home: std::path::PathBuf) -> anyhow::Result<()> {
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?;
@@ -91,9 +120,7 @@ fn run_sftp() -> anyhow::Result<()> {
             reader: tokio::io::stdin(),
             writer: tokio::io::stdout(),
         };
-        let home = std::env::var("TUNNET_SSH_HOME").unwrap_or_else(|_| "/".into());
-        let user = std::env::var("TUNNET_SSH_USER").unwrap_or_else(|_| "user".into());
-        let handler = super::sftp::SftpSession::for_account(user, home.into())?;
+        let handler = super::sftp::SftpSession::for_account(user, home)?;
         russh_sftp::server::run(stream, handler).await;
         Ok(())
     })
@@ -145,4 +172,42 @@ where
 {
     let value = std::env::var(key)?;
     Ok(value.parse()?)
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use std::ffi::OsStr;
+
+    use super::is_handoff_var;
+
+    #[test]
+    fn handoff_vars_are_recognized() {
+        for key in [
+            "TUNNET_SSH_UID",
+            "TUNNET_SSH_GID",
+            "TUNNET_SSH_GROUPS",
+            "TUNNET_SSH_USER",
+            "TUNNET_SSH_HOME",
+            "TUNNET_SSH_SHELL",
+            "TUNNET_SSH_EXEC",
+            "TUNNET_SSH_LOGIN",
+            "TUNNET_SSH_SFTP",
+        ] {
+            assert!(is_handoff_var(OsStr::new(key)), "{key}");
+        }
+    }
+
+    #[test]
+    fn user_vars_are_kept() {
+        for key in [
+            "HOME",
+            "PATH",
+            "LANG",
+            "TUNNET",
+            "TUNNET_SSH",
+            "MY_TUNNET_SSH_X",
+        ] {
+            assert!(!is_handoff_var(OsStr::new(key)), "{key}");
+        }
+    }
 }
