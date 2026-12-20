@@ -704,8 +704,11 @@ mod tests {
         let raw = std::fs::read(paths.secrets_file()).unwrap();
         assert_eq!(&raw[..4], ENVELOPE_MAGIC);
         let text = String::from_utf8_lossy(&raw);
-        for secret in ["deadbeef", "access-token", "relay-secret", "signing-key"] {
-            assert!(!text.contains(secret), "{secret} leaked into state.enc");
+        for needle in ["deadbeef", "access-token", "relay-secret", "signing-key"] {
+            assert!(
+                !text.contains(needle),
+                "plaintext payload leaked into state.enc"
+            );
         }
 
         let (loaded, loaded_tier) = load_secrets(&paths).unwrap();
