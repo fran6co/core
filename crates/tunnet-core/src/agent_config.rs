@@ -38,6 +38,22 @@ pub struct TunnetConfig {
     /// ACL tags to request for this node (ownership-checked by control plane).
     #[serde(default)]
     pub tags: TagsSection,
+    /// Local-only device posture settings.
+    #[serde(default)]
+    pub posture: PostureSection,
+}
+
+/// Local-only posture settings. The control plane cannot change these.
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq, Eq)]
+pub struct PostureSection {
+    /// Run custom posture scripts from the local scripts directory with daemon
+    /// privileges. Off unless set here.
+    #[serde(
+        default,
+        rename = "custom-scripts",
+        skip_serializing_if = "std::ops::Not::not"
+    )]
+    pub custom_scripts: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -1030,5 +1046,13 @@ users = ["*"]
         )
         .unwrap();
         assert!(cfg.validate().is_err());
+    }
+
+    #[test]
+    fn posture_custom_scripts_default_off() {
+        let cfg: TunnetConfig = parse_toml("").unwrap();
+        assert!(!cfg.posture.custom_scripts);
+        let cfg: TunnetConfig = parse_toml("[posture]\ncustom-scripts = true\n").unwrap();
+        assert!(cfg.posture.custom_scripts);
     }
 }

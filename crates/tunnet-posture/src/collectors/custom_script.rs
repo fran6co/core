@@ -4,7 +4,7 @@ use crate::platform::Platform;
 use crate::value::PostureValue;
 use async_trait::async_trait;
 use std::collections::HashMap;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::process::Stdio;
 use std::time::Duration;
 use tokio::fs;
@@ -55,14 +55,37 @@ impl PostureCollector for CustomScriptCollector {
 
     async fn collect(&self) -> Result<PostureAttributes, PostureError> {
         let mut attrs = PostureAttributes::new(self.name());
+        let base = match trusted_scripts_dir(&self.scripts_dir).await {
+            Ok(base) => base,
+            Err(e) => {
+                tracing::warn!(
+                    dir = %self.scripts_dir.display(),
+                    error = %e,
+                    "custom scripts directory rejected"
+                );
+                return Ok(attrs);
+            }
+        };
         let scripts = if self.scripts.is_empty() {
-            discover_scripts(&self.scripts_dir).await
+            discover_scripts(&base).await
         } else {
             self.scripts.clone()
         };
 
         for script in scripts {
-            match run_script(&script.path).await {
+            let path = match confine_script(&base, &script.path).await {
+                Ok(path) => path,
+                Err(e) => {
+                    tracing::warn!(
+                        script = %script.name,
+                        path = %script.path.display(),
+                        error = %e,
+                        "custom script rejected"
+                    );
+                    continue;
+                }
+            };
+            match run_script(&path).await {
                 Ok(custom_attrs) => {
                     for (k, v) in custom_attrs {
                         let key = if k.starts_with("custom:") {
@@ -90,17 +113,108 @@ async fn discover_scripts(dir: &Path) -> Vec<CustomScriptConfig> {
     };
 
     while let Ok(Some(entry)) = entries.next_entry().await {
-        let path = entry.path();
-        if path.is_file() {
-            let name = path
-                .file_name()
-                .and_then(|n| n.to_str())
-                .unwrap_or("script")
-                .to_string();
-            scripts.push(CustomScriptConfig { name, path });
+        // `file_type` does not follow symlinks; `confine_script` rejects them
+        // with a warning, so only skip directories and other non-files here.
+        let Ok(file_type) = entry.file_type().await else {
+            continue;
+        };
+        if file_type.is_dir() {
+            continue;
         }
+        let path = entry.path();
+        let name = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("script")
+            .to_string();
+        scripts.push(CustomScriptConfig { name, path });
     }
+    scripts.sort_by(|a, b| a.path.cmp(&b.path));
     scripts
+}
+
+fn rejected(message: impl Into<String>) -> PostureError {
+    PostureError::collector_failed("custom_script", message)
+}
+
+/// Validates the scripts directory and returns its canonical path. The
+/// directory itself must not be a symlink and, on Unix, must be owned by root
+/// or the daemon user and not writable by group or others.
+async fn trusted_scripts_dir(dir: &Path) -> Result<PathBuf, PostureError> {
+    let meta = fs::symlink_metadata(dir)
+        .await
+        .map_err(|e| rejected(format!("stat {}: {e}", dir.display())))?;
+    if meta.file_type().is_symlink() {
+        return Err(rejected(format!("{} is a symlink", dir.display())));
+    }
+    if !meta.is_dir() {
+        return Err(rejected(format!("{} is not a directory", dir.display())));
+    }
+    let canonical = fs::canonicalize(dir)
+        .await
+        .map_err(|e| rejected(format!("canonicalize {}: {e}", dir.display())))?;
+    check_owner_and_mode(&canonical, &meta)?;
+    Ok(canonical)
+}
+
+/// Resolves `path` against the canonical scripts directory `base` and returns
+/// the canonical script path to execute. Rejects `..` components, symlinks,
+/// non-regular files, paths outside `base`, and (on Unix) files not owned by
+/// root or the daemon user or writable by group or others.
+async fn confine_script(base: &Path, path: &Path) -> Result<PathBuf, PostureError> {
+    if path.components().any(|c| matches!(c, Component::ParentDir)) {
+        return Err(rejected("path contains '..'"));
+    }
+    let joined = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        base.join(path)
+    };
+    let meta = fs::symlink_metadata(&joined)
+        .await
+        .map_err(|e| rejected(format!("stat {}: {e}", joined.display())))?;
+    if meta.file_type().is_symlink() {
+        return Err(rejected("script is a symlink"));
+    }
+    if !meta.is_file() {
+        return Err(rejected("script is not a regular file"));
+    }
+    let canonical = fs::canonicalize(&joined)
+        .await
+        .map_err(|e| rejected(format!("canonicalize {}: {e}", joined.display())))?;
+    if !canonical.starts_with(base) {
+        return Err(rejected(format!("script is outside {}", base.display())));
+    }
+    check_owner_and_mode(&canonical, &meta)?;
+    Ok(canonical)
+}
+
+#[cfg(unix)]
+fn check_owner_and_mode(path: &Path, meta: &std::fs::Metadata) -> Result<(), PostureError> {
+    use std::os::unix::fs::MetadataExt;
+    // SAFETY: geteuid has no preconditions and cannot fail.
+    let euid = unsafe { libc::geteuid() };
+    let uid = meta.uid();
+    if uid != 0 && uid != euid {
+        return Err(rejected(format!(
+            "{} is owned by uid {uid}, expected 0 or {euid}",
+            path.display()
+        )));
+    }
+    if meta.mode() & 0o022 != 0 {
+        return Err(rejected(format!(
+            "{} is group- or world-writable (mode {:o})",
+            path.display(),
+            meta.mode() & 0o7777
+        )));
+    }
+    Ok(())
+}
+
+/// Windows ownership is ACL-based; operators must restrict the directory ACL.
+#[cfg(not(unix))]
+fn check_owner_and_mode(_path: &Path, _meta: &std::fs::Metadata) -> Result<(), PostureError> {
+    Ok(())
 }
 
 async fn run_script(path: &Path) -> Result<HashMap<String, PostureValue>, PostureError> {
@@ -218,5 +332,165 @@ fn json_to_posture_value(v: &serde_json::Value) -> Result<PostureValue, PostureE
         _ => Err(PostureError::Parse(
             "unsupported JSON value type in script output".into(),
         )),
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::{PermissionsExt, symlink};
+
+    fn set_mode(path: &Path, mode: u32) {
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+    }
+
+    fn scripts_dir() -> tempfile::TempDir {
+        let dir = tempfile::tempdir().unwrap();
+        set_mode(dir.path(), 0o755);
+        dir
+    }
+
+    fn write_script(dir: &Path, name: &str, key: &str, mode: u32) -> PathBuf {
+        let path = dir.join(name);
+        std::fs::write(&path, format!("echo '{{\"{key}\": true}}'\n")).unwrap();
+        set_mode(&path, mode);
+        path
+    }
+
+    fn script(name: &str, path: impl Into<PathBuf>) -> CustomScriptConfig {
+        CustomScriptConfig {
+            name: name.into(),
+            path: path.into(),
+        }
+    }
+
+    async fn collect(dir: &Path, scripts: Vec<CustomScriptConfig>) -> PostureAttributes {
+        CustomScriptCollector::new(dir.to_path_buf(), scripts)
+            .collect()
+            .await
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn runs_confined_script_by_relative_and_absolute_path() {
+        let dir = scripts_dir();
+        let abs = write_script(dir.path(), "a.sh", "a", 0o755);
+        write_script(dir.path(), "b.sh", "b", 0o700);
+        let attrs = collect(dir.path(), vec![script("a", abs), script("b", "b.sh")]).await;
+        assert_eq!(
+            attrs.attributes.get("custom:a"),
+            Some(&PostureValue::Bool(true))
+        );
+        assert_eq!(
+            attrs.attributes.get("custom:b"),
+            Some(&PostureValue::Bool(true))
+        );
+    }
+
+    #[tokio::test]
+    async fn discovers_scripts_in_dir() {
+        let dir = scripts_dir();
+        write_script(dir.path(), "a.sh", "a", 0o755);
+        let attrs = collect(dir.path(), vec![]).await;
+        assert_eq!(
+            attrs.attributes.get("custom:a"),
+            Some(&PostureValue::Bool(true))
+        );
+    }
+
+    #[tokio::test]
+    async fn rejects_parent_dir_traversal() {
+        let outer = scripts_dir();
+        let dir = outer.path().join("posture.d");
+        std::fs::create_dir(&dir).unwrap();
+        set_mode(&dir, 0o755);
+        write_script(outer.path(), "evil.sh", "evil", 0o755);
+        let base = trusted_scripts_dir(&dir).await.unwrap();
+
+        assert!(
+            confine_script(&base, Path::new("../evil.sh"))
+                .await
+                .is_err()
+        );
+        assert!(
+            confine_script(&base, &dir.join("../evil.sh"))
+                .await
+                .is_err()
+        );
+        let attrs = collect(&dir, vec![script("evil", "../evil.sh")]).await;
+        assert!(attrs.attributes.is_empty());
+    }
+
+    #[tokio::test]
+    async fn rejects_absolute_path_outside_dir() {
+        let dir = scripts_dir();
+        let other = scripts_dir();
+        let evil = write_script(other.path(), "evil.sh", "evil", 0o755);
+        let base = trusted_scripts_dir(dir.path()).await.unwrap();
+        assert!(confine_script(&base, &evil).await.is_err());
+        let attrs = collect(dir.path(), vec![script("evil", evil)]).await;
+        assert!(attrs.attributes.is_empty());
+    }
+
+    #[tokio::test]
+    async fn rejects_symlinked_script() {
+        let dir = scripts_dir();
+        let other = scripts_dir();
+        let outside = write_script(other.path(), "evil.sh", "evil", 0o755);
+        let inside = write_script(dir.path(), "real.sh", "real", 0o755);
+        symlink(&outside, dir.path().join("out.sh")).unwrap();
+        symlink(&inside, dir.path().join("in.sh")).unwrap();
+        let base = trusted_scripts_dir(dir.path()).await.unwrap();
+
+        assert!(confine_script(&base, Path::new("out.sh")).await.is_err());
+        assert!(confine_script(&base, Path::new("in.sh")).await.is_err());
+
+        let attrs = collect(dir.path(), vec![]).await;
+        assert!(!attrs.attributes.contains_key("custom:evil"));
+        assert_eq!(
+            attrs.attributes.get("custom:real"),
+            Some(&PostureValue::Bool(true))
+        );
+    }
+
+    #[tokio::test]
+    async fn rejects_symlinked_scripts_dir() {
+        let real = scripts_dir();
+        write_script(real.path(), "a.sh", "a", 0o755);
+        let holder = scripts_dir();
+        let link = holder.path().join("posture.d");
+        symlink(real.path(), &link).unwrap();
+        assert!(trusted_scripts_dir(&link).await.is_err());
+        assert!(collect(&link, vec![]).await.attributes.is_empty());
+    }
+
+    #[tokio::test]
+    async fn rejects_group_or_world_writable_script() {
+        let dir = scripts_dir();
+        write_script(dir.path(), "group.sh", "group", 0o775);
+        write_script(dir.path(), "world.sh", "world", 0o757);
+        let base = trusted_scripts_dir(dir.path()).await.unwrap();
+        assert!(confine_script(&base, Path::new("group.sh")).await.is_err());
+        assert!(confine_script(&base, Path::new("world.sh")).await.is_err());
+        assert!(collect(dir.path(), vec![]).await.attributes.is_empty());
+    }
+
+    #[tokio::test]
+    async fn rejects_group_or_world_writable_dir() {
+        for mode in [0o775, 0o757] {
+            let dir = scripts_dir();
+            write_script(dir.path(), "a.sh", "a", 0o755);
+            set_mode(dir.path(), mode);
+            assert!(trusted_scripts_dir(dir.path()).await.is_err());
+            assert!(collect(dir.path(), vec![]).await.attributes.is_empty());
+        }
+    }
+
+    #[tokio::test]
+    async fn rejects_non_regular_file() {
+        let dir = scripts_dir();
+        std::fs::create_dir(dir.path().join("sub")).unwrap();
+        let base = trusted_scripts_dir(dir.path()).await.unwrap();
+        assert!(confine_script(&base, Path::new("sub")).await.is_err());
     }
 }

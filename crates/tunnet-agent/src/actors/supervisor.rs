@@ -156,6 +156,7 @@ impl Message<GetDataPlaneChildren> for DataPlaneSupervisor {
 #[cfg(feature = "posture")]
 pub struct PostureSpawnConfig {
     pub agent_version: String,
+    pub custom_scripts_enabled: bool,
     pub src_posture_ok: Arc<arc_swap::ArcSwap<bool>>,
 }
 
@@ -234,6 +235,7 @@ impl Actor for AgentSupervisor {
                     &actor_ref,
                     PostureActorArgs {
                         agent_version: p.agent_version,
+                        custom_scripts_enabled: p.custom_scripts_enabled,
                         control: control.clone(),
                         src_posture_ok: p.src_posture_ok,
                     },
