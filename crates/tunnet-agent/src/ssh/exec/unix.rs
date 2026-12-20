@@ -28,7 +28,31 @@ pub fn spawn_shell(req: &LaunchRequest) -> anyhow::Result<SessionProcess> {
     let exe = std::env::current_exe().context("resolve tunnetd for SSH session")?;
     let mut cmd = Command::new(exe);
     cmd.arg(child_argv());
+    apply_shell_env(&mut cmd, req);
+    let slave_in = slave.try_clone().context("clone pty slave")?;
+    let slave_err = slave.try_clone().context("clone pty slave")?;
+    cmd.stdin(Stdio::from(slave_in));
+    cmd.stdout(Stdio::from(slave));
+    cmd.stderr(Stdio::from(slave_err));
+    let child = cmd.spawn().context("spawn SSH session child")?;
+    let child = std::sync::Arc::new(std::sync::Mutex::new(child));
+    let reader = master.try_clone().context("clone pty master")?;
+    let resizer = master.try_clone().context("clone pty master")?;
+    Ok(SessionProcess {
+        reader: Box::new(reader),
+        writer: Box::new(master),
+        killer: Box::new(ChildKiller { child }),
+        resize: Some(spawn_resizer(resizer)),
+    })
+}
+
+/// Caller-supplied variables go first so the internal handoff and identity
+/// variables set afterwards always win.
+fn apply_shell_env(cmd: &mut Command, req: &LaunchRequest) {
     cmd.env_clear();
+    for (k, v) in &req.env_vars {
+        cmd.env(k, v);
+    }
     cmd.env("PATH", sanitized_path());
     cmd.env("TERM", &req.term);
     cmd.env("HOME", &req.account.home_dir);
@@ -54,38 +78,30 @@ pub fn spawn_shell(req: &LaunchRequest) -> anyhow::Result<SessionProcess> {
     } else {
         cmd.env("TUNNET_SSH_LOGIN", "1");
     }
-    for (k, v) in &req.env_vars {
-        cmd.env(k, v);
-    }
-    let slave_in = slave.try_clone().context("clone pty slave")?;
-    let slave_err = slave.try_clone().context("clone pty slave")?;
-    cmd.stdin(Stdio::from(slave_in));
-    cmd.stdout(Stdio::from(slave));
-    cmd.stderr(Stdio::from(slave_err));
-    let child = cmd.spawn().context("spawn SSH session child")?;
-    let child = std::sync::Arc::new(std::sync::Mutex::new(child));
-    let reader = master.try_clone().context("clone pty master")?;
-    let (resize_tx, resize_rx) = std::sync::mpsc::channel::<(u16, u16)>();
-    let resize_fd = master.as_raw_fd();
+}
+
+/// The thread owns its own master descriptor, so the ioctl target stays valid
+/// for as long as resize events can arrive, independent of the writer.
+fn spawn_resizer(master: File) -> std::sync::mpsc::Sender<(u16, u16)> {
+    let (tx, rx) = std::sync::mpsc::channel::<(u16, u16)>();
     std::thread::spawn(move || {
-        while let Ok((cols, rows)) = resize_rx.recv() {
-            let mut size = libc::winsize {
-                ws_row: rows.max(1),
-                ws_col: cols.max(1),
-                ws_xpixel: 0,
-                ws_ypixel: 0,
-            };
-            unsafe {
-                libc::ioctl(resize_fd, libc::TIOCSWINSZ, &mut size);
-            }
+        while let Ok((cols, rows)) = rx.recv() {
+            set_winsize(&master, cols, rows);
         }
     });
-    Ok(SessionProcess {
-        reader: Box::new(reader),
-        writer: Box::new(master),
-        killer: Box::new(ChildKiller { child }),
-        resize: Some(resize_tx),
-    })
+    tx
+}
+
+fn set_winsize(master: &impl AsRawFd, cols: u16, rows: u16) {
+    let mut size = libc::winsize {
+        ws_row: rows.max(1),
+        ws_col: cols.max(1),
+        ws_xpixel: 0,
+        ws_ypixel: 0,
+    };
+    unsafe {
+        libc::ioctl(master.as_raw_fd(), libc::TIOCSWINSZ, &mut size);
+    }
 }
 
 pub fn spawn_sftp(account: &LocalAccount) -> anyhow::Result<tokio::process::Child> {
@@ -158,15 +174,7 @@ fn open_pty(cols: u16, rows: u16) -> anyhow::Result<(File, File)> {
         bail!("open pty slave failed: {}", std::io::Error::last_os_error());
     }
     let slave = unsafe { File::from_raw_fd(slave_fd) };
-    let mut size = libc::winsize {
-        ws_row: rows.max(1),
-        ws_col: cols.max(1),
-        ws_xpixel: 0,
-        ws_ypixel: 0,
-    };
-    unsafe {
-        libc::ioctl(master.as_raw_fd(), libc::TIOCSWINSZ, &mut size);
-    }
+    set_winsize(&master, cols, rows);
     let master = File::from(master);
     Ok((master, slave))
 }
@@ -235,7 +243,37 @@ pub fn exec_shell(
 
 #[cfg(test)]
 mod tests {
-    use super::drop_privileges;
+    use std::collections::HashMap;
+    use std::ffi::OsStr;
+    use std::os::fd::AsRawFd;
+    use std::process::Command;
+    use std::time::{Duration, Instant};
+
+    use super::{apply_shell_env, drop_privileges, open_pty, spawn_resizer};
+    use crate::ssh::account::LocalAccount;
+    use crate::ssh::exec::LaunchRequest;
+
+    fn request(env_vars: Vec<(String, String)>, command: Option<String>) -> LaunchRequest {
+        LaunchRequest {
+            account: LocalAccount {
+                username: "alice".into(),
+                home_dir: "/home/alice".into(),
+                shell: "/bin/bash".into(),
+                uid: 1000,
+                gid: 1000,
+                groups: vec![1000, 27],
+            },
+            term: "xterm-256color".into(),
+            width: 80,
+            height: 24,
+            env_vars,
+            command,
+        }
+    }
+
+    fn envs(cmd: &Command) -> HashMap<&OsStr, Option<&OsStr>> {
+        cmd.get_envs().collect()
+    }
 
     #[test]
     fn same_user_drop_is_idempotent() {
@@ -244,5 +282,85 @@ mod tests {
         drop_privileges(uid, gid, &[gid]).unwrap();
         assert_eq!(unsafe { libc::geteuid() }, uid);
         assert_eq!(unsafe { libc::getegid() }, gid);
+    }
+
+    #[test]
+    fn caller_env_cannot_shadow_handoff_or_identity_vars() {
+        let hostile = [
+            "TUNNET_SSH_UID",
+            "TUNNET_SSH_GID",
+            "TUNNET_SSH_GROUPS",
+            "TUNNET_SSH_USER",
+            "TUNNET_SSH_HOME",
+            "TUNNET_SSH_SHELL",
+            "TUNNET_SSH_EXEC",
+            "PATH",
+            "HOME",
+            "USER",
+            "LOGNAME",
+            "SHELL",
+            "TERM",
+        ]
+        .iter()
+        .map(|k| (k.to_string(), "evil".to_string()))
+        .chain([("LANG".to_string(), "C.UTF-8".to_string())])
+        .collect();
+        let mut cmd = Command::new("true");
+        apply_shell_env(&mut cmd, &request(hostile, Some("id".into())));
+        let env = envs(&cmd);
+        let get = |k: &str| env.get(OsStr::new(k)).copied().flatten();
+        assert_eq!(get("TUNNET_SSH_UID"), Some(OsStr::new("1000")));
+        assert_eq!(get("TUNNET_SSH_GID"), Some(OsStr::new("1000")));
+        assert_eq!(get("TUNNET_SSH_GROUPS"), Some(OsStr::new("1000,27")));
+        assert_eq!(get("TUNNET_SSH_USER"), Some(OsStr::new("alice")));
+        assert_eq!(get("TUNNET_SSH_HOME"), Some(OsStr::new("/home/alice")));
+        assert_eq!(get("TUNNET_SSH_SHELL"), Some(OsStr::new("/bin/bash")));
+        assert_eq!(get("TUNNET_SSH_EXEC"), Some(OsStr::new("id")));
+        assert_eq!(get("PATH"), Some(OsStr::new(super::sanitized_path())));
+        assert_eq!(get("HOME"), Some(OsStr::new("/home/alice")));
+        assert_eq!(get("USER"), Some(OsStr::new("alice")));
+        assert_eq!(get("LOGNAME"), Some(OsStr::new("alice")));
+        assert_eq!(get("SHELL"), Some(OsStr::new("/bin/bash")));
+        assert_eq!(get("TERM"), Some(OsStr::new("xterm-256color")));
+        assert_eq!(get("LANG"), Some(OsStr::new("C.UTF-8")));
+        assert!(!env.contains_key(OsStr::new("TUNNET_SSH_LOGIN")));
+    }
+
+    #[test]
+    fn login_shell_sets_login_marker() {
+        let mut cmd = Command::new("true");
+        apply_shell_env(&mut cmd, &request(Vec::new(), None));
+        let env = envs(&cmd);
+        assert_eq!(
+            env.get(OsStr::new("TUNNET_SSH_LOGIN")).copied().flatten(),
+            Some(OsStr::new("1"))
+        );
+        assert!(!env.contains_key(OsStr::new("TUNNET_SSH_EXEC")));
+    }
+
+    fn winsize(fd: &impl AsRawFd) -> (u16, u16) {
+        let mut size = libc::winsize {
+            ws_row: 0,
+            ws_col: 0,
+            ws_xpixel: 0,
+            ws_ypixel: 0,
+        };
+        let rc = unsafe { libc::ioctl(fd.as_raw_fd(), libc::TIOCGWINSZ, &mut size) };
+        assert_eq!(rc, 0, "TIOCGWINSZ: {}", std::io::Error::last_os_error());
+        (size.ws_col, size.ws_row)
+    }
+
+    #[test]
+    fn resize_survives_dropping_the_writer_master() {
+        let (master, slave) = open_pty(80, 24).unwrap();
+        assert_eq!(winsize(&slave), (80, 24));
+        let resize = spawn_resizer(master.try_clone().unwrap());
+        drop(master);
+        resize.send((132, 43)).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while winsize(&slave) != (132, 43) {
+            assert!(Instant::now() < deadline, "resize was not applied");
+            std::thread::sleep(Duration::from_millis(10));
+        }
     }
 }

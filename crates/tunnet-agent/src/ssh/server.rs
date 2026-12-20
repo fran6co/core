@@ -396,6 +396,31 @@ impl SshHandler {
     }
 }
 
+const FORWARDED_ENV: &[&str] = &[
+    "LANG",
+    "LC_ALL",
+    "LC_CTYPE",
+    "LC_MESSAGES",
+    "COLORTERM",
+    "TERM_PROGRAM",
+    "TERM_PROGRAM_VERSION",
+];
+
+const MAX_FORWARDED_ENV_VALUE: usize = 256;
+
+/// Stores an allowlisted client variable, replacing any earlier value, so the
+/// list never exceeds `FORWARDED_ENV.len()` entries of bounded size.
+fn record_forwarded_env(vars: &mut Vec<(String, String)>, name: &str, value: &str) -> bool {
+    if !FORWARDED_ENV.contains(&name) || value.len() > MAX_FORWARDED_ENV_VALUE {
+        return false;
+    }
+    match vars.iter_mut().find(|(k, _)| k == name) {
+        Some((_, v)) => *v = value.to_string(),
+        None => vars.push((name.to_string(), value.to_string())),
+    }
+    true
+}
+
 impl Handler for SshHandler {
     type Error = russh::Error;
 
@@ -531,19 +556,7 @@ impl Handler for SshHandler {
             session.channel_success(channel)?;
             return Ok(());
         }
-        if matches!(
-            variable_name,
-            "LANG"
-                | "LC_ALL"
-                | "LC_CTYPE"
-                | "LC_MESSAGES"
-                | "COLORTERM"
-                | "TERM_PROGRAM"
-                | "TERM_PROGRAM_VERSION"
-        ) {
-            self.env_vars
-                .push((variable_name.to_string(), variable_value.to_string()));
-        }
+        record_forwarded_env(&mut self.env_vars, variable_name, variable_value);
         session.channel_success(channel)?;
         Ok(())
     }
@@ -672,5 +685,49 @@ impl Handler for SshHandler {
         self.pty_resize.lock().remove(&channel);
         session.close(channel)?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{FORWARDED_ENV, MAX_FORWARDED_ENV_VALUE, record_forwarded_env};
+
+    #[test]
+    fn forwarded_env_rejects_non_allowlisted_names() {
+        let mut vars = Vec::new();
+        for name in ["PATH", "LD_PRELOAD", "TUNNET_SSH_UID", "HOME", "lang"] {
+            assert!(!record_forwarded_env(&mut vars, name, "x"));
+        }
+        assert!(vars.is_empty());
+    }
+
+    #[test]
+    fn forwarded_env_replaces_repeated_keys() {
+        let mut vars = Vec::new();
+        for i in 0..10_000 {
+            assert!(record_forwarded_env(&mut vars, "LANG", &format!("v{i}")));
+        }
+        assert_eq!(vars, vec![("LANG".to_string(), "v9999".to_string())]);
+    }
+
+    #[test]
+    fn forwarded_env_is_bounded_by_allowlist() {
+        let mut vars = Vec::new();
+        for _ in 0..3 {
+            for name in FORWARDED_ENV {
+                record_forwarded_env(&mut vars, name, "x");
+            }
+        }
+        assert_eq!(vars.len(), FORWARDED_ENV.len());
+    }
+
+    #[test]
+    fn forwarded_env_rejects_oversized_values() {
+        let mut vars = Vec::new();
+        let max = "a".repeat(MAX_FORWARDED_ENV_VALUE);
+        assert!(record_forwarded_env(&mut vars, "LANG", &max));
+        let over = "a".repeat(MAX_FORWARDED_ENV_VALUE + 1);
+        assert!(!record_forwarded_env(&mut vars, "LANG", &over));
+        assert_eq!(vars, vec![("LANG".to_string(), max)]);
     }
 }
