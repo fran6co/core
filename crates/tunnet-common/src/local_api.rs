@@ -368,11 +368,13 @@ pub enum LocalEvent {
 // SSE events (ping)
 // ---------------------------------------------------------------------------
 
-/// Server-sent events emitted by `GET /v1/ping` (one probe per round, then summary).
+/// Server-sent events emitted by `GET /v1/ping`: one `Probe` or `Lost` per
+/// round, then a `Summary`. A lost probe is part of the run, not an API error.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum PingEvent {
     Probe(PingProbe),
+    Lost(PingLost),
     Summary(PingSummary),
 }
 
@@ -1186,6 +1188,13 @@ pub struct PingProbe {
     pub peer_ip: String,
     pub latency_ms: f64,
     pub path: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub struct PingLost {
+    pub seq: u32,
+    pub reason: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
