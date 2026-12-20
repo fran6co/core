@@ -16,7 +16,6 @@ use tunnet_common::DnsConfig;
 use tunnet_common::local_api::LocalEvent;
 use tunnet_core::CoreNode;
 use tunnet_core::local_api::{DataPlaneControl, DataPlaneStatusSnapshot};
-#[cfg(not(vpn_host))]
 use uuid::Uuid;
 
 use super::routes::RouteActor;
@@ -55,15 +54,15 @@ pub fn new_published_plane() -> PublishedPlane {
 pub struct DataPlaneActorConfig {
     pub ifname: String,
     pub local_addrs: Vec<Ipv4Addr>,
-    /// Peer ranges of the joined networks. Android must declare the traffic it
-    /// captures when the tunnel is established; desktop routes peers itself.
+    /// Peer ranges of the joined networks. A VPN host must declare the traffic
+    /// it captures when the tunnel is established, these and the managed routes
+    /// from [`crate::system_routes::host_capture`]; desktop routes peers itself.
     pub peer_cidrs: Vec<ipnet::Ipv4Net>,
     pub mtu: u16,
     pub dns_cfg: DnsConfig,
     pub dns: Option<Arc<DnsController>>,
     pub is_direct: bool,
     pub mode: DataPlaneMode,
-    #[cfg(not(vpn_host))]
     pub network_id: Uuid,
     #[cfg(not(vpn_host))]
     pub underlay_hosts: Vec<Ipv4Addr>,
@@ -129,6 +128,10 @@ pub struct DataPlaneActor {
     dns_task: Option<tokio::task::JoinHandle<()>>,
     in_tun_dns: Option<std::sync::Arc<tunnet_core::dns::InTun>>,
     tun_if_index: Option<u32>,
+    /// Routes the live tunnel captures beyond the peer ranges, from
+    /// [`crate::system_routes::host_capture`].
+    #[cfg(vpn_host)]
+    host_capture: Vec<ipnet::Ipv4Net>,
     tun_name: Option<String>,
 }
 
@@ -155,6 +158,8 @@ impl Actor for DataPlaneActor {
             dns_task: None,
             in_tun_dns: None,
             tun_if_index: None,
+            #[cfg(vpn_host)]
+            host_capture: Vec::new(),
             tun_name: None,
         };
         if auto_up && this.cfg.mode == DataPlaneMode::Enabled {
@@ -201,6 +206,15 @@ impl DataPlaneActor {
                 &owned,
             )
         }
+    }
+
+    /// Routes the host must capture beyond the peer ranges, from the snapshot
+    /// cache. Direct networks have no subnet routes or exit nodes.
+    #[cfg(vpn_host)]
+    fn desired_host_capture(&self) -> Vec<ipnet::Ipv4Net> {
+        let (remote_subnets, profile, has_exit) =
+            route_snapshot(&self.node, self.cfg.is_direct, self.cfg.network_id);
+        crate::system_routes::host_capture(&profile, &remote_subnets, has_exit)
     }
 
     fn ifname(&self) -> &str {
@@ -324,16 +338,36 @@ impl DataPlaneActor {
         &mut self,
         self_ref: kameo::actor::WeakActorRef<Self>,
     ) -> Result<(), DataPlaneError> {
+        #[cfg(vpn_host)]
+        let host_capture = self.desired_host_capture();
+        #[cfg(vpn_host)]
+        let captured: Vec<_> = self
+            .cfg
+            .peer_cidrs
+            .iter()
+            .chain(&host_capture)
+            .copied()
+            .collect::<std::collections::BTreeSet<_>>()
+            .into_iter()
+            .collect();
+        #[cfg(vpn_host)]
+        let routes: &[ipnet::Ipv4Net] = &captured;
+        #[cfg(not(vpn_host))]
+        let routes: &[ipnet::Ipv4Net] = &self.cfg.peer_cidrs;
         let tun = Arc::new(
             crate::tun_io::build_tun_multi(
                 &self.cfg.ifname,
                 &self.cfg.local_addrs,
-                &self.cfg.peer_cidrs,
+                routes,
                 32,
                 self.cfg.mtu,
             )
             .map_err(|e| DataPlaneError::Tun(format!("{e:#}")))?,
         );
+        #[cfg(vpn_host)]
+        {
+            self.host_capture = host_capture;
+        }
         #[cfg(not(vpn_host))]
         {
             self.tun_if_index = tun.if_index().ok();
@@ -383,8 +417,9 @@ impl DataPlaneActor {
         self.peer_dns_active.store(dns_active, Ordering::SeqCst);
 
         // Reconcile routes via RouteActor (one-way ask, bounded timeout).
-        // Direct uses exact /32 peer routes; Managed uses subnet snapshots.
-        // Android captures those destinations on VpnService.Builder instead.
+        // Both modes route each peer as a /32; Managed adds snapshot subnet
+        // and profile routes. A VPN host declared its captures when the
+        // tunnel was established instead.
         #[cfg(not(vpn_host))]
         self.reconcile_routes().await?;
         crate::forward::ensure_exit_nat(self.node.routes.is_exit_node());
@@ -450,7 +485,6 @@ impl DataPlaneActor {
     }
 }
 
-#[cfg(not(vpn_host))]
 fn route_snapshot(
     node: &CoreNode,
     is_direct: bool,
@@ -491,7 +525,10 @@ pub struct BringDown;
 /// Reapplies managed routes after an accepted snapshot or delta. Control
 /// doesn't own the device, so the data plane builds the routes from the
 /// routing table and snapshot cache and applies them only while up; while
-/// down, bring-up builds them the same way.
+/// down, bring-up builds them the same way. On a VPN host, which takes routes
+/// only when it establishes the tunnel, a changed capture rebuilds the
+/// tunnel; the cache always holds the newest accepted snapshot, so `version`
+/// is not needed there.
 /// Failures are logged, not returned: an `Err` reply to a `tell` would stop
 /// the actor.
 #[cfg_attr(vpn_host, allow(dead_code))]
@@ -502,7 +539,11 @@ pub struct ApplyMembershipRoutes {
 impl Message<ApplyMembershipRoutes> for DataPlaneActor {
     type Reply = ();
 
-    async fn handle(&mut self, msg: ApplyMembershipRoutes, _ctx: &mut Context<Self, Self::Reply>) {
+    async fn handle(
+        &mut self,
+        #[cfg_attr(vpn_host, allow(unused_variables))] msg: ApplyMembershipRoutes,
+        #[cfg_attr(not(vpn_host), allow(unused_variables))] ctx: &mut Context<Self, Self::Reply>,
+    ) {
         #[cfg(not(vpn_host))]
         if self.up && !self.cfg.is_direct {
             let desired = self.desired_routes();
@@ -520,8 +561,22 @@ impl Message<ApplyMembershipRoutes> for DataPlaneActor {
                 Err(_) => tracing::warn!("membership route apply timed out"),
             }
         }
+        // If the rebuild fails, the snapshot path's BringUp that follows
+        // retries it.
         #[cfg(vpn_host)]
-        let _ = msg;
+        if self.up && !self.cfg.is_direct {
+            let capture = self.desired_host_capture();
+            if capture != self.host_capture {
+                tracing::info!(?capture, "captured routes changed; rebuilding the tunnel");
+                let rebuilt = match self.do_bring_down().await {
+                    Ok(()) => self.do_bring_up(ctx.actor_ref().downgrade()).await,
+                    Err(error) => Err(error),
+                };
+                if let Err(error) = rebuilt {
+                    tracing::warn!(%error, "tunnel rebuild for new captured routes failed");
+                }
+            }
+        }
     }
 }
 pub struct GetStatus;
@@ -741,7 +796,6 @@ mod tests {
                 dns: None,
                 is_direct: true,
                 mode: DataPlaneMode::Enabled,
-                #[cfg(not(vpn_host))]
                 network_id: Uuid::nil(),
                 #[cfg(not(vpn_host))]
                 underlay_hosts: vec![],
@@ -782,6 +836,81 @@ mod tests {
         let status: DataPlaneStatus = actor.ask(GetStatus).await.expect("status");
         assert!(!status.up);
         actor.stop_gracefully().await.expect("stop");
+    }
+
+    /// What a VPN host's data plane captures, read from the snapshot cache as
+    /// its bring-up and `ApplyMembershipRoutes` do: other endpoints' subnet
+    /// routes, not its own, and an exit node's default route as two halves.
+    #[tokio::test]
+    async fn host_capture_follows_the_cached_snapshot() {
+        let (node, _tmp) = test_node().await;
+        let network_id = Uuid::from_u128(7);
+        let self_id = node.identity.endpoint_id_hex();
+        let route = |cidr: &str, via: &str| tunnet_common::SubnetRoute {
+            cidr: cidr.parse().unwrap(),
+            via_endpoint_id: via.to_string(),
+            via_ip: "10.7.0.2".parse().unwrap(),
+        };
+        let snapshot = |profile: tunnet_common::DeviceProfile| tunnet_common::EndpointSnapshot {
+            ipv6_enabled: false,
+            tenant_ipv6: None,
+            memberships: vec![tunnet_common::NetworkMembershipSnapshot {
+                network_id,
+                network_name: "office".into(),
+                assigned_ipv4: "10.7.0.1".parse().unwrap(),
+                prefix: 24,
+                mtu: 1280,
+                ipv4_peers: vec![],
+                subnet_routes: vec![
+                    route("192.168.50.0/24", &"b".repeat(64)),
+                    route("192.168.60.0/24", &self_id),
+                ],
+                hostname_routes: vec![],
+                dns: tunnet_common::DnsConfig::default(),
+                exit_nodes: vec![],
+                device_profile: profile,
+                active_serves: vec![],
+                tunnel_config: vec![],
+                self_tags: vec![],
+                self_hostname: "self".into(),
+                policy: Default::default(),
+                gossip_bootstrap: vec![],
+                gossip_topic_hex: String::new(),
+                agent_policy: Default::default(),
+                version: 1,
+            }],
+            network_revisions: Default::default(),
+            ipv6_peers: vec![],
+            org_policy: Default::default(),
+            policy_verifying_key: None,
+            agent_policy: Default::default(),
+            connectivity_relays: vec![],
+            connectivity_relay_fallback: Default::default(),
+            org_ca_pem: None,
+            labels: Default::default(),
+            expires_at: None,
+            version: 1,
+        };
+        let capture = |node: &CoreNode| {
+            let (subnets, profile, has_exit) = route_snapshot(node, false, network_id);
+            crate::system_routes::host_capture(&profile, &subnets, has_exit)
+        };
+        let net = |s: &str| -> ipnet::Ipv4Net { s.parse().unwrap() };
+
+        tunnet_core::state::save_snapshot_cache(&node.paths, &snapshot(Default::default()))
+            .unwrap();
+        assert_eq!(capture(&node), vec![net("192.168.50.0/24")]);
+
+        let exit = tunnet_common::DeviceProfile {
+            exit_node_endpoint_id: Some("c".repeat(64)),
+            ..Default::default()
+        };
+        tunnet_core::state::save_snapshot_cache(&node.paths, &snapshot(exit)).unwrap();
+        assert_eq!(
+            capture(&node),
+            vec![net("0.0.0.0/1"), net("128.0.0.0/1"), net("192.168.50.0/24")]
+        );
+        assert!(route_snapshot(&node, true, network_id).0.is_empty());
     }
 
     /// A peer added by a delta gets a route, and a removed one loses it.
@@ -974,7 +1103,6 @@ mod tests {
                 dns: None,
                 is_direct: true,
                 mode: DataPlaneMode::Enabled,
-                #[cfg(not(vpn_host))]
                 network_id: Uuid::nil(),
                 #[cfg(not(vpn_host))]
                 underlay_hosts: vec![],

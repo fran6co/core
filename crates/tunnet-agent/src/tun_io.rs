@@ -83,10 +83,10 @@ pub fn build_tun_multi(
     Ok(dev)
 }
 
-/// Split-tunnel destinations for an OS VPN host (Android `VpnService`, iOS
-/// `NEPacketTunnelProvider`): overlay peer CIDRs plus the in-TUN resolver host
-/// route. Default routes are dropped so iroh relay/direct underlay stays on the
-/// OS table (no `VpnService.protect`).
+/// Destinations for an OS VPN host (Android `VpnService`, iOS
+/// `NEPacketTunnelProvider`): the given routes plus the in-TUN resolver host
+/// route. A zero-length prefix is dropped; an exit node's default route
+/// arrives as two halves instead.
 #[cfg(any(vpn_host, test))]
 pub(crate) fn vpn_capture_routes(peer_cidrs: &[ipnet::Ipv4Net]) -> Vec<ipnet::Ipv4Net> {
     let dns = tunnet_common::VirtualResolverEndpoint::IP;

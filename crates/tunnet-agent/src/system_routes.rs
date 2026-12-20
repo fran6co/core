@@ -621,6 +621,52 @@ fn resolve_if_index(name: &str) -> Option<u32> {
         .map(|iface| iface.index)
 }
 
+/// Destinations a VPN host (Android `VpnService`, iOS `NEPacketTunnelProvider`)
+/// captures for a managed network beyond its peer ranges: subnet routes,
+/// split-tunnel include ranges, and an exit node's default route as its two
+/// halves, since Android rejects a zero-length prefix. Peer `/32`s are left
+/// out: the peer ranges already capture them, and the tunnel is rebuilt
+/// whenever this list changes.
+///
+/// The gateway routes desktop installs under an exit node have no host
+/// equivalent yet: split-tunnel exclude ranges and the local LAN still go
+/// through the exit node. The agent's own underlay traffic stays off the
+/// tunnel: Android excludes the app from its VPN, and iOS doesn't route a
+/// tunnel provider's own connections through its tunnel.
+#[cfg(any(vpn_host, test))]
+pub(crate) fn host_capture(
+    profile: &DeviceProfile,
+    remote_subnets: &[Ipv4Net],
+    has_exit: bool,
+) -> Vec<Ipv4Net> {
+    let desired = DesiredRoutes {
+        ifname: String::new(),
+        tun_if_index: None,
+        profile: profile.clone(),
+        remote_subnets: remote_subnets.to_vec(),
+        peer_routes: vec![],
+        local_addrs: vec![],
+        has_exit,
+        underlay_hosts: vec![],
+        underlay: None,
+    };
+    let halves: [Ipv4Net; 2] = [
+        "0.0.0.0/1".parse().expect("lower half"),
+        "128.0.0.0/1".parse().expect("upper half"),
+    ];
+    desired
+        .kinds(None, true)
+        .into_iter()
+        .flat_map(|kind| match kind {
+            RouteKind::ViaTun(cidr) if cidr.prefix_len() == 0 => halves.to_vec(),
+            RouteKind::ViaTun(cidr) => vec![cidr],
+            RouteKind::ViaGw { .. } => vec![],
+        })
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect()
+}
+
 /// Build a [`DesiredRoutes`] from high-level membership inputs (pure, testable).
 #[allow(clippy::too_many_arguments)]
 pub fn desired_from_membership(
@@ -678,6 +724,31 @@ mod tests {
     use super::*;
     use std::collections::BTreeSet;
     use std::sync::{Arc, Mutex};
+
+    #[test]
+    fn host_capture_covers_subnets_include_ranges_and_exit() {
+        let net = |s: &str| -> Ipv4Net { s.parse().unwrap() };
+        let subnet = net("192.168.50.0/24");
+        let mut profile = DeviceProfile::default();
+        assert!(host_capture(&profile, &[], false).is_empty());
+        assert_eq!(host_capture(&profile, &[subnet], false), vec![subnet]);
+
+        // An exit node's default route becomes its halves; desktop's gateway
+        // exclusions have no host equivalent and are left out.
+        profile.split_tunnel_cidrs = vec![net("10.0.0.0/8")];
+        profile.allow_local_lan = true;
+        assert_eq!(
+            host_capture(&profile, &[subnet], true),
+            vec![net("0.0.0.0/1"), net("128.0.0.0/1"), subnet]
+        );
+
+        profile.split_tunnel_mode = SplitTunnelMode::Include;
+        profile.split_tunnel_cidrs = vec![net("172.16.0.0/12")];
+        assert_eq!(
+            host_capture(&profile, &[subnet], true),
+            vec![net("172.16.0.0/12"), subnet]
+        );
+    }
 
     #[derive(Default)]
     struct MockState {

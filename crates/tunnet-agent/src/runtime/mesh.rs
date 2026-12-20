@@ -256,11 +256,20 @@ pub(crate) async fn start_mesh(
             })
             .context("cached snapshot missing enrolled network")?;
         let effective_mtu = config_store.load().effective.tunnel_mtu.value.max(576);
-        // Managed enrolment has no Direct address plan; peer reachability is
-        // driven by the coordinator's routes rather than a declared range.
+        // Desktop routes each managed peer as a /32. A VPN host declares its
+        // captures when the tunnel is established, so it takes the network's
+        // range instead.
+        #[cfg(vpn_host)]
+        let peer_cidrs = vec![
+            ipnet::Ipv4Net::new(membership_snap.assigned_ipv4, membership_snap.prefix)
+                .context("managed network prefix")?
+                .trunc(),
+        ];
+        #[cfg(not(vpn_host))]
+        let peer_cidrs = Vec::new();
         (
             vec![membership_snap.assigned_ipv4],
-            Vec::new(),
+            peer_cidrs,
             effective_mtu,
             {
                 let mut dns = membership_snap.dns.clone();
@@ -327,7 +336,6 @@ pub(crate) async fn start_mesh(
         dns: dns_controller.clone(),
         is_direct,
         mode: args.data_plane,
-        #[cfg(not(vpn_host))]
         network_id,
         #[cfg(not(vpn_host))]
         underlay_hosts: underlay_hosts.clone(),

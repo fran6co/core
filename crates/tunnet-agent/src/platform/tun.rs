@@ -40,9 +40,13 @@ pub struct TunRequest {
     /// `VpnService.Builder.addAddress(addr, 32)`.
     pub addrs: Vec<Ipv4Addr>,
     /// Destinations to capture, from `VpnService.Builder.addRoute`. These are
-    /// the joined networks' peer ranges plus the in-TUN DNS host route, not
-    /// anything derived from `addrs`, and never a default route. iroh
-    /// relay/direct underlay therefore stays on the OS table.
+    /// the joined networks' peer ranges, the in-TUN DNS host route and, for a
+    /// managed network, its subnet routes, split-tunnel include ranges and an
+    /// exit node's default route as two halves. None is derived from `addrs`,
+    /// and none is a zero-length prefix. Android excludes its own app from
+    /// the VPN, and iOS doesn't route the tunnel provider's own connections
+    /// through its tunnel, so iroh relay/direct underlay stays on the OS
+    /// network even when an exit node captures everything.
     pub routes: Vec<Ipv4Net>,
     /// Resolvers to advertise, from `VpnService.Builder.addDnsServer`.
     ///
