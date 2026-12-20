@@ -1,8 +1,15 @@
 //! Tiered encryption at rest for agent secrets (identity, network PSK, tickets, auth).
 //!
-//! Layout:
-//! - `state.enc` - AES-256-GCM ciphertext of [`SensitivePayload`]
-//! - `state.enc.meta` - seal tier + wrapped DEK / salt
+//! Everything lives in one file, `state.enc`, written with a single atomic
+//! replace so the wrapped DEK and the ciphertext it decrypts can never diverge:
+//!
+//! ```text
+//! MAGIC "TNSE" | version u8 | header_len u32 BE | header JSON | nonce (12) | ciphertext+tag
+//! ```
+//!
+//! The header ([`SealHeader`]) names the seal tier and carries the wrapped DEK
+//! or salt. Every byte before the nonce is AES-GCM associated data, so the
+//! header cannot be altered without failing decryption.
 //!
 //! Tiers (best available wins unless plaintext forced):
 //! 1. `tpm` - Windows DPAPI (TPM-backed when present); Linux falls through today
@@ -22,8 +29,8 @@ pub use sealer::{
     PlatformSealer, SealError, SealErrorKind, clear_platform_sealer, set_platform_sealer,
 };
 
-use aes_gcm::aead::{Aead, Generate, KeyInit};
-use aes_gcm::{Aes256Gcm, Key, Nonce};
+use aes_gcm::aead::{Aead, Generate, KeyInit, Payload};
+use aes_gcm::{Aes256Gcm, Nonce};
 use anyhow::{Context, bail};
 use serde::{Deserialize, Serialize};
 use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
@@ -36,7 +43,15 @@ use crate::identity::AgentIdentity;
 use crate::state::{CliAuthTokens, StatePaths};
 
 const PAYLOAD_VERSION: u32 = 2;
-const META_VERSION: u32 = 2;
+
+const ENVELOPE_MAGIC: &[u8; 4] = b"TNSE";
+const ENVELOPE_VERSION: u8 = 1;
+const NONCE_LEN: usize = 12;
+const TAG_LEN: usize = 16;
+/// Magic, version byte and header length.
+const PREFIX_LEN: usize = ENVELOPE_MAGIC.len() + 1 + 4;
+/// Generous bound so a corrupt length cannot drive a large allocation.
+const MAX_HEADER_LEN: usize = 64 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -61,7 +76,7 @@ impl SealTier {
 }
 
 /// Per-network sealed fields.
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]
 pub struct NetworkSecrets {
     /// Join/bootstrap secret (hex). Not used for ongoing transport auth.
     pub join_secret: String,
@@ -78,17 +93,14 @@ pub struct NetworkSecrets {
     pub content_key: Option<String>,
 }
 
-/// In-memory secrets held after unlock.
-#[derive(Clone, Zeroize, ZeroizeOnDrop)]
+/// In-memory secrets held after unlock. Zeroized on drop.
+#[derive(Clone)]
 pub struct AgentSecrets {
     pub identity_seed: [u8; 32],
-    #[zeroize(skip)]
     pub networks: BTreeMap<Uuid, NetworkSecrets>,
-    #[zeroize(skip)]
     pub auth: Option<CliAuthTokens>,
     /// Custom Direct relay auth tokens keyed by relay URL. Never written to
     /// `tunnet.toml` or `state.json`.
-    #[zeroize(skip)]
     pub relay_auth: BTreeMap<String, String>,
 }
 
@@ -107,31 +119,146 @@ impl AgentSecrets {
     }
 }
 
-#[derive(Serialize, Deserialize)]
+impl Zeroize for AgentSecrets {
+    fn zeroize(&mut self) {
+        self.identity_seed.zeroize();
+        for network in self.networks.values_mut() {
+            network.zeroize();
+        }
+        self.networks.clear();
+        self.auth.zeroize();
+        zeroize_string_map(&mut self.relay_auth);
+    }
+}
+
+impl Drop for AgentSecrets {
+    fn drop(&mut self) {
+        self.zeroize();
+    }
+}
+
+impl ZeroizeOnDrop for AgentSecrets {}
+
+/// Map keys are immutable in place, so drain the map to wipe both sides.
+fn zeroize_string_map(map: &mut BTreeMap<String, String>) {
+    for (mut key, mut value) in std::mem::take(map) {
+        key.zeroize();
+        value.zeroize();
+    }
+}
+
+/// Serialized form of [`AgentSecrets`]. Borrows so sealing makes no extra
+/// unzeroized copies of the secrets.
+#[derive(Serialize)]
+struct SensitivePayloadRef<'a> {
+    version: u32,
+    identity_seed_hex: &'a str,
+    networks: &'a BTreeMap<Uuid, NetworkSecrets>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    auth: Option<&'a CliAuthTokens>,
+    relay_auth: &'a BTreeMap<String, String>,
+}
+
+#[derive(Deserialize)]
 struct SensitivePayload {
     version: u32,
     identity_seed_hex: String,
     #[serde(default)]
     networks: BTreeMap<Uuid, NetworkSecrets>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default)]
     auth: Option<CliAuthTokens>,
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    #[serde(default)]
     relay_auth: BTreeMap<String, String>,
 }
 
+impl Drop for SensitivePayload {
+    fn drop(&mut self) {
+        self.identity_seed_hex.zeroize();
+        zeroize_string_map(&mut self.relay_auth);
+    }
+}
+
+/// Seal tier and the material needed to recover the DEK.
 #[derive(Serialize, Deserialize)]
-struct SealMeta {
-    version: u32,
-    tier: SealTier,
-    /// Hex salt for derived tier.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    salt_hex: Option<String>,
-    /// Wrapped DEK (hex). Absent for keychain (DEK lives in Keychain) and plaintext.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    wrapped_dek_hex: Option<String>,
-    /// Plaintext DEK hex - only for tier `plaintext`.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    dek_hex: Option<String>,
+#[serde(tag = "tier", rename_all = "lowercase")]
+enum SealHeader {
+    Tpm {
+        wrapped_dek_hex: String,
+    },
+    Keystore {
+        wrapped_dek_hex: String,
+    },
+    /// The DEK lives in the Keychain.
+    Keychain,
+    Derived {
+        salt_hex: String,
+        wrapped_dek_hex: String,
+    },
+    Plaintext {
+        dek_hex: String,
+    },
+}
+
+impl SealHeader {
+    fn tier(&self) -> SealTier {
+        match self {
+            Self::Tpm { .. } => SealTier::Tpm,
+            Self::Keystore { .. } => SealTier::Keystore,
+            Self::Keychain => SealTier::Keychain,
+            Self::Derived { .. } => SealTier::Derived,
+            Self::Plaintext { .. } => SealTier::Plaintext,
+        }
+    }
+}
+
+/// Parsed `state.enc`. `aad` is every byte before the nonce.
+struct Envelope<'a> {
+    header: SealHeader,
+    aad: &'a [u8],
+    nonce: &'a [u8],
+    ciphertext: &'a [u8],
+}
+
+fn envelope_prefix(header: &SealHeader) -> anyhow::Result<Vec<u8>> {
+    let header_json = serde_json::to_vec(header).context("serialize seal header")?;
+    let header_len = u32::try_from(header_json.len()).context("seal header too large")?;
+    let mut prefix = Vec::with_capacity(PREFIX_LEN + header_json.len());
+    prefix.extend_from_slice(ENVELOPE_MAGIC);
+    prefix.push(ENVELOPE_VERSION);
+    prefix.extend_from_slice(&header_len.to_be_bytes());
+    prefix.extend_from_slice(&header_json);
+    Ok(prefix)
+}
+
+fn parse_envelope(bytes: &[u8]) -> anyhow::Result<Envelope<'_>> {
+    if bytes.len() < PREFIX_LEN || &bytes[..ENVELOPE_MAGIC.len()] != ENVELOPE_MAGIC {
+        bail!("state.enc is not a recognized sealed state file; reset or re-enroll");
+    }
+    let version = bytes[ENVELOPE_MAGIC.len()];
+    if version != ENVELOPE_VERSION {
+        bail!(
+            "unsupported state.enc version {version} (supported: {ENVELOPE_VERSION}); reset or re-enroll to create new sealed state"
+        );
+    }
+    let len_bytes: [u8; 4] = bytes[ENVELOPE_MAGIC.len() + 1..PREFIX_LEN]
+        .try_into()
+        .expect("prefix slice is 4 bytes");
+    let header_len = u32::from_be_bytes(len_bytes) as usize;
+    if header_len > MAX_HEADER_LEN {
+        bail!("state.enc header too large");
+    }
+    let header_end = PREFIX_LEN + header_len;
+    if bytes.len() < header_end + NONCE_LEN + TAG_LEN {
+        bail!("state.enc truncated");
+    }
+    let header: SealHeader =
+        serde_json::from_slice(&bytes[PREFIX_LEN..header_end]).context("parse state.enc header")?;
+    Ok(Envelope {
+        header,
+        aad: &bytes[..header_end],
+        nonce: &bytes[header_end..header_end + NONCE_LEN],
+        ciphertext: &bytes[header_end + NONCE_LEN..],
+    })
 }
 
 /// Policy for selecting a seal tier when writing.
@@ -203,135 +330,113 @@ fn seal_secrets(
     secrets: &AgentSecrets,
     tier: SealTier,
 ) -> anyhow::Result<SealTier> {
-    let payload = SensitivePayload {
+    let identity_seed_hex = Zeroizing::new(hex::encode(secrets.identity_seed));
+    let payload = SensitivePayloadRef {
         version: PAYLOAD_VERSION,
-        identity_seed_hex: hex::encode(secrets.identity_seed),
-        networks: secrets.networks.clone(),
-        auth: secrets.auth.clone(),
-        relay_auth: secrets.relay_auth.clone(),
+        identity_seed_hex: &identity_seed_hex,
+        networks: &secrets.networks,
+        auth: secrets.auth.as_ref(),
+        relay_auth: &secrets.relay_auth,
     };
-    let plain = serde_json::to_vec(&payload).context("serialize sensitive payload")?;
+    let plain =
+        Zeroizing::new(serde_json::to_vec(&payload).context("serialize sensitive payload")?);
 
-    let mut dek = Key::<Aes256Gcm>::generate();
-    let meta = dek_meta(tier, dek.as_slice())?;
-    let cipher = Aes256Gcm::new(&dek);
+    let dek: Zeroizing<[u8; 32]> = Zeroizing::new(rand::random());
+    let header = seal_header(tier, dek.as_slice())?;
+    let mut blob = envelope_prefix(&header)?;
+    let cipher =
+        Aes256Gcm::new_from_slice(dek.as_slice()).map_err(|_| anyhow::anyhow!("invalid DEK"))?;
     let nonce = Nonce::generate();
     let ciphertext = cipher
-        .encrypt(&nonce, plain.as_ref())
+        .encrypt(
+            &nonce,
+            Payload {
+                msg: &plain,
+                aad: &blob,
+            },
+        )
         .map_err(|_| anyhow::anyhow!("AES-GCM encrypt failed"))?;
-
-    // state.enc = nonce(12) || ciphertext+tag
-    let mut blob = Vec::with_capacity(12 + ciphertext.len());
+    blob.reserve(NONCE_LEN + ciphertext.len());
     blob.extend_from_slice(&nonce);
     blob.extend_from_slice(&ciphertext);
+
     tunnet_common::persistence::atomic_write_private(paths.secrets_file(), &blob)
         .with_context(|| format!("write {}", paths.secrets_file().display()))?;
 
-    let meta_json = serde_json::to_vec_pretty(&meta).context("serialize seal meta")?;
-    tunnet_common::persistence::atomic_write_private(paths.secrets_meta_file(), &meta_json)
-        .with_context(|| format!("write {}", paths.secrets_meta_file().display()))?;
-
-    dek.zeroize();
     tracing::info!(tier = %tier.as_str(), "agent secrets sealed");
     Ok(tier)
 }
 
 /// Load and decrypt secrets from `state.enc`.
 pub fn load_secrets(paths: &StatePaths) -> anyhow::Result<(AgentSecrets, SealTier)> {
-    let meta_bytes = std::fs::read(paths.secrets_meta_file())
-        .with_context(|| format!("read {}", paths.secrets_meta_file().display()))?;
-    let meta: SealMeta = serde_json::from_slice(&meta_bytes).context("parse state.enc.meta")?;
     let blob = std::fs::read(paths.secrets_file())
         .with_context(|| format!("read {}", paths.secrets_file().display()))?;
-    if blob.len() < 12 + 16 {
-        bail!("state.enc too short");
-    }
-
-    validate_meta(&meta)?;
-    refuse_mobile_derived(meta.tier)?;
-    let dek = resolve_dek(&meta)?;
-    let dek = Zeroizing::new(dek);
+    let envelope = parse_envelope(&blob)?;
+    let tier = envelope.header.tier();
+    refuse_mobile_derived(tier)?;
+    let dek = resolve_dek(&envelope.header)?;
     let cipher =
         Aes256Gcm::new_from_slice(dek.as_slice()).map_err(|_| anyhow::anyhow!("invalid DEK"))?;
-    let nonce = nonce_from_bytes(&blob[..12])?;
-    let plain = cipher
-        .decrypt(&nonce, &blob[12..])
-        .map_err(|_| anyhow::anyhow!("failed to decrypt state.enc (wrong machine or corrupt?)"))?;
-    let payload: SensitivePayload =
+    let nonce = nonce_from_bytes(envelope.nonce)?;
+    let plain = Zeroizing::new(
+        cipher
+            .decrypt(
+                &nonce,
+                Payload {
+                    msg: envelope.ciphertext,
+                    aad: envelope.aad,
+                },
+            )
+            .map_err(|_| {
+                anyhow::anyhow!("failed to decrypt state.enc (wrong machine or corrupt?)")
+            })?,
+    );
+    let mut payload: SensitivePayload =
         serde_json::from_slice(&plain).context("parse decrypted sensitive payload")?;
     if payload.version != PAYLOAD_VERSION {
         bail!("unsupported sensitive payload version {}", payload.version);
     }
-    let seed = hex::decode(&payload.identity_seed_hex).context("identity seed hex")?;
-    if seed.len() != 32 {
-        bail!("identity seed must be 32 bytes");
-    }
-    let identity_seed = seed
+    let seed =
+        Zeroizing::new(hex::decode(&payload.identity_seed_hex).context("identity seed hex")?);
+    let identity_seed: [u8; 32] = seed
+        .as_slice()
         .try_into()
         .map_err(|_| anyhow::anyhow!("identity seed must be 32 bytes"))?;
 
-    Ok((
-        AgentSecrets {
-            identity_seed,
-            networks: payload.networks,
-            auth: payload.auth,
-            relay_auth: payload.relay_auth,
-        },
-        meta.tier,
-    ))
+    let secrets = AgentSecrets {
+        identity_seed,
+        networks: std::mem::take(&mut payload.networks),
+        auth: payload.auth.take(),
+        relay_auth: std::mem::take(&mut payload.relay_auth),
+    };
+    Ok((secrets, tier))
 }
 
-fn dek_meta(tier: SealTier, dek: &[u8]) -> anyhow::Result<SealMeta> {
+fn seal_header(tier: SealTier, dek: &[u8]) -> anyhow::Result<SealHeader> {
     Ok(match tier {
-        SealTier::Plaintext => SealMeta {
-            version: META_VERSION,
-            tier,
-            salt_hex: None,
-            wrapped_dek_hex: None,
-            dek_hex: Some(hex::encode(dek)),
+        SealTier::Plaintext => SealHeader::Plaintext {
+            dek_hex: hex::encode(dek),
         },
         SealTier::Derived => {
             let salt = random_salt();
-            let wrap_key = derived::derive_wrap_key(&salt)?;
-            let wrapped = wrap_dek(&wrap_key, dek)?;
-            SealMeta {
-                version: META_VERSION,
-                tier,
-                salt_hex: Some(hex::encode(salt)),
-                wrapped_dek_hex: Some(hex::encode(wrapped)),
-                dek_hex: None,
+            let wrap_key = Zeroizing::new(derived::derive_wrap_key(&salt)?);
+            SealHeader::Derived {
+                salt_hex: hex::encode(salt),
+                wrapped_dek_hex: hex::encode(wrap_dek(&wrap_key, dek)?),
             }
         }
-        SealTier::Keystore => {
-            let wrapped = sealer::wrap_with_platform(dek).map_err(anyhow::Error::new)?;
-            SealMeta {
-                version: META_VERSION,
-                tier,
-                salt_hex: None,
-                wrapped_dek_hex: Some(hex::encode(wrapped)),
-                dek_hex: None,
-            }
-        }
+        SealTier::Keystore => SealHeader::Keystore {
+            wrapped_dek_hex: hex::encode(
+                sealer::wrap_with_platform(dek).map_err(anyhow::Error::new)?,
+            ),
+        },
         SealTier::Keychain => {
             platform::store_dek_keychain(dek)?;
-            SealMeta {
-                version: META_VERSION,
-                tier,
-                salt_hex: None,
-                wrapped_dek_hex: None,
-                dek_hex: None,
-            }
+            SealHeader::Keychain
         }
-        SealTier::Tpm => {
-            let wrapped = platform::wrap_dek_tpm(dek)?;
-            SealMeta {
-                version: META_VERSION,
-                tier,
-                salt_hex: None,
-                wrapped_dek_hex: Some(hex::encode(wrapped)),
-                dek_hex: None,
-            }
-        }
+        SealTier::Tpm => SealHeader::Tpm {
+            wrapped_dek_hex: hex::encode(platform::wrap_dek_tpm(dek)?),
+        },
     })
 }
 
@@ -352,72 +457,42 @@ fn mobile_refuses_derived_tier(tier: SealTier) -> Result<(), SealError> {
     Ok(())
 }
 
-fn validate_meta(meta: &SealMeta) -> anyhow::Result<()> {
-    if meta.version != META_VERSION {
-        bail!(
-            "unsupported seal metadata version {} (supported: {META_VERSION}); reset or re-enroll to create new sealed state",
-            meta.version
-        );
-    }
-    Ok(())
-}
-
-fn resolve_dek(meta: &SealMeta) -> anyhow::Result<[u8; 32]> {
-    match meta.tier {
-        SealTier::Plaintext => {
-            let hex = meta
-                .dek_hex
-                .as_deref()
-                .context("plaintext tier missing dek_hex")?;
-            decode_dek32(hex)
-        }
-        SealTier::Derived => {
-            let salt_hex = meta
-                .salt_hex
-                .as_deref()
-                .context("derived tier missing salt")?;
+fn resolve_dek(header: &SealHeader) -> anyhow::Result<Zeroizing<[u8; 32]>> {
+    match header {
+        SealHeader::Plaintext { dek_hex } => decode_dek32(dek_hex),
+        SealHeader::Derived {
+            salt_hex,
+            wrapped_dek_hex,
+        } => {
             let salt = hex::decode(salt_hex).context("salt hex")?;
-            let wrapped_hex = meta
-                .wrapped_dek_hex
-                .as_deref()
-                .context("derived tier missing wrapped_dek")?;
-            let wrapped = hex::decode(wrapped_hex).context("wrapped dek hex")?;
-            let wrap_key = derived::derive_wrap_key(&salt)?;
+            let wrapped = hex::decode(wrapped_dek_hex).context("wrapped dek hex")?;
+            let wrap_key = Zeroizing::new(derived::derive_wrap_key(&salt)?);
             unwrap_dek(&wrap_key, &wrapped)
         }
-        SealTier::Keystore => {
-            let wrapped_hex = meta
-                .wrapped_dek_hex
-                .as_deref()
-                .context("keystore tier missing wrapped_dek")?;
-            let wrapped = hex::decode(wrapped_hex).context("wrapped dek hex")?;
-            let plain = sealer::unwrap_with_platform(&wrapped).map_err(anyhow::Error::new)?;
-            if plain.len() != 32 {
-                bail!("unwrapped DEK wrong length");
-            }
-            let mut dek = [0u8; 32];
-            dek.copy_from_slice(&plain);
-            Ok(dek)
+        SealHeader::Keystore { wrapped_dek_hex } => {
+            let wrapped = hex::decode(wrapped_dek_hex).context("wrapped dek hex")?;
+            let plain =
+                Zeroizing::new(sealer::unwrap_with_platform(&wrapped).map_err(anyhow::Error::new)?);
+            dek_from_slice(&plain)
         }
-        SealTier::Keychain => platform::load_dek_keychain(),
-        SealTier::Tpm => {
-            let wrapped_hex = meta
-                .wrapped_dek_hex
-                .as_deref()
-                .context("tpm tier missing wrapped_dek")?;
-            let wrapped = hex::decode(wrapped_hex).context("wrapped dek hex")?;
-            platform::unwrap_dek_tpm(&wrapped)
+        SealHeader::Keychain => Ok(Zeroizing::new(platform::load_dek_keychain()?)),
+        SealHeader::Tpm { wrapped_dek_hex } => {
+            let wrapped = hex::decode(wrapped_dek_hex).context("wrapped dek hex")?;
+            Ok(Zeroizing::new(platform::unwrap_dek_tpm(&wrapped)?))
         }
     }
 }
 
-fn decode_dek32(hex_str: &str) -> anyhow::Result<[u8; 32]> {
-    let v = hex::decode(hex_str).context("dek hex")?;
-    if v.len() != 32 {
-        bail!("dek must be 32 bytes");
-    }
-    v.try_into()
-        .map_err(|_| anyhow::anyhow!("dek must be 32 bytes"))
+fn dek_from_slice(bytes: &[u8]) -> anyhow::Result<Zeroizing<[u8; 32]>> {
+    let dek: [u8; 32] = bytes
+        .try_into()
+        .map_err(|_| anyhow::anyhow!("DEK must be 32 bytes"))?;
+    Ok(Zeroizing::new(dek))
+}
+
+fn decode_dek32(hex_str: &str) -> anyhow::Result<Zeroizing<[u8; 32]>> {
+    let bytes = Zeroizing::new(hex::decode(hex_str).context("dek hex")?);
+    dek_from_slice(&bytes)
 }
 
 fn wrap_dek(wrap_key: &[u8; 32], dek: &[u8]) -> anyhow::Result<Vec<u8>> {
@@ -427,28 +502,25 @@ fn wrap_dek(wrap_key: &[u8; 32], dek: &[u8]) -> anyhow::Result<Vec<u8>> {
     let ct = cipher
         .encrypt(&nonce, dek)
         .map_err(|_| anyhow::anyhow!("wrap DEK failed"))?;
-    let mut out = Vec::with_capacity(12 + ct.len());
+    let mut out = Vec::with_capacity(NONCE_LEN + ct.len());
     out.extend_from_slice(&nonce);
     out.extend_from_slice(&ct);
     Ok(out)
 }
 
-fn unwrap_dek(wrap_key: &[u8; 32], wrapped: &[u8]) -> anyhow::Result<[u8; 32]> {
-    if wrapped.len() < 12 + 16 {
+fn unwrap_dek(wrap_key: &[u8; 32], wrapped: &[u8]) -> anyhow::Result<Zeroizing<[u8; 32]>> {
+    if wrapped.len() < NONCE_LEN + TAG_LEN {
         bail!("wrapped DEK too short");
     }
     let cipher =
         Aes256Gcm::new_from_slice(wrap_key).map_err(|_| anyhow::anyhow!("invalid wrap key"))?;
-    let nonce = nonce_from_bytes(&wrapped[..12])?;
-    let plain = cipher
-        .decrypt(&nonce, &wrapped[12..])
-        .map_err(|_| anyhow::anyhow!("unwrap DEK failed"))?;
-    if plain.len() != 32 {
-        bail!("unwrapped DEK wrong length");
-    }
-    plain
-        .try_into()
-        .map_err(|_| anyhow::anyhow!("unwrapped DEK wrong length"))
+    let nonce = nonce_from_bytes(&wrapped[..NONCE_LEN])?;
+    let plain = Zeroizing::new(
+        cipher
+            .decrypt(&nonce, &wrapped[NONCE_LEN..])
+            .map_err(|_| anyhow::anyhow!("unwrap DEK failed"))?,
+    );
+    dek_from_slice(&plain)
 }
 
 fn random_salt() -> [u8; 16] {
@@ -456,18 +528,17 @@ fn random_salt() -> [u8; 16] {
 }
 
 fn nonce_from_bytes(bytes: &[u8]) -> anyhow::Result<Nonce<aes_gcm::aead::consts::U12>> {
-    let arr: [u8; 12] = bytes
+    let arr: [u8; NONCE_LEN] = bytes
         .try_into()
         .map_err(|_| anyhow::anyhow!("nonce must be 12 bytes"))?;
     Ok(Nonce::from(arr))
 }
 
-/// Delete sealed secret files.
+/// Delete the sealed secrets file and any platform-held DEK.
 pub fn clear_secrets(paths: &StatePaths) -> anyhow::Result<()> {
-    for p in [paths.secrets_file(), paths.secrets_meta_file()] {
-        if p.exists() {
-            std::fs::remove_file(&p).with_context(|| format!("remove {}", p.display()))?;
-        }
+    let path = paths.secrets_file();
+    if path.exists() {
+        std::fs::remove_file(&path).with_context(|| format!("remove {}", path.display()))?;
     }
     let _ = platform::delete_dek_keychain();
     Ok(())
@@ -567,48 +638,44 @@ mod tests {
         (dir, paths)
     }
 
-    #[test]
-    fn roundtrip_derived() {
-        let (_tmp, paths) = test_paths();
-        paths.ensure().unwrap();
-        let id = AgentIdentity::generate();
-        let nid = Uuid::from_u128(42);
-        let secrets = AgentSecrets {
-            identity_seed: id.secret_bytes,
-            networks: BTreeMap::from([(
-                nid,
-                NetworkSecrets {
-                    join_secret: "deadbeef".into(),
-                    doc_ticket: Some("ticket".into()),
-                    coordinator_signing_key: None,
-                    network_grant: None,
-                    content_key: None,
-                },
-            )]),
-            auth: None,
-            relay_auth: BTreeMap::from([(
-                "https://relay.example.com".into(),
-                "relay-secret".into(),
-            )]),
-        };
-        let policy = SealPolicy {
-            allow_encrypt: true,
-        };
-        let tier = save_secrets(
-            &paths,
-            &secrets,
-            SealPolicy {
-                allow_encrypt: false,
+    fn full_secrets() -> AgentSecrets {
+        let mut secrets = AgentSecrets::from_identity(&AgentIdentity::generate());
+        secrets.networks.insert(
+            Uuid::from_u128(42),
+            NetworkSecrets {
+                join_secret: "deadbeef".into(),
+                doc_ticket: Some("ticket".into()),
+                coordinator_signing_key: Some("signing-key".into()),
+                network_grant: Some("{}".into()),
+                content_key: Some("content-key".into()),
             },
-        )
-        .unwrap();
-        assert_eq!(tier, SealTier::Plaintext);
-        let (loaded, t) = load_secrets(&paths).unwrap();
-        assert_eq!(t, SealTier::Plaintext);
-        assert_eq!(loaded.identity_seed, secrets.identity_seed);
-        let ns = loaded.networks.get(&nid).unwrap();
+        );
+        secrets.auth = Some(CliAuthTokens {
+            management_url: "https://manage.example.com".into(),
+            access_token: "access-token".into(),
+            refresh_token: Some("refresh-token".into()),
+            token_type: "Bearer".into(),
+            scope: None,
+            expires_at: None,
+            obtained_at: jiff::Timestamp::now(),
+        });
+        secrets
+            .relay_auth
+            .insert("https://relay.example.com".into(), "relay-secret".into());
+        secrets
+    }
+
+    fn assert_same_secrets(loaded: &AgentSecrets, expected: &AgentSecrets) {
+        assert_eq!(loaded.identity_seed, expected.identity_seed);
+        let ns = loaded.networks.get(&Uuid::from_u128(42)).unwrap();
         assert_eq!(ns.join_secret, "deadbeef");
         assert_eq!(ns.doc_ticket.as_deref(), Some("ticket"));
+        assert_eq!(ns.coordinator_signing_key.as_deref(), Some("signing-key"));
+        assert_eq!(ns.network_grant.as_deref(), Some("{}"));
+        assert_eq!(ns.content_key.as_deref(), Some("content-key"));
+        let auth = loaded.auth.as_ref().unwrap();
+        assert_eq!(auth.access_token, "access-token");
+        assert_eq!(auth.refresh_token.as_deref(), Some("refresh-token"));
         assert_eq!(
             loaded
                 .relay_auth
@@ -616,21 +683,199 @@ mod tests {
                 .map(String::as_str),
             Some("relay-secret")
         );
-        let public = std::fs::read_to_string(paths.state_file())
-            .ok()
-            .unwrap_or_default();
-        assert!(!public.contains("relay-secret"));
-        let toml_path = paths.config_toml_file();
-        if toml_path.exists() {
-            let toml = std::fs::read_to_string(toml_path).unwrap();
-            assert!(!toml.contains("relay-secret"));
+    }
+
+    /// The state dir must hold exactly `state.enc`: no sidecar, no temp file.
+    fn assert_single_sealed_file(paths: &StatePaths) {
+        let names: Vec<String> = std::fs::read_dir(paths.root())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(names, vec!["state.enc".to_string()]);
+    }
+
+    fn roundtrip(tier: SealTier) {
+        let (_tmp, paths) = test_paths();
+        paths.ensure().unwrap();
+        let secrets = full_secrets();
+        assert_eq!(seal_secrets(&paths, &secrets, tier).unwrap(), tier);
+        assert_single_sealed_file(&paths);
+
+        let raw = std::fs::read(paths.secrets_file()).unwrap();
+        assert_eq!(&raw[..4], ENVELOPE_MAGIC);
+        let text = String::from_utf8_lossy(&raw);
+        for needle in ["deadbeef", "access-token", "relay-secret", "signing-key"] {
+            assert!(
+                !text.contains(needle),
+                "plaintext payload leaked into state.enc"
+            );
         }
-        let _ = policy;
+
+        let (loaded, loaded_tier) = load_secrets(&paths).unwrap();
+        assert_eq!(loaded_tier, tier);
+        assert_same_secrets(&loaded, &secrets);
+    }
+
+    #[test]
+    fn roundtrip_plaintext_tier() {
+        roundtrip(SealTier::Plaintext);
+    }
+
+    #[test]
+    fn roundtrip_derived_tier() {
+        roundtrip(SealTier::Derived);
+    }
+
+    #[test]
+    fn roundtrip_keystore_tier() {
+        let sealer = std::sync::Arc::new(MemorySealer { key: [7u8; 32] });
+        with_sealer(sealer, || roundtrip(SealTier::Keystore));
+    }
+
+    #[test]
+    fn save_secrets_honors_plaintext_policy() {
+        let (_tmp, paths) = test_paths();
+        let secrets = full_secrets();
+        let policy = SealPolicy {
+            allow_encrypt: false,
+        };
+        assert_eq!(
+            save_secrets(&paths, &secrets, policy).unwrap(),
+            SealTier::Plaintext
+        );
+        assert_single_sealed_file(&paths);
+        let (loaded, _) = load_secrets(&paths).unwrap();
+        assert_same_secrets(&loaded, &secrets);
+    }
+
+    #[test]
+    fn every_flipped_byte_is_rejected() {
+        let (_tmp, paths) = test_paths();
+        paths.ensure().unwrap();
+        seal_secrets(&paths, &full_secrets(), SealTier::Plaintext).unwrap();
+        let original = std::fs::read(paths.secrets_file()).unwrap();
+        for i in 0..original.len() {
+            let mut tampered = original.clone();
+            tampered[i] ^= 0x01;
+            std::fs::write(paths.secrets_file(), &tampered).unwrap();
+            assert!(
+                load_secrets(&paths).is_err(),
+                "flipping byte {i} must not open"
+            );
+        }
+    }
+
+    #[test]
+    fn every_truncation_is_rejected() {
+        let (_tmp, paths) = test_paths();
+        paths.ensure().unwrap();
+        seal_secrets(&paths, &full_secrets(), SealTier::Plaintext).unwrap();
+        let original = std::fs::read(paths.secrets_file()).unwrap();
+        for len in 0..original.len() {
+            std::fs::write(paths.secrets_file(), &original[..len]).unwrap();
+            assert!(
+                load_secrets(&paths).is_err(),
+                "truncation to {len} bytes must not open"
+            );
+        }
+    }
+
+    #[test]
+    fn header_swap_between_files_is_rejected() {
+        // Splice the header of one sealed file onto another file's ciphertext,
+        // mimicking a torn update across the two halves.
+        let (_tmp, paths) = test_paths();
+        paths.ensure().unwrap();
+        seal_secrets(&paths, &full_secrets(), SealTier::Plaintext).unwrap();
+        let first = std::fs::read(paths.secrets_file()).unwrap();
+        seal_secrets(&paths, &full_secrets(), SealTier::Plaintext).unwrap();
+        let second = std::fs::read(paths.secrets_file()).unwrap();
+
+        let first_env = parse_envelope(&first).unwrap();
+        let second_env = parse_envelope(&second).unwrap();
+        let mut spliced = first_env.aad.to_vec();
+        spliced.extend_from_slice(second_env.nonce);
+        spliced.extend_from_slice(second_env.ciphertext);
+        std::fs::write(paths.secrets_file(), &spliced).unwrap();
+        assert!(load_secrets(&paths).is_err());
+    }
+
+    #[test]
+    fn unknown_envelope_version_is_rejected() {
+        let (_tmp, paths) = test_paths();
+        paths.ensure().unwrap();
+        seal_secrets(&paths, &full_secrets(), SealTier::Plaintext).unwrap();
+        let mut raw = std::fs::read(paths.secrets_file()).unwrap();
+        raw[ENVELOPE_MAGIC.len()] = ENVELOPE_VERSION + 1;
+        std::fs::write(paths.secrets_file(), &raw).unwrap();
+        let err = load_secrets(&paths).err().unwrap().to_string();
+        assert!(err.contains("unsupported state.enc version"), "{err}");
+        assert!(err.contains("reset or re-enroll"), "{err}");
+    }
+
+    #[test]
+    fn oversized_header_length_is_rejected() {
+        let mut raw = ENVELOPE_MAGIC.to_vec();
+        raw.push(ENVELOPE_VERSION);
+        raw.extend_from_slice(&u32::MAX.to_be_bytes());
+        let err = parse_envelope(&raw).err().unwrap().to_string();
+        assert!(err.contains("header too large"), "{err}");
+    }
+
+    #[test]
+    fn foreign_file_is_rejected() {
+        let (_tmp, paths) = test_paths();
+        paths.ensure().unwrap();
+        std::fs::write(paths.secrets_file(), [0u8; 64]).unwrap();
+        let err = load_secrets(&paths).err().unwrap().to_string();
+        assert!(err.contains("not a recognized sealed state file"), "{err}");
+    }
+
+    #[test]
+    fn clear_secrets_removes_sealed_file() {
+        let (_tmp, paths) = test_paths();
+        paths.ensure().unwrap();
+        seal_secrets(&paths, &full_secrets(), SealTier::Plaintext).unwrap();
+        clear_secrets(&paths).unwrap();
+        assert!(!secrets_exist(&paths));
+    }
+
+    #[test]
+    fn agent_secrets_zeroize_wipes_every_field() {
+        let mut secrets = full_secrets();
+        secrets.zeroize();
+        assert_eq!(secrets.identity_seed, [0u8; 32]);
+        assert!(secrets.networks.is_empty());
+        assert!(secrets.auth.is_none());
+        assert!(secrets.relay_auth.is_empty());
+    }
+
+    #[test]
+    fn network_secrets_zeroize_wipes_every_field() {
+        let mut ns = full_secrets()
+            .networks
+            .remove(&Uuid::from_u128(42))
+            .unwrap();
+        ns.zeroize();
+        assert!(ns.join_secret.is_empty());
+        assert!(ns.doc_ticket.is_none());
+        assert!(ns.coordinator_signing_key.is_none());
+        assert!(ns.network_grant.is_none());
+        assert!(ns.content_key.is_none());
+    }
+
+    #[test]
+    fn cli_auth_tokens_zeroize_wipes_tokens() {
+        let mut auth = full_secrets().auth.take().unwrap();
+        auth.zeroize();
+        assert!(auth.access_token.is_empty());
+        assert!(auth.refresh_token.is_none());
+        assert!(auth.management_url.is_empty());
     }
 
     #[cfg(unix)]
     #[test]
-    fn sealed_files_replace_symlinks_without_following_them() {
+    fn sealed_file_replaces_symlink_without_following_it() {
         use std::os::unix::fs::{MetadataExt, symlink};
 
         let (_tmp, paths) = test_paths();
@@ -638,26 +883,23 @@ mod tests {
         let victim = paths.root().join("victim");
         std::fs::write(&victim, b"do not overwrite").unwrap();
         symlink(&victim, paths.secrets_file()).unwrap();
-        symlink(&victim, paths.secrets_meta_file()).unwrap();
 
         seal_secrets(&paths, &sample_secrets(), SealTier::Plaintext).unwrap();
 
         assert_eq!(std::fs::read(&victim).unwrap(), b"do not overwrite");
-        for path in [paths.secrets_file(), paths.secrets_meta_file()] {
-            let metadata = std::fs::symlink_metadata(path).unwrap();
-            assert!(metadata.file_type().is_file());
-            assert_eq!(metadata.mode() & 0o777, 0o600);
-        }
+        let metadata = std::fs::symlink_metadata(paths.secrets_file()).unwrap();
+        assert!(metadata.file_type().is_file());
+        assert_eq!(metadata.mode() & 0o777, 0o600);
     }
 
     #[test]
     fn derived_wrap_roundtrip() {
         let salt = random_salt();
         let key = derived::derive_wrap_key(&salt).unwrap();
-        let dek = Key::<Aes256Gcm>::generate();
-        let wrapped = wrap_dek(&key, dek.as_slice()).unwrap();
+        let dek: [u8; 32] = rand::random();
+        let wrapped = wrap_dek(&key, &dek).unwrap();
         let out = unwrap_dek(&key, &wrapped).unwrap();
-        assert_eq!(out.as_slice(), dek.as_slice());
+        assert_eq!(*out, dek);
     }
 
     #[test]
@@ -666,30 +908,15 @@ mod tests {
         let salt = random_salt();
         let key_before =
             derived::derive_wrap_key_for_machine(&machine_id_before_reboot, &salt).unwrap();
-        let dek = Key::<Aes256Gcm>::generate();
-        let wrapped = wrap_dek(&key_before, dek.as_slice()).unwrap();
+        let dek: [u8; 32] = rand::random();
+        let wrapped = wrap_dek(&key_before, &dek).unwrap();
 
         let machine_id_after_reboot = machine_id_before_reboot.clone();
         let key_after =
             derived::derive_wrap_key_for_machine(&machine_id_after_reboot, &salt).unwrap();
         let unwrapped = unwrap_dek(&key_after, &wrapped).unwrap();
 
-        assert_eq!(unwrapped.as_slice(), dek.as_slice());
-    }
-
-    #[test]
-    fn old_metadata_is_rejected_without_compatibility_fallback() {
-        let meta = SealMeta {
-            version: META_VERSION - 1,
-            tier: SealTier::Derived,
-            salt_hex: Some(hex::encode(random_salt())),
-            wrapped_dek_hex: Some("00".into()),
-            dek_hex: None,
-        };
-
-        let error = validate_meta(&meta).unwrap_err().to_string();
-        assert!(error.contains("unsupported seal metadata version 1"));
-        assert!(error.contains("reset or re-enroll"));
+        assert_eq!(*unwrapped, dek);
     }
 
     static SEALER_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
@@ -705,7 +932,7 @@ mod tests {
         }
 
         fn unwrap(&self, wrapped: &[u8]) -> Result<Vec<u8>, SealError> {
-            if wrapped.len() < 12 + 16 {
+            if wrapped.len() < NONCE_LEN + TAG_LEN {
                 return Err(SealError::new(
                     SealErrorKind::CiphertextInvalid,
                     "wrapped DEK too short",
@@ -799,16 +1026,20 @@ mod tests {
         with_sealer(sealer, || {
             let (_tmp, paths) = test_paths();
             seal_secrets(&paths, &sample_secrets(), SealTier::Keystore).unwrap();
-            let mut meta: SealMeta =
-                serde_json::from_slice(&std::fs::read(paths.secrets_meta_file()).unwrap()).unwrap();
-            let mut wrapped = hex::decode(meta.wrapped_dek_hex.as_ref().unwrap()).unwrap();
+            let raw = std::fs::read(paths.secrets_file()).unwrap();
+            let envelope = parse_envelope(&raw).unwrap();
+            let SealHeader::Keystore { wrapped_dek_hex } = &envelope.header else {
+                panic!("expected keystore header");
+            };
+            let mut wrapped = hex::decode(wrapped_dek_hex).unwrap();
             *wrapped.last_mut().unwrap() ^= 0xff;
-            meta.wrapped_dek_hex = Some(hex::encode(wrapped));
-            std::fs::write(
-                paths.secrets_meta_file(),
-                serde_json::to_vec_pretty(&meta).unwrap(),
-            )
-            .unwrap();
+            let header = SealHeader::Keystore {
+                wrapped_dek_hex: hex::encode(wrapped),
+            };
+            let mut tampered = envelope_prefix(&header).unwrap();
+            tampered.extend_from_slice(envelope.nonce);
+            tampered.extend_from_slice(envelope.ciphertext);
+            std::fs::write(paths.secrets_file(), tampered).unwrap();
             match load_secrets(&paths) {
                 Ok(_) => panic!("corrupt wrapped DEK must not open"),
                 Err(err) => assert_eq!(seal_kind(err), SealErrorKind::DecryptFailed),
@@ -847,7 +1078,7 @@ mod tests {
     }
 
     #[test]
-    fn keystore_inaccessible_on_startup_leaves_files() {
+    fn keystore_inaccessible_on_startup_leaves_file() {
         let sealer = std::sync::Arc::new(MemorySealer { key: [5u8; 32] });
         let (_tmp, paths) = test_paths();
         with_sealer(sealer, || {
@@ -861,26 +1092,13 @@ mod tests {
             Ok(_) => panic!("missing wrapping key must not open"),
             Err(err) => assert_eq!(seal_kind(err), SealErrorKind::KeyUnavailable),
         });
-        assert!(paths.secrets_file().is_file());
-        assert!(paths.secrets_meta_file().is_file());
+        assert_single_sealed_file(&paths);
     }
 
     #[test]
-    fn mobile_does_not_open_legacy_derived_state() {
+    fn mobile_does_not_open_derived_state() {
         let err = mobile_refuses_derived_tier(SealTier::Derived).unwrap_err();
         assert_eq!(err.kind, SealErrorKind::Unsupported);
         assert!(mobile_refuses_derived_tier(SealTier::Keystore).is_ok());
-    }
-
-    #[test]
-    fn partial_enc_without_meta_fails_cleanly() {
-        let (_tmp, paths) = test_paths();
-        paths.ensure().unwrap();
-        std::fs::write(paths.secrets_file(), [0u8; 40]).unwrap();
-        let err = match load_secrets(&paths) {
-            Ok(_) => panic!("enc without meta must not open"),
-            Err(err) => err.to_string(),
-        };
-        assert!(err.contains("state.enc.meta") || err.contains("read"));
     }
 }

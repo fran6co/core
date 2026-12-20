@@ -31,7 +31,7 @@ pub fn wrap_dek_tpm(dek: &[u8]) -> anyhow::Result<Vec<u8>> {
 
 #[cfg(windows)]
 pub fn unwrap_dek_tpm(wrapped: &[u8]) -> anyhow::Result<[u8; 32]> {
-    let plain = windows_dpapi::unprotect(wrapped)?;
+    let plain = zeroize::Zeroizing::new(windows_dpapi::unprotect(wrapped)?);
     if plain.len() != 32 {
         bail!("DPAPI unwrapped DEK wrong length");
     }
@@ -141,8 +141,10 @@ mod windows_dpapi {
             )
         }
         .context("CryptUnprotectData failed")?;
-        let slice = unsafe { std::slice::from_raw_parts(out.pbData, out.cbData as usize) };
+        // SAFETY: on success the OS owns `out.cbData` bytes at `out.pbData` until LocalFree.
+        let slice = unsafe { std::slice::from_raw_parts_mut(out.pbData, out.cbData as usize) };
         let v = slice.to_vec();
+        zeroize::Zeroize::zeroize(slice);
         unsafe {
             let _ = LocalFree(Some(HLOCAL(out.pbData as _)));
         }
@@ -168,8 +170,9 @@ mod macos_keychain {
     }
 
     pub fn load() -> anyhow::Result<[u8; 32]> {
-        let data =
-            get_generic_password(SERVICE, ACCOUNT).context("Keychain get_generic_password")?;
+        let data = zeroize::Zeroizing::new(
+            get_generic_password(SERVICE, ACCOUNT).context("Keychain get_generic_password")?,
+        );
         if data.len() != 32 {
             bail!("Keychain DEK wrong length");
         }
