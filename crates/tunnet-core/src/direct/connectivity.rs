@@ -303,20 +303,185 @@ pub fn apply_overlay_addr_filter(builder: Builder, overlay_nets: &[Ipv4Net]) -> 
     builder.direct_addr_filter(OverlayCandidateFilter(overlay_nets.to_vec()))
 }
 
+/// Drop relay URLs that `policy` does not allow, keeping non-relay addresses.
+pub fn restrict_dial_relays(mut addr: EndpointAddr, policy: &EffectiveRelayPolicy) -> EndpointAddr {
+    match policy {
+        EffectiveRelayPolicy::N0 => {}
+        EffectiveRelayPolicy::Disabled => addr.addrs.retain(|a| !a.is_relay()),
+        EffectiveRelayPolicy::Custom(relays) => addr.addrs.retain(|a| match a {
+            TransportAddr::Relay(url) => relays
+                .iter()
+                .any(|r| r.url.parse::<iroh::RelayUrl>().is_ok_and(|r| &r == url)),
+            _ => true,
+        }),
+    }
+    addr
+}
+
+/// Live relay policy used to filter peer addresses returned by address lookup.
+#[derive(Debug, Clone)]
+pub struct RelayPolicyFilter(Arc<parking_lot::RwLock<EffectiveRelayPolicy>>);
+
+impl RelayPolicyFilter {
+    pub fn new(policy: EffectiveRelayPolicy) -> Self {
+        Self(Arc::new(parking_lot::RwLock::new(policy)))
+    }
+
+    pub fn update(&self, policy: EffectiveRelayPolicy) {
+        *self.0.write() = policy;
+    }
+
+    pub fn current(&self) -> EffectiveRelayPolicy {
+        self.0.read().clone()
+    }
+
+    pub fn filter_endpoint_addr(&self, addr: EndpointAddr) -> EndpointAddr {
+        let policy = self.0.read();
+        restrict_dial_relays(addr, &policy)
+    }
+
+    /// Filter relay addresses out of an address-lookup item according to the
+    /// current policy. Returns `None` if no transport addresses remain.
+    pub fn filter_lookup_item(
+        &self,
+        item: iroh::address_lookup::Item,
+    ) -> Option<iroh::address_lookup::Item> {
+        let policy = self.0.read().clone();
+        if matches!(policy, EffectiveRelayPolicy::N0) {
+            return Some(item);
+        }
+        let filtered_addrs: Vec<TransportAddr> = item
+            .addrs()
+            .filter(|addr| match addr {
+                TransportAddr::Relay(url) => match &policy {
+                    EffectiveRelayPolicy::N0 => true,
+                    EffectiveRelayPolicy::Disabled => false,
+                    EffectiveRelayPolicy::Custom(relays) => relays
+                        .iter()
+                        .any(|r| r.url.parse::<iroh::RelayUrl>().is_ok_and(|r| &r == url)),
+                },
+                _ => true,
+            })
+            .cloned()
+            .collect();
+        if filtered_addrs.is_empty() {
+            return None;
+        }
+        let mut data = iroh::address_lookup::EndpointData::new(filtered_addrs);
+        if let Some(user_data) = item.user_data() {
+            data = data.with_user_data(user_data.clone());
+        }
+        let info = iroh::address_lookup::EndpointInfo::from_parts(item.endpoint_id(), data);
+        Some(iroh::address_lookup::Item::new(
+            info,
+            item.provenance(),
+            item.last_updated(),
+        ))
+    }
+}
+
+/// Wraps an [`iroh::address_lookup::AddressLookupBuilder`] so resolved peer
+/// relay URLs outside [`RelayPolicyFilter`] are stripped before iroh dials them.
+#[derive(Debug, Clone)]
+pub struct RelayFilteredLookupBuilder<B> {
+    inner: B,
+    filter: RelayPolicyFilter,
+}
+
+impl<B> RelayFilteredLookupBuilder<B> {
+    pub fn new(inner: B, filter: RelayPolicyFilter) -> Self {
+        Self { inner, filter }
+    }
+}
+
+impl<B: iroh::address_lookup::AddressLookupBuilder> iroh::address_lookup::AddressLookupBuilder
+    for RelayFilteredLookupBuilder<B>
+{
+    fn into_address_lookup(
+        self,
+        endpoint: &Endpoint,
+    ) -> Result<
+        impl iroh::address_lookup::AddressLookup,
+        iroh::address_lookup::AddressLookupBuilderError,
+    > {
+        let inner = self.inner.into_address_lookup(endpoint)?;
+        Ok(RelayFilteredLookup {
+            inner,
+            filter: self.filter,
+        })
+    }
+}
+
+/// [`iroh::address_lookup::AddressLookup`] wrapper that filters resolved relay
+/// URLs against a live [`RelayPolicyFilter`].
+#[derive(Debug, Clone)]
+pub struct RelayFilteredLookup<L> {
+    inner: L,
+    filter: RelayPolicyFilter,
+}
+
+impl<L> RelayFilteredLookup<L> {
+    pub fn new(inner: L, filter: RelayPolicyFilter) -> Self {
+        Self { inner, filter }
+    }
+}
+
+impl<L: iroh::address_lookup::AddressLookup> iroh::address_lookup::AddressLookup
+    for RelayFilteredLookup<L>
+{
+    fn publish(&self, data: &iroh::address_lookup::EndpointData) {
+        self.inner.publish(data);
+    }
+
+    fn resolve(
+        &self,
+        endpoint_id: iroh::EndpointId,
+    ) -> Option<
+        futures_util::stream::BoxStream<
+            'static,
+            Result<iroh::address_lookup::Item, iroh::address_lookup::Error>,
+        >,
+    > {
+        use futures_util::StreamExt;
+        let stream = self.inner.resolve(endpoint_id)?;
+        let filter = self.filter.clone();
+        Some(Box::pin(stream.filter_map(move |res| {
+            let out = match res {
+                Ok(item) => filter.filter_lookup_item(item).map(Ok),
+                Err(err) => Some(Err(err)),
+            };
+            std::future::ready(out)
+        })))
+    }
+}
+
 /// Attach address-lookup services independently of relay policy.
 pub fn apply_connectivity(builder: Builder, opts: &ConnectivityOptions) -> Builder {
+    let filter = RelayPolicyFilter::new(opts.relay.clone());
+    apply_connectivity_with_filter(builder, opts, &filter)
+}
+
+/// Attach address-lookup services with a shared live [`RelayPolicyFilter`].
+pub fn apply_connectivity_with_filter(
+    builder: Builder,
+    opts: &ConnectivityOptions,
+    filter: &RelayPolicyFilter,
+) -> Builder {
     #[cfg(feature = "direct")]
     {
         let mut builder = builder;
         if opts.discovery.enable_dht {
             tracing::info!("Mainline DHT address lookup enabled");
-            builder = builder.address_lookup(DhtAddressLookup::builder());
+            builder = builder.address_lookup(RelayFilteredLookupBuilder::new(
+                DhtAddressLookup::builder(),
+                filter.clone(),
+            ));
         }
-        apply_mdns(builder, opts.discovery.enable_mdns)
+        apply_mdns(builder, opts.discovery.enable_mdns, filter.clone())
     }
     #[cfg(not(feature = "direct"))]
     {
-        let _ = opts;
+        let _ = (opts, filter);
         builder
     }
 }
@@ -531,5 +696,103 @@ mod tests {
         assert!(!ips
             .iter()
             .any(|a| a.ip() == std::net::IpAddr::V4(tunnet_common::VirtualResolverEndpoint::IP)));
+    }
+
+    #[tokio::test]
+    async fn relay_filtered_lookup_enforces_policy_and_follows_updates() {
+        use futures_util::StreamExt;
+        use iroh::address_lookup::AddressLookup;
+        use iroh::address_lookup::memory::MemoryLookup;
+
+        let peer = iroh::SecretKey::generate().public();
+        let allowed_a: iroh::RelayUrl = "https://a.example.com".parse().unwrap();
+        let allowed_b: iroh::RelayUrl = "https://b.example.com".parse().unwrap();
+        let disallowed: iroh::RelayUrl = "https://n0.example.com".parse().unwrap();
+        let lan: std::net::SocketAddr = "192.168.1.10:11204".parse().unwrap();
+
+        let mem = MemoryLookup::with_provenance("mdns");
+        mem.add_endpoint_info(
+            EndpointAddr::new(peer)
+                .with_relay_url(allowed_a.clone())
+                .with_relay_url(disallowed.clone())
+                .with_ip_addr(lan),
+        );
+
+        // Custom(A): keeps A and LAN IP, strips disallowed.
+        let filter = RelayPolicyFilter::new(EffectiveRelayPolicy::Custom(vec![custom_relay(
+            "https://a.example.com",
+            None,
+            false,
+        )]));
+        let lookup = RelayFilteredLookup::new(mem.clone(), filter.clone());
+
+        let item = lookup
+            .resolve(peer)
+            .unwrap()
+            .next()
+            .await
+            .expect("item")
+            .unwrap();
+        assert_eq!(item.provenance(), "mdns");
+        assert_eq!(
+            item.relay_urls().cloned().collect::<Vec<_>>(),
+            vec![allowed_a.clone()]
+        );
+        assert_eq!(item.ip_addrs().copied().collect::<Vec<_>>(), vec![lan]);
+
+        // Live update to Custom(B): neither A nor disallowed is allowed; LAN IP stays.
+        filter.update(EffectiveRelayPolicy::Custom(vec![custom_relay(
+            "https://b.example.com",
+            None,
+            false,
+        )]));
+        let item = lookup
+            .resolve(peer)
+            .unwrap()
+            .next()
+            .await
+            .expect("item")
+            .unwrap();
+        assert_eq!(item.relay_urls().count(), 0);
+        assert_eq!(item.ip_addrs().copied().collect::<Vec<_>>(), vec![lan]);
+
+        // Live update to Disabled: drops all relay URLs, keeps LAN IP.
+        filter.update(EffectiveRelayPolicy::Disabled);
+        let item = lookup
+            .resolve(peer)
+            .unwrap()
+            .next()
+            .await
+            .expect("item")
+            .unwrap();
+        assert_eq!(item.relay_urls().count(), 0);
+        assert_eq!(item.ip_addrs().copied().collect::<Vec<_>>(), vec![lan]);
+
+        // Relay-only peer with only disallowed relays yields no item at all.
+        let relay_only_peer = iroh::SecretKey::generate().public();
+        mem.add_endpoint_info(
+            EndpointAddr::new(relay_only_peer)
+                .with_relay_url(allowed_b)
+                .with_relay_url(disallowed),
+        );
+        assert!(
+            lookup
+                .resolve(relay_only_peer)
+                .unwrap()
+                .next()
+                .await
+                .is_none()
+        );
+
+        // Live update to N0: passes everything through unchanged.
+        filter.update(EffectiveRelayPolicy::N0);
+        let item = lookup
+            .resolve(relay_only_peer)
+            .unwrap()
+            .next()
+            .await
+            .expect("item")
+            .unwrap();
+        assert_eq!(item.relay_urls().count(), 2);
     }
 }

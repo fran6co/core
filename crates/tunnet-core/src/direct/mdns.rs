@@ -7,11 +7,17 @@
 use iroh::endpoint::Builder;
 use iroh_mdns_address_lookup::MdnsAddressLookup;
 
-/// Attach mDNS address lookup to an endpoint builder when enabled.
-pub fn apply_mdns(builder: Builder, enable: bool) -> Builder {
+use super::connectivity::{RelayFilteredLookupBuilder, RelayPolicyFilter};
+
+/// Attach mDNS address lookup to an endpoint builder when enabled, filtering
+/// resolved relay URLs against `filter`.
+pub fn apply_mdns(builder: Builder, enable: bool, filter: RelayPolicyFilter) -> Builder {
     if enable {
         tracing::info!("mDNS local address lookup enabled");
-        builder.address_lookup(MdnsAddressLookup::builder())
+        builder.address_lookup(RelayFilteredLookupBuilder::new(
+            MdnsAddressLookup::builder(),
+            filter,
+        ))
     } else {
         tracing::info!("mDNS local address lookup disabled");
         builder

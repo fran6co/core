@@ -23,6 +23,8 @@ use crate::acl::SelfIdentity;
 use crate::control::{SignedClient, basic_metadata};
 #[cfg(feature = "direct")]
 use crate::direct::PresenceTable;
+#[cfg(feature = "managed")]
+use crate::direct::apply_connectivity;
 #[cfg(feature = "direct")]
 use crate::direct::{
     AUTH_ALPN, AuthCache, CONNECT_ALPN, DirectAuthHook, DirectAuthority, DocsBootstrap,
@@ -32,9 +34,11 @@ use crate::direct::{
 };
 #[cfg(any(feature = "managed", feature = "direct"))]
 use crate::direct::{
-    ConnectivityOptions, DiscoveryOptions, apply_connectivity, apply_overlay_addr_filter,
-    endpoint_builder, relay_auth_denied_detail,
+    ConnectivityOptions, DiscoveryOptions, apply_overlay_addr_filter, endpoint_builder,
+    relay_auth_denied_detail,
 };
+#[cfg(feature = "direct")]
+use crate::direct::{RelayPolicyFilter, apply_connectivity_with_filter};
 use crate::identity::AgentIdentity;
 use crate::iroh_pool::ConnPool;
 use crate::routing::RoutingTable;
@@ -613,6 +617,7 @@ impl CoreNode {
         );
 
         let secret = SecretKey::from_bytes(&identity.secret_bytes);
+        let relay_filter = RelayPolicyFilter::new(connectivity.relay.clone());
         let builder = endpoint_builder(&connectivity)
             .secret_key(secret)
             .alpns(alpns)
@@ -621,14 +626,17 @@ impl CoreNode {
             .iter()
             .map(|d| d.genesis.address_plan.peer_cidr)
             .collect();
-        let endpoint =
-            apply_overlay_addr_filter(apply_connectivity(builder, &connectivity), &overlay)
-                .bind()
-                .await
-                .context("bind iroh endpoint (direct)")?;
+        let endpoint = apply_overlay_addr_filter(
+            apply_connectivity_with_filter(builder, &connectivity, &relay_filter),
+            &overlay,
+        )
+        .bind()
+        .await
+        .context("bind iroh endpoint (direct)")?;
         let direct_relay = crate::direct::DirectRelayRuntime::new(
             cfg.direct_relay.clone(),
             endpoint.clone(),
+            relay_filter,
             relay_cells.clone(),
             relay_resolution,
         );

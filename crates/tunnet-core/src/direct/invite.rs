@@ -4,7 +4,7 @@
 //! enforces [`InviteAdmission`]; the copy in the token is informational.
 
 use anyhow::Context;
-use iroh::{EndpointAddr, EndpointId, TransportAddr};
+use iroh::{EndpointAddr, EndpointId};
 use tunnet_common::EffectiveRelayPolicy;
 use tunnet_common::invite::{Invite, decode_invite_payload};
 pub use tunnet_common::invite::{InviteAdmission, encode_invite};
@@ -44,23 +44,9 @@ pub fn join_dial_addr(
     };
     // Restrict first: dropping IPs for a relay the policy then removes would
     // leave nothing to dial.
-    Ok(join_handshake_addr(restrict_dial_relays(addr, policy)))
-}
-
-/// Drop relay URLs the joiner's relay policy does not allow, so a fail-closed
-/// join never contacts a relay outside its network's policy.
-fn restrict_dial_relays(mut addr: EndpointAddr, policy: &EffectiveRelayPolicy) -> EndpointAddr {
-    match policy {
-        EffectiveRelayPolicy::N0 => {}
-        EffectiveRelayPolicy::Disabled => addr.addrs.retain(|a| !a.is_relay()),
-        EffectiveRelayPolicy::Custom(relays) => addr.addrs.retain(|a| match a {
-            TransportAddr::Relay(url) => relays
-                .iter()
-                .any(|r| r.url.parse::<iroh::RelayUrl>().is_ok_and(|r| &r == url)),
-            _ => true,
-        }),
-    }
-    addr
+    Ok(join_handshake_addr(
+        super::connectivity::restrict_dial_relays(addr, policy),
+    ))
 }
 
 /// Drop IP candidates when a relay is present so the handshake can use it.
@@ -311,6 +297,7 @@ mod tests {
 
     #[test]
     fn restrict_dial_relays_follows_policy() {
+        use super::super::connectivity::restrict_dial_relays;
         use tunnet_common::ConnectivityRelayConfig;
         let id = iroh::SecretKey::generate().public();
         let ours: iroh::RelayUrl = "https://relay.example.com".parse().unwrap();

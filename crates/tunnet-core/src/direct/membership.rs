@@ -53,22 +53,29 @@ use crate::direct::relay_docs::{
 use crate::routing::RoutingTable;
 use crate::state::{DirectState, StatePaths};
 
-fn peers_for_sync(nodes: Vec<EndpointAddr>, self_endpoint_id: &str) -> Vec<EndpointAddr> {
-    let Ok(self_id) = EndpointId::from_str(self_endpoint_id) else {
-        return nodes;
-    };
-    nodes.into_iter().filter(|n| n.id != self_id).collect()
+fn peers_for_sync(
+    nodes: Vec<EndpointAddr>,
+    self_endpoint_id: &str,
+    relay_policy: &tunnet_common::EffectiveRelayPolicy,
+) -> Vec<EndpointAddr> {
+    let self_id = EndpointId::from_str(self_endpoint_id).ok();
+    nodes
+        .into_iter()
+        .filter(|n| self_id.is_none_or(|id| n.id != id))
+        .map(|n| super::connectivity::restrict_dial_relays(n, relay_policy))
+        .collect()
 }
 
 async fn open_membership_replica(
     docs: &Docs,
     direct: &DirectState,
     self_endpoint_id: &str,
+    relay_policy: &tunnet_common::EffectiveRelayPolicy,
 ) -> anyhow::Result<(Doc, Option<String>, Option<String>)> {
     if let Some(ticket_str) = &direct.doc_ticket {
         let ticket = DocTicket::from_str(ticket_str).context("parse doc_ticket")?;
         let capability = ticket.capability;
-        let peers = peers_for_sync(ticket.nodes, self_endpoint_id);
+        let peers = peers_for_sync(ticket.nodes, self_endpoint_id, relay_policy);
         if !peers.is_empty() {
             let (doc, _events) = docs
                 .import_and_subscribe(DocTicket::new(capability, peers))
@@ -342,8 +349,12 @@ impl DocsMembership {
         let network_epoch = Arc::new(AtomicU64::new(direct.network_epoch));
         let revoked = Arc::new(Mutex::new(HashSet::new()));
 
+        let relay_policy = relay_runtime
+            .as_ref()
+            .map(|rt| rt.status().policy)
+            .unwrap_or(tunnet_common::EffectiveRelayPolicy::N0);
         let (doc, created_ticket, namespace_str) =
-            open_membership_replica(&docs, direct, self_endpoint_id).await?;
+            open_membership_replica(&docs, direct, self_endpoint_id, &relay_policy).await?;
 
         let events = doc.subscribe().await.context("subscribe doc")?;
 
@@ -1306,6 +1317,7 @@ mod tests {
         let peers = peers_for_sync(
             vec![EndpointAddr::new(me), EndpointAddr::new(other)],
             &me.to_string(),
+            &tunnet_common::EffectiveRelayPolicy::N0,
         );
         assert_eq!(peers.len(), 1);
         assert_eq!(peers[0].id, other);
@@ -1314,7 +1326,52 @@ mod tests {
     #[test]
     fn peers_for_sync_empty_when_ticket_is_only_self() {
         let me = endpoint(1);
-        let peers = peers_for_sync(vec![EndpointAddr::new(me)], &me.to_string());
+        let peers = peers_for_sync(
+            vec![EndpointAddr::new(me)],
+            &me.to_string(),
+            &tunnet_common::EffectiveRelayPolicy::N0,
+        );
         assert!(peers.is_empty());
+    }
+
+    #[test]
+    fn peers_for_sync_filters_disallowed_relays() {
+        let me = endpoint(1);
+        let other = endpoint(2);
+        let allowed: iroh::RelayUrl = "https://allowed.example.com".parse().unwrap();
+        let disallowed: iroh::RelayUrl = "https://n0.example.com".parse().unwrap();
+        let ip: std::net::SocketAddr = "192.168.1.5:11204".parse().unwrap();
+        let peer = EndpointAddr::new(other)
+            .with_relay_url(allowed.clone())
+            .with_relay_url(disallowed.clone())
+            .with_ip_addr(ip);
+
+        let custom = tunnet_common::EffectiveRelayPolicy::Custom(vec![
+            tunnet_common::ConnectivityRelayConfig {
+                url: allowed.to_string(),
+                region: None,
+                auth_token: None,
+                metering: false,
+            },
+        ]);
+        let peers = peers_for_sync(vec![peer.clone()], &me.to_string(), &custom);
+        assert_eq!(peers.len(), 1);
+        assert_eq!(
+            peers[0].relay_urls().cloned().collect::<Vec<_>>(),
+            vec![allowed]
+        );
+        assert_eq!(peers[0].ip_addrs().copied().collect::<Vec<_>>(), vec![ip]);
+
+        let disabled = peers_for_sync(
+            vec![peer],
+            &me.to_string(),
+            &tunnet_common::EffectiveRelayPolicy::Disabled,
+        );
+        assert_eq!(disabled.len(), 1);
+        assert_eq!(disabled[0].relay_urls().count(), 0);
+        assert_eq!(
+            disabled[0].ip_addrs().copied().collect::<Vec<_>>(),
+            vec![ip]
+        );
     }
 }

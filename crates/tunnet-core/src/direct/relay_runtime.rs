@@ -10,7 +10,7 @@ use parking_lot::{Mutex, RwLock};
 use tunnet_common::EffectiveRelayPolicy;
 use uuid::Uuid;
 
-use super::connectivity::relay_map_from_configs;
+use super::connectivity::{RelayPolicyFilter, relay_map_from_configs};
 use super::relay_docs::{KnownRelayConfig, RelayConfigCell, load_persisted_relay_config};
 use super::relay_policy::{
     DirectRelayInput, DirectRelayResolution, RelayDivergence, RelayResolveError,
@@ -31,7 +31,8 @@ pub struct DirectRelayStatus {
     /// the next start refuses until the config is fixed or the opt-in is set.
     pub local_config_conflict: bool,
     /// The endpoint was built for another relay kind (the n0 preset also adds
-    /// n0 DNS address lookup): restart to apply the policy fully.
+    /// n0 DNS address lookup, and `Disabled` omits the relay transport and
+    /// custom-relay lookup): restart to apply the policy fully.
     pub restart_required: bool,
 }
 
@@ -85,11 +86,46 @@ pub fn resolve_startup_relay(
     Ok(resolution)
 }
 
+/// Relay mode the endpoint was built with.
+///
+/// iroh creates no relay transport when built with `RelayMode::Disabled`, and
+/// the `N0` preset attaches n0 DNS address lookup; neither can be added or
+/// removed at runtime.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BuiltRelayKind {
+    N0,
+    Custom,
+    Disabled,
+}
+
+impl BuiltRelayKind {
+    fn from_policy(policy: &EffectiveRelayPolicy) -> Self {
+        match policy {
+            EffectiveRelayPolicy::N0 => Self::N0,
+            EffectiveRelayPolicy::Custom(_) => Self::Custom,
+            EffectiveRelayPolicy::Disabled => Self::Disabled,
+        }
+    }
+
+    fn requires_restart_for(self, next: &EffectiveRelayPolicy) -> bool {
+        !matches!(
+            (self, Self::from_policy(next)),
+            (Self::N0, Self::N0)
+                | (Self::Custom, Self::Custom)
+                | (Self::Custom, Self::Disabled)
+                | (Self::Disabled, Self::Disabled)
+        )
+    }
+}
+
 pub struct DirectRelayRuntime {
     input: DirectRelayInput,
     endpoint: Endpoint,
-    /// Relay kind the endpoint was built with (fixes the builder preset).
-    built_with_n0: bool,
+    /// Shared live filter applied to address lookups so peer relay URLs
+    /// outside the effective policy are dropped.
+    relay_filter: RelayPolicyFilter,
+    /// Relay kind the endpoint was built with (fixes transports and lookups).
+    built_kind: BuiltRelayKind,
     /// Every joined network, including ones whose runtime did not start.
     sources: Vec<RelayConfigCell>,
     status: Mutex<DirectRelayStatus>,
@@ -102,15 +138,18 @@ impl DirectRelayRuntime {
     pub fn new(
         input: DirectRelayInput,
         endpoint: Endpoint,
+        relay_filter: RelayPolicyFilter,
         sources: BTreeMap<Uuid, RelayConfigCell>,
         resolution: DirectRelayResolution,
     ) -> Arc<Self> {
         let sources: Vec<_> = sources.into_values().collect();
         let network = combined_network_policy(&sources);
+        relay_filter.update(resolution.policy.clone());
         Arc::new(Self {
             input,
             endpoint,
-            built_with_n0: resolution.policy.uses_n0_infrastructure(),
+            relay_filter,
+            built_kind: BuiltRelayKind::from_policy(&resolution.policy),
             sources,
             status: Mutex::new(DirectRelayStatus {
                 policy: resolution.policy,
@@ -127,6 +166,10 @@ impl DirectRelayRuntime {
         self.status.lock().clone()
     }
 
+    pub fn relay_filter(&self) -> &RelayPolicyFilter {
+        &self.relay_filter
+    }
+
     /// Re-resolve against the current network relay configs and update the
     /// endpoint's relay map in place.
     pub async fn reapply(&self) {
@@ -135,11 +178,12 @@ impl DirectRelayRuntime {
         if self.status.lock().network == network {
             return;
         }
-        let Some(next) = next_status(&self.input, network, self.built_with_n0) else {
+        let Some(next) = next_status(&self.input, network, self.built_kind) else {
             return;
         };
         let previous = self.status.lock().policy.clone();
         if next.policy != previous {
+            self.relay_filter.update(next.policy.clone());
             sync_relay_map(&self.endpoint, &previous, &next.policy).await;
             tracing::info!(
                 from = %describe_relay_policy(&previous),
@@ -160,7 +204,7 @@ impl DirectRelayRuntime {
 fn next_status(
     input: &DirectRelayInput,
     network: Option<EffectiveRelayPolicy>,
-    built_with_n0: bool,
+    built_kind: BuiltRelayKind,
 ) -> Option<DirectRelayStatus> {
     let local_choice = match input.local_choice() {
         Ok(choice) => choice,
@@ -191,7 +235,7 @@ fn next_status(
         }
     };
     Some(DirectRelayStatus {
-        restart_required: built_with_n0 != policy.uses_n0_infrastructure(),
+        restart_required: built_kind.requires_restart_for(&policy),
         policy,
         network,
         divergence,
@@ -258,13 +302,77 @@ mod tests {
     #[test]
     fn follow_network_tracks_changes() {
         let input = DirectRelayInput::default();
-        let s = next_status(&input, Some(custom("https://a.example.com")), true).unwrap();
+        let s = next_status(
+            &input,
+            Some(custom("https://a.example.com")),
+            BuiltRelayKind::N0,
+        )
+        .unwrap();
         assert_eq!(s.policy, custom("https://a.example.com"));
         assert!(s.restart_required, "built with n0, now custom");
         assert!(!s.local_config_conflict);
-        let s = next_status(&input, None, true).unwrap();
+        let s = next_status(&input, None, BuiltRelayKind::N0).unwrap();
         assert_eq!(s.policy, EffectiveRelayPolicy::N0);
         assert!(!s.restart_required);
+    }
+
+    #[test]
+    fn disabled_to_non_disabled_requires_restart() {
+        let input = DirectRelayInput::default();
+        let s = next_status(
+            &input,
+            Some(custom("https://a.example.com")),
+            BuiltRelayKind::Disabled,
+        )
+        .unwrap();
+        assert_eq!(s.policy, custom("https://a.example.com"));
+        assert!(s.restart_required, "built with disabled, now custom");
+
+        let s = next_status(
+            &input,
+            Some(EffectiveRelayPolicy::N0),
+            BuiltRelayKind::Disabled,
+        )
+        .unwrap();
+        assert_eq!(s.policy, EffectiveRelayPolicy::N0);
+        assert!(s.restart_required, "built with disabled, now n0");
+
+        let s = next_status(
+            &input,
+            Some(EffectiveRelayPolicy::Disabled),
+            BuiltRelayKind::Disabled,
+        )
+        .unwrap();
+        assert_eq!(s.policy, EffectiveRelayPolicy::Disabled);
+        assert!(!s.restart_required, "stayed disabled");
+    }
+
+    #[test]
+    fn custom_to_custom_or_disabled_applies_live_without_restart() {
+        let input = DirectRelayInput::default();
+        let s = next_status(
+            &input,
+            Some(custom("https://b.example.com")),
+            BuiltRelayKind::Custom,
+        )
+        .unwrap();
+        assert!(!s.restart_required);
+
+        let s = next_status(
+            &input,
+            Some(EffectiveRelayPolicy::Disabled),
+            BuiltRelayKind::Custom,
+        )
+        .unwrap();
+        assert!(!s.restart_required);
+
+        let s = next_status(
+            &input,
+            Some(EffectiveRelayPolicy::N0),
+            BuiltRelayKind::Custom,
+        )
+        .unwrap();
+        assert!(s.restart_required, "built with custom, now n0");
     }
 
     #[test]
@@ -273,7 +381,12 @@ mod tests {
             mode: DirectRelayMode::N0,
             ..Default::default()
         };
-        let s = next_status(&input, Some(EffectiveRelayPolicy::Disabled), true).unwrap();
+        let s = next_status(
+            &input,
+            Some(EffectiveRelayPolicy::Disabled),
+            BuiltRelayKind::N0,
+        )
+        .unwrap();
         assert_eq!(s.policy, EffectiveRelayPolicy::Disabled);
         assert!(s.local_config_conflict);
         assert!(s.divergence.is_none());
@@ -286,7 +399,12 @@ mod tests {
             allow_network_divergence: true,
             ..Default::default()
         };
-        let s = next_status(&input, Some(EffectiveRelayPolicy::Disabled), true).unwrap();
+        let s = next_status(
+            &input,
+            Some(EffectiveRelayPolicy::Disabled),
+            BuiltRelayKind::N0,
+        )
+        .unwrap();
         assert_eq!(s.policy, EffectiveRelayPolicy::N0);
         assert!(s.divergence.is_some());
         assert!(!s.local_config_conflict);
@@ -326,6 +444,7 @@ mod tests {
         let rt = DirectRelayRuntime::new(
             DirectRelayInput::default(),
             endpoint.clone(),
+            RelayPolicyFilter::new(initial.clone()),
             BTreeMap::from([(Uuid::nil(), cell.clone())]),
             DirectRelayResolution {
                 policy: initial,

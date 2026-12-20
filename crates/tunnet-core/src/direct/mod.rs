@@ -58,9 +58,10 @@ pub use auth::{
 pub use authority::{DirectAuthority, JoinDecision, JoinSnapshot, PendingJoin};
 #[cfg(any(feature = "direct", feature = "managed"))]
 pub use connectivity::{
-    ConnectivityOptions, DiscoveryOptions, apply_connectivity, apply_overlay_addr_filter,
-    endpoint_builder, relay_auth_denied_detail, relay_map_from_configs, relay_uses_n0_preset,
-    strip_overlay_addrs,
+    ConnectivityOptions, DiscoveryOptions, RelayFilteredLookup, RelayFilteredLookupBuilder,
+    RelayPolicyFilter, apply_connectivity, apply_connectivity_with_filter,
+    apply_overlay_addr_filter, endpoint_builder, relay_auth_denied_detail, relay_map_from_configs,
+    relay_uses_n0_preset, restrict_dial_relays, strip_overlay_addrs,
 };
 pub use contact::{contact_id_from_endpoint, contact_id_from_hex, is_contact_id, parse_contact_id};
 #[cfg(feature = "direct")]
