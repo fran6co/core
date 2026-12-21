@@ -16,7 +16,7 @@ use std::sync::{Arc, Mutex, Once};
 use std::thread::JoinHandle;
 
 use anyhow::{Context, Result, bail};
-use tunnet_agent::android_tun::{self, TunProvider, TunRequest};
+use tunnet_agent::host_tun::{self, TunProvider, TunRequest};
 use tunnet_agent::{
     AgentError, AgentErrorKind, JoinRequest, LatestSlot, PlatformSealer, SealError, SealErrorKind,
     WireNativeResult, clear_platform_sealer, sanitize_hostname, set_platform_sealer,
@@ -384,7 +384,7 @@ fn attach_or_start(
     provider: IosTunProvider,
     sealer: IosPlatformSealer,
 ) -> Result<()> {
-    android_tun::set_provider(Box::new(provider));
+    host_tun::set_provider(Box::new(provider));
     set_platform_sealer(Arc::new(sealer));
 
     let mut guard = SESSION.lock().unwrap_or_else(|e| e.into_inner());
@@ -402,7 +402,7 @@ fn attach_or_start(
             Ok(())
         }
         Err(e) => {
-            android_tun::clear_provider();
+            host_tun::clear_provider();
             Err(e)
         }
     }
@@ -469,7 +469,7 @@ pub extern "C" fn tunnet_mobile_stop() -> TunnetByteBuffer {
             let mut guard = SESSION.lock().unwrap_or_else(|e| e.into_inner());
             guard.take()
         };
-        android_tun::clear_provider();
+        host_tun::clear_provider();
         clear_platform_sealer();
         if let Some(session) = session {
             session.stop();
@@ -484,7 +484,7 @@ pub extern "C" fn tunnet_mobile_stop() -> TunnetByteBuffer {
 #[unsafe(no_mangle)]
 pub extern "C" fn tunnet_mobile_release_host() {
     let _ = catch_unwind(AssertUnwindSafe(|| {
-        android_tun::clear_provider();
+        host_tun::clear_provider();
     }));
 }
 
