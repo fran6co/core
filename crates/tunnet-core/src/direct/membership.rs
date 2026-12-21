@@ -988,9 +988,6 @@ impl DocsMembership {
                 min_epoch = min_epoch.max(epoch.network_epoch);
             }
         }
-        if min_epoch > 0 {
-            self.inner.network_epoch.store(min_epoch, Ordering::Relaxed);
-        }
 
         self.refresh_relay_config(&coord_vk).await?;
 
@@ -1021,7 +1018,6 @@ impl DocsMembership {
                 revoked.insert(endpoint_id.to_string());
             }
         }
-        *self.inner.revoked.lock() = revoked.clone();
 
         let stream = self
             .inner
@@ -1171,6 +1167,10 @@ impl DocsMembership {
             }
         }
         *self.inner.members.lock() = map;
+        *self.inner.revoked.lock() = revoked;
+        if min_epoch > 0 {
+            self.inner.network_epoch.store(min_epoch, Ordering::Relaxed);
+        }
         if let Some(record) = adopted_self {
             self.adopt_self_record(&record);
         }

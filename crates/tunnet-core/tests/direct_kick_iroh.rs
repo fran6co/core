@@ -483,17 +483,29 @@ async fn remaining_member_syncs_after_kick_adopts_grant_and_passes_auth() {
     .expect("Alice must adopt re-issued epoch 1 grant after syncing");
 
     tokio::time::timeout(Duration::from_secs(10), async {
-        while alice.docs.network_epoch() < 1
-            || !alice
+        loop {
+            let members: Vec<String> = alice
                 .docs
-                .revoked_snapshot()
-                .contains(&bob_entry.endpoint_id)
-        {
+                .snapshot_members()
+                .into_iter()
+                .map(|m| m.endpoint_id)
+                .collect();
+            if alice.docs.network_epoch() >= 1
+                && alice
+                    .docs
+                    .revoked_snapshot()
+                    .contains(&bob_entry.endpoint_id)
+                && members.contains(&coord.self_id)
+                && members.contains(&alice.self_id)
+                && !members.contains(&bob_entry.endpoint_id)
+            {
+                break;
+            }
             tokio::time::sleep(Duration::from_millis(25)).await;
         }
     })
     .await
-    .expect("Alice must sync epoch bump and Bob's revocation");
+    .expect("Alice must sync epoch bump, Bob's revocation, and surviving members");
 
     assert_eq!(adopted.network_epoch, 1);
     assert_eq!(alice.docs.network_epoch(), 1);
