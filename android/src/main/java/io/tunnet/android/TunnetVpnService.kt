@@ -80,6 +80,15 @@ class TunnetVpnService : VpnService() {
             return true
         }
 
+        fun requestEnroll(controlUrl: String, token: String): Boolean {
+            val service = running ?: return false
+            if (!service.alive || !service.desired.wanted || !service.agentAttached) {
+                return false
+            }
+            service.enrollNetwork(controlUrl, token)
+            return true
+        }
+
         internal fun publishSnapshotBytes(bytes: ByteArray) {
             _snapshotBytes.value = bytes
         }
@@ -201,6 +210,18 @@ class TunnetVpnService : VpnService() {
         when (val result = TunnetNative.join(invite, Build.MODEL ?: "android")) {
             TunnetNative.Result.Ok -> Log.i(TAG, "join issued")
             is TunnetNative.Result.Err -> Log.e(TAG, "join failed: ${result.message}")
+        }
+    }
+
+    fun enrollNetwork(controlUrl: String, token: String) {
+        scope.launch { issueEnroll(controlUrl, token) }
+    }
+
+    private suspend fun issueEnroll(controlUrl: String, token: String) {
+        if (!alive || !desired.wanted || !agentAttached || !coroutineContext.isActive) return
+        when (val result = TunnetNative.enroll(controlUrl, token, Build.MODEL ?: "android")) {
+            TunnetNative.Result.Ok -> Log.i(TAG, "enroll issued")
+            is TunnetNative.Result.Err -> Log.e(TAG, "enroll failed: ${result.message}")
         }
     }
 

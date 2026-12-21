@@ -42,6 +42,14 @@ object TunnetNative {
     fun join(inviteCode: String, hostname: String): Result =
         parse(nativeJoin(inviteCode, hostname))
 
+    /**
+     * Enroll into a Managed network with a control-plane token. Blocks until
+     * the device is admitted, which may wait for an admin's approval; the
+     * snapshot reports `LIFECYCLE_PENDING_APPROVAL` meanwhile.
+     */
+    fun enroll(controlUrl: String, token: String, hostname: String): Result =
+        parse(nativeEnroll(controlUrl, token, hostname))
+
     fun setLanAvailable(available: Boolean) {
         nativeSetLanAvailable(available)
     }
@@ -82,6 +90,7 @@ object TunnetNative {
     private external fun nativeStop(): ByteArray?
     private external fun nativeReleaseHost()
     private external fun nativeJoin(inviteCode: String, hostname: String): ByteArray?
+    private external fun nativeEnroll(controlUrl: String, token: String, hostname: String): ByteArray?
     private external fun nativeSetLanAvailable(available: Boolean)
     private external fun nativeSetSnapshotListener(listener: SnapshotListener?)
 }
