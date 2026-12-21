@@ -250,6 +250,59 @@ jobs:
             -destination "platform=iOS Simulator,id=${SIM_ID}" \
             CODE_SIGNING_ALLOWED=NO
 
+      - name: Install XcodeGen
+        run: brew install xcodegen
+
+      - name: Generate TunnetExample Xcode project
+        working-directory: ios/Example
+        run: xcodegen generate
+
+      - name: Build TunnetExample (iOS Simulator)
+        working-directory: ios/Example
+        run: |
+          SIM_ID=$(xcrun simctl list devices available -j | python3 -c '
+          import json, sys
+          data = json.load(sys.stdin)
+          for runtime, devices in sorted(data.get("devices", {}).items(), reverse=True):
+              if "iOS" not in runtime:
+                  continue
+              for d in devices:
+                  if d.get("isAvailable") and "iPhone" in d.get("name", ""):
+                      print(d["udid"])
+                      sys.exit(0)
+          sys.exit(1)
+          ')
+          echo "Using iOS Simulator UDID: ${SIM_ID}"
+          xcodebuild build \
+            -project TunnetExample.xcodeproj \
+            -scheme TunnetExample \
+            -destination "platform=iOS Simulator,id=${SIM_ID}" \
+            CODE_SIGNING_ALLOWED=NO
+
+      - name: Build unsigned TunnetExample IPA (iOS device)
+        working-directory: ios/Example
+        run: |
+          xcodebuild build \
+            -project TunnetExample.xcodeproj \
+            -scheme TunnetExample \
+            -configuration Release \
+            -sdk iphoneos \
+            -derivedDataPath build \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY=""
+          mkdir -p dist/Payload
+          cp -R build/Build/Products/Release-iphoneos/TunnetExample.app dist/Payload/
+          (cd dist && zip -qr ../TunnetExample-unsigned.ipa Payload)
+          ls -lh TunnetExample-unsigned.ipa
+
+      - name: Upload unsigned TunnetExample IPA
+        uses: actions/upload-artifact@v7
+        with:
+          name: tunnet-ios-example-ipa
+          path: ios/Example/TunnetExample-unsigned.ipa
+          retention-days: 14
+
   scripts:
     name: Release scripts
     runs-on: ubuntu-latest

@@ -30,6 +30,23 @@ public struct TunRequest: Equatable, Sendable {
 public typealias SnapshotHandler = @Sendable (Data) -> Void
 public typealias EstablishTunHandler = @Sendable (TunRequest) -> Int32
 
+/// Outcome of one QUIC mesh ping to a peer.
+public struct MeshPingResult: Equatable, Sendable {
+    public let latencyMs: Double
+    public let path: TunnetPeerPath
+
+    public init(latencyMs: Double, path: TunnetPeerPath) {
+        self.latencyMs = latencyMs
+        self.path = path
+    }
+}
+
+/// Decoded outcome of `TunnetNative.pingPeer(_:)`.
+public enum NativePingResult: Equatable, Sendable {
+    case ok(MeshPingResult)
+    case err(kind: TunnetErrorKind, message: String)
+}
+
 /// Swift binding to `libtunnet_mobile.a` (`TunnetMobileFFI`).
 ///
 /// Mirrors `TunnetNative.kt` on Android: commands block and return decoded
@@ -72,6 +89,54 @@ public final class TunnetNative: @unchecked Sendable {
             }
         }
         return consumeResult(buffer)
+    }
+
+    /// Start or attach the embedded agent in mesh-only mode (no TUN / VPN).
+    /// Blocks; never call on the main thread.
+    public func startMeshOnly(
+        stateDir: String,
+        deviceName: String,
+        keychain: TunnetKeychain = TunnetKeychain()
+    ) -> NativeCommandResult {
+        let sealerBox = SealerBox(keychain: keychain)
+        let sealerCtx = Unmanaged.passRetained(sealerBox).toOpaque()
+
+        var callbacks = TunnetSealerCallbacks(
+            sealer_ctx: sealerCtx,
+            seal_wrap: sealWrapTrampoline,
+            seal_unwrap: sealUnwrapTrampoline,
+            release_sealer_ctx: releaseSealerBox
+        )
+
+        let buffer = stateDir.withCString { statePtr in
+            deviceName.withCString { namePtr in
+                tunnet_mobile_start_mesh_only(statePtr, namePtr, &callbacks)
+            }
+        }
+        return consumeResult(buffer)
+    }
+
+    /// Send one QUIC mesh ping to a peer (endpoint ID, mesh IP, or hostname).
+    /// Blocks until the probe completes or times out; never call on the main thread.
+    public func pingPeer(_ peer: String) -> NativePingResult {
+        let raw = peer.withCString { peerPtr in
+            tunnet_mobile_ping_peer(peerPtr)
+        }
+        defer { tunnet_mobile_free_buffer(raw.error_message) }
+        if raw.ok {
+            return .ok(MeshPingResult(
+                latencyMs: raw.latency_ms,
+                path: TunnetPeerPath(rawValue: raw.path)
+            ))
+        }
+        let message: String
+        if let ptr = raw.error_message.ptr, raw.error_message.len > 0 {
+            let data = Data(bytes: ptr, count: raw.error_message.len)
+            message = String(data: data, encoding: .utf8) ?? ""
+        } else {
+            message = ""
+        }
+        return .err(kind: TunnetErrorKind(rawValue: raw.error_kind), message: message)
     }
 
     /// Stop the agent if running. Blocks; harmless when already stopped.

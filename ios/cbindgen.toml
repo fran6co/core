@@ -18,4 +18,6 @@ include = [
     "TunnetSnapshotFn",
     "TunnetReleaseCtxFn",
     "TunnetHostCallbacks",
+    "TunnetSealerCallbacks",
+    "TunnetPingResult",
 ]

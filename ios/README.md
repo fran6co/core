@@ -6,7 +6,11 @@ The iOS host for `tunnet-mobile`: a Swift package (`TunnetKit`) bundling the Rus
 
 ## FFI Choice
 
-`tunnet-mobile` exposes a small hand-written `extern "C"` ABI (`crates/tunnet-mobile/src/ios_ffi.rs`) with a `cbindgen`-compatible header (`ios/Headers/tunnet_mobile.h`) rather than UniFFI. The surface is eight functions and all structured payloads (`NativeResult` and `Snapshot`) are already protobuf bytes defined in `proto/tunnet/agent.proto` and shared with Android. Adding UniFFI would introduce a second serialization layer and bindgen toolchain for no structural benefit.
+`tunnet-mobile` exposes a small hand-written `extern "C"` ABI (`crates/tunnet-mobile/src/ios_ffi.rs`) with a `cbindgen`-compatible header (`ios/Headers/tunnet_mobile.h`) rather than UniFFI. Structured lifecycle/command payloads (`NativeResult` and `Snapshot`) are protobuf bytes defined in `proto/tunnet/agent.proto` and shared with Android; `tunnet_mobile_ping_peer` returns a small `#[repr(C)]` struct (`TunnetPingResult`) so an iOS-only diagnostic call does not alter the shared proto schema. Adding UniFFI would introduce a second serialization layer and bindgen toolchain for no structural benefit.
+
+## Mesh-only test app
+
+To test iroh mesh connectivity, NAT traversal, QUIC ping, and memory usage on a physical iPhone without a paid Apple Developer account (no Network Extension), see `ios/Example/README.md`.
 
 ## Use from an app
 
@@ -42,4 +46,4 @@ Unit tests cover protobuf `NativeResult` decoding, `VpnTunnelSpec` validation an
 ## Known follow-ups
 
 - **Logging.** The agent logs with `tracing` to stderr, which a Network Extension discards. Route it to `os_log` (for example `tracing-oslog`) so device logs are readable with Console or `idevicesyslog`.
-- **Typed snapshots.** `NativeResult.swift` hand-decodes the three-field result envelope to keep the package dependency-free; snapshots reach the app as raw bytes. Once Swift needs typed `Snapshot` fields (status notification, UI), generate them with SwiftProtobuf from `proto/tunnet/agent.proto` instead of extending the hand decoder.
+- **Typed snapshots.** `AgentSnapshot.swift` decodes `tunnet.agent.Snapshot` using the same zero-dependency `ProtoCursor` as `NativeResult.swift`, keeping `TunnetKit` free of external SwiftPM dependencies. If the proto grows substantially, switch to SwiftProtobuf generated from `proto/tunnet/agent.proto`.
