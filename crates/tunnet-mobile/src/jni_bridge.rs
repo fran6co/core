@@ -618,26 +618,76 @@ pub extern "system" fn Java_io_tunnet_android_TunnetNative_nativeJoin<'local>(
                 auto_accept_firewall: true,
                 no_encrypt_state: false,
             };
-            let bytes = match command_runtime() {
-                Err(e) => err_anyhow(&e),
-                Ok((handle, rt)) => {
-                    let (tx, rx) = tokio::sync::oneshot::channel();
-                    let spawned = rt.spawn(async move {
-                        let _ = tx.send(handle.join(request).await);
-                    });
-                    match (spawned, rx.blocking_recv()) {
-                        (Some(_), Ok(Ok(_))) => ok_bytes(),
-                        (Some(_), Ok(Err(e))) => err_agent(&e),
-                        _ => err_agent(&AgentError::new(
-                            AgentErrorKind::Stopped,
-                            "runtime is stopped",
-                        )),
-                    }
+            env.byte_array_from_slice(&run_command(
+                |handle| async move { handle.join(request).await },
+            ))
+        })
+        .resolve::<LogAndDefault>()
+}
+
+/// Enroll into a Managed network. Blocks until the control plane admits the
+/// device, which may wait for an admin's approval; the snapshot reports
+/// `PendingApproval` meanwhile.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_io_tunnet_android_TunnetNative_nativeEnroll<'local>(
+    mut unowned: EnvUnowned<'local>,
+    _class: JClass<'local>,
+    control_url: JString<'local>,
+    token: JString<'local>,
+    hostname: JString<'local>,
+) -> JByteArray<'local> {
+    unowned
+        .with_env(|env| -> jni::errors::Result<JByteArray> {
+            let strings = [&control_url, &token, &hostname].map(|value| read_string(env, value));
+            let [control_url, token, hostname] = match strings {
+                [Ok(control_url), Ok(token), Ok(hostname)] => [control_url, token, hostname],
+                [Err(e), ..] | [_, Err(e), _] | [.., Err(e)] => {
+                    return env.byte_array_from_slice(&err_anyhow(&anyhow::anyhow!(e)));
                 }
+            };
+            #[cfg(feature = "managed")]
+            let bytes = run_command(|handle| async move {
+                handle.enroll(&control_url, &token, &hostname).await
+            });
+            #[cfg(not(feature = "managed"))]
+            let bytes = {
+                let _ = (control_url, token, hostname);
+                err_agent(&AgentError::new(
+                    AgentErrorKind::InvalidRequest,
+                    "this build has no Managed mode",
+                ))
             };
             env.byte_array_from_slice(&bytes)
         })
         .resolve::<LogAndDefault>()
+}
+
+/// Run a command on the agent runtime and block the calling JNI thread for
+/// its result.
+fn run_command<T, F, Fut>(command: F) -> Vec<u8>
+where
+    F: FnOnce(tunnet_agent::AgentHandle) -> Fut,
+    Fut: Future<Output = Result<T, AgentError>> + Send + 'static,
+    T: Send + 'static,
+{
+    match command_runtime() {
+        Err(e) => err_anyhow(&e),
+        Ok((handle, rt)) => {
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            let future = command(handle);
+            let spawned = rt.spawn(async move {
+                let _ = tx.send(future.await);
+            });
+            match (spawned, rx.blocking_recv()) {
+                (Some(_), Ok(Ok(_))) => ok_bytes(),
+                (Some(_), Ok(Err(e))) => err_agent(&e),
+                _ => err_agent(&AgentError::new(
+                    AgentErrorKind::Stopped,
+                    "runtime is stopped",
+                )),
+            }
+        }
+    }
 }
 
 #[unsafe(no_mangle)]

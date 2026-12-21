@@ -114,27 +114,26 @@ fn load_policy_document(req: &PolicyOpRequest) -> Result<PolicyDocument, ApiErro
 #[async_trait]
 impl ManagedOps for AgentBootstrapOps {
     async fn enroll(&self, req: LocalEnrollRequest) -> Result<OkResponse, ApiError> {
-        let labels_json = req
-            .labels
-            .as_ref()
-            .map(serde_json::to_string)
-            .transpose()
-            .map_err(map_error)?;
-        let args = crate::cmds_enroll::EnrollArgs {
+        let enroll = crate::enroll::ManagedEnroll {
             control_url: req.control_url,
             token: req.token,
             org: req.org,
             network: req.network,
-            hostname: req.hostname,
+            hostname: req
+                .hostname
+                .or_else(crate::runtime::default_hostname)
+                .unwrap_or_else(|| "tunnet-node".into()),
             wait_secs: req.wait_secs,
-            labels: None,
-            labels_json,
+            labels: req.labels,
             expires_in: req.expires_in,
             no_encrypt_state: req.no_encrypt_state,
             management_url: req.management_url,
             dashboard_url: req.dashboard_url,
+            on_pending: None,
+            cancel: None,
         };
-        crate::cmds_enroll::run_enroll(args, self.state_dir().as_deref())
+        let paths = tunnet_core::StatePaths::resolve(self.state_dir().as_deref());
+        crate::enroll::persist_managed_enroll(enroll, &paths)
             .await
             .map_err(|e| map_error(format!("{e:#}")))?;
         self.activate_if_idle().await?;

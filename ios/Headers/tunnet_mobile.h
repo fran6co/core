@@ -142,6 +142,14 @@ struct TunnetByteBuffer tunnet_mobile_join(const char *invite_code,
                                            const char *hostname);
 
 /**
+ * Enroll into a Managed network with a control-plane token. Blocks until the
+ * control plane admits the device; an empty `hostname` keeps the device name.
+ */
+struct TunnetByteBuffer tunnet_mobile_enroll(const char *control_url,
+                                             const char *token,
+                                             const char *hostname);
+
+/**
  * Notify the agent whether local network (LAN / mDNS) access is available.
  */
 void tunnet_mobile_set_lan_available(bool available);

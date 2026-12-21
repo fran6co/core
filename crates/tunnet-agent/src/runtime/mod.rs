@@ -280,6 +280,39 @@ mod tests {
         runtime.shutdown().await;
     }
 
+    /// A rejected enrollment leaves the runtime failed but retryable, with
+    /// nothing persisted.
+    #[cfg(feature = "managed")]
+    #[tokio::test]
+    async fn enroll_failure_is_reported_and_retryable() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let runtime = AgentRuntime::start(AgentConfig::new(dir.path()), None)
+            .await
+            .expect("start idle");
+        let handle = runtime.handle();
+
+        let missing = handle
+            .enroll("https://control.example", " ", "")
+            .await
+            .expect_err("token is required");
+        assert_eq!(missing.kind, AgentErrorKind::InvalidRequest);
+        assert_eq!(handle.snapshot().await.lifecycle, AgentLifecycle::Idle);
+
+        // The control client refuses loopback endpoints, so this fails
+        // without reaching a control plane.
+        for _ in 0..2 {
+            let refused = handle
+                .enroll("http://127.0.0.1:9", "token", "phone")
+                .await
+                .expect_err("loopback control plane is refused");
+            assert_eq!(refused.kind, AgentErrorKind::JoinFailed);
+            assert_eq!(handle.snapshot().await.lifecycle, AgentLifecycle::Failed);
+        }
+        let paths = StatePaths::resolve(Some(dir.path().to_str().unwrap()));
+        assert!(tunnet_core::PersistedState::load(&paths).is_err());
+        runtime.shutdown().await;
+    }
+
     #[tokio::test]
     async fn start_against_unwritable_path_fails() {
         let file = tempfile::NamedTempFile::new().expect("temp file");

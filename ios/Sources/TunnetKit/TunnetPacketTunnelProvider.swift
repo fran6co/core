@@ -130,6 +130,26 @@ open class TunnetPacketTunnelProvider: NEPacketTunnelProvider {
         }
     }
 
+    /// Enroll into a Managed network with a control-plane token on a
+    /// background queue. Completes once the device is admitted, which may
+    /// wait for an admin's approval.
+    public func enroll(
+        controlUrl: String,
+        token: String,
+        hostname: String? = nil,
+        completion: @escaping @Sendable (NativeCommandResult) -> Void
+    ) {
+        let resolvedHost = hostname ?? deviceName()
+        DispatchQueue.global(qos: .userInitiated).async {
+            let result = TunnetNative.shared.enroll(
+                controlUrl: controlUrl,
+                token: token,
+                hostname: resolvedHost
+            )
+            completion(result)
+        }
+    }
+
     /// Notify the agent whether LAN / mDNS access is permitted.
     public func setLanAvailable(_ available: Bool) {
         TunnetNative.shared.setLanAvailable(available)

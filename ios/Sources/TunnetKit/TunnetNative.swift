@@ -159,6 +159,21 @@ public final class TunnetNative: @unchecked Sendable {
         return consumeResult(buffer)
     }
 
+    /// Enroll into a Managed network with a control-plane token. Blocks until
+    /// the device is admitted, which may wait for an admin's approval; the
+    /// snapshot reports `pendingApproval` meanwhile. Never call on the main
+    /// thread. An empty `hostname` keeps the device name given at start.
+    public func enroll(controlUrl: String, token: String, hostname: String) -> NativeCommandResult {
+        let buffer = controlUrl.withCString { urlPtr in
+            token.withCString { tokenPtr in
+                hostname.withCString { hostPtr in
+                    tunnet_mobile_enroll(urlPtr, tokenPtr, hostPtr)
+                }
+            }
+        }
+        return consumeResult(buffer)
+    }
+
     /// Inform the agent whether local network (LAN / mDNS) access is available.
     public func setLanAvailable(_ available: Bool) {
         tunnet_mobile_set_lan_available(available)

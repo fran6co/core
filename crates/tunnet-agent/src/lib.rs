@@ -25,7 +25,7 @@ mod platform;
 mod qos;
 pub mod runtime;
 mod system_firewall;
-#[cfg(all(feature = "local-api", feature = "managed"))]
+#[cfg(feature = "managed")]
 mod system_info;
 mod system_routes;
 mod tun_io;
@@ -60,11 +60,11 @@ mod cli;
 #[cfg(feature = "local-api")]
 mod cmds;
 #[cfg(all(feature = "local-api", feature = "managed"))]
-mod cmds_device;
-#[cfg(all(feature = "local-api", feature = "managed"))]
 mod cmds_enroll;
 #[cfg(all(feature = "local-api", feature = "managed"))]
 mod cmds_login;
+#[cfg(feature = "managed")]
+mod enroll;
 #[cfg(all(feature = "local-api", feature = "policy"))]
 mod policy_api;
 

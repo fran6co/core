@@ -158,12 +158,7 @@ impl AgentHandle {
             ));
         }
 
-        {
-            let mut phase = self.inner.phase.write().await;
-            self.require_idle(&phase)?;
-            *phase = Phase::Joining;
-            self.publish(self.transition_snapshot(AgentLifecycle::Joining));
-        }
+        self.begin_admission().await?;
 
         let hostname = request
             .hostname
@@ -172,59 +167,21 @@ impl AgentHandle {
             .map(sanitize_hostname)
             .or_else(|| self.inner.config.hostname.clone());
 
-        let pending_handle = self.clone();
-        let on_pending = std::sync::Arc::new(move || {
-            let handle = pending_handle.clone();
-            tokio::spawn(async move {
-                let mut phase = handle.inner.phase.write().await;
-                if matches!(*phase, Phase::Joining | Phase::PendingApproval) {
-                    *phase = Phase::PendingApproval;
-                    handle.publish(handle.transition_snapshot(AgentLifecycle::PendingApproval));
-                }
-            });
-        });
         let args = crate::cmds_direct::JoinArgs {
             invite_code: invite.to_string(),
             hostname,
             auto_accept_firewall: request.auto_accept_firewall,
             no_encrypt_state: request.no_encrypt_state || self.inner.config.no_encrypt_state,
-            on_pending: Some(on_pending),
+            on_pending: Some(self.pending_hook()),
             cancel: Some(self.inner.shutdown.clone()),
             relay_mode: self.inner.config.relay_mode.clone(),
             relay_urls: self.inner.config.relay_urls.clone(),
             allow_relay_divergence: self.inner.config.allow_relay_divergence,
         };
         let state_dir = self.inner.paths.root().to_string_lossy().into_owned();
-        let outcome = match crate::cmds_direct::persist_direct_join(args, Some(&state_dir)).await {
-            Ok(o) => o,
-            Err(e) => {
-                let err = AgentError::new(AgentErrorKind::JoinFailed, format!("{e:#}"));
-                let mut phase = self.inner.phase.write().await;
-                if matches!(*phase, Phase::Stopping | Phase::Stopped) {
-                    return Err(AgentError::new(
-                        AgentErrorKind::Stopped,
-                        "runtime is stopped",
-                    ));
-                }
-                self.fail_locked(&mut phase, err.clone());
-                return Err(err);
-            }
-        };
-
-        let mut phase = self.inner.phase.write().await;
-        if matches!(*phase, Phase::Stopping | Phase::Stopped) {
-            return Err(AgentError::new(
-                AgentErrorKind::Stopped,
-                "runtime is stopped",
-            ));
-        }
-        *phase = Phase::Activating;
-        self.publish(self.transition_snapshot(AgentLifecycle::Activating));
-
-        if let Err(err) = activate_locked(self, &mut phase).await {
-            self.fail_locked(&mut phase, err.clone());
-            return Err(err);
-        }
+        let outcome = self
+            .finish_admission(crate::cmds_direct::persist_direct_join(args, Some(&state_dir)).await)
+            .await?;
 
         Ok(JoinOutcome {
             network_id: outcome.network_id.to_string(),
@@ -232,6 +189,98 @@ impl AgentHandle {
             ipv4: outcome.ipv4.to_string(),
             endpoint_id: outcome.endpoint_id,
         })
+    }
+
+    /// Enroll into a Managed network with a control-plane token, then start
+    /// the mesh. An empty `hostname` keeps the one the host reported at start.
+    #[cfg(feature = "managed")]
+    pub async fn enroll(
+        &self,
+        control_url: &str,
+        token: &str,
+        hostname: &str,
+    ) -> Result<(), AgentError> {
+        let control_url = control_url.trim();
+        let token = token.trim();
+        if control_url.is_empty() || token.is_empty() {
+            return Err(AgentError::new(
+                AgentErrorKind::InvalidRequest,
+                "control URL and enrollment token are required",
+            ));
+        }
+        self.begin_admission().await?;
+        let request = crate::enroll::ManagedEnroll {
+            control_url: control_url.to_string(),
+            token: Some(token.to_string()),
+            org: None,
+            network: None,
+            hostname: Some(hostname.trim())
+                .filter(|h| !h.is_empty())
+                .map(sanitize_hostname)
+                .or_else(|| self.inner.config.hostname.clone())
+                .unwrap_or_else(|| "tunnet-node".into()),
+            wait_secs: 600,
+            labels: None,
+            expires_in: None,
+            no_encrypt_state: self.inner.config.no_encrypt_state,
+            management_url: None,
+            dashboard_url: None,
+            on_pending: Some(self.pending_hook()),
+            cancel: Some(self.inner.shutdown.clone()),
+        };
+        self.finish_admission(
+            crate::enroll::persist_managed_enroll(request, &self.inner.paths).await,
+        )
+        .await
+    }
+
+    async fn begin_admission(&self) -> Result<(), AgentError> {
+        let mut phase = self.inner.phase.write().await;
+        self.require_idle(&phase)?;
+        *phase = Phase::Joining;
+        self.publish(self.transition_snapshot(AgentLifecycle::Joining));
+        Ok(())
+    }
+
+    fn pending_hook(&self) -> std::sync::Arc<dyn Fn() + Send + Sync> {
+        let handle = self.clone();
+        std::sync::Arc::new(move || {
+            let handle = handle.clone();
+            tokio::spawn(async move {
+                let mut phase = handle.inner.phase.write().await;
+                if matches!(*phase, Phase::Joining | Phase::PendingApproval) {
+                    *phase = Phase::PendingApproval;
+                    handle.publish(handle.transition_snapshot(AgentLifecycle::PendingApproval));
+                }
+            });
+        })
+    }
+
+    /// Activate the mesh once admission state is persisted, or record the
+    /// failure.
+    async fn finish_admission<T>(&self, persisted: anyhow::Result<T>) -> Result<T, AgentError> {
+        let mut phase = self.inner.phase.write().await;
+        if matches!(*phase, Phase::Stopping | Phase::Stopped) {
+            return Err(AgentError::new(
+                AgentErrorKind::Stopped,
+                "runtime is stopped",
+            ));
+        }
+        let value = match persisted {
+            Ok(value) => value,
+            Err(e) => {
+                let err = AgentError::new(AgentErrorKind::JoinFailed, format!("{e:#}"));
+                self.fail_locked(&mut phase, err.clone());
+                return Err(err);
+            }
+        };
+        *phase = Phase::Activating;
+        self.publish(self.transition_snapshot(AgentLifecycle::Activating));
+        if let Err(err) = activate_locked(self, &mut phase).await {
+            self.fail_locked(&mut phase, err.clone());
+            return Err(err);
+        }
+        Ok(value)
     }
 
     pub async fn create(&self, request: CreateRequest) -> Result<JoinOutcome, AgentError> {

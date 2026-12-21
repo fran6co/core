@@ -683,25 +683,79 @@ pub unsafe extern "C" fn tunnet_mobile_join(
             auto_accept_firewall: true,
             no_encrypt_state: false,
         };
-        match command_runtime() {
-            Err(e) => err_anyhow(&e),
-            Ok((handle, rt)) => {
-                let (tx, rx) = tokio::sync::oneshot::channel();
-                let spawned = rt.spawn(async move {
-                    let _ = tx.send(handle.join(request).await);
-                });
-                match (spawned, rx.blocking_recv()) {
-                    (Some(_), Ok(Ok(_))) => ok_buffer(),
-                    (Some(_), Ok(Err(e))) => err_agent(&e),
-                    _ => err_agent(&AgentError::new(
-                        AgentErrorKind::Stopped,
-                        "runtime is stopped",
-                    )),
-                }
-            }
+        run_command(|handle| async move { handle.join(request).await })
+    }))
+    .unwrap_or_else(panic_buffer)
+}
+
+/// Enroll into a Managed network with a control-plane token. Blocks until the
+/// control plane admits the device, which may wait for an admin's approval;
+/// the snapshot reports `PendingApproval` meanwhile. An empty `hostname`
+/// keeps the device name given at start.
+///
+/// # Safety
+/// `control_url`, `token` and `hostname` must be valid NUL-terminated UTF-8
+/// C strings.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tunnet_mobile_enroll(
+    control_url: *const c_char,
+    token: *const c_char,
+    hostname: *const c_char,
+) -> TunnetByteBuffer {
+    catch_unwind(AssertUnwindSafe(|| {
+        let strings = [
+            read_c_str(control_url, "control_url"),
+            read_c_str(token, "token"),
+            read_c_str(hostname, "hostname"),
+        ];
+        let [control_url, token, hostname] = match strings {
+            [Ok(control_url), Ok(token), Ok(hostname)] => [control_url, token, hostname],
+            [Err(e), ..] | [_, Err(e), _] | [.., Err(e)] => return err_anyhow(&e),
+        };
+        #[cfg(feature = "managed")]
+        {
+            run_command(
+                |handle| async move { handle.enroll(&control_url, &token, &hostname).await },
+            )
+        }
+        #[cfg(not(feature = "managed"))]
+        {
+            let _ = (control_url, token, hostname);
+            err_agent(&AgentError::new(
+                AgentErrorKind::InvalidRequest,
+                "this build has no Managed mode",
+            ))
         }
     }))
     .unwrap_or_else(panic_buffer)
+}
+
+/// Run a command on the agent runtime and block the calling thread for its
+/// result.
+fn run_command<T, F, Fut>(command: F) -> TunnetByteBuffer
+where
+    F: FnOnce(tunnet_agent::AgentHandle) -> Fut,
+    Fut: Future<Output = Result<T, AgentError>> + Send + 'static,
+    T: Send + 'static,
+{
+    match command_runtime() {
+        Err(e) => err_anyhow(&e),
+        Ok((handle, rt)) => {
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            let future = command(handle);
+            let spawned = rt.spawn(async move {
+                let _ = tx.send(future.await);
+            });
+            match (spawned, rx.blocking_recv()) {
+                (Some(_), Ok(Ok(_))) => ok_buffer(),
+                (Some(_), Ok(Err(e))) => err_agent(&e),
+                _ => err_agent(&AgentError::new(
+                    AgentErrorKind::Stopped,
+                    "runtime is stopped",
+                )),
+            }
+        }
+    }
 }
 
 /// Notify the agent whether local network (LAN / mDNS) access is available.
