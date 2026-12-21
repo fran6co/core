@@ -202,6 +202,9 @@ pub fn start(state_dir: Option<&str>) -> anyhow::Result<()> {
             install_inner(state_dir, false)?;
         }
         run_cmd("systemctl", &["start", SERVICE_NAME])?;
+        // Best effort: a unit owned by the system config (NixOS) is enabled
+        // there and may live on a read-only path.
+        let _ = run_cmd("systemctl", &["enable", SERVICE_NAME]);
         wait_for_local_api(std::time::Duration::from_secs(60))?;
         println!("Service is running.");
     }
