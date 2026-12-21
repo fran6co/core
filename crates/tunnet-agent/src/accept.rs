@@ -7,9 +7,16 @@
 use std::collections::HashMap;
 use std::fmt;
 use std::sync::Arc;
+use std::time::Duration;
 
 use iroh::endpoint::Connection;
 use iroh::protocol::{AcceptError, ProtocolHandler, Router};
+use tokio::sync::Semaphore;
+
+const MAX_CONCURRENT_AUTH_HANDSHAKES: usize = 64;
+const MAX_CONCURRENT_JOIN_HANDSHAKES: usize = 32;
+const MAX_CONCURRENT_CONNECT_HANDSHAKES: usize = 32;
+const PREAUTH_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 #[cfg(feature = "ssh")]
 use tunnet_common::RECORDING_ALPN;
 use tunnet_common::local_api::LocalEvent;
@@ -85,6 +92,7 @@ pub fn spawn(deps: AcceptDeps) -> Router {
         direct_auth: deps.direct_auth.clone(),
         auth_server_ctx: auth_server_ctx.clone(),
         self_endpoint_id: deps.self_endpoint_id.clone(),
+        permits: Arc::new(Semaphore::new(MAX_CONCURRENT_AUTH_HANDSHAKES)),
     };
     let join = JoinHandler {
         authorities: deps.join_authorities,
@@ -92,10 +100,12 @@ pub fn spawn(deps: AcceptDeps) -> Router {
         routes: deps.routes.clone(),
         acl: deps.acl.clone(),
         events: deps.events,
+        permits: Arc::new(Semaphore::new(MAX_CONCURRENT_JOIN_HANDSHAKES)),
     };
     let connect = ConnectHandler {
         auth_server_ctx,
         paths: deps.paths.clone(),
+        permits: Arc::new(Semaphore::new(MAX_CONCURRENT_CONNECT_HANDSHAKES)),
     };
     let docs = DocsHandler {
         shared_docs: deps.shared_docs,
@@ -114,7 +124,8 @@ pub fn spawn(deps: AcceptDeps) -> Router {
     let send = SendOfferHandler {
         send: deps.send.clone(),
     };
-    // Direct membership sync needs blobs before ACL/AuthCache exist.
+    // Direct mode still skips L3/L4 ACL on blobs so iroh-docs can sync content,
+    // while DirectAuthHook gates transport admission via AuthCache.
     let blobs = BlobsHandler {
         send: deps.send,
         direct_bootstrap: deps.direct_auth.is_some(),
@@ -212,6 +223,7 @@ struct AuthHandler {
     direct_auth: Option<AuthCache>,
     auth_server_ctx: Option<SharedAuthServerContext>,
     self_endpoint_id: String,
+    permits: Arc<Semaphore>,
 }
 
 impl fmt::Debug for AuthHandler {
@@ -228,11 +240,25 @@ impl ProtocolHandler for AuthHandler {
             conn.close(0u32.into(), b"not_direct");
             return Ok(());
         };
-        match run_auth_server(&conn, &ctx, &self.self_endpoint_id, &auth).await {
-            Ok(_) => {}
-            Err(e) => {
+        let Ok(_permit) = self.permits.clone().try_acquire_owned() else {
+            tracing::warn!(peer = %conn.remote_id(), "AUTH_ALPN rejected (concurrency limit)");
+            conn.close(429u32.into(), b"rate_limited");
+            return Ok(());
+        };
+        match tokio::time::timeout(
+            PREAUTH_HANDSHAKE_TIMEOUT,
+            run_auth_server(&conn, &ctx, &self.self_endpoint_id, &auth),
+        )
+        .await
+        {
+            Ok(Ok(_)) => {}
+            Ok(Err(e)) => {
                 tracing::debug!(?e, "direct auth handshake failed");
                 conn.close(401u32.into(), b"auth_failed");
+            }
+            Err(_) => {
+                tracing::debug!(peer = %conn.remote_id(), "direct auth handshake timed out");
+                conn.close(408u32.into(), b"auth_timeout");
             }
         }
         Ok(())
@@ -246,6 +272,7 @@ struct JoinHandler {
     routes: RoutingTable,
     acl: AclEngine,
     events: tokio::sync::broadcast::Sender<LocalEvent>,
+    permits: Arc<Semaphore>,
 }
 
 impl fmt::Debug for JoinHandler {
@@ -261,6 +288,11 @@ impl ProtocolHandler for JoinHandler {
             conn.close(0u32.into(), b"not_coordinator");
             return Ok(());
         }
+        let Ok(_permit) = self.permits.clone().try_acquire_owned() else {
+            tracing::warn!(peer = %conn.remote_id(), "JOIN_ALPN rejected (concurrency limit)");
+            conn.close(429u32.into(), b"rate_limited");
+            return Ok(());
+        };
         let nets: Vec<(DirectAuthority, DocsMembership)> = self
             .authorities
             .values()
@@ -301,6 +333,7 @@ impl ProtocolHandler for JoinHandler {
 struct ConnectHandler {
     auth_server_ctx: Option<SharedAuthServerContext>,
     paths: StatePaths,
+    permits: Arc<Semaphore>,
 }
 
 impl fmt::Debug for ConnectHandler {
@@ -315,17 +348,31 @@ impl ProtocolHandler for ConnectHandler {
             conn.close(0u32.into(), b"not_direct");
             return Ok(());
         };
-        let remote_id = format!("{}", conn.remote_id());
-        let (mut send, mut recv) = match conn.accept_bi().await {
-            Ok(s) => s,
-            Err(e) => {
-                tracing::debug!(?e, "connect accept_bi failed");
-                conn.close(1u32.into(), b"connect_failed");
-                return Ok(());
-            }
+        let Ok(_permit) = self.permits.clone().try_acquire_owned() else {
+            tracing::warn!(peer = %conn.remote_id(), "CONNECT_ALPN rejected (concurrency limit)");
+            conn.close(429u32.into(), b"rate_limited");
+            return Ok(());
         };
+        let remote_id = format!("{}", conn.remote_id());
+        let (mut send, mut recv) =
+            match tokio::time::timeout(PREAUTH_HANDSHAKE_TIMEOUT, conn.accept_bi()).await {
+                Ok(Ok(s)) => s,
+                Ok(Err(e)) => {
+                    tracing::debug!(?e, "connect accept_bi failed");
+                    conn.close(1u32.into(), b"connect_failed");
+                    return Ok(());
+                }
+                Err(_) => {
+                    tracing::debug!(%remote_id, "connect accept_bi timed out");
+                    conn.close(408u32.into(), b"connect_timeout");
+                    return Ok(());
+                }
+            };
         let mut len_buf = [0u8; 4];
-        if recv.read_exact(&mut len_buf).await.is_err() {
+        if !matches!(
+            tokio::time::timeout(PREAUTH_HANDSHAKE_TIMEOUT, recv.read_exact(&mut len_buf)).await,
+            Ok(Ok(()))
+        ) {
             conn.close(1u32.into(), b"bad_request");
             return Ok(());
         }
@@ -335,7 +382,10 @@ impl ProtocolHandler for ConnectHandler {
             return Ok(());
         }
         let mut body = vec![0u8; n];
-        if recv.read_exact(&mut body).await.is_err() {
+        if !matches!(
+            tokio::time::timeout(PREAUTH_HANDSHAKE_TIMEOUT, recv.read_exact(&mut body)).await,
+            Ok(Ok(()))
+        ) {
             conn.close(1u32.into(), b"bad_request");
             return Ok(());
         }
@@ -424,8 +474,7 @@ impl fmt::Debug for DocsHandler {
 impl ProtocolHandler for DocsHandler {
     async fn accept(&self, conn: Connection) -> Result<(), AcceptError> {
         let peer = format!("{}", conn.remote_id());
-        // Membership sync must work before Grant AUTH (bootstrap plane).
-        // Record trust is cryptographic; AuthCache gates the data plane only.
+        // DirectAuthHook gates transport admission via AuthCache; records are also signed.
         if let Some(docs) = &self.shared_docs {
             if let Err(e) = docs.accept(conn).await {
                 tracing::debug!(%peer, ?e, "docs accept ended");
@@ -451,7 +500,7 @@ impl fmt::Debug for GossipHandler {
 impl ProtocolHandler for GossipHandler {
     async fn accept(&self, conn: Connection) -> Result<(), AcceptError> {
         let peer = format!("{}", conn.remote_id());
-        // Gossip carries docs live updates + presence; allow before Grant AUTH.
+        // Gossip carries docs live updates + presence; gated by DirectAuthHook.
         if let Some(g) = &self.agent_gossip {
             if let Err(e) = g.handle_connection(conn).await {
                 tracing::debug!(%peer, ?e, "gossip accept ended");
@@ -526,7 +575,7 @@ impl ProtocolHandler for SendOfferHandler {
 #[derive(Clone)]
 struct BlobsHandler {
     send: SendManager,
-    /// When true, skip ACL so iroh-docs content can sync before membership/AuthCache.
+    /// When true, skip L3/L4 ACL so iroh-docs can sync content (DirectAuthHook still gates transport).
     direct_bootstrap: bool,
 }
 

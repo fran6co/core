@@ -990,6 +990,9 @@ async fn bootstrap_one_direct_network(
     if let Some(coord) = &direct.coordinator_endpoint_id
         && coord != args.my_id_hex
     {
+        // This node already trusts its network's coordinator from genesis; seed AuthCache
+        // so outbound docs/gossip/blobs sync to the coordinator passes DirectAuthHook.
+        args.auth.insert(coord.clone(), direct.network_id);
         seeds.push(coord.clone());
     }
     seeds.sort();
