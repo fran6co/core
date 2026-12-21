@@ -130,9 +130,9 @@ final class VpnTunnelSpecTests: XCTestCase {
         let included = ipv4.includedRoutes ?? []
         XCTAssertEqual(included.count, 2)
         XCTAssertEqual(included[0].destinationAddress, "10.38.0.0")
-        XCTAssertEqual(included[0].subnetMask, "255.255.0.0")
+        XCTAssertEqual(included[0].destinationSubnetMask, "255.255.0.0")
         XCTAssertEqual(included[1].destinationAddress, "192.0.2.53")
-        XCTAssertEqual(included[1].subnetMask, "255.255.255.255")
+        XCTAssertEqual(included[1].destinationSubnetMask, "255.255.255.255")
 
         guard let dns = settings.dnsSettings else {
             XCTFail("expected dnsSettings")
