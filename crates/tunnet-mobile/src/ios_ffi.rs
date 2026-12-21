@@ -18,8 +18,9 @@ use std::thread::JoinHandle;
 use anyhow::{Context, Result, bail};
 use tunnet_agent::host_tun::{self, TunProvider, TunRequest};
 use tunnet_agent::{
-    AgentError, AgentErrorKind, JoinRequest, LatestSlot, PlatformSealer, SealError, SealErrorKind,
-    WireNativeResult, clear_platform_sealer, sanitize_hostname, set_platform_sealer,
+    AgentError, AgentErrorKind, DataPlaneMode, JoinRequest, LatestSlot, PeerPath, PlatformSealer,
+    SealError, SealErrorKind, WireNativeResult, clear_platform_sealer, sanitize_hostname,
+    set_platform_sealer,
 };
 
 use crate::session::{AgentSession, CommandExecutor};
@@ -117,6 +118,31 @@ pub struct TunnetHostCallbacks {
     pub seal_wrap: TunnetSealFn,
     pub seal_unwrap: TunnetSealFn,
     pub release_sealer_ctx: Option<TunnetReleaseCtxFn>,
+}
+
+/// Sealer-only host callbacks installed by `tunnet_mobile_start_mesh_only`.
+#[repr(C)]
+pub struct TunnetSealerCallbacks {
+    pub sealer_ctx: *mut c_void,
+    pub seal_wrap: TunnetSealFn,
+    pub seal_unwrap: TunnetSealFn,
+    pub release_sealer_ctx: Option<TunnetReleaseCtxFn>,
+}
+
+/// Outcome of `tunnet_mobile_ping_peer`.
+///
+/// Returned as a small `#[repr(C)]` struct rather than a new protobuf message
+/// so `proto/tunnet/agent.proto` (shared with Android) stays untouched for an
+/// iOS-only diagnostic call. `error_kind` matches `tunnet.agent.ErrorKind` and
+/// `path` matches `tunnet.agent.PeerPath` (0 = unspecified, 1 = direct, 2 = relay).
+/// Release `error_message` with `tunnet_mobile_free_buffer`.
+#[repr(C)]
+pub struct TunnetPingResult {
+    pub ok: bool,
+    pub error_kind: i32,
+    pub error_message: TunnetByteBuffer,
+    pub latency_ms: f64,
+    pub path: i32,
 }
 
 struct OwnedCtx {
@@ -381,31 +407,78 @@ fn init_logging() {
 fn attach_or_start(
     state_dir: &str,
     device_name: &str,
-    provider: IosTunProvider,
+    provider: Option<IosTunProvider>,
     sealer: IosPlatformSealer,
-) -> Result<()> {
-    host_tun::set_provider(Box::new(provider));
-    set_platform_sealer(Arc::new(sealer));
-
+    data_plane: DataPlaneMode,
+) -> std::result::Result<(), AgentError> {
     let mut guard = SESSION.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(session) = guard.as_ref() {
-        tracing::info!("tunnet_mobile_start rebound TUN provider; existing agent kept");
-        start_delivery(session.latest().clone())?;
+        session.check_rebind_mode(data_plane)?;
+        match provider {
+            Some(p) => host_tun::set_provider(Box::new(p)),
+            None => host_tun::clear_provider(),
+        }
+        set_platform_sealer(Arc::new(sealer));
+        tracing::info!(
+            ?data_plane,
+            "tunnet_mobile_start rebound host callbacks; existing agent kept"
+        );
+        start_delivery(session.latest().clone()).map_err(AgentError::from)?;
         return Ok(());
     }
 
-    match AgentSession::start(state_dir, device_name) {
+    match provider {
+        Some(p) => host_tun::set_provider(Box::new(p)),
+        None => host_tun::clear_provider(),
+    }
+    set_platform_sealer(Arc::new(sealer));
+
+    match AgentSession::start_with_mode(state_dir, device_name, data_plane) {
         Ok(session) => {
-            tracing::info!("tunnet_mobile_start created agent runtime");
-            start_delivery(session.latest().clone())?;
+            tracing::info!(?data_plane, "tunnet_mobile_start created agent runtime");
+            start_delivery(session.latest().clone()).map_err(AgentError::from)?;
             *guard = Some(session);
             Ok(())
         }
         Err(e) => {
             host_tun::clear_provider();
-            Err(e)
+            Err(AgentError::from(e))
         }
     }
+}
+
+fn ping_ok(latency_ms: f64, path: Option<PeerPath>) -> TunnetPingResult {
+    TunnetPingResult {
+        ok: true,
+        error_kind: 0,
+        error_message: TunnetByteBuffer::empty(),
+        latency_ms,
+        path: match path {
+            None => 0,
+            Some(PeerPath::Direct) => 1,
+            Some(PeerPath::Relay) => 2,
+        },
+    }
+}
+
+fn ping_err(kind: AgentErrorKind, message: String) -> TunnetPingResult {
+    TunnetPingResult {
+        ok: false,
+        error_kind: WireNativeResult::err(kind, "").kind,
+        error_message: TunnetByteBuffer::from_vec(message.into_bytes()),
+        latency_ms: 0.0,
+        path: 0,
+    }
+}
+
+fn ping_panic(payload: Box<dyn std::any::Any + Send>) -> TunnetPingResult {
+    let msg = payload
+        .downcast_ref::<&str>()
+        .map(|s| (*s).to_string())
+        .or_else(|| payload.downcast_ref::<String>().cloned())
+        .unwrap_or_else(|| "native panic".into());
+    tracing::error!(panic = %msg, "ios ffi ping panicked");
+    ping_err(AgentErrorKind::Internal, msg)
 }
 
 /// Start or attach the embedded agent.
@@ -426,9 +499,12 @@ pub unsafe extern "C" fn tunnet_mobile_start(
 ) -> TunnetByteBuffer {
     catch_unwind(AssertUnwindSafe(|| {
         init_logging();
-        let outcome = (|| -> Result<()> {
+        let outcome = (|| -> std::result::Result<(), AgentError> {
             if callbacks.is_null() {
-                bail!("callbacks is null");
+                return Err(AgentError::new(
+                    AgentErrorKind::InvalidRequest,
+                    "callbacks is null",
+                ));
             }
             // SAFETY: caller guarantees `callbacks` is valid for this call.
             let cb = unsafe { &*callbacks };
@@ -449,16 +525,105 @@ pub unsafe extern "C" fn tunnet_mobile_start(
                 seal_wrap: cb.seal_wrap,
                 seal_unwrap: cb.seal_unwrap,
             };
-            let state_dir = read_c_str(state_dir, "state_dir")?;
-            let device_name = read_c_str(device_name, "device_name")?;
-            attach_or_start(&state_dir, &device_name, provider, sealer)
+            let state_dir = read_c_str(state_dir, "state_dir").map_err(AgentError::from)?;
+            let device_name = read_c_str(device_name, "device_name").map_err(AgentError::from)?;
+            attach_or_start(
+                &state_dir,
+                &device_name,
+                Some(provider),
+                sealer,
+                DataPlaneMode::Enabled,
+            )
         })();
         match outcome {
             Ok(()) => ok_buffer(),
-            Err(e) => err_anyhow(&e),
+            Err(e) => err_agent(&e),
         }
     }))
     .unwrap_or_else(panic_buffer)
+}
+
+/// Start or attach the embedded agent in mesh-only mode (no TUN / VPN).
+///
+/// Keychain sealing callbacks remain required so persisted identity state is
+/// encrypted at rest.
+///
+/// # Safety
+/// `state_dir` and `device_name` must be valid NUL-terminated UTF-8 C strings.
+/// `callbacks` must point to a valid [`TunnetSealerCallbacks`] for the duration
+/// of this call, and any non-null context pointer inside it must remain valid
+/// until `release_sealer_ctx` runs.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tunnet_mobile_start_mesh_only(
+    state_dir: *const c_char,
+    device_name: *const c_char,
+    callbacks: *const TunnetSealerCallbacks,
+) -> TunnetByteBuffer {
+    catch_unwind(AssertUnwindSafe(|| {
+        init_logging();
+        let outcome = (|| -> std::result::Result<(), AgentError> {
+            if callbacks.is_null() {
+                return Err(AgentError::new(
+                    AgentErrorKind::InvalidRequest,
+                    "callbacks is null",
+                ));
+            }
+            // SAFETY: caller guarantees `callbacks` is valid for this call.
+            let cb = unsafe { &*callbacks };
+            let sealer = IosPlatformSealer {
+                ctx: OwnedCtx {
+                    ptr: cb.sealer_ctx,
+                    release: cb.release_sealer_ctx,
+                },
+                seal_wrap: cb.seal_wrap,
+                seal_unwrap: cb.seal_unwrap,
+            };
+            let state_dir = read_c_str(state_dir, "state_dir").map_err(AgentError::from)?;
+            let device_name = read_c_str(device_name, "device_name").map_err(AgentError::from)?;
+            attach_or_start(
+                &state_dir,
+                &device_name,
+                None,
+                sealer,
+                DataPlaneMode::Disabled,
+            )
+        })();
+        match outcome {
+            Ok(()) => ok_buffer(),
+            Err(e) => err_agent(&e),
+        }
+    }))
+    .unwrap_or_else(panic_buffer)
+}
+
+/// Send one QUIC mesh ping to a peer (endpoint ID, mesh IP, or hostname).
+/// Blocks until the probe completes or times out.
+///
+/// # Safety
+/// `peer` must be a valid NUL-terminated UTF-8 C string.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tunnet_mobile_ping_peer(peer: *const c_char) -> TunnetPingResult {
+    catch_unwind(AssertUnwindSafe(|| {
+        let peer = match read_c_str(peer, "peer") {
+            Ok(s) => s,
+            Err(e) => return ping_err(AgentErrorKind::InvalidRequest, format!("{e:#}")),
+        };
+        match command_runtime() {
+            Err(e) => ping_err(AgentErrorKind::Internal, format!("{e:#}")),
+            Ok((handle, rt)) => {
+                let (tx, rx) = tokio::sync::oneshot::channel();
+                let spawned = rt.spawn(async move {
+                    let _ = tx.send(handle.ping_peer(&peer).await);
+                });
+                match (spawned, rx.blocking_recv()) {
+                    (Some(_), Ok(Ok(outcome))) => ping_ok(outcome.latency_ms, outcome.path),
+                    (Some(_), Ok(Err(e))) => ping_err(e.kind, e.message),
+                    _ => ping_err(AgentErrorKind::Stopped, "runtime is stopped".into()),
+                }
+            }
+        }
+    }))
+    .unwrap_or_else(ping_panic)
 }
 
 /// Stop the agent if it is running. Harmless when already stopped.

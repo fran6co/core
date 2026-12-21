@@ -36,6 +36,7 @@ use crate::system_dns::DnsController;
 
 use super::AgentConfig;
 use super::AgentHandle;
+use super::DataPlaneMode;
 #[cfg(feature = "ssh")]
 use crate::ssh::bindings_from_runtime;
 
@@ -272,9 +273,11 @@ pub(crate) async fn start_mesh(
         )
     };
 
+    let data_plane_enabled = args.data_plane == DataPlaneMode::Enabled;
+
     // One long-lived osdns manager for the agent lifetime. Owned by the
     // DataPlaneActor via config; created here because it needs blocking init.
-    let dns_controller: Option<Arc<DnsController>> = {
+    let dns_controller: Option<Arc<DnsController>> = if data_plane_enabled {
         #[cfg(feature = "host-dns")]
         {
             match tokio::task::spawn_blocking(DnsController::create).await {
@@ -300,6 +303,8 @@ pub(crate) async fn start_mesh(
         {
             None
         }
+    } else {
+        None
     };
 
     // Shared read models. The dataplane actor is the only writer of
@@ -321,6 +326,7 @@ pub(crate) async fn start_mesh(
         dns_cfg: dns_cfg.clone(),
         dns: dns_controller.clone(),
         is_direct,
+        mode: args.data_plane,
         #[cfg(not(vpn_host))]
         network_id,
         #[cfg(not(vpn_host))]
@@ -399,7 +405,7 @@ pub(crate) async fn start_mesh(
                 initial_generation: 0,
                 // Recover service across supervised restarts; BringUp failure
                 // is logged, never a crash.
-                auto_up: true,
+                auto_up: data_plane_enabled,
             },
             #[cfg(feature = "managed")]
             control: control_args,
@@ -487,22 +493,22 @@ pub(crate) async fn start_mesh(
 
     // Dataplane up via the owning actor (builds TUN, DNS, routes).
     // Kameo flattens `Result` replies into the `ask` error channel.
-    // A Direct address conflict degrades bring-up instead of reporting healthy.
-    match tokio::time::timeout(
-        std::time::Duration::from_secs(60),
-        dataplane_ref.ask(crate::actors::dataplane::BringUp),
-    )
-    .await
-    {
-        Ok(Ok(())) => {}
-        Ok(Err(e)) => {
-            tracing::warn!(error = %e, "dataplane degraded at startup");
+    if data_plane_enabled {
+        // A Direct address conflict degrades bring-up instead of reporting healthy.
+        match tokio::time::timeout(
+            std::time::Duration::from_secs(60),
+            dataplane_ref.ask(crate::actors::dataplane::BringUp),
+        )
+        .await
+        {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => {
+                tracing::warn!(error = %e, "dataplane degraded at startup");
+            }
+            Err(e) => {
+                tracing::warn!(error = %e, "dataplane bring-up timed out; degraded");
+            }
         }
-        Err(e) => {
-            tracing::warn!(error = %e, "dataplane bring-up timed out; degraded");
-        }
-    }
-    {
         let dataplane_bg = dataplane_ref.clone();
         tokio::spawn(async move {
             let mut tick = tokio::time::interval(std::time::Duration::from_secs(2));
@@ -516,6 +522,8 @@ pub(crate) async fn start_mesh(
                 }
             }
         });
+    } else {
+        tracing::info!("data plane disabled (mesh-only mode); skipping TUN bring-up");
     }
 
     let stream_handler = tunnet_core::stream_handler(node.routes.clone(), node.acl.clone());
@@ -564,9 +572,10 @@ pub(crate) async fn start_mesh(
             tokio::spawn(async move {
                 stream_pool.reconcile().await;
                 dgram_pool.reconcile().await;
-                if let Err(error) = dataplane
-                    .ask(crate::actors::dataplane::ReconcileDirectState)
-                    .await
+                if data_plane_enabled
+                    && let Err(error) = dataplane
+                        .ask(crate::actors::dataplane::ReconcileDirectState)
+                        .await
                 {
                     tracing::warn!(%error, "membership route reconciliation degraded");
                 }

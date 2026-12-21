@@ -78,6 +78,31 @@ typedef struct TunnetHostCallbacks {
 } TunnetHostCallbacks;
 
 /**
+ * Sealer-only host callbacks installed by `tunnet_mobile_start_mesh_only`.
+ */
+typedef struct TunnetSealerCallbacks {
+    void *sealer_ctx;
+    TunnetSealFn seal_wrap;
+    TunnetSealFn seal_unwrap;
+    TunnetReleaseCtxFn release_sealer_ctx;
+} TunnetSealerCallbacks;
+
+/**
+ * Outcome of `tunnet_mobile_ping_peer`.
+ *
+ * `error_kind` matches `tunnet.agent.ErrorKind` and `path` matches
+ * `tunnet.agent.PeerPath` (0 = unspecified, 1 = direct, 2 = relay).
+ * Release `error_message` with `tunnet_mobile_free_buffer`.
+ */
+typedef struct TunnetPingResult {
+    bool ok;
+    int32_t error_kind;
+    struct TunnetByteBuffer error_message;
+    double latency_ms;
+    int32_t path;
+} TunnetPingResult;
+
+/**
  * Start or attach the embedded agent.
  *
  * Idempotent: a second call in the same process rebinds the TUN provider and
@@ -86,6 +111,19 @@ typedef struct TunnetHostCallbacks {
 struct TunnetByteBuffer tunnet_mobile_start(const char *state_dir,
                                             const char *device_name,
                                             const struct TunnetHostCallbacks *callbacks);
+
+/**
+ * Start or attach the embedded agent in mesh-only mode (no TUN / VPN).
+ */
+struct TunnetByteBuffer tunnet_mobile_start_mesh_only(const char *state_dir,
+                                                      const char *device_name,
+                                                      const struct TunnetSealerCallbacks *callbacks);
+
+/**
+ * Send one QUIC mesh ping to a peer (endpoint ID, mesh IP, or hostname).
+ * Blocks until the probe completes or times out.
+ */
+struct TunnetPingResult tunnet_mobile_ping_peer(const char *peer);
 
 /**
  * Stop the agent if it is running. Harmless when already stopped.

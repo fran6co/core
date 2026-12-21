@@ -141,7 +141,7 @@ public enum NativeResultWire {
     }
 }
 
-private enum ProtoDecodeError: Error {
+internal enum ProtoDecodeError: Error {
     case truncated
     case varintOverflow
     case invalidTag
@@ -149,7 +149,7 @@ private enum ProtoDecodeError: Error {
     case invalidUtf8
 }
 
-private struct ProtoCursor {
+internal struct ProtoCursor {
     private let bytes: [UInt8]
     private var offset: Int = 0
 
@@ -184,6 +184,22 @@ private struct ProtoCursor {
         }
     }
 
+    mutating func readFixed64() throws -> UInt64 {
+        guard 8 <= bytes.count - offset else {
+            throw ProtoDecodeError.truncated
+        }
+        var bits: UInt64 = 0
+        for i in 0..<8 {
+            bits |= UInt64(bytes[offset + i]) << (UInt64(i) * 8)
+        }
+        offset += 8
+        return bits
+    }
+
+    mutating func readDouble() throws -> Double {
+        Double(bitPattern: try readFixed64())
+    }
+
     mutating func readLengthDelimited() throws -> Data {
         let length = try readVarint()
         guard length <= UInt64(bytes.count - offset) else {
@@ -193,6 +209,14 @@ private struct ProtoCursor {
         let slice = Data(bytes[offset..<(offset + count)])
         offset += count
         return slice
+    }
+
+    mutating func readString() throws -> String {
+        let data = try readLengthDelimited()
+        guard let text = String(data: data, encoding: .utf8) else {
+            throw ProtoDecodeError.invalidUtf8
+        }
+        return text
     }
 
     mutating func skip(wireType: UInt64) throws {

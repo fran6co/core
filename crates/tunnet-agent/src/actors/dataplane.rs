@@ -23,6 +23,7 @@ use super::routes::RouteActor;
 #[cfg(not(vpn_host))]
 use super::routes::{ApplyDesiredRoutes, ClearRoutes, GetKernelRoutes};
 use crate::metrics::AgentMetrics;
+use crate::runtime::DataPlaneMode;
 use crate::system_dns::DnsController;
 #[cfg(not(vpn_host))]
 use crate::system_routes::desired_from_membership;
@@ -61,6 +62,7 @@ pub struct DataPlaneActorConfig {
     pub dns_cfg: DnsConfig,
     pub dns: Option<Arc<DnsController>>,
     pub is_direct: bool,
+    pub mode: DataPlaneMode,
     #[cfg(not(vpn_host))]
     pub network_id: Uuid,
     #[cfg(not(vpn_host))]
@@ -155,7 +157,7 @@ impl Actor for DataPlaneActor {
             tun_if_index: None,
             tun_name: None,
         };
-        if auto_up {
+        if auto_up && this.cfg.mode == DataPlaneMode::Enabled {
             // Reconstruct service after (re)start from durable state.
             // try_send avoids a bounded self-tell deadlock during on_start.
             let _ = actor_ref.tell(BringUpSelf).try_send();
@@ -537,6 +539,11 @@ impl Message<BringUp> for DataPlaneActor {
     type Reply = Result<(), DataPlaneError>;
 
     async fn handle(&mut self, _msg: BringUp, ctx: &mut Context<Self, Self::Reply>) -> Self::Reply {
+        if self.cfg.mode == DataPlaneMode::Disabled {
+            return Err(DataPlaneError::Tun(
+                "data plane is disabled (mesh-only mode)".into(),
+            ));
+        }
         let weak = ctx.actor_ref().downgrade();
         self.do_bring_up(weak).await
     }
@@ -592,7 +599,7 @@ impl Message<ReconcileDirectState> for DataPlaneActor {
         _msg: ReconcileDirectState,
         ctx: &mut Context<Self, Self::Reply>,
     ) -> Self::Reply {
-        if !self.cfg.is_direct {
+        if !self.cfg.is_direct || self.cfg.mode == DataPlaneMode::Disabled {
             return Ok(());
         }
         if self
@@ -733,6 +740,7 @@ mod tests {
                 dns_cfg: tunnet_common::DnsConfig::default(),
                 dns: None,
                 is_direct: true,
+                mode: DataPlaneMode::Enabled,
                 #[cfg(not(vpn_host))]
                 network_id: Uuid::nil(),
                 #[cfg(not(vpn_host))]
@@ -965,6 +973,7 @@ mod tests {
                 dns_cfg: tunnet_common::DnsConfig::default(),
                 dns: None,
                 is_direct: true,
+                mode: DataPlaneMode::Enabled,
                 #[cfg(not(vpn_host))]
                 network_id: Uuid::nil(),
                 #[cfg(not(vpn_host))]

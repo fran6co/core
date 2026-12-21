@@ -695,6 +695,7 @@ mod tests {
                     dns_cfg: tunnet_common::DnsConfig::default(),
                     dns: None,
                     is_direct: true,
+                    mode: crate::runtime::DataPlaneMode::Enabled,
                     #[cfg(not(vpn_host))]
                     network_id: uuid::Uuid::nil(),
                     #[cfg(not(vpn_host))]

@@ -199,6 +199,7 @@ fn agent_config(args: RunArgs, paths: &StatePaths) -> crate::runtime::AgentConfi
         allow_relay_divergence: args.allow_relay_divergence,
         keep_alive: args.keep_alive,
         no_encrypt_state: args.no_encrypt_state,
+        data_plane: crate::runtime::DataPlaneMode::Enabled,
     }
 }
 

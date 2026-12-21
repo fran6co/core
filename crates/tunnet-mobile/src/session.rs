@@ -13,7 +13,10 @@ use std::time::Duration;
 use anyhow::{Context, Result};
 use tokio::runtime::Runtime;
 use tokio_util::task::TaskTracker;
-use tunnet_agent::{AgentConfig, AgentHandle, AgentRuntime, LatestSlot, encode_snapshot};
+use tunnet_agent::{
+    AgentConfig, AgentError, AgentErrorKind, AgentHandle, AgentRuntime, DataPlaneMode, LatestSlot,
+    encode_snapshot,
+};
 
 /// How long stop() will wait for the agent to drain.
 const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(5);
@@ -26,6 +29,7 @@ pub struct AgentSession {
     commands: Arc<Mutex<CommandTasks>>,
     state_dir: PathBuf,
     latest: Arc<LatestSlot>,
+    data_plane: DataPlaneMode,
 }
 
 #[derive(Clone)]
@@ -53,13 +57,22 @@ impl CommandExecutor {
 }
 
 impl AgentSession {
-    /// Start the agent against `state_dir`.
+    /// Start the agent against `state_dir` with the data plane enabled.
     ///
     /// `hostname` is the name this device presents to peers.
     ///
-    /// Blocking, and slow on first run. Callers on Android must not invoke this
+    /// Blocking, and slow on first run. Callers on mobile must not invoke this
     /// from the main thread.
     pub fn start(state_dir: impl Into<PathBuf>, hostname: &str) -> Result<Self> {
+        Self::start_with_mode(state_dir, hostname, DataPlaneMode::Enabled)
+    }
+
+    /// Start the agent against `state_dir` with an explicit [`DataPlaneMode`].
+    pub fn start_with_mode(
+        state_dir: impl Into<PathBuf>,
+        hostname: &str,
+        data_plane: DataPlaneMode,
+    ) -> Result<Self> {
         let state_dir = state_dir.into();
         std::fs::create_dir_all(&state_dir)
             .with_context(|| format!("create state dir {}", state_dir.display()))?;
@@ -72,7 +85,9 @@ impl AgentSession {
             .build()
             .context("build tokio runtime")?;
 
-        let mut config = AgentConfig::new(&state_dir).with_hostname(hostname);
+        let mut config = AgentConfig::new(&state_dir)
+            .with_hostname(hostname)
+            .with_data_plane(data_plane);
         config.keep_alive = true;
         config.recorder = false;
         config.no_mdns = !tunnet_agent::lan_available();
@@ -115,6 +130,7 @@ impl AgentSession {
             commands,
             state_dir,
             latest,
+            data_plane,
         })
     }
 
@@ -142,6 +158,27 @@ impl AgentSession {
 
     pub fn latest(&self) -> &Arc<LatestSlot> {
         &self.latest
+    }
+
+    pub fn data_plane(&self) -> DataPlaneMode {
+        self.data_plane
+    }
+
+    /// Verify that an attach/rebind request matches this session's [`DataPlaneMode`].
+    pub fn check_rebind_mode(
+        &self,
+        requested: DataPlaneMode,
+    ) -> std::result::Result<(), AgentError> {
+        if self.data_plane == requested {
+            return Ok(());
+        }
+        Err(AgentError::new(
+            AgentErrorKind::InvalidRequest,
+            format!(
+                "agent is already running in {:?} data-plane mode; cannot rebind in {:?} mode (stop first)",
+                self.data_plane, requested
+            ),
+        ))
     }
 
     /// Signal shutdown and drop the tokio runtime.
@@ -324,5 +361,46 @@ mod tests {
         session.stop();
 
         assert!(commands.spawn(async {}).is_none());
+    }
+
+    #[test]
+    fn mesh_only_session_starts_with_data_plane_down() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let session =
+            AgentSession::start_with_mode(dir.path(), "ios-mesh", DataPlaneMode::Disabled)
+                .expect("start mesh-only");
+        assert_eq!(session.data_plane(), DataPlaneMode::Disabled);
+        let (_, bytes) = session.latest().wait_after(0).expect("idle snapshot");
+        let decoded = tunnet_agent::decode_snapshot(&bytes).expect("decode");
+        assert_eq!(decoded.hostname, "ios-mesh");
+        assert_eq!(decoded.lifecycle, 1);
+        assert_eq!(decoded.data_plane, 1);
+        session.stop();
+    }
+
+    #[test]
+    fn rebind_mode_rejects_mismatched_data_plane_mode_in_both_directions() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mesh_only =
+            AgentSession::start_with_mode(dir.path(), "ios-mesh", DataPlaneMode::Disabled)
+                .expect("start mesh-only");
+        assert!(mesh_only.check_rebind_mode(DataPlaneMode::Disabled).is_ok());
+        let err = mesh_only
+            .check_rebind_mode(DataPlaneMode::Enabled)
+            .expect_err("mesh-only -> enabled must fail");
+        assert_eq!(err.kind, AgentErrorKind::InvalidRequest);
+        assert!(err.message.contains("Disabled"), "msg: {}", err.message);
+        assert!(err.message.contains("Enabled"), "msg: {}", err.message);
+        mesh_only.stop();
+
+        let enabled = AgentSession::start(dir.path(), "ios-vpn").expect("start enabled");
+        assert!(enabled.check_rebind_mode(DataPlaneMode::Enabled).is_ok());
+        let err = enabled
+            .check_rebind_mode(DataPlaneMode::Disabled)
+            .expect_err("enabled -> mesh-only must fail");
+        assert_eq!(err.kind, AgentErrorKind::InvalidRequest);
+        assert!(err.message.contains("Enabled"), "msg: {}", err.message);
+        assert!(err.message.contains("Disabled"), "msg: {}", err.message);
+        enabled.stop();
     }
 }
