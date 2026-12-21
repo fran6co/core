@@ -31,6 +31,10 @@ const TPM_CC_FLUSH_CONTEXT: u32 = 0x0000_0165;
 const TPM_RH_OWNER: u32 = 0x4000_0001;
 const TPM_RS_PW: u32 = 0x4000_0009;
 const TPM_RC_SUCCESS: u32 = 0x0000_0000;
+const TPM_RC_YIELDED: u32 = 0x0000_0908;
+const TPM_RC_RETRY: u32 = 0x0000_0922;
+
+const MAX_TPM_RETRIES: usize = 5;
 
 const TPM_ALG_AES: u16 = 0x0006;
 const TPM_ALG_KEYEDHASH: u16 = 0x0008;
@@ -47,8 +51,9 @@ const SEALED_ATTRS: u32 = 0x0000_0452;
 
 const MAX_TPM_RESPONSE: usize = 4096;
 
-/// Returns true when `/dev/tpmrm0` is accessible for read+write and TPM
-/// sealing has not been disabled via `TUNNET_DISABLE_TPM`.
+/// Returns true when `/dev/tpmrm0` is accessible, TPM sealing is not disabled
+/// via `TUNNET_DISABLE_TPM`, and the Owner hierarchy can derive an ECC P-256
+/// SRK with empty auth (side-effect-free probe; transient SRK is flushed).
 pub fn is_available() -> bool {
     if std::env::var("TUNNET_DISABLE_TPM")
         .ok()
@@ -56,11 +61,20 @@ pub fn is_available() -> bool {
     {
         return false;
     }
-    OpenOptions::new()
-        .read(true)
-        .write(true)
-        .open(TPM_DEVICE)
-        .is_ok()
+    let Ok(mut dev) = open_tpm() else {
+        return false;
+    };
+    probe_with_transport(&mut dev)
+}
+
+fn probe_with_transport<T: Read + Write>(tpm: &mut T) -> bool {
+    match create_primary_srk(tpm) {
+        Ok(srk) => {
+            let _ = flush_context(tpm, srk);
+            true
+        }
+        Err(_) => false,
+    }
 }
 
 pub fn wrap_dek(dek: &[u8]) -> anyhow::Result<Vec<u8>> {
@@ -185,29 +199,44 @@ fn finish_command(buf: &mut [u8]) -> anyhow::Result<()> {
     Ok(())
 }
 
+fn read_with_eintr_retry<T: Read>(tpm: &mut T, buf: &mut [u8]) -> std::io::Result<usize> {
+    loop {
+        match tpm.read(buf) {
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            other => return other,
+        }
+    }
+}
+
 fn transmit<T: Read + Write>(
     tpm: &mut T,
     cmd: &[u8],
     op: &str,
 ) -> anyhow::Result<Zeroizing<Vec<u8>>> {
-    tpm.write_all(cmd)
-        .with_context(|| format!("TPM write ({op})"))?;
-    let mut resp = Zeroizing::new(vec![0u8; MAX_TPM_RESPONSE]);
-    let n = tpm
-        .read(&mut resp)
-        .with_context(|| format!("TPM read ({op})"))?;
-    ensure!(n >= 10, "TPM short response ({op}): {n} bytes");
-    let resp_size = u32::from_be_bytes([resp[2], resp[3], resp[4], resp[5]]) as usize;
-    ensure!(
-        resp_size >= 10 && resp_size <= n,
-        "TPM invalid response size ({op}): declared {resp_size}, read {n}"
-    );
-    let rc = u32::from_be_bytes([resp[6], resp[7], resp[8], resp[9]]);
-    if rc != TPM_RC_SUCCESS {
+    for attempt in 0..=MAX_TPM_RETRIES {
+        tpm.write_all(cmd)
+            .with_context(|| format!("TPM write ({op})"))?;
+        let mut resp = Zeroizing::new(vec![0u8; MAX_TPM_RESPONSE]);
+        let n =
+            read_with_eintr_retry(tpm, &mut resp).with_context(|| format!("TPM read ({op})"))?;
+        ensure!(n >= 10, "TPM short response ({op}): {n} bytes");
+        let resp_size = u32::from_be_bytes([resp[2], resp[3], resp[4], resp[5]]) as usize;
+        ensure!(
+            resp_size >= 10 && resp_size <= n,
+            "TPM invalid response size ({op}): declared {resp_size}, read {n}"
+        );
+        let rc = u32::from_be_bytes([resp[6], resp[7], resp[8], resp[9]]);
+        if rc == TPM_RC_SUCCESS {
+            resp.truncate(resp_size);
+            return Ok(resp);
+        }
+        if (rc == TPM_RC_RETRY || rc == TPM_RC_YIELDED) && attempt < MAX_TPM_RETRIES {
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            continue;
+        }
         bail!("TPM {op} failed with response code 0x{rc:08x}");
     }
-    resp.truncate(resp_size);
-    Ok(resp)
+    bail!("TPM {op} exhausted retries")
 }
 
 fn read_tpm2b<'a>(buf: &'a [u8], cursor: &mut usize, field: &str) -> anyhow::Result<&'a [u8]> {
@@ -376,6 +405,7 @@ mod tests {
         live_handles: HashMap<u32, Vec<u8>>,
         last_response: Vec<u8>,
         fail_cc: Option<(u32, u32)>,
+        retry_once_cc: Option<u32>,
     }
 
     impl MockTpm {
@@ -385,6 +415,7 @@ mod tests {
                 live_handles: HashMap::new(),
                 last_response: Vec::new(),
                 fail_cc: None,
+                retry_once_cc: None,
             }
         }
 
@@ -405,6 +436,12 @@ mod tests {
             let declared = u32::from_be_bytes([buf[2], buf[3], buf[4], buf[5]]) as usize;
             assert_eq!(declared, buf.len());
             let cc = u32::from_be_bytes([buf[6], buf[7], buf[8], buf[9]]);
+
+            if self.retry_once_cc == Some(cc) {
+                self.retry_once_cc = None;
+                self.last_response = Self::resp_header(TPM_ST_NO_SESSIONS, TPM_RC_RETRY, &[]);
+                return Ok(buf.len());
+            }
 
             if let Some((fail_cc, rc)) = self.fail_cc
                 && cc == fail_cc
@@ -524,5 +561,25 @@ mod tests {
         assert!(decode_blob(b"BAD!\x01\x00\x01a\x00\x01b").is_err());
         assert!(decode_blob(b"T2SD\x02\x00\x01a\x00\x01b").is_err());
         assert!(decode_blob(b"T2SD\x01\x00\x05a\x00\x01b").is_err());
+    }
+
+    #[test]
+    fn probe_detects_usable_and_unusable_owner_hierarchy() {
+        let mut tpm = MockTpm::new();
+        assert!(probe_with_transport(&mut tpm));
+        assert!(tpm.live_handles.is_empty());
+
+        tpm.fail_cc = Some((TPM_CC_CREATE_PRIMARY, 0x0000_098E)); // TPM_RC_AUTH_FAIL
+        assert!(!probe_with_transport(&mut tpm));
+    }
+
+    #[test]
+    fn transmit_retries_on_tpm_rc_retry() {
+        let mut tpm = MockTpm::new();
+        tpm.retry_once_cc = Some(TPM_CC_CREATE_PRIMARY);
+        let dek = [0x99u8; 32];
+        let wrapped = wrap_dek_with_transport(&mut tpm, &dek).unwrap();
+        let unwrapped = unwrap_dek_with_transport(&mut tpm, &wrapped).unwrap();
+        assert_eq!(unwrapped, dek);
     }
 }
