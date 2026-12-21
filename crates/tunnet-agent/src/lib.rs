@@ -84,7 +84,7 @@ pub use multicast_demand::{
     MulticastHost, MulticastLease, clear_multicast_host, multicast_needed, set_multicast_host,
 };
 #[cfg(any(vpn_host, all(test, unix)))]
-pub use platform::tun as android_tun;
+pub use platform::tun as host_tun;
 pub use runtime::{
     AgentConfig, AgentError, AgentErrorInfo, AgentErrorKind, AgentHandle, AgentLifecycle,
     AgentMode, AgentNetwork, AgentPeer, AgentRole, AgentRuntime, AgentSnapshot, CreateRequest,
