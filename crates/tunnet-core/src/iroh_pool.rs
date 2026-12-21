@@ -807,18 +807,18 @@ impl ConnPool {
             mark_local_blocked(&mut *g, generation);
             g.dial_waiters = None;
         }
-        let extra: Vec<_> = self
+        let extra_keys: Vec<_> = self
             .extra
             .iter()
             .filter(|e| e.key().0 == peer)
-            .map(|e| (e.key().clone(), e.value().clone()))
+            .map(|e| e.key().clone())
             .collect();
-        for (key, slot) in extra {
-            let mut g = slot.lock().await;
-            mark_local_blocked(&mut *g, generation);
-            g.dial_waiters = None;
-            drop(g);
-            self.extra.remove(&key);
+        for key in extra_keys {
+            if let Some((_, slot)) = self.extra.remove(&key) {
+                let mut g = slot.lock().await;
+                mark_local_blocked(&mut *g, generation);
+                g.dial_waiters = None;
+            }
         }
         tracing::warn!(%peer, "peer revoked; connection state invalidated");
     }

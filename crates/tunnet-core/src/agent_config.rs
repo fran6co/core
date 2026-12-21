@@ -131,7 +131,7 @@ fn ssh_user_eq(allowed: &str, requested: &str) -> bool {
 pub struct DirectFirewallSection {
     #[serde(default = "default_true")]
     pub enabled: bool,
-    #[serde(default = "default_firewall_inbound_action")]
+    #[serde(default = "default_firewall_inbound_action", alias = "default-inbound")]
     pub default_inbound: FirewallAction,
     #[serde(default)]
     pub rules: Vec<TomlFirewallRule>,
