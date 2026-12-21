@@ -1,6 +1,6 @@
 //! Underlay discovery: the physical interface, gateway and resolvers beneath
 //! the tunnel. Used by desktop OS route reconciliation.
-#![cfg_attr(target_os = "android", allow(dead_code))]
+#![cfg_attr(vpn_host, allow(dead_code))]
 use std::net::{IpAddr, Ipv4Addr};
 
 #[derive(Debug, Clone, Default)]

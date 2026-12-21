@@ -5,7 +5,7 @@ use anyhow::Context;
 use bytes::Bytes;
 use iroh::endpoint::Connection;
 use tun_rs::AsyncDevice;
-#[cfg(not(target_os = "android"))]
+#[cfg(not(vpn_host))]
 use tun_rs::DeviceBuilder;
 use tunnet_common::packet::{self, Packet};
 use tunnet_common::policy::Direction;
@@ -37,7 +37,7 @@ const INGRESS_BATCH: usize = 32;
 /// installs per-peer routes into the kernel table itself, but on Android the
 /// framework owns routing and accepts it only at `establish()` time, so the
 /// destinations to capture must be declared up front.
-#[cfg(target_os = "android")]
+#[cfg(vpn_host)]
 pub fn build_tun_multi(
     ifname: &str,
     addrs: &[std::net::Ipv4Addr],
@@ -87,7 +87,7 @@ pub fn build_tun_multi(
 /// Split-tunnel destinations for Android `VpnService`: overlay peer CIDRs
 /// plus the in-TUN resolver host route. Default routes are dropped so iroh
 /// relay/direct underlay stays on the OS table (no `VpnService.protect`).
-#[cfg(any(target_os = "android", test))]
+#[cfg(any(vpn_host, test))]
 pub(crate) fn android_vpn_capture_routes(peer_cidrs: &[ipnet::Ipv4Net]) -> Vec<ipnet::Ipv4Net> {
     let dns = tunnet_common::VirtualResolverEndpoint::IP;
     let host = tunnet_common::VirtualResolverEndpoint::host_route();
@@ -107,7 +107,7 @@ pub(crate) fn android_vpn_capture_routes(peer_cidrs: &[ipnet::Ipv4Net]) -> Vec<i
 /// macOS only accepts `utun<N>`, so any other name (the default is
 /// `tunnet0`) lets the kernel pick a free `utun` unit instead; callers read
 /// the assigned name back from the device.
-#[cfg(not(target_os = "android"))]
+#[cfg(not(vpn_host))]
 fn tun_name(ifname: &str) -> Option<&str> {
     if cfg!(target_os = "macos") && !ifname.starts_with("utun") {
         return None;
@@ -117,7 +117,7 @@ fn tun_name(ifname: &str) -> Option<&str> {
 
 /// `routes` is unused here: desktop platforms install peer routes into the
 /// kernel routing table separately, rather than declaring them on the device.
-#[cfg(not(target_os = "android"))]
+#[cfg(not(vpn_host))]
 pub fn build_tun_multi(
     ifname: &str,
     addrs: &[std::net::Ipv4Addr],
@@ -503,7 +503,7 @@ mod android_vpn_route_tests {
     }
 }
 
-#[cfg(all(test, not(target_os = "android")))]
+#[cfg(all(test, not(vpn_host)))]
 mod tun_name_tests {
     use super::tun_name;
 

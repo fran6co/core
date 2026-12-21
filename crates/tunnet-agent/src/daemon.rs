@@ -169,7 +169,7 @@ pub async fn run_with_shutdown(
     if let Some(tx) = on_ready.take() {
         let _ = tx.send(());
     }
-    #[cfg(all(unix, not(target_os = "android")))]
+    #[cfg(all(unix, not(vpn_host)))]
     crate::sd_notify::ready("running");
 
     wait_for_host_shutdown(shutdown).await;
@@ -203,7 +203,7 @@ fn agent_config(args: RunArgs, paths: &StatePaths) -> crate::runtime::AgentConfi
 }
 
 async fn wait_for_host_shutdown(shutdown: Option<tokio_util::sync::CancellationToken>) {
-    #[cfg(all(unix, not(target_os = "android")))]
+    #[cfg(all(unix, not(vpn_host)))]
     {
         match crate::upgrade::UpgradeGuard::install() {
             Ok(upgrade) => {
@@ -231,7 +231,7 @@ async fn wait_for_host_shutdown(shutdown: Option<tokio_util::sync::CancellationT
             }
         }
     }
-    #[cfg(not(all(unix, not(target_os = "android"))))]
+    #[cfg(not(all(unix, not(vpn_host))))]
     {
         if let Some(token) = shutdown {
             token.cancelled().await;

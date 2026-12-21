@@ -28,11 +28,11 @@ impl Actor for RouteActor {
 
     async fn on_start(_args: Self::Args, actor_ref: ActorRef<Self>) -> Result<Self, Self::Error> {
         let engine = {
-            #[cfg(not(target_os = "android"))]
+            #[cfg(not(vpn_host))]
             {
                 RouteEngine::new().ok()
             }
-            #[cfg(target_os = "android")]
+            #[cfg(vpn_host)]
             {
                 None
             }
@@ -73,10 +73,10 @@ impl RouteActor {
     /// Android has no such table to watch from an app: `VpnService.Builder`
     /// declares the routes and the framework installs them, so there is nothing
     /// to observe and no listener to establish.
-    #[cfg(target_os = "android")]
+    #[cfg(vpn_host)]
     fn start_listener(&mut self, _actor_ref: ActorRef<Self>) {}
 
-    #[cfg(not(target_os = "android"))]
+    #[cfg(not(vpn_host))]
     fn start_listener(&mut self, actor_ref: ActorRef<Self>) {
         use std::sync::Arc;
         use std::sync::atomic::{AtomicBool, Ordering};
@@ -145,14 +145,14 @@ impl RouteActor {
     }
 
     async fn ensure_engine(&mut self) -> Result<&mut RouteEngine, RouteError> {
-        #[cfg(target_os = "android")]
+        #[cfg(vpn_host)]
         {
             let _ = self;
             Err(RouteError::List(
                 "OS route reconciliation is not used on Android".into(),
             ))
         }
-        #[cfg(not(target_os = "android"))]
+        #[cfg(not(vpn_host))]
         {
             if self.engine.is_none() {
                 self.engine = RouteEngine::new()

@@ -695,9 +695,9 @@ mod tests {
                     dns_cfg: tunnet_common::DnsConfig::default(),
                     dns: None,
                     is_direct: true,
-                    #[cfg(not(target_os = "android"))]
+                    #[cfg(not(vpn_host))]
                     network_id: uuid::Uuid::nil(),
-                    #[cfg(not(target_os = "android"))]
+                    #[cfg(not(vpn_host))]
                     underlay_hosts: vec![],
                     #[cfg(feature = "ssh")]
                     ssh_intercept: crate::ssh::SshIntercept::new(),

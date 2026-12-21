@@ -108,7 +108,7 @@ impl AgentRuntime {
             && let Err(err) = handle.activate_persisted().await
         {
             tracing::error!(kind = ?err.kind, "persisted state could not be activated");
-            #[cfg(not(target_os = "android"))]
+            #[cfg(not(vpn_host))]
             return Err(anyhow::Error::from(err));
         }
 
@@ -277,7 +277,7 @@ mod tests {
         );
     }
 
-    #[cfg(all(not(feature = "managed"), not(target_os = "android")))]
+    #[cfg(all(not(feature = "managed"), not(vpn_host)))]
     #[tokio::test]
     async fn managed_enrollment_fails_activation_with_a_clear_error() {
         let dir = tempfile::tempdir().expect("tempdir");
