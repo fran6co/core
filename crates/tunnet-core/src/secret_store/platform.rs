@@ -1,4 +1,4 @@
-//! Platform-specific DEK wrapping: Windows DPAPI (TPM-capable), macOS Keychain.
+//! Platform-specific DEK wrapping: Windows DPAPI, Linux TPM 2.0 (`/dev/tpmrm0`), macOS Keychain.
 
 use super::SealTier;
 use anyhow::bail;
@@ -26,9 +26,22 @@ pub fn best_tier() -> SealTier {
             SealTier::Keychain
         }
     }
-    #[cfg(not(any(windows, target_os = "macos", target_os = "android", target_os = "ios")))]
+    #[cfg(target_os = "linux")]
     {
-        // Full TSS TPM seal is not wired yet; derived is the portable Linux tier.
+        if super::linux_tpm::is_available() {
+            SealTier::Tpm
+        } else {
+            SealTier::Derived
+        }
+    }
+    #[cfg(not(any(
+        windows,
+        target_os = "linux",
+        target_os = "macos",
+        target_os = "android",
+        target_os = "ios"
+    )))]
+    {
         SealTier::Derived
     }
 }
@@ -38,7 +51,12 @@ pub fn wrap_dek_tpm(dek: &[u8]) -> anyhow::Result<Vec<u8>> {
     windows_dpapi::protect(dek)
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "linux")]
+pub fn wrap_dek_tpm(dek: &[u8]) -> anyhow::Result<Vec<u8>> {
+    super::linux_tpm::wrap_dek(dek)
+}
+
+#[cfg(not(any(windows, target_os = "linux")))]
 pub fn wrap_dek_tpm(_dek: &[u8]) -> anyhow::Result<Vec<u8>> {
     bail!("TPM/DPAPI seal not available on this platform")
 }
@@ -54,7 +72,12 @@ pub fn unwrap_dek_tpm(wrapped: &[u8]) -> anyhow::Result<[u8; 32]> {
     Ok(out)
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "linux")]
+pub fn unwrap_dek_tpm(wrapped: &[u8]) -> anyhow::Result<[u8; 32]> {
+    super::linux_tpm::unwrap_dek(wrapped)
+}
+
+#[cfg(not(any(windows, target_os = "linux")))]
 pub fn unwrap_dek_tpm(_wrapped: &[u8]) -> anyhow::Result<[u8; 32]> {
     bail!("TPM/DPAPI seal not available on this platform")
 }

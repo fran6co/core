@@ -12,7 +12,7 @@
 //! header cannot be altered without failing decryption.
 //!
 //! Tiers (best available wins unless plaintext forced):
-//! 1. `tpm` - Windows DPAPI (TPM-backed when present); Linux falls through today
+//! 1. `tpm` - Windows DPAPI (TPM-backed when present) or Linux TPM 2.0 via `/dev/tpmrm0`
 //! 2. `keystore` - Android Keystore AES-256-GCM wrapping key (non-exportable)
 //! 3. `keychain` - macOS System/login Keychain
 //! 4. `derived` - HKDF from stable machine identity + random per-state salt
@@ -20,6 +20,8 @@
 //! 5. `plaintext` - explicit `--no-encrypt-state` / `TUNNET_NO_ENCRYPT_STATE`
 
 mod derived;
+#[cfg(target_os = "linux")]
+mod linux_tpm;
 mod persist;
 mod platform;
 mod sealer;
