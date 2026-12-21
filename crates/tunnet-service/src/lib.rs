@@ -198,9 +198,10 @@ pub fn start(state_dir: Option<&str>) -> anyhow::Result<()> {
             anyhow::bail!("starting the system service needs root: sudo tunnet service start");
         }
         println!("Starting tunnet service…");
-        install_inner(state_dir, false)?;
+        if linux_start_action(systemd_unit_presence()) == LinuxStartAction::InstallAndStart {
+            install_inner(state_dir, false)?;
+        }
         run_cmd("systemctl", &["start", SERVICE_NAME])?;
-        let _ = run_cmd("systemctl", &["enable", SERVICE_NAME]);
         wait_for_local_api(std::time::Duration::from_secs(60))?;
         println!("Service is running.");
     }
@@ -249,7 +250,7 @@ pub fn stop(_state_dir: Option<&str>) -> anyhow::Result<()> {
         if !is_root() {
             anyhow::bail!("stopping the service needs root: sudo tunnet service stop");
         }
-        if !unit_path().exists() {
+        if systemd_unit_presence() == SystemdUnitPresence::Missing {
             anyhow::bail!("service unit not installed (nothing to stop)");
         }
         run_cmd("systemctl", &["stop", SERVICE_NAME])?;
@@ -280,7 +281,7 @@ pub fn stop(_state_dir: Option<&str>) -> anyhow::Result<()> {
 pub fn stop_for_reset() -> anyhow::Result<()> {
     #[cfg(target_os = "linux")]
     {
-        if unit_path().exists() {
+        if systemd_unit_presence() == SystemdUnitPresence::Present {
             run_cmd("systemctl", &["stop", SERVICE_NAME])?;
         }
     }
@@ -326,7 +327,7 @@ pub fn restart(state_dir: Option<&str>) -> anyhow::Result<()> {
 pub fn probe() -> ServiceProbe {
     #[cfg(target_os = "linux")]
     {
-        if !unit_path().exists() {
+        if systemd_unit_presence() == SystemdUnitPresence::Missing {
             return ServiceProbe::not_installed();
         }
         let output = std::process::Command::new("systemctl")
@@ -430,7 +431,6 @@ pub fn reload_after_config(state_dir: Option<&str>) -> anyhow::Result<()> {
             );
             return Ok(());
         }
-        install_inner(state_dir, false)?;
         let _ = run_cmd("systemctl", &["restart", SERVICE_NAME]);
         wait_for_local_api(std::time::Duration::from_secs(60))?;
         println!("Agent loading network from {}…", dir.display());
@@ -501,9 +501,68 @@ fn run_cmd(bin: &str, args: &[&str]) -> anyhow::Result<()> {
     Ok(())
 }
 
+#[cfg(any(test, target_os = "linux"))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SystemdUnitPresence {
+    Present,
+    Missing,
+}
+
+#[cfg(any(test, target_os = "linux"))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LinuxStartAction {
+    StartExisting,
+    InstallAndStart,
+}
+
+#[cfg(any(test, target_os = "linux"))]
+fn linux_start_action(presence: SystemdUnitPresence) -> LinuxStartAction {
+    match presence {
+        SystemdUnitPresence::Present => LinuxStartAction::StartExisting,
+        SystemdUnitPresence::Missing => LinuxStartAction::InstallAndStart,
+    }
+}
+
+#[cfg(any(test, target_os = "linux"))]
+fn unit_presence_from_load_state(load_state: &str) -> Option<SystemdUnitPresence> {
+    match load_state.trim() {
+        "" => None,
+        "not-found" => Some(SystemdUnitPresence::Missing),
+        _ => Some(SystemdUnitPresence::Present),
+    }
+}
+
+#[cfg(any(test, target_os = "linux"))]
+fn unit_presence_in_dirs(dirs: &[&std::path::Path], unit_file: &str) -> SystemdUnitPresence {
+    if dirs.iter().any(|dir| dir.join(unit_file).exists()) {
+        SystemdUnitPresence::Present
+    } else {
+        SystemdUnitPresence::Missing
+    }
+}
+
 #[cfg(target_os = "linux")]
-fn unit_path() -> &'static std::path::Path {
-    std::path::Path::new("/etc/systemd/system/tunnet.service")
+const SYSTEMD_UNIT_DIRS: &[&str] = &[
+    "/etc/systemd/system",
+    "/run/systemd/system",
+    "/usr/lib/systemd/system",
+    "/lib/systemd/system",
+];
+
+#[cfg(target_os = "linux")]
+fn systemd_unit_presence() -> SystemdUnitPresence {
+    let unit_file = format!("{SERVICE_NAME}.service");
+    if let Ok(output) = std::process::Command::new("systemctl")
+        .args(["show", "-p", "LoadState", "--value", &unit_file])
+        .output()
+        && output.status.success()
+        && unit_presence_from_load_state(&String::from_utf8_lossy(&output.stdout))
+            == Some(SystemdUnitPresence::Present)
+    {
+        return SystemdUnitPresence::Present;
+    }
+    let dirs: Vec<&std::path::Path> = SYSTEMD_UNIT_DIRS.iter().map(std::path::Path::new).collect();
+    unit_presence_in_dirs(&dirs, &unit_file)
 }
 
 #[cfg(any(test, target_os = "linux"))]
@@ -636,5 +695,55 @@ mod tests {
         let unit = render_systemd_unit("/usr/bin/tunnetd", None);
         let expected = format!("TUNNET_STATE_DIR={}", system_state_dir().display());
         assert!(unit.contains(&expected), "unit missing {expected}: {unit}");
+    }
+
+    #[test]
+    fn load_state_maps_unit_presence() {
+        assert_eq!(
+            unit_presence_from_load_state("loaded\n"),
+            Some(SystemdUnitPresence::Present)
+        );
+        assert_eq!(
+            unit_presence_from_load_state("masked"),
+            Some(SystemdUnitPresence::Present)
+        );
+        assert_eq!(
+            unit_presence_from_load_state("not-found\n"),
+            Some(SystemdUnitPresence::Missing)
+        );
+        assert_eq!(unit_presence_from_load_state("   \n"), None);
+    }
+
+    #[test]
+    fn unit_presence_checks_any_systemd_unit_dir() {
+        let base =
+            std::env::temp_dir().join(format!("tunnet-service-unit-dirs-{}", std::process::id()));
+        let etc_dir = base.join("etc-systemd");
+        let usr_dir = base.join("usr-lib-systemd");
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&etc_dir).unwrap();
+        std::fs::create_dir_all(&usr_dir).unwrap();
+
+        let dirs = [etc_dir.as_path(), usr_dir.as_path()];
+        assert_eq!(
+            unit_presence_in_dirs(&dirs, "tunnet.service"),
+            SystemdUnitPresence::Missing
+        );
+        assert_eq!(
+            linux_start_action(unit_presence_in_dirs(&dirs, "tunnet.service")),
+            LinuxStartAction::InstallAndStart
+        );
+
+        std::fs::write(usr_dir.join("tunnet.service"), "[Unit]\n").unwrap();
+        assert_eq!(
+            unit_presence_in_dirs(&dirs, "tunnet.service"),
+            SystemdUnitPresence::Present
+        );
+        assert_eq!(
+            linux_start_action(unit_presence_in_dirs(&dirs, "tunnet.service")),
+            LinuxStartAction::StartExisting
+        );
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }
