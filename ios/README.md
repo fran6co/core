@@ -1,5 +1,7 @@
 # TunnetKit (iOS)
 
+> **Status: groundwork, not yet run on a device.** CI builds the XCFramework and runs the unit tests in the iOS Simulator. Signing, Network Extension and Keychain entitlements, the live packet tunnel and the extension's memory use (iOS caps packet-tunnel extensions at about 50 MB) are untested until a signed build runs on an iPhone.
+
 The iOS host for `tunnet-mobile`: a Swift package (`TunnetKit`) bundling the Rust static library as `TunnetMobileFFI.xcframework`, a Swift wrapper (`TunnetNative`), Keychain DEK sealing (`TunnetKeychain`), WireGuard-style `utun` descriptor discovery (`UtunFileDescriptor`), and a base `NEPacketTunnelProvider` subclass (`TunnetPacketTunnelProvider`). An iOS app supplies only its UI and Network Extension target wiring.
 
 ## FFI Choice
@@ -36,3 +38,8 @@ xcodebuild test \
 ```
 
 Unit tests cover protobuf `NativeResult` decoding, `VpnTunnelSpec` validation and `NEPacketTunnelNetworkSettings` construction, AES-256-GCM wrapping logic in `TunnetKeychain`, and `UtunFileDescriptor` layout and descriptor duplication. Live `NEPacketTunnelProvider` execution, kernel `utun` packet flow, and Keychain entitlements require a signed build on a physical iOS device and cannot be exercised in the iOS Simulator.
+
+## Known follow-ups
+
+- **Logging.** The agent logs with `tracing` to stderr, which a Network Extension discards. Route it to `os_log` (for example `tracing-oslog`) so device logs are readable with Console or `idevicesyslog`.
+- **Typed snapshots.** `NativeResult.swift` hand-decodes the three-field result envelope to keep the package dependency-free; snapshots reach the app as raw bytes. Once Swift needs typed `Snapshot` fields (status notification, UI), generate them with SwiftProtobuf from `proto/tunnet/agent.proto` instead of extending the hand decoder.
