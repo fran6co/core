@@ -131,16 +131,23 @@ fn ssh_user_eq(allowed: &str, requested: &str) -> bool {
 pub struct DirectFirewallSection {
     #[serde(default = "default_true")]
     pub enabled: bool,
+    #[serde(default = "default_firewall_inbound_action")]
+    pub default_inbound: FirewallAction,
     #[serde(default)]
     pub rules: Vec<TomlFirewallRule>,
     #[serde(default)]
     pub version: u64,
 }
 
+fn default_firewall_inbound_action() -> FirewallAction {
+    FirewallAction::Allow
+}
+
 impl Default for DirectFirewallSection {
     fn default() -> Self {
         Self {
             enabled: true,
+            default_inbound: FirewallAction::Allow,
             rules: vec![],
             version: 1,
         }
@@ -688,6 +695,7 @@ impl DirectFirewallSection {
     pub fn from_engine(fw: &FirewallConfig) -> Self {
         Self {
             enabled: fw.enabled,
+            default_inbound: fw.default_inbound,
             version: fw.version,
             rules: fw.rules.iter().map(TomlFirewallRule::from_engine).collect(),
         }
@@ -703,6 +711,7 @@ impl DirectFirewallSection {
         }
         FirewallConfig {
             enabled: self.enabled,
+            default_inbound: self.default_inbound,
             rules,
             version: self.version.max(1),
         }
@@ -1004,6 +1013,7 @@ mod tests {
                 DirectNetworkSection {
                     firewall: DirectFirewallSection {
                         enabled: true,
+                        default_inbound: FirewallAction::Allow,
                         version: 1,
                         rules: vec![TomlFirewallRule {
                             direction: "in".into(),

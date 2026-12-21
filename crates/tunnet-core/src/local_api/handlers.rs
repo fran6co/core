@@ -1174,6 +1174,10 @@ pub(crate) async fn direct_kick(
             rt.docs
                 .project_runtime(auth, &state.node.routes, &state.node.acl, &policy);
         }
+        if let Ok(ep) = peer_id.parse::<iroh::EndpointId>() {
+            state.node.pool.revoke_peer(ep).await;
+            state.node.tunnel_pool.revoke_peer(ep).await;
+        }
         rt.docs.rebuild_from_doc().await.ok();
         format!("Kicked {peer_id}")
     } else {
