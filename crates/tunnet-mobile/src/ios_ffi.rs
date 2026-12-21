@@ -412,8 +412,14 @@ fn attach_or_start(
 ///
 /// Idempotent: a second call in the same process rebinds the TUN provider and
 /// sealer without creating another runtime.
+///
+/// # Safety
+/// `state_dir` and `device_name` must be valid NUL-terminated UTF-8 C strings.
+/// `callbacks` must point to a valid [`TunnetHostCallbacks`] for the duration
+/// of this call, and any non-null context pointers inside it must remain valid
+/// until their respective release callbacks run.
 #[unsafe(no_mangle)]
-pub extern "C" fn tunnet_mobile_start(
+pub unsafe extern "C" fn tunnet_mobile_start(
     state_dir: *const c_char,
     device_name: *const c_char,
     callbacks: *const TunnetHostCallbacks,
@@ -483,8 +489,11 @@ pub extern "C" fn tunnet_mobile_release_host() {
 }
 
 /// Join a network with an invite code. Blocks until the command completes.
+///
+/// # Safety
+/// `invite_code` and `hostname` must be valid NUL-terminated UTF-8 C strings.
 #[unsafe(no_mangle)]
-pub extern "C" fn tunnet_mobile_join(
+pub unsafe extern "C" fn tunnet_mobile_join(
     invite_code: *const c_char,
     hostname: *const c_char,
 ) -> TunnetByteBuffer {
@@ -543,8 +552,11 @@ pub extern "C" fn tunnet_mobile_set_lan_available(available: bool) {
 /// Passing `callback = NULL` detaches the current listener. When attaching a
 /// non-null listener while the agent is running, the latest snapshot is
 /// delivered immediately.
+///
+/// # Safety
+/// If `callback` is non-null, `ctx` must remain valid until `release_ctx` runs.
 #[unsafe(no_mangle)]
-pub extern "C" fn tunnet_mobile_set_snapshot_listener(
+pub unsafe extern "C" fn tunnet_mobile_set_snapshot_listener(
     callback: Option<TunnetSnapshotFn>,
     ctx: *mut c_void,
     release_ctx: Option<TunnetReleaseCtxFn>,
@@ -578,8 +590,11 @@ pub extern "C" fn tunnet_mobile_set_snapshot_listener(
 ///
 /// Used by host sealer callbacks to return wrapped/unwrapped bytes or error
 /// messages to Rust without cross-allocator frees.
+///
+/// # Safety
+/// If `len > 0`, `data` must be valid for `len` readable bytes.
 #[unsafe(no_mangle)]
-pub extern "C" fn tunnet_mobile_alloc_copy(data: *const u8, len: usize) -> TunnetByteBuffer {
+pub unsafe extern "C" fn tunnet_mobile_alloc_copy(data: *const u8, len: usize) -> TunnetByteBuffer {
     if data.is_null() || len == 0 {
         return TunnetByteBuffer::empty();
     }
@@ -589,8 +604,11 @@ pub extern "C" fn tunnet_mobile_alloc_copy(data: *const u8, len: usize) -> Tunne
 }
 
 /// Free a [`TunnetByteBuffer`] previously returned by Rust.
+///
+/// # Safety
+/// `buf` must have been returned by Rust and not already freed.
 #[unsafe(no_mangle)]
-pub extern "C" fn tunnet_mobile_free_buffer(buf: TunnetByteBuffer) {
+pub unsafe extern "C" fn tunnet_mobile_free_buffer(buf: TunnetByteBuffer) {
     // SAFETY: caller passes a buffer returned by Rust at most once.
     let _ = unsafe { buf.into_vec() };
 }
