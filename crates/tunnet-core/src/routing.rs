@@ -160,7 +160,12 @@ impl RoutingTable {
         src: Ipv4Addr,
         is_network_allowed: impl Fn(Uuid) -> bool,
     ) -> Option<Arc<PeerInfo>> {
-        if src.is_multicast() || src.is_broadcast() || src.is_unspecified() {
+        if src.is_multicast()
+            || src.is_broadcast()
+            || src.is_unspecified()
+            || src.is_loopback()
+            || src.is_link_local()
+        {
             return None;
         }
         let tables = self.inner.load();
@@ -170,12 +175,14 @@ impl RoutingTable {
             }
             return None;
         }
-        if let Some((prefix, peer)) = tables.subnets.get_lpm(&Ipv4Net::from(src))
-            && !(tables.allow_local_lan && is_rfc1918(&src) && prefix.prefix_len() == 0)
-            && peer.endpoint_hex == remote_hex
-            && is_network_allowed(peer.network_id)
-        {
-            return Some(peer.clone());
+        if let Some((prefix, peer)) = tables.subnets.get_lpm(&Ipv4Net::from(src)) {
+            if !(tables.allow_local_lan && is_rfc1918(&src) && prefix.prefix_len() == 0)
+                && peer.endpoint_hex == remote_hex
+                && is_network_allowed(peer.network_id)
+            {
+                return Some(peer.clone());
+            }
+            return None;
         }
         if !is_mesh_or_link_local(&src)
             && !(tables.allow_local_lan && is_rfc1918(&src))
@@ -1360,34 +1367,32 @@ mod tests {
         let peer_a = "b".repeat(64);
         let net1 = Uuid::new_v4();
         let net2 = Uuid::new_v4();
-        table.replace(
+        table.replace_network(
+            net1,
             &[peer(&peer_a, "10.21.0.2", "alpha-1")],
-            &[],
-            &[],
-            &[],
-            &profile(),
             &dns(),
             "net1",
-            net1,
             &self_id,
             1,
         );
-        table.replace(
+        table.replace_network(
+            net2,
             &[peer(&peer_a, "10.22.0.5", "alpha-2")],
-            &[],
-            &[],
-            &[],
-            &profile(),
             &dns(),
             "net2",
-            net2,
             &self_id,
             1,
         );
 
+        let p1 = table
+            .authorize_inbound_source(&peer_a, "10.21.0.2".parse().unwrap(), |nid| nid == net1)
+            .expect("net1 IP must exist and be accepted when net1 is authorized");
+        assert_eq!(p1.network_id, net1);
+        assert_eq!(p1.hostname, "alpha-1");
+
         let p2 = table
             .authorize_inbound_source(&peer_a, "10.22.0.5".parse().unwrap(), |nid| nid == net2)
-            .expect("authorized network IP must be accepted");
+            .expect("net2 IP must exist and be accepted when net2 is authorized");
         assert_eq!(p2.network_id, net2);
         assert_eq!(p2.hostname, "alpha-2");
 
@@ -1395,7 +1400,7 @@ mod tests {
             table
                 .authorize_inbound_source(&peer_a, "10.21.0.2".parse().unwrap(), |nid| nid == net2)
                 .is_none(),
-            "unauthorized network IP must be rejected"
+            "unauthorized network IP must be rejected even though net1 is present in table"
         );
     }
 
@@ -1405,6 +1410,7 @@ mod tests {
         let self_id = "a".repeat(64);
         let router = "b".repeat(64);
         let victim = "c".repeat(64);
+        let other_router = iroh::SecretKey::from([4u8; 32]).public().to_string();
         let net = Uuid::new_v4();
         let mut prof = profile();
         prof.exit_node_endpoint_id = Some(router.clone());
@@ -1413,12 +1419,20 @@ mod tests {
             &[
                 peer(&router, "100.64.0.2", "router"),
                 peer(&victim, "100.64.0.3", "victim"),
+                peer(&other_router, "100.64.0.4", "other-router"),
             ],
-            &[SubnetRoute {
-                cidr: Ipv4Net::from_str("192.168.50.0/24").unwrap(),
-                via_endpoint_id: router.clone(),
-                via_ip: "100.64.0.2".parse().unwrap(),
-            }],
+            &[
+                SubnetRoute {
+                    cidr: Ipv4Net::from_str("192.168.50.0/24").unwrap(),
+                    via_endpoint_id: router.clone(),
+                    via_ip: "100.64.0.2".parse().unwrap(),
+                },
+                SubnetRoute {
+                    cidr: Ipv4Net::from_str("198.51.100.0/24").unwrap(),
+                    via_endpoint_id: other_router.clone(),
+                    via_ip: "100.64.0.4".parse().unwrap(),
+                },
+            ],
             &[],
             &[ExitNodeInfo {
                 endpoint_id: router.clone(),
@@ -1447,6 +1461,12 @@ mod tests {
         );
         assert!(
             table
+                .authorize_inbound_source(&router, "198.51.100.10".parse().unwrap(), |_| true)
+                .is_none(),
+            "exit node must not spoof another peer's advertised subnet via fallthrough"
+        );
+        assert!(
+            table
                 .authorize_inbound_source(&router, "100.64.0.3".parse().unwrap(), |_| true)
                 .is_none(),
             "exit/subnet router must not spoof another mesh peer's IP"
@@ -1456,6 +1476,18 @@ mod tests {
                 .authorize_inbound_source(&router, "192.168.1.50".parse().unwrap(), |_| true)
                 .is_none(),
             "exit node must not spoof unrouted LAN when allow_local_lan is true"
+        );
+        assert!(
+            table
+                .authorize_inbound_source(&router, "127.0.0.1".parse().unwrap(), |_| true)
+                .is_none(),
+            "loopback source must always be rejected"
+        );
+        assert!(
+            table
+                .authorize_inbound_source(&router, "169.254.169.254".parse().unwrap(), |_| true)
+                .is_none(),
+            "link-local source must always be rejected"
         );
         assert!(
             table
