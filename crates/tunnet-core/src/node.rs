@@ -958,33 +958,30 @@ async fn bootstrap_one_direct_network(
         })?;
     let coordinator_verifying_key = direct.coordinator_verifying_key.clone().unwrap_or_default();
     let content_key = direct.content_key.clone().unwrap_or_default();
-    let network_grant: Option<NetworkGrant> = match &direct.network_grant {
-        Some(g) => match serde_json::from_str(g) {
-            Ok(grant) => Some(grant),
-            Err(e) => {
+    match &direct.network_grant {
+        Some(g) => {
+            if let Err(e) = serde_json::from_str::<NetworkGrant>(g) {
                 if direct.coordinator {
                     tracing::error!(
                         network = %direct.network_name,
                         ?e,
-                        "failed to parse network_grant; Grant AUTH disabled for this network"
+                        "failed to parse network_grant; using self_record grant"
                     );
-                    None
                 } else {
                     anyhow::bail!("corrupt network_grant ({e}); re-join with a fresh invite");
                 }
             }
-        },
+        }
         None => {
             if !direct.coordinator {
                 anyhow::bail!("missing network_grant; re-join with a fresh invite");
             }
             tracing::warn!(
                 network = %direct.network_name,
-                "coordinator missing network_grant; seed AUTH will not run"
+                "coordinator missing network_grant; using self_record grant"
             );
-            None
         }
-    };
+    }
 
     let mut seeds = Vec::new();
     if let Some(coord) = &direct.coordinator_endpoint_id
@@ -1038,6 +1035,16 @@ async fn bootstrap_one_direct_network(
             direct.namespace_id = Some(ns);
         }
     }
+    let live_record = docs.self_record();
+    if live_record.grant.network_epoch > direct.self_record.grant.network_epoch
+        || (live_record.grant.network_epoch == direct.self_record.grant.network_epoch
+            && live_record.sequence > direct.self_record.sequence)
+    {
+        direct.network_epoch = direct.network_epoch.max(live_record.grant.network_epoch);
+        direct.network_grant = Some(serde_json::to_string(&live_record.grant)?);
+        direct.self_record = live_record;
+        secret_updated = true;
+    }
 
     docs.refresh_seed_peers();
     let discovery_seeds = seed_peers.lock().clone();
@@ -1050,7 +1057,7 @@ async fn bootstrap_one_direct_network(
         args.endpoint.clone(),
         args.auth.clone(),
         direct.network_id,
-        network_grant,
+        docs.subscribe_grant(),
         args.my_id_hex.to_string(),
         seed_peers,
     );

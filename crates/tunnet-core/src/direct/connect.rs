@@ -147,7 +147,14 @@ fn require_grant(direct: &crate::state::DirectState) -> anyhow::Result<NetworkGr
 pub async fn request_connect(state: &LocalApiState, contact_id: &str) -> anyhow::Result<String> {
     let direct = state.node.persisted.require_direct_network(None)?;
     let peer = parse_contact_id(contact_id).context("parse contact id")?;
-    let grant = require_grant(direct)?;
+    let grant = match state
+        .node
+        .docs_for(direct.network_id)
+        .and_then(|docs| docs.current_grant())
+    {
+        Some(grant) => grant,
+        None => require_grant(direct)?,
+    };
     let hostname = direct.hostname.clone();
     let self_hex = state.node.endpoint_id_hex();
 

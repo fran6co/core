@@ -1,0 +1,646 @@
+//! Regression tests for Direct-mode peer kicks: grant re-issuance,
+//! surviving-member sync and persistence, batch pending kicks, and AUTH.
+
+use std::collections::HashMap;
+use std::net::Ipv4Addr;
+use std::sync::Arc;
+use std::time::Duration;
+
+use ed25519_dalek::SigningKey;
+use iroh::Endpoint;
+use iroh::address_lookup::memory::MemoryLookup;
+use iroh::endpoint::Connection;
+use iroh::protocol::{AcceptError, ProtocolHandler, Router};
+use iroh_blobs::BlobsProtocol;
+use iroh_blobs::store::fs::FsStore;
+use iroh_docs::protocol::Docs;
+use iroh_gossip::net::Gossip;
+use jiff::Timestamp;
+use parking_lot::Mutex;
+use tunnet_common::DnsConfig;
+use tunnet_common::policy::PolicyBundle;
+use tunnet_core::acl::{AclEngine, SelfIdentity};
+use tunnet_core::direct::addrplan::select_peer_cidr;
+use tunnet_core::direct::grants::{
+    GENESIS_SCHEMA_VERSION, generate_coordinator_keypair, sign_genesis, sign_grant,
+    sign_member_record, verify_grant,
+};
+use tunnet_core::direct::{
+    AUTH_ALPN, AuthCache, DOCS_ALPN, DocsBootstrap, DocsMembership, GOSSIP_ALPN, Genesis,
+    KnownRelayConfig, MEMBER_SCHEMA_VERSION, MemberRole, MembershipEntry, NetworkGrant,
+    SharedAuthServerContext, SignedMemberRecord, build_auth_server_context, grant_expiry,
+    run_auth_client, run_auth_server,
+};
+use tunnet_core::identity::AgentIdentity;
+use tunnet_core::routing::RoutingTable;
+use tunnet_core::secret_store::{SealPolicy, load_agent, persist_agent};
+use tunnet_core::state::{DirectState, PersistedState, StatePaths};
+use uuid::Uuid;
+
+#[derive(Clone)]
+struct AuthHandler {
+    ctx: SharedAuthServerContext,
+    auth: AuthCache,
+    self_id: String,
+}
+
+impl std::fmt::Debug for AuthHandler {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AuthHandler").finish()
+    }
+}
+
+impl ProtocolHandler for AuthHandler {
+    async fn accept(&self, conn: Connection) -> Result<(), AcceptError> {
+        match run_auth_server(&conn, &self.ctx, &self.self_id, &self.auth).await {
+            Ok(_) => {}
+            Err(_) => conn.close(401u32.into(), b"auth_failed"),
+        }
+        Ok(())
+    }
+}
+
+struct NodeFixture {
+    _tmp: tempfile::TempDir,
+    paths: StatePaths,
+    endpoint: Endpoint,
+    docs: DocsMembership,
+    router: Router,
+    self_id: String,
+}
+
+impl NodeFixture {
+    async fn shutdown(self) {
+        self.router.shutdown().await.ok();
+        self.endpoint.close().await;
+    }
+}
+
+fn make_member_entry(
+    endpoint_id: String,
+    hostname: &str,
+    ipv4: Ipv4Addr,
+    coordinator: bool,
+) -> MembershipEntry {
+    MembershipEntry {
+        endpoint_id,
+        hostname: hostname.into(),
+        ipv4,
+        tags: vec![],
+        joined_at: Timestamp::now(),
+        coordinator,
+        status: "active".into(),
+        ssh_host_key: None,
+    }
+}
+
+fn sign_self_record(
+    coord_sk: &SigningKey,
+    network_id: Uuid,
+    endpoint_id: &str,
+    hostname: &str,
+    ipv4: Ipv4Addr,
+    coordinator: bool,
+    content_key: &str,
+) -> (NetworkGrant, SignedMemberRecord) {
+    let now = Timestamp::now();
+    let grant = sign_grant(
+        coord_sk,
+        NetworkGrant {
+            network_id,
+            endpoint_id: endpoint_id.into(),
+            role: if coordinator {
+                MemberRole::Coordinator
+            } else {
+                MemberRole::Member
+            },
+            network_epoch: 0,
+            issued_at: now,
+            expires_at: grant_expiry(now).unwrap(),
+            content_key: content_key.into(),
+            sig: String::new(),
+        },
+    )
+    .unwrap();
+    let record = sign_member_record(
+        coord_sk,
+        SignedMemberRecord {
+            schema_version: MEMBER_SCHEMA_VERSION,
+            network_id,
+            endpoint_id: endpoint_id.into(),
+            hostname: hostname.into(),
+            ipv4,
+            tags: vec![],
+            status: "active".into(),
+            sequence: 1,
+            joined_at: now,
+            grant: grant.clone(),
+            endpoint_sig: String::new(),
+            coordinator,
+        },
+    )
+    .unwrap();
+    (grant, record)
+}
+
+async fn spawn_node(
+    identity: AgentIdentity,
+    disco: &MemoryLookup,
+    direct: DirectState,
+    coord_sk: Option<SigningKey>,
+    with_auth_server: bool,
+) -> NodeFixture {
+    let tmp = tempfile::tempdir().unwrap();
+    let paths = StatePaths::from_dir(tmp.path().to_path_buf());
+    paths.ensure().unwrap();
+    persist_agent(
+        &paths,
+        &identity,
+        PersistedState::Direct {
+            networks: vec![direct.clone()],
+        },
+        SealPolicy {
+            allow_encrypt: false,
+        },
+    )
+    .unwrap();
+
+    let self_id = identity.endpoint_id_hex();
+    let secret = iroh::SecretKey::from_bytes(&identity.secret_bytes);
+    let endpoint = Endpoint::builder(iroh::endpoint::presets::Minimal)
+        .secret_key(secret)
+        .address_lookup(disco.clone())
+        .alpns(vec![
+            AUTH_ALPN.to_vec(),
+            DOCS_ALPN.to_vec(),
+            GOSSIP_ALPN.to_vec(),
+            iroh_blobs::ALPN.to_vec(),
+        ])
+        .bind()
+        .await
+        .expect("bind endpoint");
+    disco.add_endpoint_info(endpoint.addr());
+
+    let blobs_dir = paths.blobs_dir();
+    std::fs::create_dir_all(&blobs_dir).unwrap();
+    let blobs = FsStore::load(&blobs_dir).await.unwrap();
+    let gossip = Gossip::builder().spawn(endpoint.clone());
+    let docs_dir = paths.docs_root_dir();
+    std::fs::create_dir_all(&docs_dir).unwrap();
+    let docs_engine = Docs::persistent(docs_dir)
+        .spawn(endpoint.clone(), (*blobs).clone(), gossip.clone())
+        .await
+        .unwrap();
+
+    let routes = RoutingTable::new();
+    let acl = AclEngine::new(
+        SelfIdentity {
+            endpoint_hex: self_id.clone(),
+            ip: direct.self_record.ipv4,
+            tags: vec![],
+            network: direct.network_name.clone(),
+        },
+        routes.clone(),
+        PolicyBundle::default(),
+    );
+    let auth = AuthCache::new();
+    let seed_peers = Arc::new(Mutex::new(Vec::new()));
+    let relay_config = Arc::new(parking_lot::RwLock::new(KnownRelayConfig::Unpublished));
+
+    let (docs, _ticket, _ns) = DocsMembership::bootstrap(DocsBootstrap {
+        docs: docs_engine.clone(),
+        gossip: gossip.clone(),
+        paths: &paths,
+        direct: &direct,
+        self_endpoint_id: &self_id,
+        coordinator_signing_key: coord_sk,
+        endpoint_signing_key: identity.signing_key.clone(),
+        coordinator_verifying_key: direct.coordinator_verifying_key.clone().unwrap(),
+        content_key: direct.content_key.clone().unwrap(),
+        blobs: blobs.clone(),
+        routes,
+        acl,
+        auth: auth.clone(),
+        policy: PolicyBundle::default(),
+        firewall: None,
+        dns: DnsConfig::default(),
+        seed_peers,
+        relay_config,
+        relay_runtime: None,
+    })
+    .await
+    .unwrap();
+
+    let blobs_proto = BlobsProtocol::new(&blobs, None);
+    let mut builder = Router::builder(endpoint.clone())
+        .accept(iroh_blobs::ALPN, blobs_proto)
+        .accept(GOSSIP_ALPN, gossip)
+        .accept(DOCS_ALPN, docs_engine);
+    if with_auth_server {
+        let mut map = HashMap::new();
+        map.insert(direct.network_id, docs.clone());
+        let ctx = build_auth_server_context(&map);
+        builder = builder.accept(
+            AUTH_ALPN,
+            AuthHandler {
+                ctx,
+                auth: auth.clone(),
+                self_id: self_id.clone(),
+            },
+        );
+    }
+    let router = builder.spawn();
+
+    NodeFixture {
+        _tmp: tmp,
+        paths,
+        endpoint,
+        docs,
+        router,
+        self_id,
+    }
+}
+
+fn coord_direct_state(
+    coord_id: &AgentIdentity,
+    coord_sk: &SigningKey,
+    coord_vk_hex: &str,
+    content_key: &str,
+) -> (Genesis, DirectState) {
+    let network_id = Uuid::new_v4();
+    let plan = select_peer_cidr(&[], &[]).unwrap();
+    let coord_ip = Ipv4Addr::from(u32::from(plan.peer_cidr.network()) + 1);
+    let coord_hex = coord_id.endpoint_id_hex();
+    let genesis = sign_genesis(
+        coord_sk,
+        Genesis {
+            schema_version: GENESIS_SCHEMA_VERSION,
+            network_id,
+            network_name: "kick-test".into(),
+            coordinator_endpoint_id: coord_hex.clone(),
+            coordinator_verifying_key: coord_vk_hex.into(),
+            address_plan: plan,
+            created_at: Timestamp::now(),
+            sig: String::new(),
+        },
+    )
+    .unwrap();
+    let (grant, self_record) = sign_self_record(
+        coord_sk,
+        network_id,
+        &coord_hex,
+        "coord",
+        coord_ip,
+        true,
+        content_key,
+    );
+    let state = DirectState {
+        network_name: "kick-test".into(),
+        join_secret: "11".repeat(32),
+        topic_hash: "22".repeat(32),
+        network_id,
+        coordinator: true,
+        open: false,
+        hostname: "coord".into(),
+        coordinator_endpoint_id: Some(coord_hex),
+        coordinator_verifying_key: Some(coord_vk_hex.into()),
+        network_epoch: 0,
+        genesis: genesis.clone(),
+        self_record,
+        doc_ticket: None,
+        namespace_id: None,
+        coordinator_signing_key: Some(hex::encode(coord_sk.to_bytes())),
+        network_grant: Some(serde_json::to_string(&grant).unwrap()),
+        content_key: Some(content_key.into()),
+        auto_accept_firewall: false,
+        created_at: Timestamp::now(),
+    };
+    (genesis, state)
+}
+
+#[tokio::test]
+async fn kick_reissues_grants_and_keeps_coordinator_and_remaining_member_verified() {
+    let disco = MemoryLookup::new();
+    let coord_id = AgentIdentity::generate();
+    let (coord_sk, coord_vk) = generate_coordinator_keypair();
+    let coord_vk_hex = hex::encode(coord_vk.to_bytes());
+    let content_key = hex::encode([0x5Au8; 32]);
+    let (genesis, coord_state) =
+        coord_direct_state(&coord_id, &coord_sk, &coord_vk_hex, &content_key);
+
+    let coord = spawn_node(
+        coord_id.clone(),
+        &disco,
+        coord_state,
+        Some(coord_sk.clone()),
+        false,
+    )
+    .await;
+
+    let alice_id = AgentIdentity::generate();
+    let bob_id = AgentIdentity::generate();
+    let base = u32::from(genesis.address_plan.peer_cidr.network()) + 1;
+    let alice_ip = Ipv4Addr::from(base + 1);
+    let bob_ip = Ipv4Addr::from(base + 2);
+
+    let alice_entry = make_member_entry(alice_id.endpoint_id_hex(), "alice", alice_ip, false);
+    let bob_entry = make_member_entry(bob_id.endpoint_id_hex(), "bob", bob_ip, false);
+    coord.docs.admit_peer(&alice_entry).await.unwrap();
+    coord.docs.admit_peer(&bob_entry).await.unwrap();
+    coord.docs.rebuild_from_doc().await.unwrap();
+    assert_eq!(coord.docs.snapshot_members().len(), 3);
+
+    // Kick Bob: coordinator and Alice must stay verified at epoch 1.
+    coord.docs.kick_peer(&bob_entry.endpoint_id).await.unwrap();
+    coord.docs.rebuild_from_doc().await.unwrap();
+
+    assert_eq!(coord.docs.network_epoch(), 1);
+    let members: Vec<String> = coord
+        .docs
+        .snapshot_members()
+        .into_iter()
+        .map(|m| m.endpoint_id)
+        .collect();
+    assert_eq!(members.len(), 2);
+    assert!(members.contains(&coord.self_id));
+    assert!(members.contains(&alice_entry.endpoint_id));
+    assert!(!members.contains(&bob_entry.endpoint_id));
+    assert!(
+        coord
+            .docs
+            .revoked_snapshot()
+            .contains(&bob_entry.endpoint_id)
+    );
+
+    let coord_grant = coord.docs.current_grant().expect("coordinator grant");
+    assert_eq!(coord_grant.network_epoch, 1);
+    verify_grant(&coord_vk, &coord_grant, 1).expect("coordinator grant valid at epoch 1");
+
+    // Coordinator's persisted state must also carry the re-issued grant and record.
+    let (_id, persisted, _tier) = load_agent(
+        &coord.paths,
+        SealPolicy {
+            allow_encrypt: false,
+        },
+    )
+    .unwrap();
+    let saved = persisted.direct_networks().first().unwrap();
+    assert_eq!(saved.network_epoch, 1);
+    assert_eq!(saved.self_record.sequence, 2);
+    assert_eq!(saved.self_record.grant.network_epoch, 1);
+    let saved_grant: NetworkGrant =
+        serde_json::from_str(saved.network_grant.as_deref().unwrap()).unwrap();
+    assert_eq!(saved_grant.network_epoch, 1);
+
+    coord.shutdown().await;
+}
+
+#[tokio::test]
+async fn remaining_member_syncs_after_kick_adopts_grant_and_passes_auth() {
+    let disco = MemoryLookup::new();
+    let coord_id = AgentIdentity::generate();
+    let (coord_sk, coord_vk) = generate_coordinator_keypair();
+    let coord_vk_hex = hex::encode(coord_vk.to_bytes());
+    let content_key = hex::encode([0x33u8; 32]);
+    let (genesis, coord_state) =
+        coord_direct_state(&coord_id, &coord_sk, &coord_vk_hex, &content_key);
+
+    let coord = spawn_node(
+        coord_id.clone(),
+        &disco,
+        coord_state,
+        Some(coord_sk.clone()),
+        true,
+    )
+    .await;
+
+    let alice_id = AgentIdentity::generate();
+    let bob_id = AgentIdentity::generate();
+    let base = u32::from(genesis.address_plan.peer_cidr.network()) + 1;
+    let alice_ip = Ipv4Addr::from(base + 1);
+    let bob_ip = Ipv4Addr::from(base + 2);
+
+    let alice_entry = make_member_entry(alice_id.endpoint_id_hex(), "alice", alice_ip, false);
+    let bob_entry = make_member_entry(bob_id.endpoint_id_hex(), "bob", bob_ip, false);
+    let alice_admission = coord
+        .docs
+        .publish_admission(alice_entry.clone())
+        .await
+        .unwrap();
+    let bob_admission = coord
+        .docs
+        .publish_admission(bob_entry.clone())
+        .await
+        .unwrap();
+
+    let alice_old_grant = alice_admission.network_grant.clone();
+    let bob_old_grant = bob_admission.network_grant.clone();
+
+    // Kick Bob BEFORE Alice even comes online, simulating an offline member
+    // that syncs after the kick.
+    coord.docs.kick_peer(&bob_entry.endpoint_id).await.unwrap();
+    coord.docs.rebuild_from_doc().await.unwrap();
+    assert_eq!(coord.docs.network_epoch(), 1);
+
+    // Boot Alice with her pre-kick (epoch 0) admission state and ticket.
+    let alice_state = DirectState {
+        network_name: genesis.network_name.clone(),
+        join_secret: String::new(),
+        topic_hash: alice_admission.topic_hash.clone(),
+        network_id: genesis.network_id,
+        coordinator: false,
+        open: false,
+        hostname: "alice".into(),
+        coordinator_endpoint_id: Some(coord.self_id.clone()),
+        coordinator_verifying_key: Some(coord_vk_hex.clone()),
+        network_epoch: 0,
+        genesis: genesis.clone(),
+        self_record: alice_admission.member_record.clone(),
+        doc_ticket: Some(alice_admission.doc_ticket.clone()),
+        namespace_id: None,
+        coordinator_signing_key: None,
+        network_grant: Some(serde_json::to_string(&alice_old_grant).unwrap()),
+        content_key: Some(alice_admission.content_key.clone()),
+        auto_accept_firewall: false,
+        created_at: Timestamp::now(),
+    };
+    let alice = spawn_node(alice_id.clone(), &disco, alice_state, None, false).await;
+
+    // Wait for Alice to sync the doc and adopt her re-issued epoch 1 grant
+    // as well as the epoch bump and revocation.
+    let mut grant_rx = alice.docs.subscribe_grant();
+    let adopted = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            if let Some(g) = grant_rx.borrow_and_update().clone()
+                && g.network_epoch >= 1
+            {
+                return g;
+            }
+            grant_rx.changed().await.expect("grant channel open");
+        }
+    })
+    .await
+    .expect("Alice must adopt re-issued epoch 1 grant after syncing");
+
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while alice.docs.network_epoch() < 1
+            || !alice
+                .docs
+                .revoked_snapshot()
+                .contains(&bob_entry.endpoint_id)
+        {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .expect("Alice must sync epoch bump and Bob's revocation");
+
+    assert_eq!(adopted.network_epoch, 1);
+    assert_eq!(alice.docs.network_epoch(), 1);
+    let alice_members: Vec<String> = alice
+        .docs
+        .snapshot_members()
+        .into_iter()
+        .map(|m| m.endpoint_id)
+        .collect();
+    assert!(alice_members.contains(&coord.self_id));
+    assert!(alice_members.contains(&alice.self_id));
+    assert!(!alice_members.contains(&bob_entry.endpoint_id));
+
+    // Verify Alice persisted the adopted grant + record to disk.
+    let (_id, persisted, _tier) = load_agent(
+        &alice.paths,
+        SealPolicy {
+            allow_encrypt: false,
+        },
+    )
+    .unwrap();
+    let saved = persisted.direct_networks().first().unwrap();
+    assert_eq!(saved.network_epoch, 1);
+    assert_eq!(saved.self_record.grant.network_epoch, 1);
+    assert_eq!(saved.self_record.sequence, 2);
+    let saved_grant: NetworkGrant =
+        serde_json::from_str(saved.network_grant.as_deref().unwrap()).unwrap();
+    assert_eq!(saved_grant.network_epoch, 1);
+
+    // AUTH against Coordinator: Alice's new epoch 1 grant is accepted.
+    let conn = alice
+        .endpoint
+        .connect(coord.endpoint.id(), AUTH_ALPN)
+        .await
+        .unwrap();
+    run_auth_client(&conn, adopted, &alice.self_id)
+        .await
+        .expect("adopted epoch 1 grant must pass AUTH");
+    conn.close(0u32.into(), b"done");
+
+    // AUTH against Coordinator: Alice's stale epoch 0 grant is rejected.
+    let conn = alice
+        .endpoint
+        .connect(coord.endpoint.id(), AUTH_ALPN)
+        .await
+        .unwrap();
+    assert!(
+        run_auth_client(&conn, alice_old_grant, &alice.self_id)
+            .await
+            .is_err(),
+        "stale epoch 0 grant must be rejected"
+    );
+    conn.close(0u32.into(), b"done");
+
+    // AUTH against Coordinator: kicked Bob's grant is rejected.
+    let bob_ep = Endpoint::builder(iroh::endpoint::presets::Minimal)
+        .secret_key(iroh::SecretKey::from_bytes(&bob_id.secret_bytes))
+        .address_lookup(disco.clone())
+        .alpns(vec![AUTH_ALPN.to_vec()])
+        .bind()
+        .await
+        .unwrap();
+    let conn = bob_ep
+        .connect(coord.endpoint.id(), AUTH_ALPN)
+        .await
+        .unwrap();
+    assert!(
+        run_auth_client(&conn, bob_old_grant, &bob_entry.endpoint_id)
+            .await
+            .is_err(),
+        "kicked peer must be rejected at AUTH"
+    );
+    conn.close(0u32.into(), b"done");
+    bob_ep.close().await;
+
+    alice.shutdown().await;
+    coord.shutdown().await;
+}
+
+#[tokio::test]
+async fn apply_pending_kicks_batches_into_single_epoch_bump() {
+    let disco = MemoryLookup::new();
+    let coord_id = AgentIdentity::generate();
+    let (coord_sk, coord_vk) = generate_coordinator_keypair();
+    let coord_vk_hex = hex::encode(coord_vk.to_bytes());
+    let content_key = hex::encode([0x77u8; 32]);
+    let (genesis, coord_state) =
+        coord_direct_state(&coord_id, &coord_sk, &coord_vk_hex, &content_key);
+
+    let coord = spawn_node(
+        coord_id.clone(),
+        &disco,
+        coord_state,
+        Some(coord_sk.clone()),
+        false,
+    )
+    .await;
+
+    let base = u32::from(genesis.address_plan.peer_cidr.network()) + 1;
+    let alice = make_member_entry(
+        AgentIdentity::generate().endpoint_id_hex(),
+        "alice",
+        Ipv4Addr::from(base + 1),
+        false,
+    );
+    let bob = make_member_entry(
+        AgentIdentity::generate().endpoint_id_hex(),
+        "bob",
+        Ipv4Addr::from(base + 2),
+        false,
+    );
+    let charlie = make_member_entry(
+        AgentIdentity::generate().endpoint_id_hex(),
+        "charlie",
+        Ipv4Addr::from(base + 3),
+        false,
+    );
+
+    coord.docs.admit_peer(&alice).await.unwrap();
+    coord.docs.admit_peer(&bob).await.unwrap();
+    coord.docs.admit_peer(&charlie).await.unwrap();
+    coord.docs.rebuild_from_doc().await.unwrap();
+    assert_eq!(coord.docs.snapshot_members().len(), 4);
+
+    let kick_file = coord.paths.pending_kick_file(genesis.network_id);
+    std::fs::write(
+        &kick_file,
+        serde_json::to_vec(&vec![&bob.endpoint_id, &charlie.endpoint_id]).unwrap(),
+    )
+    .unwrap();
+
+    coord.docs.apply_pending_kicks().await.unwrap();
+    coord.docs.rebuild_from_doc().await.unwrap();
+
+    assert!(!kick_file.exists());
+    assert_eq!(coord.docs.network_epoch(), 1);
+    let members: Vec<String> = coord
+        .docs
+        .snapshot_members()
+        .into_iter()
+        .map(|m| m.endpoint_id)
+        .collect();
+    assert_eq!(members.len(), 2);
+    assert!(members.contains(&coord.self_id));
+    assert!(members.contains(&alice.endpoint_id));
+    assert!(coord.docs.revoked_snapshot().contains(&bob.endpoint_id));
+    assert!(coord.docs.revoked_snapshot().contains(&charlie.endpoint_id));
+
+    coord.shutdown().await;
+}
