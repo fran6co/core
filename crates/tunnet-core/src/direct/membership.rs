@@ -412,8 +412,7 @@ impl DocsMembership {
             .context("publish admitted self record")?;
 
         membership.rebuild_from_doc().await?;
-        membership.apply_to_routes(&routes, &acl, &policy);
-        membership.refresh_seed_peers();
+        membership.project_runtime(&auth, &routes, &acl, &policy);
         if let Err(e) = membership.sync_firewall_policy().await {
             tracing::debug!(?e, "initial firewall policy sync");
         }
