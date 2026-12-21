@@ -860,6 +860,10 @@ impl CoreNode {
             return;
         }
         #[cfg(feature = "direct")]
+        for net in self.direct.values() {
+            net.docs.stop_live_events();
+        }
+        #[cfg(feature = "direct")]
         if let Some(docs) = &self.docs_engine {
             iroh::protocol::ProtocolHandler::shutdown(docs).await;
         }

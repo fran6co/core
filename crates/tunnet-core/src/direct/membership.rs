@@ -214,6 +214,8 @@ struct DocsInner {
     relay_runtime: Option<Arc<crate::direct::DirectRelayRuntime>>,
     /// Serialises publishes so two cannot pick the same sequence.
     relay_publish: tokio::sync::Mutex<()>,
+    /// Stops the live-event task, including work in flight, at node shutdown.
+    live_events: tokio_util::sync::CancellationToken,
 }
 
 /// Inputs for [`DocsMembership::bootstrap`].
@@ -256,6 +258,11 @@ impl DocsMembership {
     /// after shutdown without keeping it alive.
     pub fn downgrade(&self) -> WeakDocsMembership {
         WeakDocsMembership(Arc::downgrade(&self.inner))
+    }
+
+    /// Stop the live-event task. Called by node shutdown.
+    pub(crate) fn stop_live_events(&self) {
+        self.inner.live_events.cancel();
     }
 
     pub fn docs_protocol(&self) -> Docs {
@@ -388,6 +395,7 @@ impl DocsMembership {
                 relay_config,
                 relay_runtime,
                 relay_publish: tokio::sync::Mutex::new(()),
+                live_events: tokio_util::sync::CancellationToken::new(),
             }),
         };
 
@@ -413,7 +421,11 @@ impl DocsMembership {
             tracing::warn!(?e, "apply pending kicks");
         }
 
-        let bg = membership.clone();
+        // Weak, so an idle task keeps nothing alive; cancelled at shutdown,
+        // so the membership is released without waiting for iroh-docs to end
+        // the event stream.
+        let bg = membership.downgrade();
+        let cancel = membership.inner.live_events.clone();
         let routes_bg = routes.clone();
         let acl_bg = acl.clone();
         let auth_bg = auth.clone();
@@ -423,6 +435,8 @@ impl DocsMembership {
             tokio::pin!(events);
             loop {
                 tokio::select! {
+                    biased;
+                    _ = cancel.cancelled() => break,
                     ev = events.next() => {
                         match ev {
                             Some(Ok(LiveEvent::InsertLocal { .. }))
@@ -430,13 +444,20 @@ impl DocsMembership {
                             | Some(Ok(LiveEvent::ContentReady { .. }))
                             | Some(Ok(LiveEvent::PendingContentReady))
                             | Some(Ok(LiveEvent::SyncFinished(_))) => {
-                                if let Err(e) = bg.rebuild_from_doc().await {
-                                    tracing::debug!(?e, "docs membership rebuild");
-                                    continue;
-                                }
-                                bg.project_runtime(&auth_bg, &routes_bg, &acl_bg, &policy_bg);
-                                if let Err(e) = bg.sync_firewall_policy().await {
-                                    tracing::debug!(?e, "docs firewall policy sync");
+                                let Some(bg) = bg.upgrade() else { break };
+                                let resync = async {
+                                    if let Err(e) = bg.rebuild_from_doc().await {
+                                        tracing::debug!(?e, "docs membership rebuild");
+                                        return;
+                                    }
+                                    bg.project_runtime(&auth_bg, &routes_bg, &acl_bg, &policy_bg);
+                                    if let Err(e) = bg.sync_firewall_policy().await {
+                                        tracing::debug!(?e, "docs firewall policy sync");
+                                    }
+                                };
+                                tokio::select! {
+                                    _ = cancel.cancelled() => break,
+                                    () = resync => {}
                                 }
                             }
                             Some(Ok(LiveEvent::NeighborUp(pk))) => {
@@ -453,7 +474,11 @@ impl DocsMembership {
                         }
                     }
                     _ = kick_tick.tick() => {
-                        let _ = bg.apply_pending_kicks().await;
+                        let Some(bg) = bg.upgrade() else { break };
+                        tokio::select! {
+                            _ = cancel.cancelled() => break,
+                            _ = bg.apply_pending_kicks() => {}
+                        }
                     }
                 }
             }
