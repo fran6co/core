@@ -9,9 +9,7 @@ use tun_rs::AsyncDevice;
 use tun_rs::DeviceBuilder;
 use tunnet_common::packet::{self, Packet};
 use tunnet_common::policy::Direction;
-use tunnet_core::direct::{
-    AuthCache, EvalResult, FirewallEngine, PacketDirection, SpoofTracker, source_matches_peer,
-};
+use tunnet_core::direct::{AuthCache, EvalResult, FirewallEngine, PacketDirection, SpoofTracker};
 use tunnet_core::{AclEngine, ConnPool, RoutingTable, iroh_pool::send_datagram};
 use uuid::Uuid;
 
@@ -379,15 +377,13 @@ pub async fn serve_tunnel_connection(deps: InboundDeps) {
             };
             let src = pkt.ip.v4_src().unwrap();
 
-            let peer_info = inbound_network
-                .and_then(|nid| routes.lookup_network_ip(nid, &src))
-                .or_else(|| routes.lookup_endpoint(&remote_hex));
-
-            if let Some(peer_info) = &peer_info
-                && !source_matches_peer(src, peer_info.ip)
-            {
+            let Some(peer_info) = routes.authorize_inbound_source(&remote_hex, src, |nid| {
+                direct_auth
+                    .as_ref()
+                    .is_none_or(|a| a.contains_network(&remote_hex, nid))
+            }) else {
                 metrics.dropped_inc("antispoof");
-                if let Some(nid) = inbound_network.or(Some(peer_info.network_id))
+                if let Some(nid) = inbound_network
                     && let Some(tracker) = spoofs.get(&nid)
                     && tracker.record(&remote_hex)
                 {
@@ -401,23 +397,21 @@ pub async fn serve_tunnel_connection(deps: InboundDeps) {
                     }
                 }
                 continue;
-            }
+            };
 
             if !acl.allow_packet(&remote_hex, Direction::Inbound, &pkt) {
                 metrics.dropped_inc("policy_deny_in");
                 continue;
             }
 
-            let peer_net = peer_info.as_ref().map(|p| p.network_id).or(inbound_network);
-            if let Some(nid) = peer_net
-                && let Some(fw) = firewalls.get(&nid)
-            {
+            let peer_net = peer_info.network_id;
+            if let Some(fw) = firewalls.get(&peer_net) {
                 match fw.evaluate(
                     PacketDirection::Inbound,
                     &pkt,
                     Some(&remote_hex),
-                    peer_info.as_ref().map(|p| p.hostname.as_str()),
-                    Some(nid),
+                    Some(peer_info.hostname.as_str()),
+                    Some(peer_net),
                 ) {
                     EvalResult::Allow => {}
                     EvalResult::Deny => {
