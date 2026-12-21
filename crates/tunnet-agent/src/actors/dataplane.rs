@@ -16,15 +16,15 @@ use tunnet_common::DnsConfig;
 use tunnet_common::local_api::LocalEvent;
 use tunnet_core::CoreNode;
 use tunnet_core::local_api::{DataPlaneControl, DataPlaneStatusSnapshot};
-#[cfg(not(target_os = "android"))]
+#[cfg(not(vpn_host))]
 use uuid::Uuid;
 
 use super::routes::RouteActor;
-#[cfg(not(target_os = "android"))]
+#[cfg(not(vpn_host))]
 use super::routes::{ApplyDesiredRoutes, ClearRoutes, GetKernelRoutes};
 use crate::metrics::AgentMetrics;
 use crate::system_dns::DnsController;
-#[cfg(not(target_os = "android"))]
+#[cfg(not(vpn_host))]
 use crate::system_routes::desired_from_membership;
 
 /// Immutable generation published by `DataPlaneActor`.
@@ -61,9 +61,9 @@ pub struct DataPlaneActorConfig {
     pub dns_cfg: DnsConfig,
     pub dns: Option<Arc<DnsController>>,
     pub is_direct: bool,
-    #[cfg(not(target_os = "android"))]
+    #[cfg(not(vpn_host))]
     pub network_id: Uuid,
-    #[cfg(not(target_os = "android"))]
+    #[cfg(not(vpn_host))]
     pub underlay_hosts: Vec<Ipv4Addr>,
     #[cfg(feature = "ssh")]
     pub ssh_intercept: crate::ssh::SshIntercept,
@@ -73,7 +73,7 @@ pub struct DataPlaneActorConfig {
 pub enum DataPlaneError {
     #[error("TUN build failed: {0}")]
     Tun(String),
-    #[cfg(not(target_os = "android"))]
+    #[cfg(not(vpn_host))]
     #[error("route reconcile failed: {0}")]
     Routes(String),
     #[error("PeerDNS failed: {0}")]
@@ -115,7 +115,7 @@ pub struct DataPlaneActor {
     metrics: AgentMetrics,
     peer_dns_active: Arc<AtomicBool>,
     events: tokio::sync::broadcast::Sender<LocalEvent>,
-    #[cfg_attr(target_os = "android", allow(dead_code))]
+    #[cfg_attr(vpn_host, allow(dead_code))]
     route_actor: ActorRef<RouteActor>,
     published: PublishedPlane,
     status: DataPlaneStatusSnapshot,
@@ -178,11 +178,11 @@ impl Actor for DataPlaneActor {
 
 impl DataPlaneActor {
     async fn direct_conflicts(&self) -> Vec<tunnet_core::direct::NetworkConflict> {
-        #[cfg(target_os = "android")]
+        #[cfg(vpn_host)]
         {
             crate::conflict::check_direct_conflicts_with_routes(&self.node, &self.metrics, &[], &[])
         }
-        #[cfg(not(target_os = "android"))]
+        #[cfg(not(vpn_host))]
         {
             let (kernel, owned) = self
                 .route_actor
@@ -205,7 +205,7 @@ impl DataPlaneActor {
         self.tun_name.as_deref().unwrap_or(&self.cfg.ifname)
     }
 
-    #[cfg(not(target_os = "android"))]
+    #[cfg(not(vpn_host))]
     fn desired_routes(&self) -> crate::system_routes::DesiredRoutes {
         let peer_ips = routed_peer_ips(&self.node.routes);
         let mut desired = if self.cfg.is_direct {
@@ -234,7 +234,7 @@ impl DataPlaneActor {
         desired
     }
 
-    #[cfg(not(target_os = "android"))]
+    #[cfg(not(vpn_host))]
     async fn reconcile_routes(&self) -> Result<(), DataPlaneError> {
         tokio::time::timeout(
             std::time::Duration::from_secs(15),
@@ -263,7 +263,7 @@ impl DataPlaneActor {
         self.in_tun_dns = None;
         // Close tunnel connections so old ingress readers exit.
         self.node.tunnel_pool.close_all().await;
-        #[cfg(not(target_os = "android"))]
+        #[cfg(not(vpn_host))]
         {
             let _ = tokio::time::timeout(
                 std::time::Duration::from_secs(5),
@@ -332,7 +332,7 @@ impl DataPlaneActor {
             )
             .map_err(|e| DataPlaneError::Tun(format!("{e:#}")))?,
         );
-        #[cfg(not(target_os = "android"))]
+        #[cfg(not(vpn_host))]
         {
             self.tun_if_index = tun.if_index().ok();
         }
@@ -383,7 +383,7 @@ impl DataPlaneActor {
         // Reconcile routes via RouteActor (one-way ask, bounded timeout).
         // Direct uses exact /32 peer routes; Managed uses subnet snapshots.
         // Android captures those destinations on VpnService.Builder instead.
-        #[cfg(not(target_os = "android"))]
+        #[cfg(not(vpn_host))]
         self.reconcile_routes().await?;
         crate::forward::ensure_exit_nat(self.node.routes.is_exit_node());
 
@@ -448,7 +448,7 @@ impl DataPlaneActor {
     }
 }
 
-#[cfg(not(target_os = "android"))]
+#[cfg(not(vpn_host))]
 fn route_snapshot(
     node: &CoreNode,
     is_direct: bool,
@@ -474,7 +474,7 @@ fn route_snapshot(
 
 /// Overlay IPs of every peer in the routing table. Snapshots and deltas both
 /// update the table, so routes built from it follow peers joining and leaving.
-#[cfg(not(target_os = "android"))]
+#[cfg(not(vpn_host))]
 fn routed_peer_ips(routes: &tunnet_core::RoutingTable) -> Vec<Ipv4Addr> {
     routes.peers().iter().map(|p| p.ip).collect()
 }
@@ -492,7 +492,7 @@ pub struct BringDown;
 /// down, bring-up builds them the same way.
 /// Failures are logged, not returned: an `Err` reply to a `tell` would stop
 /// the actor.
-#[cfg_attr(target_os = "android", allow(dead_code))]
+#[cfg_attr(vpn_host, allow(dead_code))]
 pub struct ApplyMembershipRoutes {
     pub version: u64,
 }
@@ -501,7 +501,7 @@ impl Message<ApplyMembershipRoutes> for DataPlaneActor {
     type Reply = ();
 
     async fn handle(&mut self, msg: ApplyMembershipRoutes, _ctx: &mut Context<Self, Self::Reply>) {
-        #[cfg(not(target_os = "android"))]
+        #[cfg(not(vpn_host))]
         if self.up && !self.cfg.is_direct {
             let desired = self.desired_routes();
             let applied = tokio::time::timeout(
@@ -518,7 +518,7 @@ impl Message<ApplyMembershipRoutes> for DataPlaneActor {
                 Err(_) => tracing::warn!("membership route apply timed out"),
             }
         }
-        #[cfg(target_os = "android")]
+        #[cfg(vpn_host)]
         let _ = msg;
     }
 }
@@ -614,11 +614,11 @@ impl Message<ReconcileDirectState> for DataPlaneActor {
             )));
         }
         if self.up {
-            #[cfg(not(target_os = "android"))]
+            #[cfg(not(vpn_host))]
             {
                 self.reconcile_routes().await
             }
-            #[cfg(target_os = "android")]
+            #[cfg(vpn_host)]
             {
                 Ok(())
             }
@@ -733,9 +733,9 @@ mod tests {
                 dns_cfg: tunnet_common::DnsConfig::default(),
                 dns: None,
                 is_direct: true,
-                #[cfg(not(target_os = "android"))]
+                #[cfg(not(vpn_host))]
                 network_id: Uuid::nil(),
-                #[cfg(not(target_os = "android"))]
+                #[cfg(not(vpn_host))]
                 underlay_hosts: vec![],
                 #[cfg(feature = "ssh")]
                 ssh_intercept: crate::ssh::SshIntercept::new(),
@@ -777,7 +777,7 @@ mod tests {
     }
 
     /// A peer added by a delta gets a route, and a removed one loses it.
-    #[cfg(not(target_os = "android"))]
+    #[cfg(not(vpn_host))]
     #[test]
     fn delta_peers_follow_membership_routes() {
         let peer = |id: &str, ip: &str| tunnet_common::PeerEntry {
@@ -965,9 +965,9 @@ mod tests {
                 dns_cfg: tunnet_common::DnsConfig::default(),
                 dns: None,
                 is_direct: true,
-                #[cfg(not(target_os = "android"))]
+                #[cfg(not(vpn_host))]
                 network_id: Uuid::nil(),
-                #[cfg(not(target_os = "android"))]
+                #[cfg(not(vpn_host))]
                 underlay_hosts: vec![],
                 #[cfg(feature = "ssh")]
                 ssh_intercept: crate::ssh::SshIntercept::new(),

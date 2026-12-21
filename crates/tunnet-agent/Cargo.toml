@@ -72,12 +72,12 @@ russh = { workspace = true, optional = true }
 russh-sftp = { workspace = true, optional = true }
 rusqlite = { workspace = true, optional = true }
 
-# Android routes are installed by VpnService.Builder; this crate does not
-# reconcile the kernel table there.
-[target.'cfg(not(target_os = "android"))'.dependencies]
+# Under an OS VPN host (Android VpnService, iOS NEPacketTunnelProvider) the
+# host installs routes; this crate does not reconcile the kernel table there.
+[target.'cfg(not(any(target_os = "android", target_os = "ios")))'.dependencies]
 route_manager.workspace = true
 
-[target.'cfg(all(unix, not(target_os = "android")))'.dependencies]
+[target.'cfg(all(unix, not(any(target_os = "android", target_os = "ios"))))'.dependencies]
 ecdysis = { version = "1.1.1", features = ["tokio_ecdysis", "systemd_notify"] }
 
 [target.'cfg(unix)'.dependencies]
