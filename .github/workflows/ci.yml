@@ -219,9 +219,11 @@ jobs:
           target: aarch64-apple-ios
           cache-key: ios
 
+      # tunnet-mobile only: it pulls tunnet-agent without the daemon features (SSH,
+      # service), which are never built for iOS.
       - name: Clippy (iOS)
         run: |
-          cargo clippy --target aarch64-apple-ios -p tunnet-mobile -p tunnet-agent -- -D warnings
+          cargo clippy --target aarch64-apple-ios -p tunnet-mobile -- -D warnings
           cargo clippy --target aarch64-apple-ios -p tunnet-mobile --no-default-features -- -D warnings
 
       - name: Build tunnet-mobile (iOS)
