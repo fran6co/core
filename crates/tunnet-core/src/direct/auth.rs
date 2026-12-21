@@ -18,20 +18,16 @@ use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-use super::{CONNECT_ALPN, DOCS_ALPN, GOSSIP_ALPN, JOIN_ALPN};
+use super::{CONNECT_ALPN, JOIN_ALPN};
 use crate::direct::grants::{NetworkGrant, verify_grant, verifying_key_from_hex};
 
 /// Wire version: grant-only transport auth.
 pub const AUTH_ALPN: &[u8] = b"tunnet/direct-auth/4";
 
-/// ALPNs that must work before Grant AUTH so membership can join/sync.
+/// ALPNs that must work before Grant AUTH so peers can join, connect, or present a grant.
+/// Membership sync (`DOCS_ALPN`, `GOSSIP_ALPN`, `iroh_blobs::ALPN`) requires `AuthCache`.
 fn is_bootstrap_alpn(alpn: &[u8]) -> bool {
-    alpn == AUTH_ALPN
-        || alpn == JOIN_ALPN
-        || alpn == CONNECT_ALPN
-        || alpn == DOCS_ALPN
-        || alpn == GOSSIP_ALPN
-        || alpn == iroh_blobs::ALPN
+    alpn == AUTH_ALPN || alpn == JOIN_ALPN || alpn == CONNECT_ALPN
 }
 
 /// Peers that completed auth, keyed per network.
@@ -107,7 +103,7 @@ impl AuthCache {
 }
 
 /// Direct transport gate: Grant AUTH membership only, never L3/L4 policy.
-/// Docs / Gossip / Blobs / Join / Connect are the membership bootstrap plane.
+/// Only Join / Auth / Connect bypass `AuthCache` so peers can onboard or present a grant.
 #[derive(Clone)]
 pub struct DirectAuthHook {
     auth: AuthCache,
@@ -289,4 +285,22 @@ pub fn build_auth_server_context(
             }
         }),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::direct::{DOCS_ALPN, GOSSIP_ALPN};
+
+    #[test]
+    fn only_auth_join_connect_bypass_auth_cache() {
+        assert!(is_bootstrap_alpn(AUTH_ALPN));
+        assert!(is_bootstrap_alpn(JOIN_ALPN));
+        assert!(is_bootstrap_alpn(CONNECT_ALPN));
+
+        assert!(!is_bootstrap_alpn(DOCS_ALPN));
+        assert!(!is_bootstrap_alpn(GOSSIP_ALPN));
+        assert!(!is_bootstrap_alpn(iroh_blobs::ALPN));
+        assert!(!is_bootstrap_alpn(b"tunnet/tunnel/1"));
+    }
 }

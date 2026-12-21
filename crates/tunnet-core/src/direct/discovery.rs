@@ -85,6 +85,10 @@ pub fn spawn_seed_auth(
     tokio::spawn(async move {
         let mut tick = tokio::time::interval(std::time::Duration::from_secs(5));
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        // Track peers we have actively presented our NetworkGrant to over AUTH_ALPN,
+        // decoupled from local AuthCache (which may already contain peers learned from
+        // genesis or membership sync before the remote side has authenticated us).
+        let mut presented: HashSet<String> = HashSet::new();
         // Dial immediately, then retry on the interval.
         loop {
             let seeds: Vec<String> = seed_peers
@@ -93,8 +97,10 @@ pub fn spawn_seed_auth(
                 .filter(|p| *p != &self_endpoint_hex)
                 .cloned()
                 .collect();
+            let seed_set: HashSet<&str> = seeds.iter().map(String::as_str).collect();
+            presented.retain(|p| seed_set.contains(p.as_str()));
             for seed in &seeds {
-                if auth.contains_network(seed, network_id) {
+                if presented.contains(seed) {
                     continue;
                 }
                 let Ok(peer) = seed.parse::<iroh::EndpointId>() else {
@@ -106,6 +112,7 @@ pub fn spawn_seed_auth(
                         match run_auth_client(&conn, grant.clone(), &self_endpoint_hex).await {
                             Ok(()) => {
                                 auth.insert(seed.clone(), network_id);
+                                presented.insert(seed.clone());
                                 tracing::info!(%seed, "seed AUTH ok");
                                 conn.close(0u32.into(), b"auth_ok");
                             }
