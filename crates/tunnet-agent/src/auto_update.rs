@@ -251,4 +251,31 @@ mod tests {
         assert_eq!(pending.to_version, "2.0.0");
         assert_eq!(pending.api_version, target_api_version);
     }
+
+    #[cfg(not(windows))]
+    fn rollback_restarts_once(manager: tunnet_service::ServiceManager) {
+        use crate::update_host::test_support::{TestInstall, write_unit};
+
+        let install = TestInstall::new(manager, "new");
+        write_unit(&install.paths().update_previous_dir(), "old");
+        stage_pending(&install.paths(), "old", "new", 1, 30).unwrap();
+
+        revert_to_previous_worker(&install.host()).unwrap();
+
+        assert_eq!(install.installed(), ["old", "old"]);
+        assert!(!install.paths().update_pending_file().exists());
+        install.assert_restarted_once_into("old");
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn a_rollback_restarts_the_systemd_service_once() {
+        rollback_restarts_once(tunnet_service::ServiceManager::Systemd);
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn a_rollback_restarts_the_launchd_service_once() {
+        rollback_restarts_once(tunnet_service::ServiceManager::Launchd);
+    }
 }

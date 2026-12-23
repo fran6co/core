@@ -649,6 +649,27 @@ mod activation_tests {
         assert!(install.paths().update_pending_file().exists());
     }
 
+    async fn activation_restarts_once(manager: ServiceManager) {
+        let install = TestInstall::new(manager, "old");
+        stage_release(&install.paths(), &release_for_this_platform(), ARCHIVE);
+
+        activate_staged(&install.host(), matches_digest)
+            .await
+            .unwrap();
+
+        install.assert_restarted_once_into("new");
+    }
+
+    #[tokio::test]
+    async fn an_update_restarts_the_systemd_service_once() {
+        activation_restarts_once(ServiceManager::Systemd).await;
+    }
+
+    #[tokio::test]
+    async fn an_update_restarts_the_launchd_service_once() {
+        activation_restarts_once(ServiceManager::Launchd).await;
+    }
+
     fn assert_not_activated(install: &TestInstall) {
         assert_eq!(install.installed(), ["old", "old"]);
         assert_eq!(install.service_calls(), []);

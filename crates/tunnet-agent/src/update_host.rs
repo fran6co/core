@@ -171,6 +171,21 @@ pub(crate) mod test_support {
         pub(crate) fn service_calls(&self) -> Vec<ServiceCall> {
             self.calls.lock().clone()
         }
+
+        /// One restart, given once `version` was in place.
+        pub(crate) fn assert_restarted_once_into(&self, version: &str) {
+            let command = match self.manager {
+                ServiceManager::Systemd => "systemctl --no-block restart tunnet",
+                ServiceManager::Launchd => "launchctl kickstart -k system/com.tunnet.agent",
+            };
+            assert_eq!(
+                self.service_calls(),
+                [ServiceCall {
+                    command: command.into(),
+                    installed: version.into(),
+                }]
+            );
+        }
     }
 
     impl Drop for TestInstall {
