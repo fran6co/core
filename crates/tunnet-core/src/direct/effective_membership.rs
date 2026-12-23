@@ -529,32 +529,49 @@ mod tests {
             }
         }
 
-        /// Derives with `unreadable` keys met before and after the readable
-        /// entries, which must give the same result.
+        /// Derives with the content of the `missing` keys not arrived or
+        /// unreadable, met before and after the readable entries, which must
+        /// all give the same result.
         fn derive_holding(
             &self,
             held: impl Fn() -> HeldMembership,
             entries: &[Entry],
-            unreadable: &[Vec<u8>],
+            missing: &[Vec<u8>],
         ) -> EffectiveMembership {
-            let damaged = || {
-                unreadable
+            let unreadable = || {
+                missing
                     .iter()
                     .map(|key| (key, Err(EntryRejection::Unreadable)))
+            };
+            let not_arrived = || {
+                missing
+                    .iter()
+                    .map(|key| (key, Err(EntryRejection::NotArrived)))
             };
             let readable = || entries.iter().map(|(key, content)| (key, Ok(&content[..])));
             let fold = |entries: Vec<ReadEntry<'_>>| {
                 let mut derivation =
                     MembershipDerivation::new(&self.genesis, &self.vk, self.now, held());
                 for (key, content) in entries {
-                    let unreadable = content.is_err();
-                    assert_eq!(derivation.add(key, content).is_err(), unreadable);
+                    let missing = content.is_err();
+                    assert_eq!(derivation.add(key, content).is_err(), missing);
                 }
                 derivation.finish()
             };
-            let last = fold(readable().chain(damaged()).collect());
-            let first = fold(damaged().chain(readable()).collect());
-            assert_same(&first, &last, "unreadable entries first or last");
+            let last = fold(readable().chain(unreadable()).collect());
+            for (case, order) in [
+                ("unreadable first", unreadable().chain(readable()).collect()),
+                (
+                    "not arrived first",
+                    not_arrived().chain(readable()).collect(),
+                ),
+                (
+                    "not arrived last",
+                    readable().chain(not_arrived()).collect(),
+                ),
+            ] {
+                assert_same(&fold(order), &last, case);
+            }
             last
         }
     }

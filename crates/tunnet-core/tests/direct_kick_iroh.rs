@@ -1424,6 +1424,49 @@ async fn records_left_behind_by_a_removal_do_not_crowd_out_hostile_entries() {
     assert!(!warnings.mentioning("key=revocations/x").is_empty());
 }
 
+/// What a node holds between learning of an entry and downloading its content.
+async fn announce_without_content(doc: &Doc, author: AuthorId, key: String) {
+    let hash = iroh_blobs::Hash::new(format!("not arrived: {key}"));
+    doc.set_hash(author, key, hash, 100).await.unwrap();
+}
+
+#[tokio::test]
+async fn a_member_stays_while_its_new_record_is_on_its_way() {
+    let net = SharedDocument::new().await;
+    let docs = &net.coord.docs;
+    admit_on_bobs_address(&net).await;
+    docs.rebuild_from_doc().await.unwrap();
+    let before = member_ids(&net.coord);
+    assert!(before.contains(&net.bob.endpoint_id));
+
+    let coordinator_author = docs.docs_protocol().author_default().await.unwrap();
+    for member in [&net.alice, &net.bob] {
+        let key = format!("peers/{}/record", member.endpoint_id);
+        announce_without_content(&net.doc, coordinator_author, key).await;
+    }
+    docs.rebuild_from_doc().await.unwrap();
+
+    // Without bob, the one left out would hold his address instead.
+    assert_eq!(member_ids(&net.coord), before);
+}
+
+#[tokio::test]
+async fn someone_removed_is_not_kept_while_a_record_is_on_its_way() {
+    let net = SharedDocument::new().await;
+    let docs = &net.coord.docs;
+    docs.kick_peer(&net.alice.endpoint_id).await.unwrap();
+    let key = format!("peers/{}/record", net.alice.endpoint_id);
+    announce_without_content(&net.doc, net.member_author, key).await;
+    let key = format!("revocations/{}", net.alice.endpoint_id);
+    let coordinator_author = docs.docs_protocol().author_default().await.unwrap();
+    announce_without_content(&net.doc, coordinator_author, key).await;
+
+    docs.rebuild_from_doc().await.unwrap();
+
+    assert!(!member_ids(&net.coord).contains(&net.alice.endpoint_id));
+    assert!(docs.revoked_snapshot().contains(&net.alice.endpoint_id));
+}
+
 async fn admit_on_bobs_address(net: &SharedDocument) -> String {
     let second = net.member_on_bobs_address();
     net.coord.docs.admit_peer(&second).await.unwrap();
