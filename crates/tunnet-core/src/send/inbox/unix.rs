@@ -1,7 +1,8 @@
 //! The path of a privileged daemon's inbox, judged step by step.
 
+use std::fs::{DirBuilder, File, OpenOptions, Permissions};
 use std::io;
-use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Component, Path, PathBuf};
 
 use super::InboxError;
@@ -9,8 +10,8 @@ use super::InboxError;
 const ROOT: u32 = 0;
 const STICKY: u32 = 0o1000;
 const WRITABLE_BY_OTHERS: u32 = 0o022;
-/// Written by administrators only, readable by every local account.
-const INBOX_MODE: u32 = 0o755;
+const DIRECTORY_MODE: u32 = 0o755;
+const FILE_MODE: u32 = 0o644;
 /// As many as Linux follows in one path.
 const MAX_LINKS: usize = 40;
 
@@ -138,7 +139,11 @@ pub(super) fn prepare(inbox: &Path, look: Look) -> Result<PathBuf, InboxError> {
     loop {
         match resolve(inbox, look)? {
             Resolved::Directory(inbox) => return Ok(inbox),
-            Resolved::Missing(dir) => create_directory(&dir).map_err(InboxError::io(&dir))?,
+            Resolved::Missing(dir) => match create_dir(&dir) {
+                // Something else took the name first: look at it again.
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
+                created => created.map_err(InboxError::io(&dir))?,
+            },
         }
     }
 }
@@ -151,14 +156,23 @@ pub(super) fn prepare_default(inbox: &Path, look: Look) -> Result<PathBuf, Inbox
     prepare(inbox, look)
 }
 
-/// Succeeds if something else took the name first; the caller looks at it again.
-fn create_directory(dir: &Path) -> io::Result<()> {
-    match std::fs::DirBuilder::new().mode(INBOX_MODE).create(dir) {
-        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => Ok(()),
-        // The umask may have taken away the right to read.
-        Ok(()) => std::fs::set_permissions(dir, std::fs::Permissions::from_mode(INBOX_MODE)),
-        Err(e) => Err(e),
-    }
+/// Creates a directory that only root can write to and everyone can read.
+/// Neither the umask nor a default access list can give more, from the moment
+/// it exists; they may give less, which is put right.
+pub(super) fn create_dir(dir: &Path) -> io::Result<()> {
+    DirBuilder::new().mode(DIRECTORY_MODE).create(dir)?;
+    std::fs::set_permissions(dir, Permissions::from_mode(DIRECTORY_MODE))
+}
+
+/// Like [`create_dir`], for a file.
+pub(super) fn create_file(path: &Path) -> io::Result<File> {
+    let file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(FILE_MODE)
+        .open(path)?;
+    file.set_permissions(Permissions::from_mode(FILE_MODE))?;
+    Ok(file)
 }
 
 /// Shows what belongs to the user running the tests as root's.

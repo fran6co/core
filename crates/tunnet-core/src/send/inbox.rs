@@ -1,5 +1,6 @@
 //! Which directory received files are written to.
 
+use std::fs::File;
 use std::path::{Path, PathBuf};
 
 use crate::state::StatePaths;
@@ -149,6 +150,26 @@ impl InboxPolicy {
         };
         #[cfg(windows)]
         windows::prepare_default(&self.default)
+    }
+
+    /// Creates a directory for received files. Fails if anything has the name.
+    /// If this process is privileged, only administrators can write to it.
+    pub(super) fn create_dir(&self, dir: &Path) -> std::io::Result<()> {
+        #[cfg(unix)]
+        if self.rights == ProcessRights::Privileged {
+            return unix::create_dir(dir);
+        }
+        // On Windows it inherits the access list of the inbox.
+        std::fs::create_dir(dir)
+    }
+
+    /// Like [`Self::create_dir`], for a file.
+    pub(super) fn create_file(&self, file: &Path) -> std::io::Result<File> {
+        #[cfg(unix)]
+        if self.rights == ProcessRights::Privileged {
+            return unix::create_file(file);
+        }
+        File::create_new(file)
     }
 
     /// Reads owners and modes through `look`, so that a test can pass for root.

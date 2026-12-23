@@ -1060,8 +1060,10 @@ impl SendManager {
         inbox: &Path,
         safe_name: &str,
     ) -> anyhow::Result<PathBuf> {
-        let (dest_dir, ()) = create_unique(&inbox.join(safe_name), |dir| std::fs::create_dir(dir))
-            .with_context(|| format!("create {safe_name:?} in {}", inbox.display()))?;
+        let (dest_dir, ()) = create_unique(&inbox.join(safe_name), |dir| {
+            self.inner.inbox_policy.create_dir(dir)
+        })
+        .with_context(|| format!("create {safe_name:?} in {}", inbox.display()))?;
         if let Err(e) = self.write_collection(collection, &dest_dir).await {
             if let Err(e) = std::fs::remove_dir_all(&dest_dir) {
                 tracing::warn!(?e, dir = %dest_dir.display(), "remove partial transfer");
@@ -1077,8 +1079,10 @@ impl SendManager {
         inbox: &Path,
         safe_name: &str,
     ) -> anyhow::Result<PathBuf> {
-        let (target, file) = create_unique(&inbox.join(safe_name), |f| File::create_new(f))
-            .with_context(|| format!("create {safe_name:?} in {}", inbox.display()))?;
+        let (target, file) = create_unique(&inbox.join(safe_name), |file| {
+            self.inner.inbox_policy.create_file(file)
+        })
+        .with_context(|| format!("create {safe_name:?} in {}", inbox.display()))?;
         if let Err(e) = self.write_blob(hash, file).await {
             if let Err(e) = std::fs::remove_file(&target) {
                 tracing::warn!(?e, file = %target.display(), "remove partial transfer");
@@ -1093,13 +1097,20 @@ impl SendManager {
         collection: &Collection,
         dest_dir: &Path,
     ) -> anyhow::Result<()> {
+        let policy = &self.inner.inbox_policy;
         for (name, hash) in collection.iter() {
-            let target = dest_dir.join(name);
-            if let Some(parent) = target.parent() {
-                std::fs::create_dir_all(parent)
-                    .with_context(|| format!("create {}", parent.display()))?;
+            let (parents, file_name) = name.rsplit_once('/').unwrap_or(("", name));
+            let mut dir = dest_dir.to_path_buf();
+            for parent in parents.split_terminator('/') {
+                dir.push(parent);
+                match policy.create_dir(&dir) {
+                    Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+                    created => created.with_context(|| format!("create {}", dir.display()))?,
+                }
             }
-            let file = File::create_new(&target).with_context(|| format!("create {name:?}"))?;
+            let file = policy
+                .create_file(&dir.join(file_name))
+                .with_context(|| format!("create {name:?}"))?;
             self.write_blob(*hash, file)
                 .await
                 .with_context(|| format!("write {name:?}"))?;
