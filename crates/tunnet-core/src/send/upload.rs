@@ -19,7 +19,7 @@ use tunnet_common::upload::{MAX_UPLOAD_HEADER_BYTES, SendContent, SendFileReques
 use uuid::Uuid;
 
 use super::disk::{DiskSpace, create_private_dir, disk_space};
-use super::received_name::UnsafeName;
+use super::received_name::{NameRules, UnsafeName, check_received_name};
 use super::{SendManager, TransferRecord};
 use crate::state::StatePaths;
 
@@ -132,6 +132,7 @@ impl UploadArea {
             .map_err(UploadError::daemon)?;
         let mut body = UploadReader::new(body, self.limits.stall);
         let request: SendFileRequest = body.header().await?;
+        check_name(&request.name)?;
         send.resolve_targets(&request.target)
             .map_err(UploadError::Target)?;
 
@@ -148,6 +149,7 @@ impl UploadArea {
             }
             SendContent::Directory => {
                 while let UploadEntry::File { name, size } = body.header().await? {
+                    check_name(&name)?;
                     upload.receive_file(Some(name), size, &mut body).await?;
                 }
             }
@@ -160,6 +162,13 @@ impl UploadArea {
             .await
             .map_err(UploadError::daemon)?
     }
+}
+
+fn check_name(name: &str) -> Result<(), UploadError> {
+    check_received_name(name, NameRules::LOCAL).map_err(|reason| UploadError::UnsafeName {
+        name: name.into(),
+        reason,
+    })
 }
 
 /// The contents of an upload, in files numbered in the order they arrived.
