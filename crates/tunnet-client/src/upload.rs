@@ -220,6 +220,9 @@ async fn send(bytes: Bytes, body: &mut Sender<Bytes, io::Error>) -> Result<(), I
 
 #[cfg(test)]
 mod tests {
+    #[cfg(unix)]
+    use std::time::Duration;
+
     use http_body_util::BodyExt;
     use http_body_util::channel::Channel;
 
@@ -268,6 +271,73 @@ mod tests {
                 assert!(!received.ends_with(&end), "{change}: sent as complete");
             }
         }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_file_replaced_by_a_pipe_does_not_hang_the_upload() {
+        let dir = tempfile::tempdir().unwrap();
+        let photo = dir.path().join("photo.jpg");
+        for source in [&photo, dir.path()] {
+            std::fs::remove_file(&photo).ok();
+            std::fs::write(&photo, "pixels").unwrap();
+            let upload = Upload::open(source).unwrap();
+            std::fs::remove_file(&photo).unwrap();
+            let made = std::process::Command::new("mkfifo").arg(&photo).status();
+            assert!(made.unwrap().success());
+
+            let sending = tokio::time::timeout(Duration::from_secs(5), stream(upload)).await;
+
+            // Lets go of an open that waits for a writer.
+            let _writer = std::fs::File::options().read(true).write(true).open(&photo);
+            let (_, sent) = sending.expect("the upload ends");
+            assert!(matches!(sent, Err(Interrupted::BySource(_))));
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_directory_swapped_for_a_link_meanwhile_is_not_followed() {
+        let tmp = tempfile::tempdir().unwrap();
+        let [photos, album, spare, link, elsewhere] = [
+            "photos",
+            "photos/album",
+            "photos/spare",
+            "photos/link",
+            "elsewhere",
+        ]
+        .map(|name| tmp.path().join(name));
+        std::fs::create_dir_all(&album).unwrap();
+        std::fs::write(album.join("photo.jpg"), "pixels").unwrap();
+        std::fs::create_dir(&elsewhere).unwrap();
+        std::fs::write(elsewhere.join("secret.jpg"), "secret").unwrap();
+        std::os::unix::fs::symlink(&elsewhere, &link).unwrap();
+        let done = std::sync::atomic::AtomicBool::new(false);
+
+        let followed = std::thread::scope(|scope| {
+            scope.spawn(|| {
+                while !done.load(std::sync::atomic::Ordering::Relaxed) {
+                    std::fs::rename(&album, &spare).unwrap();
+                    std::fs::rename(&link, &album).unwrap();
+                    std::fs::rename(&album, &link).unwrap();
+                    std::fs::rename(&spare, &album).unwrap();
+                }
+            });
+            let followed = (0..5000).any(|_| {
+                // An upload that fails because something vanished is fine.
+                let Ok(upload) = Upload::open(&photos) else {
+                    return false;
+                };
+                let Source::Directory(files) = upload.source else {
+                    panic!("not a directory");
+                };
+                files.iter().any(|(name, _)| name.ends_with("secret.jpg"))
+            });
+            done.store(true, std::sync::atomic::Ordering::Relaxed);
+            followed
+        });
+
+        assert!(!followed, "listed a file behind a link");
     }
 
     #[test]
