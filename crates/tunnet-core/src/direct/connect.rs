@@ -571,6 +571,27 @@ mod tests {
         expect_not_a_member(response).await;
     }
 
+    #[tokio::test]
+    async fn a_member_removed_while_being_dialled_receives_nothing() {
+        let api = ApiFixture::new().await;
+        let contact = Contact::reachable_from(&api).await;
+        let id = contact.endpoint.id();
+        api.admit(id, api.address(1)).await;
+
+        let request = ask_to_connect(&api, PeerIdentity::OtherUser, &contact);
+        let remove = async {
+            let dial = contact.next_dial().await;
+            // The dial cannot end before it is taken.
+            api.remove(id).await;
+            // The node may hang up before the handshake is over here.
+            receive(&dial.await.ok()?, "pending").await.ok()
+        };
+        let (response, received) = tokio::join!(request, remove);
+
+        assert_eq!(received, None);
+        expect_not_a_member(response).await;
+    }
+
     #[rstest]
     #[case::accepted("accepted", "Connected to ")]
     #[case::pending("pending", "Connection request sent to ")]
