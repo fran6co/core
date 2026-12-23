@@ -6,12 +6,14 @@ use tunnet_common::ws::ServerMsg;
 
 use super::removals::{REMOVED, Trickle};
 use super::*;
+use crate::EffectiveConfigStore;
 use crate::sync::{ManagedDriverCtx, ManagedRevisions, spawn_managed_driver};
 use crate::ws_client::PendingControl;
 
 /// The core driver of a node, with this test as its control plane.
 struct Driver {
     commands: mpsc::Sender<ServerMsg>,
+    client_tx: mpsc::Sender<ClientMsg>,
     routes: RoutingTable,
     version: u64,
     task: JoinHandle<()>,
@@ -30,6 +32,7 @@ impl Driver {
             ed25519_dalek::SigningKey::from_bytes(&[7; 32]),
         );
         let commands = pending.server_tx.clone();
+        let client_tx = pending.client_tx.clone();
         let ctx = ManagedDriverCtx {
             routes: node.routes.clone(),
             acl: inner.acl.clone(),
@@ -48,10 +51,11 @@ impl Driver {
             send: Some(node.mgr.clone()),
             tunnel_pool: None,
             pool: Some(inner.pool.clone()),
-            effective_config: None,
+            effective_config: Some(EffectiveConfigStore::new()),
         };
         Self {
             commands,
+            client_tx,
             routes: node.routes.clone(),
             version: 1,
             task: spawn_managed_driver(pending, ctx),
@@ -207,4 +211,37 @@ async fn a_transfer_is_decided_on_once(#[case] accept: bool, #[case] status: Tra
         endings += usize::from(!matches!(report, ClientMsg::TransferProgress { .. }));
     }
     assert_eq!(endings, 1);
+}
+
+/// While the control plane is out of reach, the reports of a few transfers fill
+/// the channel to it, and members change by polling only.
+#[rstest]
+#[case::heartbeat(None)]
+#[case::ping(Some(ServerMsg::Ping { nonce: 1 }))]
+#[case::settings(Some(ServerMsg::AgentConfigUpdate { policy: Default::default() }))]
+#[case::file_that_cannot_be_sent(Some(ServerMsg::SendFile {
+    transfer_id: "photo".into(),
+    path: "/does/not/exist".into(),
+    target: "sender".into(),
+    message: None,
+}))]
+#[tokio::test]
+async fn the_driver_does_not_wait_for_room_to_report(#[case] command: Option<ServerMsg>) {
+    let (sender, receiver) = Node::spawn_pair().await;
+    let mut driver = Driver::spawn(&receiver);
+    driver.remove(&[]).await;
+    let filler = || ClientMsg::Pong { nonce: 0 };
+    while driver.client_tx.try_send(filler()).is_ok() {}
+
+    match command {
+        Some(command) => driver.command(command).await,
+        None => {
+            tokio::time::pause();
+            tokio::time::sleep(Duration::from_secs(20)).await;
+            tokio::time::resume();
+        }
+    }
+
+    driver.remove(&[&sender]).await;
+    assert!(receiver.routes.peers().is_empty());
 }

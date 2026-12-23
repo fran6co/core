@@ -1154,6 +1154,48 @@ mod tests {
         }
     }
 
+    /// This node is alone in its network.
+    fn empty_snapshot() -> tunnet_common::EndpointSnapshot {
+        let membership = tunnet_common::NetworkMembershipSnapshot {
+            network_id: Uuid::nil(),
+            network_name: "test".into(),
+            assigned_ipv4: "10.9.0.1".parse().unwrap(),
+            prefix: 24,
+            mtu: 1280,
+            ipv4_peers: vec![],
+            subnet_routes: vec![],
+            hostname_routes: vec![],
+            dns: Default::default(),
+            exit_nodes: vec![],
+            device_profile: Default::default(),
+            active_serves: vec![],
+            tunnel_config: vec![],
+            self_tags: vec![],
+            self_hostname: "test-host".into(),
+            policy: Default::default(),
+            gossip_bootstrap: vec![],
+            gossip_topic_hex: String::new(),
+            agent_policy: Default::default(),
+            version: 2,
+        };
+        tunnet_common::EndpointSnapshot {
+            ipv6_enabled: false,
+            tenant_ipv6: None,
+            memberships: vec![membership],
+            network_revisions: Default::default(),
+            ipv6_peers: vec![],
+            org_policy: Default::default(),
+            policy_verifying_key: None,
+            agent_policy: Default::default(),
+            connectivity_relays: vec![],
+            connectivity_relay_fallback: Default::default(),
+            org_ca_pem: None,
+            labels: Default::default(),
+            expires_at: None,
+            version: 2,
+        }
+    }
+
     async fn wait_for_offers(node: &CoreNode, count: usize) {
         tokio::time::timeout(Duration::from_secs(20), async {
             while node.send.list_pending().len() < count {
@@ -1162,6 +1204,31 @@ mod tests {
         })
         .await
         .expect("the offers arrive");
+    }
+
+    #[tokio::test]
+    async fn the_actor_does_not_wait_for_room_to_report() {
+        let (node, _tmp) = test_node().await;
+        let _sender = SilentSender::join(&node).await;
+        let control = ControlPlaneActor::spawn_with_mailbox(
+            test_args(node.clone()).await,
+            kameo::mailbox::bounded(super::super::CONTROL_MAILBOX),
+        );
+        for nonce in 0..200 {
+            let report = ForwardClientMsg(ClientMsg::Pong { nonce });
+            control.ask(report).await.unwrap();
+        }
+
+        let snapshot = ServerMsg::Snapshot(Box::new(empty_snapshot()));
+        let applied = control.ask(InboundServerMsg(snapshot));
+        tokio::time::timeout(Duration::from_secs(20), async { applied.await })
+            .await
+            .expect("the actor applies the snapshot")
+            .unwrap();
+
+        assert!(node.routes.lookup_hostname("sender").is_none());
+        control.stop_gracefully().await.unwrap();
+        control.wait_for_shutdown().await;
     }
 
     #[tokio::test]
