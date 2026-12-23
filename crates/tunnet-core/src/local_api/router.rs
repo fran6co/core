@@ -1276,10 +1276,12 @@ mod managed_routes {
 
 #[cfg(test)]
 mod tests {
+    use axum::body::Body;
     use axum::http::Method;
     use rstest::rstest;
     use serde_json::json;
     use tunnet_common::local_api::permissions::LIFECYCLE;
+    use tunnet_common::upload::{SendContent, SendFileRequest, UploadEntry, encode_upload_header};
 
     use super::super::test_support::{
         ApiFixture, ApiRouter, body_text, expect_denied, json_request,
@@ -1392,6 +1394,72 @@ mod tests {
         let send = &api.state.send;
         let transfers = [send.list_active(), send.list_history()].concat();
         assert!(transfers.is_empty(), "{transfers:?}");
+    }
+
+    /// An upload of one empty file.
+    fn upload_request(name: &str) -> Request<Body> {
+        let request = SendFileRequest {
+            target: "receiver".into(),
+            message: None,
+            name: name.into(),
+            content: SendContent::File { size: 0 },
+        };
+        let headers = [
+            encode_upload_header(&request).unwrap(),
+            encode_upload_header(&UploadEntry::End).unwrap(),
+        ];
+        Request::builder()
+            .method(Method::POST)
+            .uri("/v1/transfers/send")
+            .header(header::CONTENT_TYPE, UPLOAD_CONTENT_TYPE)
+            .body(Body::from(headers.concat()))
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn an_ordinary_account_uploads_a_file_to_send() {
+        let api = ApiFixture::new().await;
+        api.add_peer("receiver");
+
+        let request = upload_request("photo.jpg");
+        let response = api
+            .call(ApiRouter::Mesh, PeerIdentity::OtherUser, request)
+            .await;
+
+        assert_eq!(response.status(), StatusCode::OK);
+        let sent: TransfersResponse = serde_json::from_str(&body_text(response).await).unwrap();
+        assert_eq!(sent.transfers[0].file_name, "photo.jpg");
+    }
+
+    #[tokio::test]
+    async fn an_upload_with_an_unsafe_name_is_an_invalid_request() {
+        let api = ApiFixture::new().await;
+        api.add_peer("receiver");
+
+        let request = upload_request("../x");
+        let response = api
+            .call(ApiRouter::Mesh, PeerIdentity::OtherUser, request)
+            .await;
+
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        let error: ApiError = serde_json::from_str(&body_text(response).await).unwrap();
+        assert_eq!(error.code, ApiErrorCode::InvalidRequest);
+        let reason = r#"unsafe file name "../x": it has a `.` or `..` component"#;
+        assert_eq!(error.message, reason);
+    }
+
+    #[tokio::test]
+    async fn an_upload_is_refused_to_a_caller_without_the_right_to_send() {
+        let api = ApiFixture::new().await;
+        api.add_peer("receiver");
+
+        let request = upload_request("photo.jpg");
+        let response = api
+            .call(ApiRouter::Mesh, PeerIdentity::Unverified, request)
+            .await;
+
+        expect_denied(response, SEND).await;
+        assert!(api.state.send.list_active().is_empty());
     }
 
     #[rstest]

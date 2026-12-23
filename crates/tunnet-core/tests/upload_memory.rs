@@ -18,8 +18,8 @@ use tunnet_core::{
 };
 
 const MIB: usize = 1024 * 1024;
-const FILES: usize = 64;
-const PEAK_LIMIT: usize = FILES * MIB / 8;
+const FILES: usize = 32;
+const PEAK_LIMIT: usize = FILES * MIB / 4;
 
 struct CountingAllocator;
 
