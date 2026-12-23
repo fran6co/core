@@ -39,7 +39,7 @@ use uuid::Uuid;
 
 use crate::acl::AclEngine;
 use crate::direct::auth::AuthCache;
-use crate::direct::document_reader::DocumentReader;
+use crate::direct::document_reader::{DocumentReader, MAX_CONTENT_LEN};
 use crate::direct::effective_membership::{
     EPOCH_KEY, EffectiveMembership, EntryKey, EntryRejection, MembershipDerivation, PEERS_PREFIX,
     REVOCATIONS_PREFIX, parse_content, verify_metadata_entry,
@@ -1378,10 +1378,7 @@ impl DocsMembership {
 }
 
 async fn set_str(doc: &Doc, author: AuthorId, key: Bytes, value: &str) -> anyhow::Result<()> {
-    doc.set_bytes(author, key, Bytes::copy_from_slice(value.as_bytes()))
-        .await
-        .context("doc set_bytes")?;
-    Ok(())
+    set_content(doc, author, key, Bytes::copy_from_slice(value.as_bytes())).await
 }
 
 async fn set_json<T: Serialize>(
@@ -1390,8 +1387,23 @@ async fn set_json<T: Serialize>(
     key: Bytes,
     value: &T,
 ) -> anyhow::Result<()> {
-    let json = serde_json::to_vec(value)?;
-    doc.set_bytes(author, key, Bytes::from(json))
+    set_content(doc, author, key, Bytes::from(serde_json::to_vec(value)?)).await
+}
+
+/// Refuses what [`DocumentReader`] would skip on every other node.
+async fn set_content(
+    doc: &Doc,
+    author: AuthorId,
+    key: Bytes,
+    content: Bytes,
+) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        content.len() as u64 <= MAX_CONTENT_LEN,
+        "{} is {} bytes; a membership document entry holds at most {MAX_CONTENT_LEN}",
+        key.escape_ascii(),
+        content.len()
+    );
+    doc.set_bytes(author, key, content)
         .await
         .context("doc set_bytes")?;
     Ok(())
