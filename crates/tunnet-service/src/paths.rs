@@ -286,6 +286,31 @@ mod tests {
         assert_eq!(found.as_deref(), Some(daemon.as_path()));
     }
 
+    /// Any account can make such a directory at the top of a disk, or in
+    /// `%ProgramData%`, and its newer program would run as the service.
+    #[test]
+    fn an_installed_client_takes_the_daemon_next_to_it_only() {
+        let root = test_root();
+        let name = daemon_name_for_tests();
+        let bin = root.join("tunnet").join("bin");
+        let planted = root.join("target").join("debug").join(name);
+        std::fs::create_dir_all(&bin).unwrap();
+        std::fs::create_dir_all(planted.parent().unwrap()).unwrap();
+        std::fs::write(&planted, b"planted").unwrap();
+
+        let without_a_daemon = newest_workspace_daemon(&bin, name);
+        let installed = bin.join(name);
+        std::fs::write(&installed, b"daemon").unwrap();
+        let long_ago = std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1);
+        let file = std::fs::File::options().write(true).open(&installed);
+        file.unwrap().set_modified(long_ago).unwrap();
+        let with_a_daemon = newest_workspace_daemon(&bin, name);
+
+        std::fs::remove_dir_all(&root).unwrap();
+        assert_eq!(without_a_daemon, None);
+        assert_eq!(with_a_daemon, Some(installed));
+    }
+
     #[test]
     fn newer_release_tunnetd_wins_over_stale_debug_sibling() {
         let root = test_root();
