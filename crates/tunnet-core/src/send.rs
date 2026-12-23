@@ -729,8 +729,14 @@ impl SendManager {
             .lock()
             .remove(transfer_id)
             .with_context(|| format!("no pending transfer `{transfer_id}`"))?;
-        self.accept_offer_inner(pending.offer, pending.peer, pending.send, pending.recv)
-            .await?;
+        // On its own task: a Local API client that disconnects drops this future.
+        let mgr = self.clone();
+        tokio::spawn(async move {
+            mgr.accept_offer_inner(pending.offer, pending.peer, pending.send, pending.recv)
+                .await
+        })
+        .await
+        .context("transfer task")??;
         self.inner
             .transfers
             .lock()
