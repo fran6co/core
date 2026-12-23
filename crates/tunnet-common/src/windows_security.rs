@@ -377,6 +377,23 @@ impl SecurityDescriptor {
         }
     }
 
+    /// The access list, which lives as long as this.
+    #[cfg(any(test, feature = "test-util"))]
+    pub(crate) fn access_list(&self) -> io::Result<*const ACL> {
+        let (mut present, mut defaulted) = Default::default();
+        let mut access_list = std::ptr::null_mut();
+        // SAFETY: the descriptor is valid.
+        unsafe {
+            windows::Win32::Security::GetSecurityDescriptorDacl(
+                PSECURITY_DESCRIPTOR(self.0.0),
+                &mut present,
+                &mut access_list,
+                &mut defaulted,
+            )?;
+        }
+        Ok(access_list)
+    }
+
     /// Creates the directory `dir`. Returns whether it did: something else may
     /// already have that name.
     pub fn create_dir(&self, dir: &Path) -> io::Result<bool> {

@@ -9,9 +9,10 @@ use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::{HANDLE, WAIT_OBJECT_0};
+use windows::Win32::Security::Authorization::{SE_FILE_OBJECT, SetNamedSecurityInfoW};
 use windows::Win32::Security::{
-    ImpersonateLoggedOnUser, LOGON32_LOGON_INTERACTIVE, LOGON32_PROVIDER_DEFAULT, LogonUserW,
-    RevertToSelf,
+    DACL_SECURITY_INFORMATION, ImpersonateLoggedOnUser, LOGON32_LOGON_INTERACTIVE,
+    LOGON32_PROVIDER_DEFAULT, LogonUserW, PROTECTED_DACL_SECURITY_INFORMATION, RevertToSelf,
 };
 use windows::Win32::System::Threading::{
     CREATE_NO_WINDOW, CREATE_PROCESS_LOGON_FLAGS, CREATE_UNICODE_ENVIRONMENT,
@@ -32,6 +33,25 @@ const PROGRAM_DATA: &str = "O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICIIO;GA;
 pub fn program_data(parent: &Path) -> PathBuf {
     let dir = parent.join("ProgramData");
     create_dir(&dir, PROGRAM_DATA);
+    // Unlike the way it was created, this marks the directory as one that takes
+    // part in inheritance. Without that, what is made in it gets the same access
+    // list, but none of it counts as inherited.
+    let access_list = SecurityDescriptor::parse(PROGRAM_DATA).unwrap();
+    // SAFETY: the path is NUL-terminated, and the access list points into the
+    // descriptor, which outlives the call.
+    unsafe {
+        SetNamedSecurityInfoW(
+            PCWSTR(wide(&dir).as_ptr()),
+            SE_FILE_OBJECT,
+            DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
+            None,
+            None,
+            Some(access_list.access_list().unwrap()),
+            None,
+        )
+        .ok()
+        .unwrap();
+    }
     dir
 }
 
@@ -341,4 +361,34 @@ fn environment(changes: &[(&str, &OsStr)]) -> Vec<u16> {
     }
     block.push(0);
     block
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::windows_security::{look_at, open_itself};
+
+    /// The entry of the access list was inherited.
+    const INHERITED: u8 = 0x10;
+
+    #[test]
+    fn what_is_made_in_the_stand_in_for_program_data_inherits_its_access_list() {
+        let Some(_user) = OrdinaryAccount::create() else {
+            return;
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let made = program_data(dir.path()).join("made");
+        std::fs::create_dir(&made).unwrap();
+
+        let entry = look_at(&open_itself(&made, Default::default()).unwrap()).unwrap();
+
+        let grants = entry.grants.unwrap();
+        let inherited = grants.iter().all(|grant| grant.flags & INHERITED != 0);
+        assert!(
+            inherited && !grants.is_empty(),
+            "{}\nits parent {}",
+            describe(&made),
+            describe(made.parent().unwrap())
+        );
+    }
 }
