@@ -208,6 +208,11 @@ impl SshHandler {
             let _ = session.channel_failure(channel);
             return Ok(());
         };
+        // A channel is taken out once it has a session.
+        if !self.channels.contains_key(&channel) {
+            let _ = session.channel_failure(channel);
+            return Ok(());
+        }
         if command.is_some() && !authorized.capabilities.exec {
             let _ = session.channel_failure(channel);
             return Ok(());
