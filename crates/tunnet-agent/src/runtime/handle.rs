@@ -78,6 +78,9 @@ pub(crate) struct HandleInner {
     /// damaged.
     #[cfg(test)]
     pub(crate) damaged_starts: std::sync::atomic::AtomicUsize,
+    /// Runs as the first of them begins.
+    #[cfg(test)]
+    pub(crate) on_damaged_start: parking_lot::Mutex<Option<Box<dyn FnOnce() + Send>>>,
     pub(crate) published: arc_swap::ArcSwap<AgentSnapshot>,
     pub(crate) watch: tokio::sync::watch::Sender<Arc<AgentSnapshot>>,
     #[cfg(feature = "local-api")]
@@ -605,6 +608,8 @@ pub(crate) fn new_inner(
         joining_again: Arc::default(),
         #[cfg(test)]
         damaged_starts: Default::default(),
+        #[cfg(test)]
+        on_damaged_start: Default::default(),
         published: arc_swap::ArcSwap::from(initial),
         watch,
         #[cfg(feature = "local-api")]
@@ -643,7 +648,7 @@ pub(super) async fn start_on_saved_state(handle: &AgentHandle) -> Result<MeshSes
     let (identity, persisted, _) = load_agent(&inner.paths, policy)
         .map_err(|e| AgentError::new(AgentErrorKind::ActivateFailed, format!("{e:#}")))?;
     #[cfg(test)]
-    let persisted = damaged_if_due(&inner.damaged_starts, persisted);
+    let persisted = damaged_if_due(inner, persisted);
     start_mesh(
         identity,
         persisted,
@@ -667,16 +672,17 @@ pub(super) fn install_mesh(handle: &AgentHandle, phase: &mut Phase, mesh: MeshSe
 }
 
 #[cfg(test)]
-fn damaged_if_due(
-    due: &std::sync::atomic::AtomicUsize,
-    mut state: PersistedState,
-) -> PersistedState {
+fn damaged_if_due(inner: &HandleInner, mut state: PersistedState) -> PersistedState {
     use std::sync::atomic::Ordering::SeqCst;
-    if due
+    if inner
+        .damaged_starts
         .fetch_update(SeqCst, SeqCst, |due| due.checked_sub(1))
         .is_ok()
         && let Some(networks) = state.direct_networks_mut()
     {
+        if let Some(run) = inner.on_damaged_start.lock().take() {
+            run();
+        }
         for network in networks.iter_mut().filter(|network| !network.coordinator) {
             network.doc_ticket = Some("damaged".into());
         }

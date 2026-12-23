@@ -155,11 +155,16 @@ impl StateDir {
 
     /// `None` follows the network.
     async fn start_on_relays(self, relay_mode: Option<&str>) -> Node {
-        let config = AgentConfig {
+        let relay_mode = relay_mode.map(Into::into);
+        self.start_with(|config| config.relay_mode = relay_mode)
+            .await
+    }
+
+    async fn start_with(self, change: impl FnOnce(&mut AgentConfig)) -> Node {
+        let mut config = AgentConfig {
             metrics_bind: "127.0.0.1:0".into(),
             no_mdns: true,
             no_encrypt_state: true,
-            relay_mode: relay_mode.map(Into::into),
             send: tunnet_core::SendConfig {
                 inbox: Some(self.0.path().join("inbox")),
                 ..Default::default()
@@ -168,6 +173,7 @@ impl StateDir {
                 .with_hostname("of-the-machine")
                 .with_data_plane(DataPlaneMode::Disabled)
         };
+        change(&mut config);
         let runtime = AgentRuntime::start(config, None).await.unwrap();
         Node { dir: self, runtime }
     }
@@ -1036,6 +1042,91 @@ async fn a_mesh_that_starts_on_neither_state_is_down_until_a_join_brings_it_back
 
     let snapshot = member.runtime.handle().snapshot().await;
     assert_eq!(snapshot.lifecycle, AgentLifecycle::Running);
+    member.stop().await;
+    coordinator.stop().await;
+}
+
+/// As on a disk that fills up while the join is saved.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_join_that_can_neither_run_nor_be_undone_says_what_is_left() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let (coordinator, member) = network_of_two().await;
+    let invite = coordinator.invite("home", Invite::OneTime).await;
+    let dir = member.dir.paths().root().to_path_buf();
+    let set_mode = |mode| std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(mode));
+    set_mode(0o555).unwrap();
+    let is_blocked = std::fs::write(dir.join("probe"), "").is_err();
+    set_mode(0o755).unwrap();
+    if !is_blocked {
+        return;
+    }
+    let handle = member.runtime.handle();
+    let blocked = dir.clone();
+    *handle.inner.on_damaged_start.lock() = Some(Box::new(move || {
+        std::fs::set_permissions(&blocked, std::fs::Permissions::from_mode(0o555)).unwrap();
+    }));
+    member.damage_next_starts(1);
+
+    let error = member.join_command(&invite).await.unwrap_err().message;
+
+    set_mode(0o755).unwrap();
+    assert!(error.contains("on disk are the new record"), "{error}");
+    assert!(error.contains("the mesh is running on these"), "{error}");
+    let snapshot = member.runtime.handle().snapshot().await;
+    assert_eq!(snapshot.lifecycle, AgentLifecycle::Running);
+    member.stop().await;
+    coordinator.stop().await;
+}
+
+/// The network had no relays when the node started, and the coordinator can
+/// only be reached through one now.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_node_started_without_relays_is_told_how_to_join() {
+    let (_server, url) = open_relay().await;
+    let coordinator = StateDir::new();
+    coordinator.create_network("home").await;
+    let coordinator = coordinator.start().await;
+    let docs = coordinator.docs("home").await;
+    let disabled = EffectiveRelayPolicy::Disabled;
+    docs.publish_relay_config(disabled).await.unwrap();
+    let member = StateDir::new();
+    let invite = coordinator.invite("home", Invite::OneTime).await;
+    member.join(Some("alice"), &invite).await.unwrap();
+    let member = member.start_on_relays(None).await;
+    let relay_mode = Some("custom".to_string());
+    let relay_urls = Some(url.clone());
+    let on_the_relay = move |config: &mut AgentConfig| {
+        config.relay_mode = relay_mode;
+        config.relay_urls = relay_urls;
+        config.allow_relay_divergence = true;
+    };
+    let coordinator = coordinator
+        .stop()
+        .await
+        .start_with(on_the_relay.clone())
+        .await;
+    let docs = coordinator.docs("home").await;
+    docs.publish_relay_config(relay(&url, None)).await.unwrap();
+    let mut invite = coordinator.invite("home", Invite::OneTime).await;
+    let endpoint = coordinator.endpoint().await;
+    eventually("the coordinator is on its relay", || async {
+        endpoint.addr().relay_urls().next().is_some()
+    })
+    .await;
+    stamp_coordinator_addr(&mut invite, &endpoint);
+    let address = invite.coordinator_addr.as_mut().unwrap();
+    address.addrs.retain(|address| address.is_relay());
+
+    let error = member.join_command(&invite).await.unwrap_err().message;
+
+    assert!(error.contains("started without relays"), "{error}");
+    assert!(error.contains(&url), "{error}");
+    assert!(error.contains("join again"), "{error}");
+    let member = member.stop().await.start_with(on_the_relay).await;
+    member.join_command(&invite).await.unwrap();
     member.stop().await;
     coordinator.stop().await;
 }

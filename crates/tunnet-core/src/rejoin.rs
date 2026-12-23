@@ -282,4 +282,74 @@ mod tests {
 
         assert_eq!(std::fs::read(saved.paths.state_file()).unwrap(), before);
     }
+
+    #[test]
+    fn a_join_without_a_usable_ticket_is_refused_before_anything_stops() {
+        let saved = saved();
+        let mut joined = saved.admitted_with(6, DOCUMENT);
+        joined.doc_ticket = Some("damaged".into());
+
+        check_replaceable(&saved.paths, &joined).unwrap_err();
+    }
+
+    /// Until this is dropped. `None` for a user, such as root, whom nothing stops.
+    #[cfg(unix)]
+    fn block_writes(saved: &Saved) -> Option<impl Drop> {
+        use std::os::unix::fs::PermissionsExt;
+
+        struct Writable(std::path::PathBuf);
+        impl Drop for Writable {
+            fn drop(&mut self) {
+                let mode = std::fs::Permissions::from_mode(0o755);
+                std::fs::set_permissions(&self.0, mode).unwrap();
+            }
+        }
+        let dir = saved.paths.root().to_path_buf();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o555)).unwrap();
+        let blocked = Writable(dir);
+        std::fs::write(blocked.0.join("probe"), "")
+            .is_err()
+            .then_some(blocked)
+    }
+
+    /// The relay config is in a directory of its own.
+    #[cfg(unix)]
+    #[test]
+    fn a_relay_config_saved_for_nothing_is_taken_back() {
+        let saved = saved();
+        let relays = saved.paths.relay_config_file(HOME);
+        let signed = |sequence| {
+            let policy = EffectiveRelayPolicy::Disabled;
+            sign_relay_config(&saved.key, HOME, sequence, policy).unwrap()
+        };
+        persist_relay_config(&saved.paths, &signed(1)).unwrap();
+        let before = std::fs::read(&relays).unwrap();
+        let joined = saved.admitted_with(6, DOCUMENT);
+        let Some(_blocked) = block_writes(&saved) else {
+            return;
+        };
+
+        assert!(replace_direct_network(&saved.paths, joined, Some(&signed(2))).is_err());
+
+        assert_eq!(std::fs::read(&relays).unwrap(), before);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn what_cannot_be_restored_is_named() {
+        let saved = saved();
+        let policy = EffectiveRelayPolicy::Disabled;
+        let relays = sign_relay_config(&saved.key, HOME, 1, policy).unwrap();
+        let joined = saved.admitted_with(6, DOCUMENT);
+        let replaced = replace_direct_network(&saved.paths, joined, Some(&relays)).unwrap();
+        let Some(_blocked) = block_writes(&saved) else {
+            return;
+        };
+
+        let error = format!("{:#}", replaced.restore().unwrap_err());
+
+        let on_disk = "on disk are the new record, the new ticket and grant, and the previous \
+                       relay config";
+        assert!(error.contains(on_disk), "{error}");
+    }
 }
