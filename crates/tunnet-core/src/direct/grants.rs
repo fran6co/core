@@ -362,21 +362,6 @@ pub fn validate_member_against_genesis(
     Ok(())
 }
 
-pub fn validate_membership_set(
-    genesis: &Genesis,
-    records: &[SignedMemberRecord],
-) -> anyhow::Result<()> {
-    use std::collections::HashSet;
-    let mut seen = HashSet::new();
-    for r in records {
-        validate_member_against_genesis(genesis, r)?;
-        if !seen.insert(r.ipv4) {
-            anyhow::bail!("duplicate member address {}", r.ipv4);
-        }
-    }
-    Ok(())
-}
-
 #[derive(Serialize)]
 struct EpochSignPayload {
     network_epoch: u64,

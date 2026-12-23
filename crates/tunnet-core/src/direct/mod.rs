@@ -79,9 +79,9 @@ pub use grants::{
     MEMBER_SCHEMA_VERSION, MemberRole, NetworkGrant, Revocation, SignedMemberMetadata,
     SignedMemberRecord, decrypt_content, encrypt_content, generate_coordinator_keypair,
     grant_expiry, sign_epoch, sign_genesis, sign_grant, sign_member_metadata, sign_member_record,
-    sign_revocation, signing_key_from_hex, validate_member_against_genesis,
-    validate_membership_set, verify_epoch, verify_genesis, verify_grant, verify_member_metadata,
-    verify_member_record, verify_revocation, verifying_key_from_hex,
+    sign_revocation, signing_key_from_hex, validate_member_against_genesis, verify_epoch,
+    verify_genesis, verify_grant, verify_member_metadata, verify_member_record, verify_revocation,
+    verifying_key_from_hex,
 };
 #[cfg(feature = "direct")]
 pub use invite::{
