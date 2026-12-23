@@ -77,6 +77,8 @@ enum ReceiveError {
     UnsafeName { name: String, reason: UnsafeName },
     #[error("could not save the transfer")]
     Save(#[source] anyhow::Error),
+    #[error("the sender was removed from the network")]
+    Removed,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -657,7 +659,7 @@ impl SendManager {
     /// Handle inbound SEND_ALPN connection (offer stream).
     pub async fn handle_offer_connection(&self, conn: Connection) {
         let peer_hex = format!("{}", conn.remote_id());
-        if !self.inner.transport.lock().allows(&peer_hex) {
+        if !self.is_member(&peer_hex) {
             tracing::debug!(%peer_hex, "send offer from non-member; closing");
             conn.close(1u32.into(), b"not_member");
             return;
@@ -823,7 +825,14 @@ impl SendManager {
     ) -> anyhow::Result<()> {
         let transfer_id = offer.transfer_id.clone();
         let started = Instant::now();
-        match self.receive_transfer(&offer, peer, &mut send).await {
+        // Dropping what is received undoes it. Nothing may wait between the end
+        // of the save and its record, or a saved file could end as failed.
+        let received = tokio::select! {
+            biased;
+            () = self.removal_of(peer) => Err(ReceiveError::Removed),
+            received = self.receive_transfer(&offer, peer, &mut send) => received,
+        };
+        match received {
             Ok(inbox) => {
                 let inbox_str = inbox.display().to_string();
                 let report = ClientMsg::TransferComplete {
@@ -835,6 +844,7 @@ impl SendManager {
                 self.emit_local(LocalEvent::TransferCompleted {
                     id: transfer_id.clone(),
                 });
+                self.drop_tags_unless_pinned(&transfer_id).await;
                 let done = TransferDone {
                     transfer_id,
                     status: "completed".into(),
@@ -845,8 +855,8 @@ impl SendManager {
                 Ok(())
             }
             Err(e) => {
-                // The sender took no answer, or only part of one: nothing more can follow.
-                let sender_listens = !matches!(e, ReceiveError::Answer(_));
+                // A sender that took no answer, or only part of one, can get no other.
+                let sender_listens = !matches!(e, ReceiveError::Answer(_) | ReceiveError::Removed);
                 let peer_reason = e.to_string();
                 let e = anyhow::Error::from(e);
                 self.fail(&transfer_id, format!("{e:#}"), peer_reason.clone());
@@ -860,6 +870,22 @@ impl SendManager {
                     deliver(send, SendWireMsg::Done(done)).await;
                 }
                 Err(e)
+            }
+        }
+    }
+
+    fn is_member(&self, peer_hex: &str) -> bool {
+        self.inner.transport.lock().allows(peer_hex)
+    }
+
+    /// Returns once `peer` is not a member of the network.
+    async fn removal_of(&self, peer: EndpointId) {
+        let peer_hex = peer.to_string();
+        // Every removal changes the routes. In a Direct network that comes last.
+        let mut changes = self.inner.routes.subscribe_changes();
+        while self.is_member(&peer_hex) {
+            if changes.changed().await.is_err() {
+                return;
             }
         }
     }
@@ -897,19 +923,16 @@ impl SendManager {
             let tag = format!("pin-{transfer_id}");
             let _ = self.inner.store.tags().set(tag.as_bytes(), haf).await;
         }
-        let inbox = self.export_to_inbox(offer, hash).await?;
-        // When not pinning, drop any named tags so FsStore GC can reclaim
-        // after TempTags from the download are released.
-        if !pin {
-            let _ = self
-                .inner
-                .store
-                .tags()
-                .delete(format!("recv-{transfer_id}").as_bytes())
-                .await;
-            let _ = self.inner.store.tags().delete(transfer_id.as_bytes()).await;
+        self.export_to_inbox(offer, hash).await
+    }
+
+    /// Lets the store reclaim a transfer once its temporary tags are gone.
+    async fn drop_tags_unless_pinned(&self, transfer_id: &str) {
+        if !self.inner.config.lock().pin_blobs {
+            let tags = self.inner.store.tags();
+            let _ = tags.delete(format!("recv-{transfer_id}").as_bytes()).await;
+            let _ = tags.delete(transfer_id.as_bytes()).await;
         }
-        Ok(inbox)
     }
 
     async fn download_from_peer(
@@ -1247,7 +1270,7 @@ impl SendManager {
     /// Serve an inbound blobs ALPN connection (membership-gated).
     pub async fn handle_blobs_connection(&self, conn: Connection) {
         let peer_hex = format!("{}", conn.remote_id());
-        if !self.inner.transport.lock().allows(&peer_hex) {
+        if !self.is_member(&peer_hex) {
             tracing::debug!(%peer_hex, "blobs ALPN from non-member; closing");
             conn.close(1u32.into(), b"not_member");
             return;
