@@ -1011,6 +1011,47 @@ async fn the_stall_limit_covers_opening_the_blob_connection() {
     assert_eq!(result.unwrap_err().to_string(), STALLED);
 }
 
+/// Asks the store about a file it has while its disk does not answer: opening
+/// the pipe that takes the place of the data waits until something writes to it.
+#[cfg(unix)]
+#[tokio::test]
+async fn checking_what_has_arrived_before_does_not_count_as_a_stall() {
+    let tmp = tempfile::tempdir().unwrap();
+    let blobs = tmp.path().join("blobs");
+    let store = FsStore::load(&blobs).await.unwrap();
+    // Too large to be kept in the database.
+    let hash = store.add_bytes(vec![b'x'; 100_000]).await.unwrap().hash;
+    store.shutdown().await.unwrap();
+    let data = blobs.join(format!("data/{}.data", hash.to_hex()));
+    std::fs::remove_file(&data).unwrap();
+    let path = std::ffi::CString::new(data.to_str().unwrap()).unwrap();
+    // SAFETY: the path is NUL-terminated.
+    assert_eq!(unsafe { libc::mkfifo(path.as_ptr(), 0o600) }, 0);
+    let lookup = MemoryLookup::new();
+    let sender = Node::spawn(&lookup).await;
+    let policy = ordinary(&StatePaths::from_dir(tmp.path().join("state")));
+    let inbox = Some(tmp.path().join("area/inbox"));
+    let receiver = Node::open(&lookup, Serving::Normally, policy, tmp, inbox).await;
+    let peer = sender.router.endpoint().id();
+    let pool = &receiver.mgr.inner.pool;
+    pool.get_alpn(peer, iroh_blobs::ALPN).await.unwrap();
+
+    let mgr = receiver.mgr.clone();
+    let download = tokio::spawn(async move {
+        mgr.download_from_peer(peer, hash, BlobFormat::Raw, 100_000, "t")
+            .await
+    });
+    // The clock moves on once the download waits for nothing but the disk.
+    tokio::time::pause();
+    tokio::time::sleep(2 * DOWNLOAD_STALL_LIMIT).await;
+    tokio::time::resume();
+    let disk = std::thread::spawn(move || File::options().write(true).open(data).unwrap());
+
+    let ended = tokio::time::timeout(Duration::from_secs(20), download).await;
+    ended.expect("the download ends").unwrap().unwrap();
+    disk.join().unwrap();
+}
+
 #[tokio::test]
 async fn a_slow_download_that_keeps_moving_completes() {
     const BLOCKS: u32 = 25;
