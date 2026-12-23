@@ -16,7 +16,7 @@ use kameo::error::{ActorStopReason, Infallible};
 use kameo::message::{Context, Message};
 use tunnet_common::ws::{ClientMsg, ServerMsg};
 use tunnet_core::ws_client::{ControlPlaneLink, ControlTransport};
-use tunnet_core::{CoreNode, StatePaths};
+use tunnet_core::{CoreNode, StatePaths, TransferTasks};
 use uuid::Uuid;
 
 use super::dataplane::{BringDown, DataPlaneActor};
@@ -64,6 +64,7 @@ pub struct ControlPlaneActor {
     forwarder: Option<super::OwnedTask>,
     heartbeat: Option<super::OwnedTask>,
     poller: Option<super::OwnedTask>,
+    transfers: TransferTasks,
     revisions: Arc<tunnet_core::sync::ManagedRevisions>,
 }
 
@@ -197,6 +198,7 @@ impl Actor for ControlPlaneActor {
         );
 
         let revisions = args.node.revisions.clone();
+        let transfers = TransferTasks::new(args.node.send.clone());
         // Route serve/send reports through this transport (overwrites the dead
         // bootstrap senders; bootstrap spawns no transport task).
         #[cfg(feature = "local-api")]
@@ -221,6 +223,7 @@ impl Actor for ControlPlaneActor {
             forwarder: Some(forwarder),
             heartbeat: Some(heartbeat),
             poller: Some(poller),
+            transfers,
             revisions,
         })
     }
@@ -246,6 +249,7 @@ impl Actor for ControlPlaneActor {
         if let Some(task) = self.poller.take() {
             task.shutdown().await;
         }
+        self.transfers.stop().await;
         // The transport task may have been aborted (failure path) without
         // marking the link: never leave a stale connected=true behind for
         // the next incarnation or the status read model.
@@ -264,7 +268,7 @@ impl ControlPlaneActor {
         }
     }
 
-    async fn handle_server(&self, msg: ServerMsg) {
+    async fn handle_server(&mut self, msg: ServerMsg) {
         let node = self.cfg.node.clone();
         match msg {
             ServerMsg::Snapshot(snap) => {
@@ -673,25 +677,11 @@ impl ControlPlaneActor {
                     }
                 });
             }
-            ServerMsg::AcceptTransfer { transfer_id } => {
-                let mgr = node.send.clone();
-                tokio::spawn(async move {
-                    if let Err(e) = mgr.accept_pending(&transfer_id).await {
-                        tracing::warn!(?e, %transfer_id, "AcceptTransfer failed");
-                    }
-                });
-            }
+            ServerMsg::AcceptTransfer { transfer_id } => self.transfers.accept(&transfer_id),
             ServerMsg::RejectTransfer {
                 transfer_id,
                 reason,
-            } => {
-                let mgr = node.send.clone();
-                tokio::spawn(async move {
-                    if let Err(e) = mgr.reject_pending(&transfer_id, reason).await {
-                        tracing::warn!(?e, %transfer_id, "RejectTransfer failed");
-                    }
-                });
-            }
+            } => self.transfers.reject(&transfer_id, reason),
             ServerMsg::SetSendConsent {
                 mode,
                 inbox_path,
