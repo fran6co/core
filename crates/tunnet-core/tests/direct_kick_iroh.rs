@@ -1043,21 +1043,18 @@ async fn oversized_entries_are_skipped_without_being_read() {
         );
     }
 
-    // With its data gone, any attempt to read the content would be an error.
-    std::fs::OpenOptions::new()
-        .write(true)
-        .open(
-            net.coord
-                .paths
-                .blobs_dir()
-                .join(format!("data/{}.data", hash.to_hex())),
-        )
-        .unwrap()
-        .set_len(0)
-        .unwrap();
+    // Damaged content that was loaded would be rejected as unreadable instead.
+    damage_blob(&net.coord, hash);
     assert!(net.coord.blobs.get_bytes(hash).await.is_err());
+    let warnings = Warnings::default();
+    let _guard = warnings.capture();
     net.coord.docs.rebuild_from_doc().await.unwrap();
     assert_eq!(member_ids(&net.coord), before);
+    let reasons = warnings.mentioning(&key);
+    assert!(!reasons.is_empty());
+    for reason in reasons {
+        assert!(reason.contains("above the size limit"), "{reason}");
+    }
 }
 
 #[tokio::test]
@@ -1099,6 +1096,44 @@ async fn coordinator_refuses_to_publish_content_above_the_limit() {
         "an oversized member record was published"
     );
     assert!(!member_ids(&net.coord).contains(&carol.endpoint_id));
+}
+
+/// Lines logged at WARN or above on this thread, which is where a
+/// `#[tokio::test]` runs the membership tasks.
+#[derive(Clone, Default)]
+struct Warnings(Arc<Mutex<Vec<u8>>>);
+
+impl Warnings {
+    fn capture(&self) -> tracing::subscriber::DefaultGuard {
+        let writer = self.clone();
+        tracing::subscriber::set_default(
+            tracing_subscriber::fmt()
+                .with_max_level(tracing::Level::WARN)
+                .with_ansi(false)
+                .with_writer(move || writer.clone())
+                .finish(),
+        )
+    }
+
+    fn mentioning(&self, text: &str) -> Vec<String> {
+        String::from_utf8(self.0.lock().clone())
+            .unwrap()
+            .lines()
+            .filter(|line| line.contains(text))
+            .map(str::to_string)
+            .collect()
+    }
+}
+
+impl std::io::Write for Warnings {
+    fn write(&mut self, line: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().extend_from_slice(line);
+        Ok(line.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
 }
 
 /// Leaves `hash` complete in the blob store's database without its data, as a

@@ -98,6 +98,7 @@ required-features = ["direct"]
 
 [dev-dependencies]
 tempfile = "3"
+tracing-subscriber.workspace = true
 rstest.workspace = true
 iroh = { workspace = true, features = ["test-utils"] }
 

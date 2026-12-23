@@ -7979,6 +7979,7 @@ dependencies = [
  "toml",
  "tower",
  "tracing",
+ "tracing-subscriber",
  "tunnet-common",
  "uuid",
  "windows 0.62.2",
