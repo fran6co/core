@@ -253,7 +253,6 @@ async fn start_node(
         PolicyBundle::default(),
     );
     let auth = AuthCache::new();
-    let seed_peers = Arc::new(Mutex::new(Vec::new()));
     let relay_config = Arc::new(parking_lot::RwLock::new(KnownRelayConfig::Unpublished));
 
     let (docs, _ticket, _ns) = DocsMembership::bootstrap(DocsBootstrap {
@@ -273,7 +272,6 @@ async fn start_node(
         policy: PolicyBundle::default(),
         firewall: None,
         dns: DnsConfig::default(),
-        seed_peers,
         relay_config,
         relay_runtime: None,
     })

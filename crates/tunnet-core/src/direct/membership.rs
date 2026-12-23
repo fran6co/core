@@ -299,8 +299,6 @@ struct DocsInner {
     paths: StatePaths,
     firewall: Option<crate::direct::FirewallEngine>,
     dns: Arc<ArcSwap<DnsConfig>>,
-    /// Shared with [`crate::direct::spawn_seed_auth`] so membership updates refresh dials.
-    seed_peers: Arc<Mutex<Vec<String>>>,
     coordinator_endpoint_id: Option<String>,
     /// Fired after live membership sync (docs events). The agent uses it to
     /// reconcile connection pools: no polling timers for auth changes.
@@ -338,7 +336,6 @@ pub struct DocsBootstrap<'a> {
     pub policy: tunnet_common::policy::PolicyBundle,
     pub firewall: Option<crate::direct::FirewallEngine>,
     pub dns: DnsConfig,
-    pub seed_peers: Arc<Mutex<Vec<String>>>,
     /// Seeded with the persisted relay config; updated on every sync.
     pub relay_config: RelayConfigCell,
     /// Relay runtime to re-apply when the relay config changes.
@@ -381,6 +378,15 @@ impl DocsMembership {
 
     pub fn network_epoch(&self) -> u64 {
         self.inner.network_epoch.load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn network_id(&self) -> Uuid {
+        self.inner.network_id
+    }
+
+    /// Cancelled when the node stops.
+    pub(crate) fn stopping(&self) -> tokio_util::sync::CancellationToken {
+        self.inner.stopping.clone()
     }
 
     pub fn revoked_snapshot(&self) -> HashSet<String> {
@@ -525,7 +531,6 @@ impl DocsMembership {
                 paths: cfg.paths.clone(),
                 firewall: cfg.firewall.clone(),
                 dns: Arc::new(ArcSwap::from_pointee(cfg.dns.clone())),
-                seed_peers: cfg.seed_peers.clone(),
                 coordinator_endpoint_id: direct.coordinator_endpoint_id.clone(),
                 change_hook: Mutex::new(None),
                 relay_config: cfg.relay_config.clone(),
@@ -768,7 +773,7 @@ impl DocsMembership {
     }
 
     /// Coordinator admits a joiner: issue grant + signed member record.
-    /// Runtime projections (AuthCache, routes, seeds) are rebuilt by the caller.
+    /// Runtime projections (AuthCache, routes) are rebuilt by the caller.
     pub async fn admit_peer(
         &self,
         entry: &MembershipEntry,
@@ -842,7 +847,7 @@ impl DocsMembership {
         self.publish_admission(entry.clone()).await
     }
 
-    /// Rebuild AuthCache, routes, ACL, and seed peers from authoritative membership.
+    /// Rebuild AuthCache, routes, and ACL from authoritative membership.
     pub fn project_runtime(
         &self,
         auth: &AuthCache,
@@ -858,7 +863,6 @@ impl DocsMembership {
         }
         self.evict_revoked_from_auth(auth);
         self.apply_to_routes(routes, acl, policy);
-        self.refresh_seed_peers();
     }
 
     /// Publish endpoint-owned SSH metadata without coordinator authority.
@@ -1473,23 +1477,16 @@ impl DocsMembership {
         }
     }
 
-    /// Keep Grant AUTH seed dials in sync with verified membership.
-    pub fn refresh_seed_peers(&self) {
-        let mut seeds: Vec<String> = self
+    /// The endpoints this node keeps itself authenticated with.
+    pub fn peers(&self) -> Vec<String> {
+        let mut peers: HashSet<String> = self
             .snapshot_members()
             .into_iter()
-            .map(|m| m.endpoint_id)
-            .filter(|id| id != &self.inner.self_endpoint_id)
+            .map(|member| member.endpoint_id)
             .collect();
-        if let Some(coord) = &self.inner.coordinator_endpoint_id
-            && coord != &self.inner.self_endpoint_id
-            && !seeds.iter().any(|s| s == coord)
-        {
-            seeds.push(coord.clone());
-        }
-        seeds.sort();
-        seeds.dedup();
-        *self.inner.seed_peers.lock() = seeds;
+        peers.extend(self.inner.coordinator_endpoint_id.clone());
+        peers.remove(&self.inner.self_endpoint_id);
+        peers.into_iter().collect()
     }
 
     pub fn set_dns(&self, dns: DnsConfig) {
@@ -1819,7 +1816,6 @@ mod tests {
                 policy: Default::default(),
                 firewall: None,
                 dns: DnsConfig::default(),
-                seed_peers: Arc::default(),
                 relay_config: Arc::new(parking_lot::RwLock::new(KnownRelayConfig::Unpublished)),
                 relay_runtime: None,
             })

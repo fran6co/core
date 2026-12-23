@@ -989,18 +989,13 @@ async fn bootstrap_one_direct_network(
         }
     }
 
-    let mut seeds = Vec::new();
     if let Some(coord) = &direct.coordinator_endpoint_id
         && coord != args.my_id_hex
     {
         // This node already trusts its network's coordinator from genesis; seed AuthCache
         // so outbound docs/gossip/blobs sync to the coordinator passes DirectAuthHook.
         args.auth.insert(coord.clone(), direct.network_id);
-        seeds.push(coord.clone());
     }
-    seeds.sort();
-    seeds.dedup();
-    let seed_peers = std::sync::Arc::new(parking_lot::Mutex::new(seeds.clone()));
 
     let (docs, new_ticket, namespace) = DocsMembership::bootstrap(DocsBootstrap {
         docs: args.docs_engine.clone(),
@@ -1019,7 +1014,6 @@ async fn bootstrap_one_direct_network(
         policy,
         firewall: Some(firewall.clone()),
         dns: crate::load_dns(args.paths),
-        seed_peers: seed_peers.clone(),
         relay_config: args.relay_config,
         relay_runtime: Some(args.relay_runtime.clone()),
     })
@@ -1051,21 +1045,12 @@ async fn bootstrap_one_direct_network(
         secret_updated = true;
     }
 
-    docs.refresh_seed_peers();
-    let discovery_seeds = seed_peers.lock().clone();
     let discovery = spawn_discovery(
         direct.topic_hash.clone(),
         args.my_id_hex.to_string(),
-        discovery_seeds,
+        docs.peers(),
     );
-    spawn_seed_auth(
-        args.endpoint.clone(),
-        args.auth.clone(),
-        direct.network_id,
-        docs.subscribe_grant(),
-        args.my_id_hex.to_string(),
-        seed_peers,
-    );
+    spawn_seed_auth(args.endpoint.clone(), args.auth.clone(), &docs);
 
     let authority = if direct.coordinator {
         Some(Arc::new(DirectAuthority::load(

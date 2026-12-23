@@ -10,9 +10,9 @@ use std::sync::Arc;
 use iroh::Endpoint;
 use parking_lot::Mutex;
 use tokio::sync::watch;
-use uuid::Uuid;
 
 use super::auth::{AUTH_ALPN, AuthCache, run_auth_client};
+use super::membership::DocsMembership;
 
 /// Compute topic hash hex from network name + secret hex.
 pub fn topic_from_name_secret(network_name: &str, secret_hex: &str) -> String {
@@ -69,15 +69,16 @@ pub fn spawn_discovery(
     }
 }
 
-pub fn spawn_seed_auth(
-    endpoint: Endpoint,
-    auth: AuthCache,
-    network_id: Uuid,
-    mut grant_rx: watch::Receiver<Option<super::grants::NetworkGrant>>,
-    self_endpoint_hex: String,
-    seed_peers: Arc<Mutex<Vec<String>>>,
-) {
-    tokio::spawn(async move {
+/// Presents this node's current grant to every peer, and again to those that
+/// have not accepted it yet.
+pub fn spawn_seed_auth(endpoint: Endpoint, auth: AuthCache, docs: &DocsMembership) {
+    let network_id = docs.network_id();
+    let mut grant_rx = docs.subscribe_grant();
+    let stopping = docs.stopping();
+    let self_id = docs.self_record().endpoint_id;
+    // Weak, so that this task does not keep the membership alive.
+    let docs = docs.downgrade();
+    let present_grants = async move {
         let mut tick = tokio::time::interval(std::time::Duration::from_secs(5));
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         // Track peers we have actively presented our current NetworkGrant to over AUTH_ALPN,
@@ -93,14 +94,10 @@ pub fn spawn_seed_auth(
                     presented.clear();
                     presented_sig = Some(grant.sig.clone());
                 }
-                let seeds: Vec<String> = seed_peers
-                    .lock()
-                    .iter()
-                    .filter(|p| *p != &self_endpoint_hex)
-                    .cloned()
-                    .collect();
-                let seed_set: HashSet<&str> = seeds.iter().map(String::as_str).collect();
-                presented.retain(|p| seed_set.contains(p.as_str()));
+                let Some(seeds) = docs.upgrade().map(|docs| docs.peers()) else {
+                    break;
+                };
+                presented.retain(|p| seeds.contains(p));
                 for seed in &seeds {
                     if presented.contains(seed) {
                         continue;
@@ -110,20 +107,18 @@ pub fn spawn_seed_auth(
                         continue;
                     };
                     match endpoint.connect(peer, AUTH_ALPN).await {
-                        Ok(conn) => {
-                            match run_auth_client(&conn, grant.clone(), &self_endpoint_hex).await {
-                                Ok(()) => {
-                                    auth.insert(seed.clone(), network_id);
-                                    presented.insert(seed.clone());
-                                    tracing::info!(%seed, "seed AUTH ok");
-                                    conn.close(0u32.into(), b"auth_ok");
-                                }
-                                Err(e) => {
-                                    tracing::debug!(?e, %seed, "seed AUTH handshake failed");
-                                    conn.close(401u32.into(), b"auth_failed");
-                                }
+                        Ok(conn) => match run_auth_client(&conn, grant.clone(), &self_id).await {
+                            Ok(()) => {
+                                auth.insert(seed.clone(), network_id);
+                                presented.insert(seed.clone());
+                                tracing::info!(%seed, "seed AUTH ok");
+                                conn.close(0u32.into(), b"auth_ok");
                             }
-                        }
+                            Err(e) => {
+                                tracing::debug!(?e, %seed, "seed AUTH handshake failed");
+                                conn.close(401u32.into(), b"auth_failed");
+                            }
+                        },
                         Err(e) => tracing::debug!(?e, %seed, "seed AUTH dial failed"),
                     }
                 }
@@ -138,6 +133,12 @@ pub fn spawn_seed_auth(
                     }
                 }
             }
+        }
+    };
+    tokio::spawn(async move {
+        tokio::select! {
+            () = stopping.cancelled() => {}
+            () = present_grants => {}
         }
     });
 }
