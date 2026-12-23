@@ -1552,7 +1552,198 @@ impl crate::direct::join::JoinPublisher for DocsMembership {
 
 #[cfg(test)]
 mod tests {
+    use iroh::Endpoint;
+
     use super::*;
+    use crate::acl::SelfIdentity;
+    use crate::direct::addrplan::select_peer_cidr;
+    use crate::direct::grants::{
+        GENESIS_SCHEMA_VERSION, generate_coordinator_keypair, sign_genesis,
+    };
+    use crate::identity::AgentIdentity;
+
+    /// A coordinator whose membership was only opened: it has no background
+    /// task, so nothing but the test changes what it holds.
+    struct OpenedCoordinator {
+        _state_dir: tempfile::TempDir,
+        docs: DocsMembership,
+        genesis: Genesis,
+    }
+
+    impl OpenedCoordinator {
+        async fn new() -> Self {
+            let state_dir = tempfile::tempdir().unwrap();
+            let paths = StatePaths::from_dir(state_dir.path().to_path_buf());
+            paths.ensure().unwrap();
+            let identity = AgentIdentity::generate();
+            let self_id = identity.endpoint_id_hex();
+            let (sk, vk) = generate_coordinator_keypair();
+            let now = Timestamp::now();
+            let network_id = Uuid::new_v4();
+            let genesis = Genesis {
+                schema_version: GENESIS_SCHEMA_VERSION,
+                network_id,
+                network_name: "home".into(),
+                coordinator_endpoint_id: self_id.clone(),
+                coordinator_verifying_key: hex::encode(vk.to_bytes()),
+                address_plan: select_peer_cidr(&[], &[]).unwrap(),
+                created_at: now,
+                sig: String::new(),
+            };
+            let genesis = sign_genesis(&sk, genesis).unwrap();
+            let grant = NetworkGrant {
+                network_id,
+                endpoint_id: self_id.clone(),
+                role: MemberRole::Coordinator,
+                network_epoch: 0,
+                issued_at: now,
+                expires_at: grant_expiry(now).unwrap(),
+                content_key: String::new(),
+                sig: String::new(),
+            };
+            let self_record = SignedMemberRecord {
+                schema_version: MEMBER_SCHEMA_VERSION,
+                network_id,
+                endpoint_id: self_id.clone(),
+                hostname: "coordinator".into(),
+                ipv4: address(&genesis, 1),
+                tags: vec![],
+                status: default_active(),
+                sequence: 1,
+                joined_at: now,
+                grant: sign_grant(&sk, grant).unwrap(),
+                endpoint_sig: String::new(),
+                coordinator: true,
+            };
+            let direct = DirectState {
+                network_name: genesis.network_name.clone(),
+                join_secret: String::new(),
+                topic_hash: String::new(),
+                network_id,
+                coordinator: true,
+                open: false,
+                hostname: "coordinator".into(),
+                coordinator_endpoint_id: Some(self_id.clone()),
+                coordinator_verifying_key: Some(genesis.coordinator_verifying_key.clone()),
+                network_epoch: 0,
+                genesis: genesis.clone(),
+                self_record: sign_member_record(&sk, self_record).unwrap(),
+                doc_ticket: None,
+                namespace_id: None,
+                coordinator_signing_key: None,
+                network_grant: None,
+                content_key: None,
+                auto_accept_firewall: false,
+                created_at: now,
+            };
+
+            let endpoint = Endpoint::builder(iroh::endpoint::presets::Minimal)
+                .secret_key(iroh::SecretKey::from_bytes(&identity.secret_bytes))
+                .bind()
+                .await
+                .unwrap();
+            let blobs_dir = paths.blobs_dir();
+            std::fs::create_dir_all(&blobs_dir).unwrap();
+            let blobs = FsStore::load(&blobs_dir).await.unwrap();
+            let gossip = Gossip::builder().spawn(endpoint.clone());
+            let docs = Docs::memory()
+                .spawn(endpoint, (*blobs).clone(), gossip.clone())
+                .await
+                .unwrap();
+            let routes = RoutingTable::new();
+            let acl = AclEngine::new(
+                SelfIdentity {
+                    endpoint_hex: self_id.clone(),
+                    ip: direct.self_record.ipv4,
+                    tags: vec![],
+                    network: direct.network_name.clone(),
+                },
+                routes.clone(),
+                Default::default(),
+            );
+            let (docs, _) = DocsMembership::open(&DocsBootstrap {
+                docs,
+                gossip,
+                paths: &paths,
+                direct: &direct,
+                self_endpoint_id: &self_id,
+                coordinator_signing_key: Some(sk),
+                endpoint_signing_key: identity.signing_key.clone(),
+                coordinator_verifying_key: genesis.coordinator_verifying_key.clone(),
+                content_key: String::new(),
+                blobs,
+                routes,
+                acl,
+                auth: AuthCache::new(),
+                policy: Default::default(),
+                firewall: None,
+                dns: DnsConfig::default(),
+                seed_peers: Arc::default(),
+                relay_config: Arc::new(parking_lot::RwLock::new(KnownRelayConfig::Unpublished)),
+                relay_runtime: None,
+            })
+            .await
+            .unwrap();
+            Self {
+                _state_dir: state_dir,
+                docs,
+                genesis,
+            }
+        }
+
+        async fn admit(&self, hostname: &str, host: u32) -> String {
+            let endpoint_id = AgentIdentity::generate().endpoint_id_hex();
+            let entry = MembershipEntry {
+                endpoint_id: endpoint_id.clone(),
+                hostname: hostname.into(),
+                ipv4: address(&self.genesis, host),
+                tags: vec![],
+                joined_at: Timestamp::now(),
+                coordinator: false,
+                status: default_active(),
+                ssh_host_key: None,
+            };
+            self.docs.admit_peer(&entry).await.unwrap();
+            endpoint_id
+        }
+
+        fn is_member(&self, endpoint_id: &str) -> bool {
+            self.docs.inner.members.lock().contains_key(endpoint_id)
+        }
+    }
+
+    fn address(genesis: &Genesis, host: u32) -> Ipv4Addr {
+        Ipv4Addr::from(u32::from(genesis.address_plan.peer_cidr.network()) + host)
+    }
+
+    #[tokio::test]
+    async fn an_older_rebuild_does_not_undo_an_admission() {
+        let coordinator = OpenedCoordinator::new().await;
+        let older = coordinator.docs.read_membership().await.unwrap();
+
+        let alice = coordinator.admit("alice", 2).await;
+        coordinator.docs.apply_membership(older, 0);
+
+        assert!(coordinator.is_member(&alice));
+        coordinator.docs.rebuild_from_doc().await.unwrap();
+        assert!(coordinator.is_member(&alice));
+    }
+
+    #[tokio::test]
+    async fn an_older_rebuild_does_not_undo_a_removal() {
+        let coordinator = OpenedCoordinator::new().await;
+        let alice = coordinator.admit("alice", 2).await;
+        let bob = coordinator.admit("bob", 3).await;
+        let older = coordinator.docs.read_membership().await.unwrap();
+
+        coordinator.docs.kick_peer(&alice).await.unwrap();
+        coordinator.docs.apply_membership(older, 0);
+
+        assert!(!coordinator.is_member(&alice));
+        assert!(coordinator.docs.revoked_snapshot().contains(&alice));
+        let bobs = coordinator.docs.current_record(&bob).unwrap();
+        assert_eq!(bobs.grant.network_epoch, 1);
+    }
 
     fn endpoint(seed: u8) -> EndpointId {
         let sk = SigningKey::from_bytes(&[seed; 32]);
