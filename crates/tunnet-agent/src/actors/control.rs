@@ -304,7 +304,6 @@ impl ControlPlaneActor {
                         tracing::warn!(%error, "snapshot cache write failed");
                     }
                     let network_version = m.version;
-                    let client_tx = self.client_tx.clone();
                     let policy = m.agent_policy.clone();
                     let paths = self.cfg.paths.clone();
                     let store = node.effective_config.clone();
@@ -349,12 +348,10 @@ impl ControlPlaneActor {
                             .flatten()
                             .unwrap_or_default();
                         let effective = store.apply_remote(&local, policy);
-                        let _ = client_tx
-                            .send(ClientMsg::EffectiveConfigReport {
-                                config: effective,
-                                reported_at: jiff::Timestamp::now(),
-                            })
-                            .await;
+                        self.send_client(ClientMsg::EffectiveConfigReport {
+                            config: effective,
+                            reported_at: jiff::Timestamp::now(),
+                        });
                     }
                     if let Some(dataplane_actor) = &self.cfg.dataplane_actor {
                         let _ = dataplane_actor.ask(super::dataplane::BringUp).await;
@@ -655,7 +652,6 @@ impl ControlPlaneActor {
                 message,
             } => {
                 let mgr = node.send.clone();
-                let tx = self.client_tx.clone();
                 tokio::spawn(async move {
                     if let Err(e) = mgr
                         .send_file_with_id(
@@ -667,13 +663,7 @@ impl ControlPlaneActor {
                         .await
                     {
                         tracing::warn!(?e, %transfer_id, "SendFile failed");
-                        let _ = tx
-                            .send(ClientMsg::TransferFailed {
-                                transfer_id,
-                                error: e.to_string(),
-                                rejected: false,
-                            })
-                            .await;
+                        mgr.report_unsent(transfer_id, e.to_string());
                     }
                 });
             }

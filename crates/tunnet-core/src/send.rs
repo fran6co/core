@@ -412,6 +412,15 @@ impl SendManager {
         }
     }
 
+    /// Tells the control plane that a file it asked for was never offered.
+    pub fn report_unsent(&self, transfer_id: String, error: String) {
+        self.inner.reports.send(ClientMsg::TransferFailed {
+            transfer_id,
+            error,
+            rejected: false,
+        });
+    }
+
     /// Records that a transfer completed. `reported` goes to the control plane.
     fn complete(&self, id: &str, inbox_path: Option<String>, reported: ClientMsg) {
         self.end(id, TransferStatus::Completed, None, inbox_path, reported);

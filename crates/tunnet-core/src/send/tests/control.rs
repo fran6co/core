@@ -245,3 +245,28 @@ async fn the_driver_does_not_wait_for_room_to_report(#[case] command: Option<Ser
     driver.remove(&[&sender]).await;
     assert!(receiver.routes.peers().is_empty());
 }
+
+#[tokio::test]
+async fn the_control_plane_hears_of_a_file_that_cannot_be_sent() {
+    let (_sender, receiver) = Node::spawn_pair().await;
+    let (client_tx, mut client_rx) = mpsc::channel(16);
+    receiver.mgr.set_client_tx(client_tx);
+    let driver = Driver::spawn(&receiver);
+
+    let path = "/does/not/exist".into();
+    driver
+        .command(ServerMsg::SendFile {
+            transfer_id: "photo".into(),
+            path,
+            target: "sender".into(),
+            message: None,
+        })
+        .await;
+
+    let report = tokio::time::timeout(Duration::from_secs(20), client_rx.recv()).await;
+    let report = report.expect("a report").unwrap();
+    assert!(
+        matches!(&report, ClientMsg::TransferFailed { transfer_id, rejected: false, .. } if transfer_id == "photo"),
+        "{report:?}"
+    );
+}
