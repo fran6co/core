@@ -1,15 +1,11 @@
 //! The installation an update changes: its state, its binaries and its service.
 
-#[cfg(windows)]
-use std::path::Path;
 use std::path::PathBuf;
 use std::time::Duration;
 
 #[cfg(not(windows))]
 use anyhow::Context;
 use anyhow::Result;
-#[cfg(windows)]
-use tunnet_common::state_dir::Origin;
 use tunnet_core::StatePaths;
 #[cfg(not(windows))]
 use tunnet_service::{ServiceCommand, ServiceManager};
@@ -37,12 +33,8 @@ pub(crate) trait ServiceControl: Send + Sync {
 pub(crate) trait ServiceControl: Send + Sync {
     /// Stops it, and waits until the process `daemon` has ended.
     fn stop(&self, daemon: u32);
-    /// Starts the installed one as it is.
-    fn start(&self) -> Result<()>;
     /// Installs the programs that are in place, and starts it.
     fn install_and_start(&self) -> Result<()>;
-    /// Where the state directory `dir` comes from, if it is not protected yet.
-    fn origin_of(&self, dir: &Path) -> Origin;
 }
 
 struct InstalledService;
@@ -53,16 +45,8 @@ impl ServiceControl for InstalledService {
         crate::core_update::stop_service_and_wait_for(daemon);
     }
 
-    fn start(&self) -> Result<()> {
-        tunnet_service::start_installed()
-    }
-
     fn install_and_start(&self) -> Result<()> {
         tunnet_service::start(None)
-    }
-
-    fn origin_of(&self, dir: &Path) -> Origin {
-        tunnet_service::origin_of(dir)
     }
 }
 

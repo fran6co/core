@@ -1,9 +1,6 @@
 use std::path::{Path, PathBuf};
 
 use tunnet_common::send::INBOX_DIR_NAME;
-use tunnet_common::state_dir::SET_ASIDE_DIR;
-#[cfg(windows)]
-use tunnet_common::state_dir::{Origin, protect, report};
 
 /// System-wide state directory used by the Tunnet service.
 pub fn system_state_dir() -> PathBuf {
@@ -147,14 +144,7 @@ pub fn daemon_outdated(state_dir: Option<&str>) -> anyhow::Result<bool> {
 #[cfg(windows)]
 pub fn stage_daemon_exe(state_dir: Option<&str>) -> anyhow::Result<PathBuf> {
     let source = resolve_daemon_exe()?;
-    let origin = crate::origin_of(&resolve_state_dir(state_dir));
-    stage_from(&source.canonicalize().unwrap_or(source), state_dir, origin)
-}
-
-#[cfg(windows)]
-fn stage_from(source: &Path, state_dir: Option<&str>, origin: Origin) -> anyhow::Result<PathBuf> {
-    // The service will run what is in there.
-    protect_and_print(&resolve_state_dir(state_dir), origin)?;
+    let source = source.canonicalize().unwrap_or(source);
     let dest_dir = installed_bin_dir(state_dir);
     std::fs::create_dir_all(&dest_dir)
         .map_err(|e| anyhow::anyhow!("create {}: {e}", dest_dir.display()))?;
@@ -166,7 +156,7 @@ fn stage_from(source: &Path, state_dir: Option<&str>, origin: Origin) -> anyhow:
         .zip(dest.canonicalize().ok())
         .is_some_and(|(a, b)| a == b);
     if !source_is_dest {
-        tunnet_common::persistence::atomic_copy(source, &dest).map_err(|error| {
+        tunnet_common::persistence::atomic_copy(&source, &dest).map_err(|error| {
             anyhow::anyhow!("copy {} to {}: {error}", source.display(), dest.display())
         })?;
     }
@@ -184,26 +174,11 @@ fn stage_from(source: &Path, state_dir: Option<&str>, origin: Origin) -> anyhow:
     Ok(dest)
 }
 
-/// Protects the state directory, and tells the person who runs a command what
-/// became of it.
-#[cfg(windows)]
-pub(crate) fn protect_and_print(state_dir: &Path, origin: Origin) -> anyhow::Result<()> {
-    for line in report(&protect(state_dir, origin)?) {
-        eprintln!("warning: {line}");
-    }
-    Ok(())
-}
-
 /// Wipe enrollment/config state under `dir`, preserving `bin/` (staged service
-/// binaries), the default inbox of a privileged daemon, and what was set aside.
+/// binaries) and the default inbox of a privileged daemon.
 pub fn wipe_state_dir(dir: &Path) -> anyhow::Result<()> {
     if !dir.exists() {
         return Ok(());
-    }
-    // Or it might empty another directory.
-    #[cfg(windows)]
-    if crate::is_admin() {
-        protect_and_print(dir, crate::origin_of(dir))?;
     }
     for entry in
         std::fs::read_dir(dir).map_err(|e| anyhow::anyhow!("read {}: {e}", dir.display()))?
@@ -211,10 +186,7 @@ pub fn wipe_state_dir(dir: &Path) -> anyhow::Result<()> {
         let entry = entry.map_err(|e| anyhow::anyhow!("read {}: {e}", dir.display()))?;
         let path = entry.path();
         let name = entry.file_name();
-        if ["bin", INBOX_DIR_NAME, SET_ASIDE_DIR]
-            .iter()
-            .any(|kept| name == *kept)
-        {
+        if name == "bin" || name == INBOX_DIR_NAME {
             continue;
         }
         if path.is_dir() {
@@ -343,19 +315,13 @@ mod tests {
     }
 
     #[test]
-    fn a_reset_keeps_the_programs_the_received_files_and_what_was_set_aside() {
+    fn a_reset_keeps_only_the_installed_programs_and_the_received_files() {
         let state = test_root();
-        // As the installation did. Otherwise the reset does not trust it.
-        #[cfg(windows)]
-        if crate::is_admin() {
-            super::protect(&state, super::Origin::Unknown).unwrap();
-        }
         let program = format!("bin/{}", daemon_name_for_tests());
         for file in [
             program.as_str(),
             "inbox/photo.jpg",
             "inbox/album/1.jpg",
-            "set-aside/1/state.json",
             "state.json",
             "blobs/blobs.db",
         ] {
@@ -369,14 +335,10 @@ mod tests {
         let kept = |file: &str| std::fs::read_to_string(state.join(file)).ok();
         let received = [kept("inbox/photo.jpg"), kept("inbox/album/1.jpg")];
         let kept_program = kept(&program);
-        let set_aside = kept("set-aside/1/state.json");
         let state_left = [state.join("state.json"), state.join("blobs")].map(|path| path.exists());
-        #[cfg(windows)]
-        let _ = tunnet_common::state_dir::forget(&state);
         std::fs::remove_dir_all(&state).unwrap();
         wiped.unwrap();
         assert_eq!(kept_program.as_deref(), Some(program.as_str()));
-        assert_eq!(set_aside.as_deref(), Some("set-aside/1/state.json"));
         assert_eq!(state_left, [false, false]);
         assert_eq!(
             received.each_ref().map(Option::as_deref),
@@ -396,177 +358,5 @@ mod tests {
             let dir = system_state_dir();
             assert!(dir.ends_with("tunnet"), "got {}", dir.display());
         }
-    }
-}
-
-#[cfg(all(test, windows))]
-mod windows_tests {
-    use tunnet_common::windows_test::{
-        CLOSED_STATE_DIR, Forged, OrdinaryAccount, describe, program_data,
-    };
-
-    use super::*;
-
-    struct Machine {
-        user: OrdinaryAccount,
-        /// The `tunnetd.exe` to install.
-        source: PathBuf,
-        state_dir: PathBuf,
-        _dir: tempfile::TempDir,
-    }
-
-    impl Machine {
-        fn new() -> Option<Self> {
-            let user = OrdinaryAccount::create()?;
-            let dir = tempfile::tempdir().unwrap();
-            let source = dir.path().join(daemon_name());
-            std::fs::write(&source, "daemon").unwrap();
-            Some(Self {
-                user,
-                source,
-                state_dir: program_data(dir.path()).join("tunnet"),
-                _dir: dir,
-            })
-        }
-
-        fn install(&self, origin: Origin) -> anyhow::Result<PathBuf> {
-            stage_from(&self.source, self.state_dir.to_str(), origin)
-        }
-    }
-
-    impl Drop for Machine {
-        fn drop(&mut self) {
-            let _ = tunnet_common::state_dir::forget(&self.state_dir);
-        }
-    }
-
-    #[test]
-    fn an_ordinary_account_cannot_add_to_the_state_directory_after_an_installation() {
-        let Some(machine) = Machine::new() else {
-            return;
-        };
-
-        let installed = machine.install(Origin::Unknown).unwrap();
-
-        for dir in [&machine.state_dir, &machine.state_dir.join("bin")] {
-            let added = machine
-                .user
-                .act(|| std::fs::write(dir.join("added.dll"), ""));
-            assert!(added.is_err(), "added to {}", describe(dir));
-        }
-        // Everyone runs the client from there.
-        let program = machine.user.act(|| std::fs::read_to_string(installed));
-        assert_eq!(program.unwrap(), "daemon");
-    }
-
-    #[test]
-    fn a_first_installation_does_not_use_the_state_directory_of_an_ordinary_account() {
-        let Some(machine) = Machine::new() else {
-            return;
-        };
-        machine.user.act(|| {
-            std::fs::create_dir_all(machine.state_dir.join("bin")).unwrap();
-            std::fs::write(machine.state_dir.join("tunnet.toml"), "planted").unwrap();
-        });
-
-        let installed = machine.install(Origin::Unknown).unwrap();
-
-        assert_eq!(std::fs::read_to_string(installed).unwrap(), "daemon");
-        assert!(!machine.state_dir.join("tunnet.toml").exists());
-        let added = machine
-            .user
-            .act(|| std::fs::write(machine.state_dir.join("added"), ""));
-        assert!(added.is_err(), "{}", describe(&machine.state_dir));
-    }
-
-    /// Of an existing installation, because it may hold networks.
-    #[test]
-    fn an_installation_refuses_the_state_directory_of_an_ordinary_account() {
-        let Some(machine) = Machine::new() else {
-            return;
-        };
-        let bin = machine.state_dir.join("bin");
-        machine.user.act(|| std::fs::create_dir_all(&bin)).unwrap();
-
-        let installed = machine.install(Origin::EarlierVersion);
-
-        let program = bin.join(daemon_name());
-        assert!(!program.exists(), "{installed:?} {}", describe(&program));
-        let error = installed.unwrap_err().to_string();
-        assert!(error.contains("belongs to"), "{error}");
-    }
-
-    #[test]
-    fn a_library_planted_next_to_the_programs_is_gone_after_an_installation() {
-        let Some(machine) = Machine::new() else {
-            return;
-        };
-        let bin = machine.state_dir.join("bin");
-        std::fs::create_dir_all(&bin).unwrap();
-        let planted = bin.join("version.dll");
-        machine
-            .user
-            .act(|| std::fs::write(&planted, "planted"))
-            .unwrap();
-
-        let installed = machine.install(Origin::EarlierVersion).unwrap();
-
-        assert!(
-            !planted.exists(),
-            "the daemon could load {}",
-            describe(&planted)
-        );
-        assert_eq!(std::fs::read_to_string(installed).unwrap(), "daemon");
-    }
-    #[test]
-    fn a_reset_does_not_empty_the_directory_that_a_link_leads_to() {
-        let Some(machine) = Machine::new() else {
-            return;
-        };
-        let elsewhere = machine.source.with_file_name("elsewhere");
-        std::fs::create_dir(&elsewhere).unwrap();
-        let document = elsewhere.join("document");
-        std::fs::write(&document, "document").unwrap();
-        std::os::windows::fs::symlink_dir(&elsewhere, &machine.state_dir).unwrap();
-
-        let wiped = wipe_state_dir(&machine.state_dir);
-
-        assert!(document.exists(), "deleted through the link: {wiped:?}");
-        let link = std::fs::symlink_metadata(&machine.state_dir).unwrap();
-        assert!(!link.is_symlink(), "{}", describe(&machine.state_dir));
-    }
-    /// Such a directory passes every check of its owner and access list.
-    #[test]
-    fn a_first_installation_does_not_use_a_forged_state_directory() {
-        let Some(machine) = Machine::new() else {
-            return;
-        };
-        let from = machine.source.with_file_name("forged");
-        let forged = Forged::dir(
-            &machine.user,
-            &from,
-            &machine.state_dir,
-            CLOSED_STATE_DIR,
-            |dir| {
-                std::fs::write(dir.join("tunnet.toml"), "planted").unwrap();
-            },
-        );
-
-        let installed = machine.install(Origin::Unknown).unwrap();
-
-        assert!(!machine.state_dir.join("tunnet.toml").exists());
-        forged.open_up(&machine.user);
-        let changed = machine.user.act(|| {
-            (
-                std::fs::write(machine.state_dir.join("added"), ""),
-                std::fs::rename(installed.parent().unwrap(), machine.state_dir.join("old")),
-            )
-        });
-        assert!(
-            changed.0.is_err() && changed.1.is_err(),
-            "{changed:?} {}",
-            describe(&machine.state_dir)
-        );
-        assert_eq!(std::fs::read_to_string(installed).unwrap(), "daemon");
     }
 }

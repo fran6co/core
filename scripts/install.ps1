@@ -76,19 +76,13 @@ function Get-Sha256([string]$Path) {
     return (Get-FileHash -Algorithm SHA256 -Path $Path).Hash.ToLowerInvariant()
 }
 
-$stateDir = Join-Path $env:ProgramData "tunnet"
-$serviceBin = Join-Path $stateDir "bin"
 if (-not $InstallDir) {
     if ($env:TUNNET_INSTALL_DIR) {
         $InstallDir = $env:TUNNET_INSTALL_DIR
     }
     else {
-        $InstallDir = $serviceBin
+        $InstallDir = Join-Path $env:ProgramData "tunnet\bin"
     }
-}
-$intoStateDir = [IO.Path]::GetFullPath($InstallDir).TrimEnd('\') -eq [IO.Path]::GetFullPath($serviceBin)
-if ($intoStateDir -and -not (Test-IsAdmin)) {
-    Die "only an administrator can install into $InstallDir; run this in an elevated PowerShell"
 }
 
 $arch = Get-Arch
@@ -109,9 +103,7 @@ else {
 }
 
 $existingBin = Join-Path $InstallDir "tunnet.exe"
-# Never one from the state directory: before the new client protects it, every
-# account can have put programs there. Then the download is repeated instead.
-if (-not $intoStateDir -and (Test-Path $existingBin)) {
+if (Test-Path $existingBin) {
     try {
         $installedOutput = & $existingBin --version 2>&1
         if ($installedOutput -match '(\d+\.\d+\.\d+)') {
@@ -211,20 +203,14 @@ try {
         Die "unexpected archive layout (missing $extracted)"
     }
 
+    if (-not (Test-Path $InstallDir)) {
+        New-Item -ItemType Directory -Path $InstallDir -Force | Out-Null
+    }
+
     $SERVICE_NAME = "tunnet"
     if (Get-Service -Name $SERVICE_NAME -ErrorAction SilentlyContinue | Where-Object { $_.Status -eq 'Running' }) {
         Write-Info "Stopping running service before update…"
         Stop-Service -Name $SERVICE_NAME -Force -ErrorAction SilentlyContinue
-    }
-
-    if ($intoStateDir) {
-        & (Join-Path $extracted "tunnet.exe") --state-dir $stateDir service protect
-        if ($LASTEXITCODE -ne 0) {
-            Die "$stateDir cannot be made safe to install into"
-        }
-    }
-    if (-not (Test-Path $InstallDir)) {
-        New-Item -ItemType Directory -Path $InstallDir -Force | Out-Null
     }
 
     $installedCount = 0

@@ -759,52 +759,6 @@ mod join_identity {
     }
 }
 
-#[cfg(all(test, windows))]
-mod upgrade {
-    use tunnet_common::windows_test::{OrdinaryAccount, program_data};
-
-    use super::*;
-
-    #[tokio::test]
-    async fn an_existing_installation_keeps_its_identity_and_networks() {
-        let Some(_user) = OrdinaryAccount::create() else {
-            return;
-        };
-        let dir = tempfile::tempdir().unwrap();
-        let paths = StatePaths::from_dir(program_data(dir.path()).join("tunnet"));
-        let create = CreateArgs {
-            hostname: Some("coord".into()),
-            open: false,
-            network_name: Some("home".into()),
-            secret: None,
-            cidr: None,
-            no_encrypt_state: true,
-        };
-        persist_direct_create(create, paths.root().to_str())
-            .await
-            .unwrap();
-        let load = || {
-            let (identity, state, _) =
-                load_agent(&paths, SealPolicy::from_env_and_flag(true)).unwrap();
-            let networks = state.direct_networks().to_vec();
-            let secrets: Vec<_> = networks
-                .iter()
-                .map(|network| (network.network_id, network.join_secret.clone()))
-                .collect();
-            (identity.endpoint_id_hex(), secrets)
-        };
-        let before = load();
-        assert_eq!(before.1.len(), 1);
-
-        let earlier = tunnet_common::state_dir::Origin::EarlierVersion;
-        let made_anew = tunnet_common::state_dir::protect(paths.root(), earlier).unwrap();
-
-        assert_eq!(made_anew.unwrap().not_used, []);
-        assert_eq!(load(), before);
-        tunnet_common::state_dir::forget(paths.root()).unwrap();
-    }
-}
-
 #[cfg(test)]
 mod network_relay_config {
     use super::*;

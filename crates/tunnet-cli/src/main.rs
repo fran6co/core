@@ -100,8 +100,6 @@ async fn async_main() -> anyhow::Result<()> {
             cli::ServiceCommand::Stop => tunnet_service::stop(state_dir),
             cli::ServiceCommand::Restart => tunnet_service::restart(state_dir),
             cli::ServiceCommand::Status => tunnet_service::status(),
-            #[cfg(windows)]
-            cli::ServiceCommand::Protect => tunnet_service::protect_for_installation(state_dir),
         },
         cli::Command::Reset(a) => cmds_bootstrap::run_reset(a, state_dir).await,
         cli::Command::Status(a) => cmds::run_status(a).await,

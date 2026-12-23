@@ -90,15 +90,6 @@ pub fn uninstall() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// The program that the installed service runs.
-pub fn program() -> Option<PathBuf> {
-    let config = open_service(ServiceAccess::QUERY_CONFIG)
-        .and_then(|service| service.query_config())
-        .ok()?;
-    let command = config.executable_path.to_str()?;
-    tunnet_common::state_dir::program_of_service(command).map(PathBuf::from)
-}
-
 pub fn probe() -> Probe {
     match open_service(ServiceAccess::QUERY_STATUS) {
         Ok(service) => match service.query_status() {

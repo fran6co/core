@@ -63,36 +63,7 @@ pub struct RunArgs {
     pub hostname: Option<String>,
 }
 
-/// Starts logging, after making the directories of a privileged daemon safe to
-/// use. Comes before everything that reads or writes in them.
-pub fn prepare(
-    cli: &DaemonCli,
-) -> anyhow::Result<Option<tracing_appender::non_blocking::WorkerGuard>> {
-    #[cfg(windows)]
-    let report = if tunnet_core::ProcessRights::current() == tunnet_core::ProcessRights::Privileged
-    {
-        // The system directory holds the programs, the log and the name of the
-        // pipe, also when the state is elsewhere.
-        let state_dir = StatePaths::resolve(cli.state_dir.as_deref());
-        let mut report = Vec::new();
-        for dir in [&StatePaths::system_dir(), state_dir.root()] {
-            let origin = tunnet_service::origin_of(dir);
-            let made_anew = tunnet_common::state_dir::protect(dir, origin)?;
-            report.extend(tunnet_common::state_dir::report(&made_anew));
-        }
-        report
-    } else {
-        Vec::new()
-    };
-    let guard = init_logging(cli);
-    #[cfg(windows)]
-    for line in report {
-        tracing::warn!("{line}");
-    }
-    Ok(guard)
-}
-
-fn init_logging(cli: &DaemonCli) -> Option<tracing_appender::non_blocking::WorkerGuard> {
+pub fn init_logging(cli: &DaemonCli) -> Option<tracing_appender::non_blocking::WorkerGuard> {
     let filter = tracing_subscriber::EnvFilter::try_from_default_env()
         .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info"));
 

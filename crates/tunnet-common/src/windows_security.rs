@@ -2,7 +2,7 @@
 
 use std::ffi::{OsStr, OsString};
 use std::fs::{File, OpenOptions};
-use std::io;
+use std::io::{self, Write};
 use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::os::windows::fs::OpenOptionsExt;
 use std::os::windows::io::{AsRawHandle, FromRawHandle};
@@ -27,10 +27,10 @@ use windows::Win32::Security::{
     TOKEN_ELEVATION, TOKEN_QUERY, TOKEN_USER, TokenElevation, TokenUser,
 };
 use windows::Win32::Storage::FileSystem::{
-    BY_HANDLE_FILE_INFORMATION, CreateDirectoryW, FILE_ACCESS_RIGHTS, FILE_DISPOSITION_INFO,
-    FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_FLAGS_AND_ATTRIBUTES,
-    FILE_READ_ATTRIBUTES, FILE_RENAME_INFO, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
-    FileDispositionInfo, FileRenameInfo, GetFileInformationByHandle, GetFinalPathNameByHandleW,
+    BY_HANDLE_FILE_INFORMATION, CreateDirectoryW, FILE_ACCESS_RIGHTS, FILE_APPEND_DATA,
+    FILE_DISPOSITION_INFO, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
+    FILE_FLAGS_AND_ATTRIBUTES, FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ,
+    FILE_SHARE_WRITE, FileDispositionInfo, GetFileInformationByHandle, GetFinalPathNameByHandleW,
     READ_CONTROL, ReOpenFile, SetFileInformationByHandle, VOLUME_NAME_NT, WRITE_DAC, WRITE_OWNER,
 };
 use windows::Win32::System::LibraryLoader::{
@@ -41,7 +41,8 @@ use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
 use windows::core::{Error, Owned, PCWSTR, PWSTR};
 
 use crate::state_dir::{
-    ADMINISTRATORS, Administrators, Entry, Grant, Kind, Readers, access, read_grant, sddl,
+    ADMINISTRATORS, Administrators, Entry, Grant, Kind, Readers, access, is_system_or_group,
+    read_grant, sddl,
 };
 
 /// Whether this process runs as SYSTEM or an elevated administrator.
@@ -194,48 +195,11 @@ pub fn real_path(file: &File) -> io::Result<PathBuf> {
     }
 }
 
-/// What tells an open file or directory from every other one, now or later.
-pub fn identity(file: &File) -> io::Result<String> {
-    let info = information(file)?;
-    Ok(format!(
-        "{:08x}-{:08x}{:08x}",
-        info.dwVolumeSerialNumber, info.nFileIndexHigh, info.nFileIndexLow
-    ))
-}
-
 fn information(file: &File) -> io::Result<BY_HANDLE_FILE_INFORMATION> {
     let mut info = BY_HANDLE_FILE_INFORMATION::default();
     // SAFETY: the handle is open.
     unsafe { GetFileInformationByHandle(HANDLE(file.as_raw_handle()), &mut info) }?;
     Ok(info)
-}
-
-/// Renames an open file, whatever path led to it, to an absolute path on the same
-/// disk. Needs `DELETE`. Fails if something has that name.
-pub fn rename_open(file: &File, to: &Path) -> io::Result<()> {
-    let to: Vec<u16> = to.as_os_str().encode_wide().collect();
-    let name_at = std::mem::offset_of!(FILE_RENAME_INFO, FileName);
-    let size = name_at + size_of_val(to.as_slice()) + size_of::<u16>();
-    // Zeros mean: do not replace, no other directory, and a NUL after the name.
-    let mut buffer = vec![0u64; size.div_ceil(size_of::<u64>())];
-    let info = buffer.as_mut_ptr().cast::<FILE_RENAME_INFO>();
-    // SAFETY: the buffer is aligned for the structure and has room for it and the
-    // name, which it ends with.
-    unsafe {
-        (*info).FileNameLength = size_of_val(to.as_slice()) as u32;
-        std::ptr::copy_nonoverlapping(
-            to.as_ptr(),
-            info.cast::<u8>().add(name_at).cast::<u16>(),
-            to.len(),
-        );
-        SetFileInformationByHandle(
-            HANDLE(file.as_raw_handle()),
-            FileRenameInfo,
-            info.cast(),
-            size as u32,
-        )?;
-    }
-    Ok(())
 }
 
 /// Deletes an open file, whatever path led to it, once it is closed. Needs
@@ -254,23 +218,52 @@ pub fn delete_open(file: &File) -> io::Result<()> {
     Ok(())
 }
 
+/// Opens an open file again with other rights, whatever its path leads to now.
+pub fn reopen(file: &File, access: FILE_ACCESS_RIGHTS) -> io::Result<File> {
+    // SAFETY: the handle is open, and `File` owns the new one.
+    unsafe {
+        let again = ReOpenFile(
+            HANDLE(file.as_raw_handle()),
+            access.0,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            FILE_FLAGS_AND_ATTRIBUTES(0),
+        )?;
+        Ok(File::from_raw_handle(again.0))
+    }
+}
+
 /// Lets everyone read an open file, and only administrators change it.
 pub fn let_everyone_read(file: &File) -> io::Result<()> {
-    let kind = Kind::File { names: 1 };
     // The handle that wrote the file does not allow this.
-    // SAFETY: the handle is open, and `File` owns the new one.
-    let file = unsafe {
-        File::from_raw_handle(
-            ReOpenFile(
-                HANDLE(file.as_raw_handle()),
-                (WRITE_DAC | WRITE_OWNER).0,
-                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-                FILE_FLAGS_AND_ATTRIBUTES(0),
-            )?
-            .0,
-        )
+    let file = reopen(file, WRITE_DAC | WRITE_OWNER)?;
+    let wanted = access(Readers::Everyone, Kind::File { names: 1 });
+    SecurityDescriptor::parse(&sddl(&wanted))?.replace_all(&file)
+}
+
+/// Adds a line to a file of an administrator in `dir`, or makes the file. For a
+/// directory that others may add to: it does not follow a link, and changes no
+/// file that has another name elsewhere.
+pub fn append_line(dir: &Path, name: &str, line: &str) -> io::Result<()> {
+    let of_administrators = |file: &File| -> io::Result<Kind> {
+        let entry = look_at(file)?;
+        if is_system_or_group(&entry.owner) {
+            Ok(entry.kind)
+        } else {
+            Err(io::ErrorKind::PermissionDenied.into())
+        }
     };
-    SecurityDescriptor::parse(&sddl(&access(Readers::Everyone, kind)))?.replace_all(&file)
+    if of_administrators(&open_itself(dir, Default::default())?)? != Kind::Directory {
+        return Err(io::ErrorKind::NotADirectory.into());
+    }
+    let path = dir.join(name);
+    let mut file = match open_itself(&path, FILE_APPEND_DATA) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => File::create_new(&path)?,
+        file => file?,
+    };
+    if of_administrators(&file)? != (Kind::File { names: 1 }) {
+        return Err(io::ErrorKind::PermissionDenied.into());
+    }
+    writeln!(file, "{line}")
 }
 
 /// SIDs of the direct members of the Administrators group. Members of a group

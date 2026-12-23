@@ -162,14 +162,8 @@ async fn run_agent_service(
     // Do not pass `--service` here: main already routed us into the SCM path.
     // Parsing only daemon options avoids clap aborting before Local API binds.
     let cli = DaemonCli::parse_from(std::env::args().filter(|a| a != "--service"));
-    // Not on this thread, which reports to the SCM that the start goes on.
-    let (cli, prepared) = tokio::task::spawn_blocking(move || {
-        let prepared = crate::daemon::prepare(&cli);
-        (cli, prepared)
-    })
-    .await?;
     // Own the log worker guard past daemon shutdown so the error below flushes.
-    let _log_guard = prepared?;
+    let _log_guard = crate::daemon::init_logging(&cli);
 
     let result = crate::daemon::run_with_shutdown(
         cli.run,
@@ -189,5 +183,5 @@ async fn run_agent_service(
 /// because the directory is not safe to use. `tunnet service start` then tells
 /// the person who runs it why.
 pub(crate) fn append_service_log(dir: &Path, line: &str) {
-    let _ = tunnet_common::state_dir::append_line(dir, "service.log", line);
+    let _ = tunnet_common::windows_security::append_line(dir, "service.log", line);
 }
