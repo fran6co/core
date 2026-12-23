@@ -103,7 +103,7 @@ pub(super) struct MembershipDerivation<'a> {
     /// Highest sequence per endpoint and grant epoch. The network epoch, which
     /// decides which of them count, is known only once every entry is in.
     records: HashMap<String, BTreeMap<u64, SignedMemberRecord>>,
-    /// Held records whose entry is unreadable. They count only for endpoints
+    /// Held records whose entry has no readable content. They count only for endpoints
     /// without a readable record that does.
     kept: HashMap<String, SignedMemberRecord>,
 }
@@ -163,7 +163,10 @@ impl<'a> MembershipDerivation<'a> {
         let content = match content {
             Ok(content) => content,
             Err(rejection) => {
-                if matches!(rejection, EntryRejection::Unreadable) {
+                if matches!(
+                    rejection,
+                    EntryRejection::Unreadable | EntryRejection::NotArrived
+                ) {
                     self.keep_held(key);
                 }
                 return Err(rejection);
@@ -178,8 +181,9 @@ impl<'a> MembershipDerivation<'a> {
         }
     }
 
-    /// An unreadable entry may be genuine, so it must not undo what an earlier
-    /// read of it established. It may also be junk, so it adds nothing else.
+    /// An entry without readable content may be genuine, so it must not undo
+    /// what an earlier read established. It may also be junk, so it adds
+    /// nothing else.
     fn keep_held(&mut self, key: EntryKey) {
         match key {
             EntryKey::Epoch => self.epoch = self.epoch.max(self.held.epoch),
