@@ -569,7 +569,7 @@ mod activation_tests {
     use tunnet_service::ServiceManager;
 
     use super::*;
-    use crate::update_host::test_support::{TestInstall, write_program, write_unit};
+    use crate::update_host::test_support::{ReadOnly, TestInstall, write_program, write_unit};
 
     const ARCHIVE: &[u8] = b"release archive";
     const NEW: &str = "99.0.0";
@@ -890,5 +890,44 @@ mod activation_tests {
         install.assert_restarted_once_into(NEW);
         assert_eq!(install.installed(), ["old", "old"]);
         assert!(!install.paths().update_pending_file().exists());
+    }
+
+    #[tokio::test]
+    async fn an_update_that_cannot_be_installed_leaves_nothing_behind() {
+        let install = TestInstall::new(ServiceManager::Systemd, "old");
+        stage_release(&install.paths(), &release_for_this_platform(), ARCHIVE);
+        let Some(_read_only) = ReadOnly::new(install.install_dir()) else {
+            return;
+        };
+
+        let error = reported_failure(&install).await;
+
+        assert!(error.contains("Permission denied"), "{error}");
+        assert_not_activated(&install);
+        assert!(!install.paths().update_previous_dir().exists());
+        // Later updates are allowed.
+        let (result, staged) = request(&updater(install.paths())).await;
+        assert!(result.is_ok() && staged);
+    }
+
+    #[tokio::test]
+    async fn an_update_that_cannot_save_the_old_programs_leaves_nothing_behind() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let install = TestInstall::new(ServiceManager::Systemd, "old");
+        stage_release(&install.paths(), &release_for_this_platform(), ARCHIVE);
+        let daemon = install.install_dir().join("tunnetd");
+        let allow = |mode| std::fs::set_permissions(&daemon, PermissionsExt::from_mode(mode));
+        allow(0o000).unwrap();
+        if std::fs::read(&daemon).is_ok() {
+            // Permissions do not stop root.
+            return;
+        }
+
+        reported_failure(&install).await;
+
+        allow(0o755).unwrap();
+        assert_not_activated(&install);
+        assert!(!install.paths().update_previous_dir().exists());
     }
 }

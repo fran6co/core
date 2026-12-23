@@ -187,7 +187,7 @@ mod crash_tests {
 
     use super::*;
     use crate::auto_update::{PendingCheck, check_pending};
-    use crate::update_host::test_support::{TestInstall, write_unit};
+    use crate::update_host::test_support::{ReadOnly, TestInstall, write_unit};
 
     const NEW: &str = "99.0.0";
 
@@ -251,6 +251,22 @@ mod crash_tests {
             );
             assert_settles_on_the_old_version(&install, &format!("after {done} steps"));
         }
+    }
+
+    #[test]
+    fn restoring_the_installed_programs_writes_nothing_to_them() {
+        let (install, steps) = staged_install();
+        let recorded = steps.len() - PROGRAMS.len();
+        run(&install, &steps[..recorded]);
+        let Some(_read_only) = ReadOnly::new(install.install_dir()) else {
+            return;
+        };
+
+        run(&install, &restoration());
+
+        assert_eq!(install.installed(), ["old", "old"]);
+        assert!(!install.paths().update_pending_file().exists());
+        assert!(!install.paths().update_previous_dir().exists());
     }
 
     #[test]

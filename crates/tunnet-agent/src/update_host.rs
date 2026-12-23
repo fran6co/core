@@ -180,7 +180,7 @@ pub(crate) mod test_support {
             self.dir.path().join("run")
         }
 
-        fn install_dir(&self) -> PathBuf {
+        pub(crate) fn install_dir(&self) -> PathBuf {
             self.dir.path().join("bin")
         }
 
@@ -214,6 +214,33 @@ pub(crate) mod test_support {
             if !std::thread::panicking() {
                 assert_eq!(real_binaries(), self.real, "installed binaries changed");
             }
+        }
+    }
+
+    /// A directory nothing can be written to until this is dropped.
+    pub(crate) struct ReadOnly(PathBuf);
+
+    impl ReadOnly {
+        /// `None` for a user, such as root, whom permissions do not stop.
+        pub(crate) fn new(dir: PathBuf) -> Option<Self> {
+            use std::os::unix::fs::PermissionsExt;
+
+            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o555)).unwrap();
+            let read_only = Self(dir);
+            let probe = read_only.0.join("probe");
+            if std::fs::write(&probe, "").is_ok() {
+                std::fs::remove_file(probe).unwrap();
+                return None;
+            }
+            Some(read_only)
+        }
+    }
+
+    impl Drop for ReadOnly {
+        fn drop(&mut self) {
+            use std::os::unix::fs::PermissionsExt;
+
+            let _ = std::fs::set_permissions(&self.0, std::fs::Permissions::from_mode(0o755));
         }
     }
 
