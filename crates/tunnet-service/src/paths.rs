@@ -391,7 +391,7 @@ mod tests {
 
 #[cfg(all(test, windows))]
 mod windows_tests {
-    use tunnet_common::windows_test::{OrdinaryAccount, program_data};
+    use tunnet_common::windows_test::{OrdinaryAccount, describe, program_data};
 
     use super::*;
 
@@ -434,7 +434,7 @@ mod windows_tests {
             let added = machine
                 .user
                 .act(|| std::fs::write(dir.join("added.dll"), ""));
-            assert!(added.is_err(), "added to {}", dir.display());
+            assert!(added.is_err(), "added to {}", describe(dir));
         }
         // Everyone runs the client from there.
         let program = machine.user.act(|| std::fs::read_to_string(installed));
@@ -451,7 +451,8 @@ mod windows_tests {
 
         let installed = machine.install();
 
-        assert!(!bin.join(daemon_name()).exists(), "a program was installed");
+        let program = bin.join(daemon_name());
+        assert!(!program.exists(), "{installed:?} {}", describe(&program));
         let error = installed.unwrap_err().to_string();
         assert!(error.contains("belongs to"), "{error}");
     }
@@ -471,7 +472,11 @@ mod windows_tests {
 
         let installed = machine.install().unwrap();
 
-        assert!(!planted.exists(), "the daemon could load it");
+        assert!(
+            !planted.exists(),
+            "the daemon could load {}",
+            describe(&planted)
+        );
         assert_eq!(std::fs::read_to_string(installed).unwrap(), "daemon");
     }
     #[test]
@@ -487,7 +492,7 @@ mod windows_tests {
 
         let wiped = wipe_state_dir(&machine.state_dir);
 
-        assert!(document.exists(), "deleted through the link");
+        assert!(document.exists(), "deleted through the link: {wiped:?}");
         assert!(wiped.is_err());
     }
 }

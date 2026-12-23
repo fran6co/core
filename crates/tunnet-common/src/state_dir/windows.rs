@@ -311,7 +311,7 @@ mod tests {
     use super::super::{ADMINISTRATORS, Entry, Kind, Readers, SET_ASIDE_DIR, SYSTEM, access};
     use super::*;
     use crate::windows_security::{SecurityDescriptor, look_at, open_itself};
-    use crate::windows_test::{OrdinaryAccount, program_data};
+    use crate::windows_test::{OrdinaryAccount, describe, program_data};
 
     struct Machine {
         user: OrdinaryAccount,
@@ -366,9 +366,15 @@ mod tests {
     }
 
     fn is_protected(dir: &Path) -> bool {
-        let dir = open_itself(dir, Default::default()).unwrap();
-        let dir = look_at(&dir).unwrap();
-        dir.protection(&Administrators::default()) == Protection::Complete
+        entry(dir).protection(&Administrators::default()) == Protection::Complete
+    }
+
+    fn assert_protected(dir: &Path) {
+        assert!(is_protected(dir), "{}", describe(dir));
+    }
+
+    fn assert_not_protected(dir: &Path) {
+        assert!(!is_protected(dir), "{}", describe(dir));
     }
 
     fn entry(path: &Path) -> Entry {
@@ -403,7 +409,7 @@ mod tests {
             for name in HEALTHY {
                 assert_eq!(machine.read(name).as_deref(), Some(name));
             }
-            assert!(is_protected(&machine.state_dir));
+            assert_protected(&machine.state_dir);
         }
     }
 
@@ -502,7 +508,8 @@ mod tests {
         assert!(machine.read("bin\\tunnetd.exe").is_some());
         assert!(may_use(&machine.state_dir, "state.json"));
         let area = entry(&machine.state_dir.join(SET_ASIDE_DIR));
-        assert!(area.is_closed_with(&access(Readers::Administrators, Kind::Directory)));
+        let closed = access(Readers::Administrators, Kind::Directory);
+        assert!(area.is_closed_with(&closed), "{area:#x?}");
         assert_eq!(machine.protect(), [""; 0]);
     }
 
@@ -572,7 +579,7 @@ mod tests {
             machine.write(name);
         }
         assert_eq!(machine.protect(), [""; 0]);
-        assert!(protect_programs(&machine.state_dir).unwrap().is_empty());
+        assert_eq!(protect_programs(&machine.state_dir).unwrap(), []);
         for name in saved {
             assert!(machine.read(name).is_some(), "{name}");
         }
@@ -596,13 +603,13 @@ mod tests {
         assert_eq!(moved[0].entry, Path::new("update"));
         assert!(!may_use(&machine.state_dir, "state.json"));
         assert!(may_use(&machine.state_dir, "service.log"));
-        assert!(!is_protected(&machine.state_dir));
+        assert_not_protected(&machine.state_dir);
         let added = machine
             .user
             .act(|| std::fs::write(machine.state_dir.join("added"), ""));
-        assert!(added.is_err());
+        assert!(added.is_err(), "{}", describe(&machine.state_dir));
         assert_eq!(machine.protect().len(), 1);
-        assert!(is_protected(&machine.state_dir));
+        assert_protected(&machine.state_dir);
     }
 
     #[test]
@@ -620,8 +627,9 @@ mod tests {
         let before = [entry(&planted), entry(&machine.state_dir)];
 
         for dir in [&planted, &link, &file] {
-            assert!(protect(dir).is_err(), "{}", dir.display());
-            assert!(!is_protected(dir));
+            let refused = protect(dir);
+            assert!(refused.is_err(), "{refused:?} {}", describe(dir));
+            assert_not_protected(dir);
         }
         assert_eq!([entry(&planted), entry(&machine.state_dir)], before);
     }
@@ -635,7 +643,7 @@ mod tests {
 
         assert_eq!(protect(&missing).unwrap(), []);
 
-        assert!(is_protected(&missing));
+        assert_protected(&missing);
     }
 
     /// An administrator whose files belong to the account and not to the group.
@@ -703,7 +711,7 @@ mod tests {
         let error = protect(&machine.state_dir).unwrap_err();
 
         assert!(matches!(error, ProtectError::Stuck { .. }), "{error}");
-        assert!(!is_protected(&machine.state_dir));
+        assert_not_protected(&machine.state_dir);
         drop(open);
         assert_eq!(machine.protect().len(), 1);
     }
@@ -764,7 +772,8 @@ mod tests {
             })
         });
         for dir in &open {
-            assert!(machine.user.act(|| create_in(dir, "before")).is_ok());
+            let created = machine.user.act(|| create_in(dir, "before"));
+            assert!(created.is_ok(), "{created:?}");
         }
 
         assert_eq!(machine.protect().len(), 2);

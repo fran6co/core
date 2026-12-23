@@ -95,7 +95,7 @@ mod tests {
 
         let written = upsert_known_hosts_entry(&state_dir, &["db"], "ssh-ed25519 AAAA");
 
-        assert!(!state_dir.exists());
+        assert!(!state_dir.exists(), "made by the client: {written:?}");
         assert!(written.is_err());
     }
 
