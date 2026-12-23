@@ -35,7 +35,7 @@ use tunnet_core::direct::{
     EffectiveRelayPolicy, EpochRecord, GOSSIP_ALPN, Genesis, JoinAdmission, KnownRelayConfig,
     MEMBER_SCHEMA_VERSION, MemberRole, MembershipEntry, NetworkGrant, Revocation,
     SharedAuthServerContext, SignedMemberRecord, build_auth_server_context, grant_expiry,
-    run_auth_client, run_auth_server, sign_relay_config, spawn_seed_auth,
+    queue_kick, run_auth_client, run_auth_server, sign_relay_config, spawn_seed_auth,
 };
 use tunnet_core::identity::AgentIdentity;
 use tunnet_core::routing::RoutingTable;
@@ -1700,6 +1700,141 @@ async fn someone_removed_stays_removed_after_a_restart() {
     restarted.shutdown().await;
 }
 
+/// As typed by someone who copies the shortened id that the CLI shows.
+fn start_of(endpoint_id: &str) -> String {
+    endpoint_id[..6].into()
+}
+
+/// The other spelling of an endpoint id that iroh accepts.
+fn in_base32(endpoint_id: &str) -> String {
+    let bits: String = hex::decode(endpoint_id)
+        .unwrap()
+        .iter()
+        .map(|byte| format!("{byte:08b}"))
+        .collect();
+    let digit = |bits: &[u8]| {
+        let value = u8::from_str_radix(std::str::from_utf8(bits).unwrap(), 2).unwrap();
+        char::from(b"ABCDEFGHIJKLMNOPQRSTUVWXYZ234567"[usize::from(value << (5 - bits.len()))])
+    };
+    bits.as_bytes().chunks(5).map(digit).collect()
+}
+
+/// Every entry the coordinator filed, whatever its key.
+async fn written_by_coordinator(coord: &NodeFixture) -> Vec<(Vec<u8>, u64)> {
+    let docs = coord.docs.docs_protocol();
+    let doc = docs.open(coord.docs.namespace_id()).await.unwrap().unwrap();
+    let author = docs.author_default().await.unwrap();
+    let entries = doc.get_many(Query::author(author)).await.unwrap();
+    entries
+        .map(|entry| entry.unwrap())
+        .map(|entry| (entry.key().to_vec(), entry.timestamp()))
+        .collect()
+        .await
+}
+
+#[tokio::test]
+async fn a_removal_by_part_of_an_id_does_not_bring_back_someone_removed() {
+    let net = SharedDocument::new().await;
+    let bob = net.bob.endpoint_id.clone();
+    net.coord.docs.kick_peer(&bob).await.unwrap();
+    // Its answer is the subject of another test.
+    let _ = net.coord.docs.kick_peer(&start_of(&bob)).await;
+
+    let restarted = net.restart(|_| {}).await;
+
+    assert!(!member_ids(&restarted).contains(&bob));
+    assert!(restarted.docs.revoked_snapshot().contains(&bob));
+    restarted.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_document_with_a_removal_by_part_of_an_id_does_not_bring_back_someone_removed() {
+    let warnings = Warnings::default();
+    let _guard = warnings.capture();
+    let net = SharedDocument::new().await;
+    let bob = net.bob.endpoint_id.clone();
+    let alice = net.alice.endpoint_id.clone();
+    let author = CoordinatorAuthor::new(&net).await;
+    net.coord.docs.kick_peer(&bob).await.unwrap();
+    // What v0.10.5 wrote for it. Filing it deletes the revocation of bob.
+    author.write_revocation(&start_of(&bob), 2).await;
+    author.reissue_record(&net.coord.self_id, 2).await;
+    author.write_epoch(2).await;
+
+    let restarted = net.restart(|_| {}).await;
+
+    assert!(!member_ids(&restarted).contains(&bob));
+    let record = signed_record(&restarted, &bob).await;
+    assert_eq!(record.grant.network_epoch, 0, "bob was given a new grant");
+    assert!(!warnings.mentioning(&bob).is_empty());
+    // Left behind as well, but nothing suggests that she was removed.
+    assert!(member_ids(&restarted).contains(&alice));
+    restarted.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_removal_needs_full_endpoint_ids() {
+    let net = SharedDocument::new().await;
+    let docs = &net.coord.docs;
+    let before = written_by_coordinator(&net.coord).await;
+    for target in ["bob", "", &start_of(&net.bob.endpoint_id)] {
+        let kicked = docs
+            .kick_peers(&[net.alice.endpoint_id.clone(), target.into()])
+            .await;
+        let error = kicked.expect_err("the coordinator claimed to have removed someone");
+        assert!(error.to_string().contains("full endpoint id"), "{error}");
+    }
+    assert_eq!(written_by_coordinator(&net.coord).await, before);
+    assert_eq!(docs.network_epoch(), 0);
+
+    // The same endpoint, however its id is written.
+    docs.kick_peer(&in_base32(&net.bob.endpoint_id))
+        .await
+        .unwrap();
+    assert_eq!(
+        docs.revoked_snapshot(),
+        HashSet::from([net.bob.endpoint_id.clone()])
+    );
+}
+
+#[tokio::test]
+async fn an_invalid_queued_removal_does_not_hold_up_the_others() {
+    let warnings = Warnings::default();
+    let _guard = warnings.capture();
+    let net = SharedDocument::new().await;
+    let docs = &net.coord.docs;
+    let queue = net.coord.paths.pending_kick_file(net.genesis.network_id);
+    let queued = ["laptop", &net.bob.endpoint_id];
+    std::fs::write(&queue, serde_json::to_vec(&queued).unwrap()).unwrap();
+
+    docs.apply_pending_kicks().await.unwrap();
+
+    assert!(!queue.exists());
+    assert_eq!(
+        docs.revoked_snapshot(),
+        HashSet::from([net.bob.endpoint_id.clone()])
+    );
+    assert!(!warnings.mentioning("laptop").is_empty());
+}
+
+#[tokio::test]
+async fn only_a_full_endpoint_id_is_queued_for_removal() {
+    let net = SharedDocument::new().await;
+    let network_id = net.genesis.network_id;
+    let paths = &net.coord.paths;
+    let queue = paths.pending_kick_file(network_id);
+
+    assert!(queue_kick(paths, network_id, "bob").is_err());
+    assert!(!queue.exists());
+
+    let bob = &net.bob.endpoint_id;
+    for id in [bob.clone(), in_base32(bob)] {
+        queue_kick(paths, network_id, &id).unwrap();
+    }
+    let queued: Vec<String> = serde_json::from_slice(&std::fs::read(queue).unwrap()).unwrap();
+    assert_eq!(&queued, std::slice::from_ref(bob));
+}
+
 #[tokio::test]
 async fn a_queued_removal_of_someone_left_behind_still_takes_effect() {
     let net = SharedDocument::new().await;
@@ -1801,17 +1936,6 @@ async fn an_unread_revocation_filed_by_a_member_does_not_prevent_a_repair() {
 
 #[tokio::test]
 async fn a_second_start_signs_nothing_new() {
-    async fn written(coord: &NodeFixture) -> Vec<(Vec<u8>, u64)> {
-        let docs = coord.docs.docs_protocol();
-        let doc = docs.open(coord.docs.namespace_id()).await.unwrap().unwrap();
-        let author = docs.author_default().await.unwrap();
-        let entries = doc.get_many(Query::author(author)).await.unwrap();
-        entries
-            .map(|entry| entry.unwrap())
-            .map(|entry| (entry.key().to_vec(), entry.timestamp()))
-            .collect()
-            .await
-    }
     let net = SharedDocument::new().await;
     let coord_sk = net.coord_sk.clone();
     let alice = net.alice.endpoint_id.clone();
@@ -1819,11 +1943,11 @@ async fn a_second_start_signs_nothing_new() {
     author.remove_bob_leaving_behind(&alice).await;
     let first = net.restart(|_| {}).await;
     assert!(member_ids(&first).contains(&alice));
-    let after_first = written(&first).await;
+    let after_first = written_by_coordinator(&first).await;
 
     let second = first.restart(Some(coord_sk), |_| {}).await;
 
-    assert_eq!(written(&second).await, after_first);
+    assert_eq!(written_by_coordinator(&second).await, after_first);
     assert!(member_ids(&second).contains(&alice));
     second.shutdown().await;
 }

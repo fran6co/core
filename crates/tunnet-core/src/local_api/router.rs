@@ -1363,4 +1363,27 @@ mod tests {
         assert_eq!(response.status(), StatusCode::OK);
         assert!(load_connect_allowlist(&api.state.node.paths).contains(&contact));
     }
+
+    #[tokio::test]
+    async fn removing_a_member_by_hostname_is_refused() {
+        let api = ApiFixture::new().await;
+        let network_id = api.state.node.persisted.primary_network_id().unwrap();
+        let epoch = || api.state.node.docs_for(network_id).unwrap().network_epoch();
+        assert_eq!(epoch(), 0);
+
+        let request = json_request(
+            Method::POST,
+            "/v1/direct/peers/some-hostname/kick",
+            json!({}),
+        );
+        let response = api
+            .call(ApiRouter::Mesh, PeerIdentity::Elevated, request)
+            .await;
+
+        let status = response.status();
+        let body = body_text(response).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        assert!(body.contains("full endpoint id"), "{body}");
+        assert_eq!(epoch(), 0);
+    }
 }
