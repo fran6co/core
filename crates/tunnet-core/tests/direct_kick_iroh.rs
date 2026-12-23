@@ -816,3 +816,45 @@ async fn unparsable_revocations_leave_the_membership_unchanged() {
     assert_eq!(member_ids(&net.coord), before);
     assert!(net.coord.docs.revoked_snapshot().is_empty());
 }
+
+#[tokio::test]
+async fn copied_member_record_counts_only_for_the_endpoint_it_names() {
+    let net = SharedDocument::new().await;
+    // Re-admitted, so alice's record outranks the ones it is copied over.
+    net.coord.docs.admit_peer(&net.alice).await.unwrap();
+    net.coord.docs.rebuild_from_doc().await.unwrap();
+    let addresses = |node: &NodeFixture| -> Vec<(String, Ipv4Addr)> {
+        node.docs
+            .snapshot_members()
+            .into_iter()
+            .map(|m| (m.endpoint_id, m.ipv4))
+            .collect()
+    };
+    let before = addresses(&net.coord);
+    let own_grant = net.coord.docs.current_grant().unwrap();
+    let outsider = AgentIdentity::generate().endpoint_id_hex();
+    for target in [
+        &net.coord.self_id,
+        &net.bob.endpoint_id,
+        &outsider,
+        &"zzz".to_string(),
+    ] {
+        copy_entry(
+            &net.doc,
+            net.member_author,
+            &format!("peers/{}/record", net.alice.endpoint_id),
+            &format!("peers/{target}/record"),
+        )
+        .await;
+    }
+
+    net.coord
+        .docs
+        .rebuild_from_doc()
+        .await
+        .expect("a misplaced member record must not stop the rebuild");
+
+    assert_eq!(addresses(&net.coord), before);
+    assert_eq!(net.coord.docs.self_record().endpoint_id, net.coord.self_id);
+    assert_eq!(net.coord.docs.current_grant().unwrap().sig, own_grant.sig);
+}
