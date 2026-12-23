@@ -62,6 +62,15 @@ fn path_is_release(path: &Path) -> bool {
     path.components().any(|c| c.as_os_str() == "release")
 }
 
+/// Whether `dir` is where Cargo puts programs.
+fn is_build_dir(dir: &Path) -> bool {
+    ["debug", "release"]
+        .iter()
+        .any(|profile| dir.ends_with(Path::new("target").join(profile)))
+}
+
+/// The daemon next to a client in `start`. A client that was built there also
+/// finds newer ones in the build directories of the workspaces around it.
 fn newest_workspace_daemon(start: &Path, name: &str) -> Option<PathBuf> {
     let mut best: Option<(std::time::SystemTime, PathBuf)> = None;
     let mut consider = |path: PathBuf| {
@@ -86,9 +95,11 @@ fn newest_workspace_daemon(start: &Path, name: &str) -> Option<PathBuf> {
     };
 
     consider(start.join(name));
-    for ancestor in start.ancestors() {
-        for profile in ["debug", "release"] {
-            consider(ancestor.join("target").join(profile).join(name));
+    if is_build_dir(start) {
+        for ancestor in start.ancestors() {
+            for profile in ["debug", "release"] {
+                consider(ancestor.join("target").join(profile).join(name));
+            }
         }
     }
     best.map(|(_, path)| path)
