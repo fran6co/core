@@ -1224,18 +1224,22 @@ impl DocsMembership {
         Ok(self.apply_membership(read, started_before))
     }
 
+    /// What a rebuild starts from.
+    fn held(&self) -> HeldMembership {
+        HeldMembership {
+            epoch: self.inner.network_epoch.load(Ordering::Relaxed),
+            revoked: self.inner.revoked.lock().clone(),
+            records: self.current_records(),
+        }
+    }
+
     async fn derive_membership<'a>(
         &self,
         genesis: &'a Genesis,
         coordinator: &'a VerifyingKey,
     ) -> anyhow::Result<MembershipDerivation<'a>> {
-        let held = HeldMembership {
-            epoch: self.inner.network_epoch.load(Ordering::Relaxed),
-            revoked: self.inner.revoked.lock().clone(),
-            records: self.current_records(),
-        };
         let mut derivation =
-            MembershipDerivation::new(genesis, coordinator, Timestamp::now(), held);
+            MembershipDerivation::new(genesis, coordinator, Timestamp::now(), self.held());
         for query in membership_entries() {
             self.inner
                 .reader
@@ -1978,6 +1982,72 @@ mod tests {
         fn is_member(&self, endpoint_id: &str) -> bool {
             self.docs.inner.members.lock().contains_key(endpoint_id)
         }
+    }
+
+    /// Runs on its own thread and runtime, because threads that wait for each
+    /// other would also keep a runtime from ending and a timeout from firing.
+    fn within_a_minute(what: &str, test: impl AsyncFnOnce() + Send + 'static) {
+        let (done, finished) = std::sync::mpsc::channel();
+        let running = std::thread::spawn(move || {
+            tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(8)
+                .enable_all()
+                .build()
+                .unwrap()
+                .block_on(test());
+            done.send(()).unwrap();
+        });
+        match finished.recv_timeout(std::time::Duration::from_secs(60)) {
+            Ok(()) => running.join().unwrap(),
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => panic!("{what} never ended"),
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                std::panic::resume_unwind(running.join().unwrap_err())
+            }
+        }
+    }
+
+    #[test]
+    fn rebuilds_and_removals_do_not_wait_for_each_other_forever() {
+        within_a_minute("rebuilds during removals", async || {
+            let coordinator = OpenedCoordinator::new().await;
+            let removals = 50;
+            let stop = tokio_util::sync::CancellationToken::new();
+            let mut rebuilding = tokio::task::JoinSet::new();
+            for _ in 0..4 {
+                let docs = coordinator.docs.clone();
+                let stop = stop.clone();
+                rebuilding.spawn(async move {
+                    while !stop.is_cancelled() {
+                        docs.rebuild_from_doc().await.unwrap();
+                    }
+                });
+            }
+            // A rebuild spends nearly all its time in the document. These only
+            // do what it does before that, so that they meet every removal.
+            for _ in 0..3 {
+                let docs = coordinator.docs.clone();
+                let stop = stop.clone();
+                rebuilding.spawn(async move {
+                    while !stop.is_cancelled() {
+                        docs.held();
+                        tokio::task::yield_now().await;
+                    }
+                });
+            }
+            for seed in 0..removals {
+                let docs = coordinator.docs.clone();
+                let target = endpoint(seed).to_string();
+                tokio::spawn(async move { docs.kick_peer(&target).await })
+                    .await
+                    .unwrap()
+                    .unwrap();
+            }
+            stop.cancel();
+            while let Some(ended) = rebuilding.join_next().await {
+                ended.unwrap();
+            }
+            assert_eq!(coordinator.docs.network_epoch(), u64::from(removals));
+        });
     }
 
     #[tokio::test]
