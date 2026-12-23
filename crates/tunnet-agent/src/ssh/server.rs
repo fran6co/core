@@ -28,6 +28,7 @@ use crate::recorder::RecordingStore;
 enum TerminalInput {
     Data(Vec<u8>),
     Size { cols: u16, rows: u16 },
+    End,
 }
 
 struct OpenShell {
@@ -337,6 +338,7 @@ impl SshHandler {
                     match input {
                         TerminalInput::Data(data) => terminal.write(data).await,
                         TerminalInput::Size { cols, rows } => terminal.resize(cols, rows),
+                        TerminalInput::End => terminal.write(exec::END_OF_INPUT.into()).await,
                     }
                 }
                 std::future::pending().await
@@ -520,6 +522,7 @@ impl Handler for SshHandler {
         reply: ChannelOpenHandle,
         _session: &mut Session,
     ) -> Result<(), Self::Error> {
+        self.shells.retain(|_, shell| !shell.input.is_closed());
         self.channels.insert(channel.id(), channel);
         reply.accept().await;
         Ok(())
@@ -689,8 +692,13 @@ impl Handler for SshHandler {
         channel: ChannelId,
         session: &mut Session,
     ) -> Result<(), Self::Error> {
-        self.shells.remove(&channel);
-        session.close(channel)?;
+        // A shell may still have something to say, and ends the session itself.
+        match self.shells.get(&channel) {
+            Some(shell) => {
+                let _ = shell.input.send(TerminalInput::End);
+            }
+            None => session.close(channel)?,
+        }
         Ok(())
     }
 

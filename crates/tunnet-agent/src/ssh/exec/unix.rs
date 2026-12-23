@@ -13,6 +13,10 @@ use tokio::io::unix::AsyncFd;
 use super::{LaunchRequest, SessionProcess, child_argv, sanitized_path};
 use crate::ssh::account::LocalAccount;
 
+/// Ctrl-D, which a terminal turns into the end of its input. Twice, because the
+/// first only hands over a last line that has no end.
+pub const END_OF_INPUT: [u8; 2] = [4, 4];
+
 /// tokio kills it when it is dropped, and waits for it in the background.
 pub type Shell = tokio::process::Child;
 

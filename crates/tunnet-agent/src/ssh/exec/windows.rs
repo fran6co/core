@@ -30,6 +30,9 @@ use windows_sys::Win32::System::Threading::{
 use super::{LaunchRequest, SessionProcess, child_argv};
 use crate::ssh::account::LocalAccount;
 
+/// Ctrl-Z and Enter, which a console turns into the end of its input.
+pub const END_OF_INPUT: [u8; 2] = [0x1a, b'\r'];
+
 /// Ended when dropped.
 pub struct Shell(Arc<OwnedHandle>);
 

@@ -27,10 +27,10 @@ pub(crate) mod unix;
 mod windows;
 
 #[cfg(unix)]
-pub use unix::{Shell, Terminal, spawn_sftp, spawn_shell};
+pub use unix::{END_OF_INPUT, Shell, Terminal, spawn_sftp, spawn_shell};
 
 #[cfg(windows)]
-pub use windows::{Shell, Terminal, spawn_sftp, spawn_shell};
+pub use windows::{END_OF_INPUT, Shell, Terminal, spawn_sftp, spawn_shell};
 
 pub fn child_argv() -> &'static str {
     "__ssh-session"
