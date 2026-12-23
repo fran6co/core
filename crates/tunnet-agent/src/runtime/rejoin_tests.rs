@@ -918,7 +918,7 @@ async fn the_ssh_server_of_the_mesh_before_is_stopped() {
 
     let (coordinator, member) = network_of_two().await;
     let ssh = Mesh::new().await;
-    let server = ssh.start(true, USER).await.unwrap();
+    let server = ssh.start(true, USER).await.unwrap().server;
     // It has none of its own: this machine has no address in a test network.
     match &mut *member.runtime.handle().inner.phase.write().await {
         Phase::Mesh(mesh) => assert!(mesh.ssh.replace(server).is_none()),
@@ -930,7 +930,7 @@ async fn the_ssh_server_of_the_mesh_before_is_stopped() {
 
     member.join_command(&invite).await.unwrap();
 
-    let next = ssh.start(true, USER).await.unwrap();
+    let next = ssh.start(true, USER).await.unwrap().server;
     let ended = async { while session.wait().await.is_some() {} };
     let ended = tokio::time::timeout(PATIENCE, ended).await;
     ended.expect("someone is still connected to the old server");

@@ -4,12 +4,14 @@ use std::net::{Ipv4Addr, SocketAddrV4};
 use std::sync::Arc;
 use std::time::Duration;
 
-use kameo::actor::Spawn;
+use kameo::actor::{ActorRef, Spawn};
 use rstest::rstest;
 use russh::client::{AuthResult, Handle, Msg};
 use russh::{Channel, ChannelMsg};
 use tokio::io::AsyncReadExt;
+use tokio::sync::mpsc;
 use tunnet_common::policy::PolicyBundle;
+use tunnet_common::ws::ClientMsg;
 use tunnet_common::{DnsConfig, PeerEntry};
 use tunnet_core::stream::TUNNEL_STREAM_ALPN;
 use tunnet_core::{AclEngine, ConnPool, RoutingTable, SelfIdentity, StatePaths};
@@ -17,15 +19,13 @@ use uuid::Uuid;
 
 use super::authorize::BindingPolicy;
 use super::{SshBinding, SshIntercept, SshServeDeps, SshServer, start_ssh_server};
-use crate::actors::ssh_registry::SshRegistryActor;
+use crate::actors::ssh_registry::{KillSession, SshRegistryActor};
 
 /// Longer than anything below should take, so that only a hang ends it.
 const PATIENCE: Duration = Duration::from_secs(30);
 const NETWORK: Uuid = Uuid::from_u128(1);
 /// Every system has it. Nothing runs as this user in a test.
 pub(crate) const USER: &str = "root";
-/// Waits for input that never comes.
-const IDLE: &str = "echo $$; read line";
 
 pub(crate) struct Mesh {
     dir: tempfile::TempDir,
@@ -53,7 +53,7 @@ impl Mesh {
         &self,
         is_member: bool,
         allowed_user: &str,
-    ) -> anyhow::Result<SshServer> {
+    ) -> anyhow::Result<Started> {
         let routes = RoutingTable::new();
         let peer = PeerEntry {
             ip: Ipv4Addr::LOCALHOST,
@@ -79,18 +79,26 @@ impl Mesh {
                 allowed_users: [allowed_user.to_string()].into(),
             },
         };
+        let sessions = SshRegistryActor::spawn(());
+        let (reporter, reports) = mpsc::channel(64);
         let deps = SshServeDeps {
             acl: AclEngine::new(own, routes.clone(), PolicyBundle::default()),
             routes,
-            sessions: SshRegistryActor::spawn(()),
-            cp_tx: None,
+            sessions: sessions.clone(),
+            cp_tx: Some(reporter),
             pool: ConnPool::new(self.endpoint.clone(), TUNNEL_STREAM_ALPN),
             store: None,
             signed: None,
             hostname: "node".into(),
             network_name: "home".into(),
         };
-        start_ssh_server(vec![binding], SshIntercept::new(), &self.paths, deps).await
+        let intercept = SshIntercept::new();
+        let server = start_ssh_server(vec![binding], intercept, &self.paths, deps).await?;
+        Ok(Started {
+            server,
+            sessions,
+            reports,
+        })
     }
 
     /// A command that ignores that its terminal is gone, and does `what` again
@@ -100,6 +108,12 @@ impl Mesh {
         format!("trap '' HUP; echo $$; while [ -d '{dir}' ]; do {what}; done")
     }
 
+    /// A command that ends when its terminal is gone, or else with this test.
+    fn idle(&self) -> String {
+        let dir = self.dir.path().display();
+        format!("echo $$; while [ -t 0 ] && [ -d '{dir}' ]; do sleep 0.1; done")
+    }
+
     /// Also whether the server let the client in.
     pub(crate) async fn log_in(&self) -> (Handle<Client>, bool) {
         let mut client = russh::client::connect(Arc::default(), self.address, Client)
@@ -107,6 +121,38 @@ impl Mesh {
             .unwrap();
         let answer = client.authenticate_none(USER).await.unwrap();
         (client, matches!(answer, AuthResult::Success))
+    }
+}
+
+pub(crate) struct Started {
+    pub(crate) server: SshServer,
+    sessions: ActorRef<SshRegistryActor>,
+    /// What the control plane learns.
+    reports: mpsc::Receiver<ClientMsg>,
+}
+
+impl Started {
+    /// The id of the next session that starts.
+    async fn next_session(&mut self) -> String {
+        match self.next_report().await {
+            ClientMsg::SshSessionStarted { session_id, .. } => session_id,
+            other => panic!("no session started: {other:?}"),
+        }
+    }
+
+    /// How the session `id` ended, which has to be the next that does.
+    async fn next_end(&mut self, id: &str) -> String {
+        match self.next_report().await {
+            ClientMsg::SshSessionEnded {
+                session_id, status, ..
+            } if session_id == id => status,
+            other => panic!("the session did not end: {other:?}"),
+        }
+    }
+
+    async fn next_report(&mut self) -> ClientMsg {
+        let report = tokio::time::timeout(PATIENCE, self.reports.recv()).await;
+        report.expect("nothing is reported").unwrap()
     }
 }
 
@@ -132,7 +178,7 @@ async fn a_server_started_after_another_on_its_address_serves_by_its_own_rules()
         (true, "somebody-else", false),
         (true, USER, true),
     ] {
-        let server = mesh.start(is_member, allowed_user).await.unwrap();
+        let server = mesh.start(is_member, allowed_user).await.unwrap().server;
 
         let (_client, was_let_in) = mesh.log_in().await;
 
@@ -209,7 +255,7 @@ enum End {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_shell_that_is_printing_ends_with_its_connection(#[case] end: End) {
     let mesh = Mesh::new().await;
-    let server = mesh.start(true, USER).await.unwrap();
+    let server = mesh.start(true, USER).await.unwrap().server;
     let (client, _) = mesh.log_in().await;
     let (unread, shell) = Shell::run(&client, &mesh.stubborn("echo more")).await;
 
@@ -224,12 +270,12 @@ async fn a_shell_that_is_printing_ends_with_its_connection(#[case] end: End) {
 #[tokio::test(flavor = "multi_thread")]
 async fn nobody_is_connected_to_a_server_that_has_stopped() {
     let mesh = Mesh::new().await;
-    let server = mesh.start(true, USER).await.unwrap();
+    let server = mesh.start(true, USER).await.unwrap().server;
     let mut silent = tokio::net::TcpStream::connect(mesh.address).await.unwrap();
     let mut greeting = [0; 4];
     silent.read_exact(&mut greeting).await.unwrap();
     let (client, _) = mesh.log_in().await;
-    let (mut channel, shell) = Shell::run(&client, IDLE).await;
+    let (mut channel, shell) = Shell::run(&client, &mesh.idle()).await;
 
     server.stop().await;
 
@@ -241,4 +287,134 @@ async fn nobody_is_connected_to_a_server_that_has_stopped() {
     };
     let closed = tokio::time::timeout(PATIENCE, rest).await;
     closed.expect("a connection outlived the server");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_shell_ends_when_its_client_closes_the_channel() {
+    let mesh = Mesh::new().await;
+    let mut ssh = mesh.start(true, USER).await.unwrap();
+    let (client, _) = mesh.log_in().await;
+    let (channel, shell) = Shell::run(&client, &mesh.stubborn("sleep 0.1")).await;
+    let session = ssh.next_session().await;
+
+    channel.close().await.unwrap();
+
+    shell.ends().await;
+    assert_eq!(ssh.next_end(&session).await, "ended");
+    assert!(!client.is_closed());
+    ssh.server.stop().await;
+}
+
+/// The client reads nothing, so what the shell prints is waiting for it.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_control_plane_ends_a_session_that_waits_for_its_client() {
+    let mesh = Mesh::new().await;
+    let mut ssh = mesh.start(true, USER).await.unwrap();
+    let (client, _) = mesh.log_in().await;
+    let (unread, shell) = Shell::run(&client, &mesh.stubborn("echo more")).await;
+    let session_id = ssh.next_session().await;
+    let kill = KillSession {
+        session_id: session_id.clone(),
+    };
+
+    assert!(ssh.sessions.ask(kill).await.unwrap());
+
+    shell.ends().await;
+    drop((client, unread));
+    assert_eq!(ssh.next_end(&session_id).await, "killed");
+    ssh.server.stop().await;
+}
+
+/// As for a daemon that is not root, whose client made the shell another
+/// user's. From now on, no process that starts here can be signalled.
+#[cfg(target_os = "linux")]
+fn forbid_signals() {
+    const ALLOW: u32 = libc::SECCOMP_RET_ALLOW;
+    const FORBID: u32 = libc::SECCOMP_RET_ERRNO | libc::EPERM as u32;
+    let skip_unless = |call: libc::c_long| {
+        let is_equal = (libc::BPF_JMP | libc::BPF_JEQ | libc::BPF_K) as u16;
+        // SAFETY: these only build a value.
+        unsafe { libc::BPF_JUMP(is_equal, call as u32, 0, 1) }
+    };
+    let answer =
+        |answer: u32| unsafe { libc::BPF_STMT((libc::BPF_RET | libc::BPF_K) as u16, answer) };
+    let number_of_call = (libc::BPF_LD | libc::BPF_W | libc::BPF_ABS) as u16;
+    let mut filter = [
+        unsafe { libc::BPF_STMT(number_of_call, 0) },
+        skip_unless(libc::SYS_kill),
+        answer(FORBID),
+        skip_unless(libc::SYS_pidfd_send_signal),
+        answer(FORBID),
+        answer(ALLOW),
+    ];
+    let program = libc::sock_fprog {
+        len: filter.len() as u16,
+        filter: filter.as_mut_ptr(),
+    };
+    let every_thread = libc::SECCOMP_FILTER_FLAG_TSYNC;
+    // SAFETY: `program` and what it points to outlive the call.
+    let failed = unsafe {
+        libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0
+            || libc::syscall(
+                libc::SYS_seccomp,
+                libc::SECCOMP_SET_MODE_FILTER,
+                every_thread,
+                &program,
+            ) != 0
+    };
+    assert!(!failed, "{}", std::io::Error::last_os_error());
+}
+
+/// It goes on after its session, and is somebody else's to end.
+#[cfg(target_os = "linux")]
+#[rstest]
+#[case::the_client_leaves(End::ClientLeaves)]
+#[case::the_server_stops(End::ServerStops)]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_shell_that_cannot_be_killed_holds_up_nobody(#[case] end: End) {
+    let mesh = Mesh::new().await;
+    let mut ssh = mesh.start(true, USER).await.unwrap();
+    let (client, _) = mesh.log_in().await;
+    let command = mesh.stubborn("sleep 0.1");
+    let (channel, shell) = Shell::run(&client, &command).await;
+    let session = ssh.next_session().await;
+    forbid_signals();
+
+    if end == End::ServerStops {
+        ssh.server.stop().await;
+        let report = ssh.reports.try_recv();
+        report.expect("the server gave up waiting for the session");
+        assert!(shell.is_there());
+        return;
+    }
+    drop((client, channel));
+
+    assert_eq!(ssh.next_end(&session).await, "ended");
+    let (client, _) = mesh.log_in().await;
+    let (mut channel, _) = Shell::run(&client, &mesh.idle()).await;
+    let session_id = ssh.next_session().await;
+    let kill = KillSession {
+        session_id: session_id.clone(),
+    };
+    assert!(ssh.sessions.ask(kill).await.unwrap());
+    while channel.wait().await.is_some() {}
+    assert_eq!(ssh.next_end(&session_id).await, "killed");
+    assert!(shell.is_there());
+    ssh.server.stop().await;
+}
+
+/// The kernel tells it, whoever it belongs to.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_shell_that_cannot_be_killed_loses_its_terminal() {
+    let mesh = Mesh::new().await;
+    let ssh = mesh.start(true, USER).await.unwrap();
+    let (client, _) = mesh.log_in().await;
+    let (channel, shell) = Shell::run(&client, &mesh.idle()).await;
+    forbid_signals();
+
+    drop((client, channel));
+
+    shell.ends().await;
+    ssh.server.stop().await;
 }
