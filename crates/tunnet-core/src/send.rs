@@ -57,7 +57,8 @@ pub use upload::{UploadArea, UploadError};
 const SENDER_TTL: Duration = Duration::from_secs(60 * 60);
 const PROGRESS_THROTTLE: Duration = Duration::from_secs(1);
 const WRITE_BUFFER_BYTES: usize = 1024 * 1024;
-/// How long a download may go without new data.
+/// How long a sender may take to accept the blob connection, and then to send
+/// each piece of new data.
 const DOWNLOAD_STALL_LIMIT: Duration = Duration::from_secs(60);
 /// How long the receiver waits for the sender to take one of its answers, a
 /// refusal included.
@@ -1006,24 +1007,30 @@ impl SendManager {
         total: u64,
         transfer_id: &str,
     ) -> Result<(), ReceiveError> {
+        // A disk that is slow to tell what has arrived before is not the sender's
+        // fault, so only what follows is timed.
+        let remote = self.inner.store.remote();
+        let local = remote
+            .local(HashAndFormat { hash, format })
+            .await
+            .map_err(|e| ReceiveError::Download(anyhow::anyhow!("read the blob store: {e}")))?;
+        if local.is_complete() {
+            return Ok(());
+        }
+
         let stall_limit = *self.inner.download_stall_limit.lock();
-        let mut deadline = tokio::time::Instant::now() + stall_limit;
         // On its own task: a dial dropped half-way blocks the pool's later dials to this peer.
         let pool = self.inner.pool.clone();
         let dial = tokio::spawn(async move { pool.get_alpn(peer, iroh_blobs::ALPN).await });
-        let conn = tokio::time::timeout_at(deadline, dial)
+        let conn = tokio::time::timeout(stall_limit, dial)
             .await
             .map_err(|_| ReceiveError::Stalled)?
             .unwrap_or_else(|e| Err(e.into()))
             .context("connect blobs ALPN")
             .map_err(ReceiveError::Download)?;
-        let progress = self
-            .inner
-            .store
-            .remote()
-            .fetch(conn, HashAndFormat { hash, format });
 
-        let mut stream = progress.stream();
+        let mut stream = remote.execute_get(conn, local.missing()).stream();
+        let mut deadline = tokio::time::Instant::now() + stall_limit;
         let mut received = 0;
         let mut last_emit = Instant::now() - PROGRESS_THROTTLE;
         let mut last_pct = -1.0f32;
