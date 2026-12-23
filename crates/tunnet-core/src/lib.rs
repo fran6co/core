@@ -22,6 +22,8 @@ pub mod node;
 pub mod ping;
 #[cfg(feature = "recording")]
 pub mod recording;
+#[cfg(feature = "direct")]
+pub mod rejoin;
 pub mod routing;
 pub mod secret_store;
 #[cfg(feature = "send")]

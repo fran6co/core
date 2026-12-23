@@ -11,6 +11,7 @@ use std::time::Instant;
 
 use anyhow::Context;
 use kameo::actor::Spawn;
+use tokio::task::JoinHandle;
 use tunnet_core::direct::DiscoveryOptions;
 use tunnet_core::direct::build_auth_server_context;
 #[cfg(feature = "local-api")]
@@ -43,7 +44,8 @@ use crate::ssh::bindings_from_runtime;
 /// Live mesh: actor tree, node, and the pieces a host needs to observe or drain.
 pub(crate) struct MeshSession {
     supervisor: kameo::actor::ActorRef<AgentSupervisor>,
-    ssh_handle: Option<tokio::task::JoinHandle<()>>,
+    /// They hold sockets that the next mesh needs, or never end by themselves.
+    background: Vec<JoinHandle<()>>,
     dns_controller: Option<Arc<DnsController>>,
     /// Released when the mesh drains. iroh mDNS is bound at construction.
     _multicast: crate::multicast_demand::MulticastLease,
@@ -65,7 +67,7 @@ impl MeshSession {
     pub(crate) async fn drain(self) {
         drain(
             self.supervisor,
-            self.ssh_handle,
+            self.background,
             self.dns_controller,
             self.router,
             &self.node,
@@ -489,6 +491,8 @@ pub(crate) async fn start_mesh(
         api_state
     };
 
+    let mut background = Vec::new();
+
     // Dataplane up via the owning actor (builds TUN, DNS, routes).
     // Kameo flattens `Result` replies into the `ask` error channel.
     if data_plane_enabled {
@@ -508,7 +512,7 @@ pub(crate) async fn start_mesh(
             }
         }
         let dataplane_bg = dataplane_ref.clone();
-        tokio::spawn(async move {
+        background.push(tokio::spawn(async move {
             let mut tick = tokio::time::interval(std::time::Duration::from_secs(2));
             loop {
                 tick.tick().await;
@@ -519,7 +523,7 @@ pub(crate) async fn start_mesh(
                     tracing::warn!(%error, "Direct lifecycle reconciliation degraded");
                 }
             }
-        });
+        }));
     } else {
         tracing::info!("data plane disabled (mesh-only mode); skipping TUN bring-up");
     }
@@ -614,70 +618,64 @@ pub(crate) async fn start_mesh(
         .unwrap_or("tunnet")
         .to_string();
 
-    let ssh_handle = {
-        #[cfg(feature = "ssh")]
-        {
-            let recording_store =
-                match crate::recorder::RecordingStore::open(node.paths.recordings_dir()) {
-                    Ok(s) => Some(Arc::new(s)),
-                    Err(e) => {
-                        tracing::warn!(?e, "recording store unavailable");
-                        None
-                    }
-                };
-            let ssh_deps = crate::ssh::SshServeDeps {
-                routes: node.routes.clone(),
-                acl: node.acl.clone(),
-                sessions: ssh_registry.clone(),
-                #[cfg(feature = "local-api")]
-                cp_tx: node.serves.client_tx(),
-                #[cfg(not(feature = "local-api"))]
-                cp_tx: None,
-                pool: node.pool.clone(),
-                store: recording_store.clone(),
-                signed: crate::managed::control_client(&node),
-                hostname: hostname.clone(),
-                network_name: network_name.clone(),
-            };
-            let bindings =
-                bindings_from_runtime(&node, is_direct, network_id, &network_name, &agent_cfg);
-            let ssh_handle = if bindings.is_empty() {
-                tracing::info!("embedded SSH disabled (no enabled network bindings)");
-                None
-            } else {
-                match crate::ssh::spawn_ssh_listener(
-                    bindings,
-                    ssh_intercept.clone(),
-                    &node.paths,
-                    ssh_deps,
-                )
-                .await
-                {
-                    Ok(handle) => Some(handle),
-                    Err(e) => {
-                        tracing::error!(?e, "failed to start SSH listener");
-                        None
-                    }
+    #[cfg(feature = "ssh")]
+    background.extend({
+        let recording_store =
+            match crate::recorder::RecordingStore::open(node.paths.recordings_dir()) {
+                Ok(s) => Some(Arc::new(s)),
+                Err(e) => {
+                    tracing::warn!(?e, "recording store unavailable");
+                    None
                 }
             };
-            if let Ok(pubkey) = crate::ssh::host_pubkey_openssh(&node.paths) {
-                crate::managed::publish_ssh_host_key(&node, &hostname, &pubkey);
-                for rt in node.direct.values() {
-                    if let Err(e) = rt.docs.set_ssh_host_key(&pubkey).await {
-                        tracing::warn!(?e, "failed to publish SSH host key to iroh-docs");
-                    } else {
-                        tracing::info!("published SSH host key to iroh-docs");
-                    }
+        let ssh_deps = crate::ssh::SshServeDeps {
+            routes: node.routes.clone(),
+            acl: node.acl.clone(),
+            sessions: ssh_registry.clone(),
+            #[cfg(feature = "local-api")]
+            cp_tx: node.serves.client_tx(),
+            #[cfg(not(feature = "local-api"))]
+            cp_tx: None,
+            pool: node.pool.clone(),
+            store: recording_store.clone(),
+            signed: crate::managed::control_client(&node),
+            hostname: hostname.clone(),
+            network_name: network_name.clone(),
+        };
+        let bindings =
+            bindings_from_runtime(&node, is_direct, network_id, &network_name, &agent_cfg);
+        let ssh_handle = if bindings.is_empty() {
+            tracing::info!("embedded SSH disabled (no enabled network bindings)");
+            None
+        } else {
+            match crate::ssh::spawn_ssh_listener(
+                bindings,
+                ssh_intercept.clone(),
+                &node.paths,
+                ssh_deps,
+            )
+            .await
+            {
+                Ok(handle) => Some(handle),
+                Err(e) => {
+                    tracing::error!(?e, "failed to start SSH listener");
+                    None
                 }
             }
-            let _ = recording_store;
-            ssh_handle
+        };
+        if let Ok(pubkey) = crate::ssh::host_pubkey_openssh(&node.paths) {
+            crate::managed::publish_ssh_host_key(&node, &hostname, &pubkey);
+            for rt in node.direct.values() {
+                if let Err(e) = rt.docs.set_ssh_host_key(&pubkey).await {
+                    tracing::warn!(?e, "failed to publish SSH host key to iroh-docs");
+                } else {
+                    tracing::info!("published SSH host key to iroh-docs");
+                }
+            }
         }
-        #[cfg(not(feature = "ssh"))]
-        {
-            None
-        }
-    };
+        let _ = recording_store;
+        ssh_handle
+    });
 
     let router = crate::accept::spawn(AcceptDeps {
         endpoint: node.endpoint.clone(),
@@ -721,7 +719,11 @@ pub(crate) async fn start_mesh(
     });
 
     #[cfg(feature = "metrics-serve")]
-    crate::metrics::spawn_listeners(metrics.clone(), &args.metrics_bind, metrics_bind);
+    background.extend(crate::metrics::spawn_listeners(
+        metrics.clone(),
+        &args.metrics_bind,
+        metrics_bind,
+    ));
 
     if agent_cfg.effective_service_relay() && lan {
         if let Some(gossip) = node.shared_gossip() {
@@ -733,14 +735,16 @@ pub(crate) async fn start_mesh(
                 .filter_map(|p| p.endpoint_hex.parse().ok())
                 .collect();
             let topic = tunnet_common::mdns_relay_topic_hex(&network_id);
-            let _mdns_task = tunnet_core::mdns_relay::spawn(tunnet_core::mdns_relay::SpawnConfig {
-                gossip,
-                topic_hex: topic,
-                bootstrap: peers,
-                mesh_ip: node.self_ipv4,
-                endpoint_id: node.endpoint_id_hex(),
-                routes: node.routes.clone(),
-            });
+            background.push(tunnet_core::mdns_relay::spawn(
+                tunnet_core::mdns_relay::SpawnConfig {
+                    gossip,
+                    topic_hex: topic,
+                    bootstrap: peers,
+                    mesh_ip: node.self_ipv4,
+                    endpoint_id: node.endpoint_id_hex(),
+                    routes: node.routes.clone(),
+                },
+            ));
         } else {
             tracing::warn!("mDNS service relay skipped (no shared Gossip)");
         }
@@ -757,7 +761,7 @@ pub(crate) async fn start_mesh(
 
     Ok(MeshSession {
         supervisor,
-        ssh_handle,
+        background,
         dns_controller,
         _multicast: multicast,
         node,
@@ -813,7 +817,7 @@ fn spawn_view_pump(
 /// Graceful drain with bounded waits; abort only as a final fallback.
 async fn drain(
     supervisor: kameo::actor::ActorRef<AgentSupervisor>,
-    ssh_handle: Option<tokio::task::JoinHandle<()>>,
+    background: Vec<JoinHandle<()>>,
     dns_controller: Option<Arc<DnsController>>,
     router: iroh::protocol::Router,
     node: &CoreNode,
@@ -826,8 +830,9 @@ async fn drain(
         supervisor.wait_for_shutdown().await;
     })
     .await;
-    if let Some(handle) = ssh_handle {
-        handle.abort();
+    for task in background {
+        task.abort();
+        task.await.ok();
     }
     if let Some(dns) = dns_controller {
         match tokio::task::spawn_blocking(move || dns.restore()).await {

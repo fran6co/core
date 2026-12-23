@@ -3,7 +3,7 @@
 use anyhow::Context;
 
 use crate::secret_store::{SealPolicy, load_agent, persist_agent};
-use crate::state::StatePaths;
+use crate::state::{SAVED_STATE, StatePaths};
 
 /// Remove a Direct network from persisted state and delete its docs dir.
 ///
@@ -14,6 +14,7 @@ pub fn leave_direct_network(
     policy: SealPolicy,
     network: Option<&str>,
 ) -> anyhow::Result<String> {
+    let _saved_state = SAVED_STATE.lock();
     let (identity, mut persisted, _) = load_agent(paths, policy)?;
     let direct = persisted.require_direct_network(network)?.clone();
     let nid = direct.network_id;

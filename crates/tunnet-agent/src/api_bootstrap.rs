@@ -80,7 +80,13 @@ impl BootstrapOps for AgentBootstrapOps {
             network: req.network,
             name: req.name,
         };
-        crate::cmds_direct::run_leave(args, self.state_dir().as_deref())
+        let name = self
+            .require_handle()?
+            .leave(args)
+            .await
+            .map_err(map_error)?;
+        println!("Left Direct network '{name}'. Restart the agent to apply.");
+        crate::cmds::finish_after_config(self.state_dir().as_deref(), true)
             .await
             .map_err(map_error)?;
         Ok(ok("left direct network"))
@@ -88,6 +94,7 @@ impl BootstrapOps for AgentBootstrapOps {
 
     async fn reset(&self, req: ResetRequest) -> Result<OkResponse, ApiError> {
         let args = crate::cli::ResetArgs { yes: req.yes };
+        let _phase = self.require_handle()?.hold_phase().await;
         crate::cli::run_reset(args, self.state_dir().as_deref())
             .await
             .map_err(map_error)?;

@@ -72,6 +72,8 @@ pub(crate) struct HandleInner {
     pub(crate) shutdown: tokio_util::sync::CancellationToken,
     pub(crate) started_at: Instant,
     pub(crate) phase: tokio::sync::RwLock<Phase>,
+    /// Held while a join goes on beside the running mesh.
+    pub(crate) joining_again: Arc<tokio::sync::Mutex<()>>,
     pub(crate) published: arc_swap::ArcSwap<AgentSnapshot>,
     pub(crate) watch: tokio::sync::watch::Sender<Arc<AgentSnapshot>>,
     #[cfg(feature = "local-api")]
@@ -158,18 +160,41 @@ impl AgentHandle {
             ));
         }
 
-        {
-            let mut phase = self.inner.phase.write().await;
-            self.require_idle(&phase)?;
-            *phase = Phase::Joining;
-            self.publish(self.transition_snapshot(AgentLifecycle::Joining));
-        }
-
         let hostname = request
             .hostname
             .as_deref()
             .filter(|h| !h.trim().is_empty())
             .map(sanitize_hostname);
+        let mut args = crate::cmds_direct::JoinArgs {
+            invite_code: invite.to_string(),
+            hostname,
+            default_hostname: self.inner.config.hostname.clone(),
+            auto_accept_firewall: request.auto_accept_firewall,
+            no_encrypt_state: request.no_encrypt_state || self.inner.config.no_encrypt_state,
+            on_pending: None,
+            cancel: Some(self.inner.shutdown.clone()),
+            relay_mode: self.inner.config.relay_mode.clone(),
+            relay_urls: self.inner.config.relay_urls.clone(),
+            allow_relay_divergence: self.inner.config.allow_relay_divergence,
+        };
+
+        {
+            let mut phase = self.inner.phase.write().await;
+            if let Phase::Mesh(mesh) = &*phase
+                && mesh.is_alive()
+                && let Some(relays) = mesh.node.direct_relay.clone()
+            {
+                let running = crate::cmds_direct::RunningEndpoint {
+                    endpoint: mesh.node.endpoint.clone(),
+                    relays,
+                };
+                drop(phase);
+                return self.join_again(args, running).await;
+            }
+            self.require_idle(&phase)?;
+            *phase = Phase::Joining;
+            self.publish(self.transition_snapshot(AgentLifecycle::Joining));
+        }
 
         let pending_handle = self.clone();
         let on_pending = std::sync::Arc::new(move || {
@@ -182,18 +207,7 @@ impl AgentHandle {
                 }
             });
         });
-        let args = crate::cmds_direct::JoinArgs {
-            invite_code: invite.to_string(),
-            hostname,
-            default_hostname: self.inner.config.hostname.clone(),
-            auto_accept_firewall: request.auto_accept_firewall,
-            no_encrypt_state: request.no_encrypt_state || self.inner.config.no_encrypt_state,
-            on_pending: Some(on_pending),
-            cancel: Some(self.inner.shutdown.clone()),
-            relay_mode: self.inner.config.relay_mode.clone(),
-            relay_urls: self.inner.config.relay_urls.clone(),
-            allow_relay_divergence: self.inner.config.allow_relay_divergence,
-        };
+        args.on_pending = Some(on_pending);
         let state_dir = self.inner.paths.root().to_string_lossy().into_owned();
         let outcome = match crate::cmds_direct::persist_direct_join(args, Some(&state_dir)).await {
             Ok(o) => o,
@@ -528,7 +542,24 @@ impl AgentHandle {
         self.inner.watch.send_replace(arc);
     }
 
-    fn fail_locked(&self, phase: &mut Phase, err: AgentError) {
+    /// Keeps the mesh, and what is saved, from being switched to another state
+    /// while the answer is held.
+    #[cfg(feature = "local-api")]
+    pub(crate) async fn hold_phase(&self) -> tokio::sync::RwLockReadGuard<'_, Phase> {
+        self.inner.phase.read().await
+    }
+
+    /// Leaves a network on disk. Returns its name.
+    #[cfg(feature = "local-api")]
+    pub(crate) async fn leave(
+        &self,
+        args: crate::cmds_direct::LeaveArgs,
+    ) -> anyhow::Result<String> {
+        let _phase = self.hold_phase().await;
+        crate::cmds_direct::persist_leave(args, &self.inner.paths)
+    }
+
+    pub(super) fn fail_locked(&self, phase: &mut Phase, err: AgentError) {
         *phase = Phase::Failed(err.clone());
         self.publish(with_error(self.base_snapshot(AgentLifecycle::Failed), &err));
     }
@@ -567,6 +598,7 @@ pub(crate) fn new_inner(
         shutdown,
         started_at,
         phase: tokio::sync::RwLock::new(Phase::Idle),
+        joining_again: Arc::default(),
         published: arc_swap::ArcSwap::from(initial),
         watch,
         #[cfg(feature = "local-api")]
@@ -584,7 +616,10 @@ fn snapshot_from_mesh(mesh: &MeshSession, started_at: Instant) -> AgentSnapshot 
     )
 }
 
-async fn activate_locked(handle: &AgentHandle, phase: &mut Phase) -> Result<(), AgentError> {
+pub(super) async fn activate_locked(
+    handle: &AgentHandle,
+    phase: &mut Phase,
+) -> Result<(), AgentError> {
     let inner = &*handle.inner;
     if !super::has_network_state(&inner.paths) {
         return Err(AgentError::new(

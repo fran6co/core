@@ -136,15 +136,17 @@ pub fn metrics_port(bind: &str) -> &str {
 
 /// Listen on localhost and the assigned overlay IP so peers can scrape via VPN.
 #[cfg(feature = "metrics-serve")]
-pub fn spawn_listeners(metrics: AgentMetrics, metrics_bind: &str, overlay_ip: std::net::Ipv4Addr) {
+pub fn spawn_listeners(
+    metrics: AgentMetrics,
+    metrics_bind: &str,
+    overlay_ip: std::net::Ipv4Addr,
+) -> [tokio::task::JoinHandle<()>; 2] {
     let port = metrics_port(metrics_bind);
-    for bind in [
+    [
         format!("127.0.0.1:{}", port),
         format!("{}:{}", overlay_ip, port),
-    ] {
-        let m = metrics.clone();
-        tokio::spawn(async move { serve_metrics(m, bind).await });
-    }
+    ]
+    .map(|bind| tokio::spawn(serve_metrics(metrics.clone(), bind)))
 }
 
 #[cfg(feature = "metrics-serve")]
