@@ -82,3 +82,14 @@ pub async fn test_node() -> (tunnet_core::CoreNode, tempfile::TempDir) {
 pub fn test_metrics() -> AgentMetrics {
     AgentMetrics::for_tests()
 }
+
+#[tokio::test]
+async fn test_node_leaves_the_real_inbox_alone() {
+    let real_inbox = tunnet_core::SendConfig::default().inbox_path;
+    let modified = || std::fs::metadata(&real_inbox).and_then(|m| m.modified()).ok();
+    let before = modified();
+
+    let (_node, _tmp) = test_node().await;
+
+    assert_eq!(modified(), before, "touched {}", real_inbox.display());
+}
