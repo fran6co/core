@@ -414,6 +414,30 @@ impl DocsMembership {
         v
     }
 
+    /// The record that counts for an endpoint, whether or not a clash left it out.
+    fn current_record(&self, endpoint_id: &str) -> Option<SignedMemberRecord> {
+        let members = self.inner.members.lock();
+        if let Some(member) = members.get(endpoint_id) {
+            return Some(member.record.clone());
+        }
+        let left_out = self.inner.left_out.lock();
+        left_out
+            .get(endpoint_id)
+            .map(|member| member.record.clone())
+    }
+
+    /// [`Self::current_record`] of every endpoint.
+    fn current_records(&self) -> HashMap<String, SignedMemberRecord> {
+        let members = self.inner.members.lock();
+        let left_out = self.inner.left_out.lock();
+        let members = members.iter().map(|(id, member)| (id, &member.record));
+        let left_out = left_out.iter().map(|(id, member)| (id, &member.record));
+        members
+            .chain(left_out)
+            .map(|(id, record)| (id.clone(), record.clone()))
+            .collect()
+    }
+
     pub async fn share_write_ticket(&self) -> anyhow::Result<String> {
         let ticket = self
             .inner
@@ -512,12 +536,7 @@ impl DocsMembership {
         // hold a valid record for this endpoint. This keeps self membership
         // available before first sync without overwriting a re-issued record
         // on coordinator restart.
-        if !membership
-            .inner
-            .members
-            .lock()
-            .contains_key(self_endpoint_id)
-        {
+        if membership.current_record(self_endpoint_id).is_none() {
             membership
                 .write_member_record(&direct.self_record)
                 .await
@@ -727,13 +746,16 @@ impl DocsMembership {
             .map_or(1, |m| m.record.sequence.saturating_add(1));
         let record = self.build_record(entry, grant.clone(), sequence)?;
         self.write_member_record(&record).await?;
-        self.inner.members.lock().insert(
+        let mut members = self.inner.members.lock();
+        members.insert(
             entry.endpoint_id.clone(),
             StoredMember {
                 record: record.clone(),
                 ssh_host_key: entry.ssh_host_key.clone(),
             },
         );
+        self.inner.left_out.lock().remove(&entry.endpoint_id);
+        drop(members);
         Ok((grant, self.inner.content_key.clone(), record))
     }
 
@@ -867,8 +889,8 @@ impl DocsMembership {
 
     /// Coordinator revokes a batch of peers with a single epoch bump: writes
     /// revocations, re-issues grants and member records at the new epoch for
-    /// every surviving member (including the coordinator), then publishes the
-    /// new epoch record.
+    /// everyone else who is admitted (including the coordinator and members
+    /// left out by an address clash), then publishes the new epoch record.
     pub async fn kick_peers(&self, endpoint_ids: &[String]) -> anyhow::Result<()> {
         let _kick = self.inner.kick_lock.lock().await;
         let mut targets: Vec<&str> = endpoint_ids
@@ -913,31 +935,30 @@ impl DocsMembership {
         }
 
         let existing_revoked = self.inner.revoked.lock().clone();
-        let survivors: Vec<StoredMember> = self
-            .inner
-            .members
-            .lock()
-            .values()
-            .filter(|m| {
-                m.record.status != "kicked"
-                    && !existing_revoked.contains(&m.record.endpoint_id)
-                    && !kicked_set.contains(m.record.endpoint_id.as_str())
+        let survivors: Vec<SignedMemberRecord> = self
+            .current_records()
+            .into_values()
+            .filter(|record| {
+                record.status != "kicked"
+                    && !existing_revoked.contains(&record.endpoint_id)
+                    && !kicked_set.contains(record.endpoint_id.as_str())
             })
-            .cloned()
             .collect();
 
         // Publish re-issued survivor records before bumping meta/epoch so
         // peers that sync records first already hold valid new-epoch grants.
         let mut reissued = Vec::with_capacity(survivors.len());
-        for survivor in &survivors {
-            let role = if survivor.record.coordinator {
-                MemberRole::Coordinator
-            } else {
-                MemberRole::Member
-            };
-            let grant = self.issue_grant_at_epoch(&survivor.record.endpoint_id, role, new_epoch)?;
-            let next_sequence = survivor.record.sequence.saturating_add(1);
-            let record = self.build_record(&survivor.entry(), grant, next_sequence)?;
+        for survivor in survivors {
+            let grant =
+                self.issue_grant_at_epoch(&survivor.endpoint_id, survivor.grant.role, new_epoch)?;
+            let record = sign_member_record(
+                sk,
+                SignedMemberRecord {
+                    sequence: survivor.sequence.saturating_add(1),
+                    grant,
+                    ..survivor
+                },
+            )?;
             self.write_member_record(&record).await?;
             reissued.push(record);
         }
@@ -964,11 +985,15 @@ impl DocsMembership {
             .cloned();
         {
             let mut members = self.inner.members.lock();
+            let mut left_out = self.inner.left_out.lock();
             for endpoint_id in &targets {
                 members.remove(*endpoint_id);
+                left_out.remove(*endpoint_id);
             }
             for record in reissued {
                 if let Some(member) = members.get_mut(&record.endpoint_id) {
+                    member.record = record;
+                } else if let Some(member) = left_out.get_mut(&record.endpoint_id) {
                     member.record = record;
                 }
             }
@@ -1031,13 +1056,7 @@ impl DocsMembership {
         let held = HeldMembership {
             epoch: self.inner.network_epoch.load(Ordering::Relaxed),
             revoked: self.inner.revoked.lock().clone(),
-            records: self
-                .inner
-                .members
-                .lock()
-                .iter()
-                .map(|(endpoint_id, member)| (endpoint_id.clone(), member.record.clone()))
-                .collect(),
+            records: self.current_records(),
         };
         let mut derivation = MembershipDerivation::new(&genesis, &coord_vk, Timestamp::now(), held);
         for query in [
@@ -1092,7 +1111,11 @@ impl DocsMembership {
             )
             .await?;
 
-        let adopted_self = records.get(&self.inner.self_endpoint_id).cloned();
+        let own_id = &self.inner.self_endpoint_id;
+        let adopted_self = records
+            .get(own_id)
+            .or_else(|| left_out.get(own_id).map(|member| &member.record))
+            .cloned();
         let map: HashMap<String, StoredMember> = records
             .into_iter()
             .map(|(endpoint_id, record)| {
