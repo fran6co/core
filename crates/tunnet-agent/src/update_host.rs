@@ -155,6 +155,10 @@ pub(crate) mod test_support {
             StatePaths::from_dir(self.dir.path().join("state"))
         }
 
+        pub(crate) fn runtime_dir(&self) -> PathBuf {
+            self.dir.path().join("run")
+        }
+
         fn install_dir(&self) -> PathBuf {
             self.dir.path().join("bin")
         }
