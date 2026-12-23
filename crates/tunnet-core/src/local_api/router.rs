@@ -36,6 +36,7 @@ use tunnet_common::upload::UPLOAD_CONTENT_TYPE;
 
 use super::auth::PeerIdentity;
 use super::handlers::{self, map_anyhow, result_ok};
+use super::server::{Successor, until_replaced};
 use super::state::LocalApiState;
 use crate::send::SendConfigChange;
 
@@ -356,6 +357,7 @@ async fn network_firewall_show(
 async fn events_stream(
     Extension(peer): Extension<PeerIdentity>,
     State(state): State<ApiState>,
+    successor: Option<Extension<Successor>>,
 ) -> ApiResult<Sse<impl futures_util::Stream<Item = Result<Event, Infallible>>>> {
     peer.require_cap(EVENTS_READ)?;
     let rx = state.events.subscribe();
@@ -371,6 +373,7 @@ async fn events_stream(
             }
         }
     });
+    let stream = until_replaced(stream, successor);
     Ok(Sse::new(stream).keep_alive(KeepAlive::default()))
 }
 

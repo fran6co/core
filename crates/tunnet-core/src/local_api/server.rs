@@ -6,6 +6,7 @@ use std::time::Duration;
 use anyhow::Context;
 use axum::Extension;
 use axum::Router;
+use futures_util::{Stream, StreamExt};
 use hyper::body::Incoming;
 use hyper_util::rt::TokioIo;
 use hyper_util::server::conn::auto::Builder as HyperBuilder;
@@ -64,10 +65,34 @@ fn switching_app(
     idle: BootstrapApiState,
     mesh: tokio::sync::watch::Receiver<Option<Arc<LocalApiState>>>,
 ) -> impl Fn(PeerIdentity) -> Router + Send + Sync + 'static {
-    move |peer| match mesh.borrow().clone() {
-        Some(state) => router::app(state).layer(Extension(peer)),
-        None => bootstrap_router::bootstrap_app(idle.clone()).layer(Extension(peer)),
+    move |peer| {
+        let mut mesh = mesh.clone();
+        let app = match mesh.borrow_and_update().clone() {
+            Some(state) => router::app(state),
+            None => bootstrap_router::bootstrap_app(idle.clone()),
+        };
+        app.layer(Extension(peer)).layer(Extension(Successor(mesh)))
     }
+}
+
+/// Tells a connection when others get another API than it did.
+#[derive(Clone)]
+pub(super) struct Successor(tokio::sync::watch::Receiver<Option<Arc<LocalApiState>>>);
+
+/// `events` until another API takes over. A client that connects again gets
+/// the events of that one.
+pub(super) fn until_replaced<S: Stream>(
+    events: S,
+    successor: Option<Extension<Successor>>,
+) -> impl Stream<Item = S::Item> {
+    events.take_until(async move {
+        match successor {
+            Some(Extension(Successor(mut mesh))) => {
+                mesh.changed().await.ok();
+            }
+            None => std::future::pending().await,
+        }
+    })
 }
 
 pub struct LocalApiServer {
