@@ -169,8 +169,7 @@ impl AgentHandle {
             .hostname
             .as_deref()
             .filter(|h| !h.trim().is_empty())
-            .map(sanitize_hostname)
-            .or_else(|| self.inner.config.hostname.clone());
+            .map(sanitize_hostname);
 
         let pending_handle = self.clone();
         let on_pending = std::sync::Arc::new(move || {
@@ -186,6 +185,7 @@ impl AgentHandle {
         let args = crate::cmds_direct::JoinArgs {
             invite_code: invite.to_string(),
             hostname,
+            default_hostname: self.inner.config.hostname.clone(),
             auto_accept_firewall: request.auto_accept_firewall,
             no_encrypt_state: request.no_encrypt_state || self.inner.config.no_encrypt_state,
             on_pending: Some(on_pending),

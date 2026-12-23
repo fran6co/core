@@ -52,7 +52,9 @@ pub struct CreateArgs {
 
 pub struct JoinArgs {
     pub invite_code: String,
+    /// The one asked for with this join.
     pub hostname: Option<String>,
+    pub default_hostname: Option<String>,
     pub auto_accept_firewall: bool,
     pub no_encrypt_state: bool,
     pub on_pending: Option<std::sync::Arc<dyn Fn() + Send + Sync>>,
@@ -367,7 +369,7 @@ pub async fn persist_direct_join(
     let paths = paths(state_dir);
     paths.ensure()?;
 
-    let hostname = hostname_arg(args.hostname);
+    let hostname = hostname_arg(args.hostname.or(args.default_hostname));
     let policy = SealPolicy::from_env_and_flag(args.no_encrypt_state);
 
     let loaded = PersistedState::try_load(&paths)?;
