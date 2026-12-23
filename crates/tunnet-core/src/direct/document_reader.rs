@@ -113,7 +113,7 @@ impl DocumentReader {
         }
     }
 
-    pub(super) fn log_skipped(&self, key: &[u8], rejection: &EntryRejection) {
+    fn log_skipped(&self, key: &[u8], rejection: &EntryRejection) {
         if let Some(suppressed) = self.skip_log.admit(Instant::now()) {
             let key = &key[..key.len().min(MAX_LOGGED_KEY)];
             tracing::warn!(

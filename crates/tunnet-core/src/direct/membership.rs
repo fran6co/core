@@ -52,7 +52,7 @@ use crate::direct::grants::{
 };
 use crate::direct::relay_docs::{
     KnownRelayConfig, RELAY_CONFIG_KEY, RelayConfigCell, SignedRelayConfig, persist_relay_config,
-    select_relay_config, sign_relay_config,
+    sign_relay_config, verify_relay_config,
 };
 use crate::routing::RoutingTable;
 use crate::state::{DirectState, StatePaths};
@@ -1027,7 +1027,8 @@ impl DocsMembership {
             outdated,
         } = derivation.finish();
         for endpoint_id in &outdated {
-            reader.log_skipped(&record_key(endpoint_id), &EntryRejection::OutdatedEpoch);
+            // Every removal leaves some behind, so these are not worth a warning.
+            tracing::debug!(peer = %endpoint_id, "member record is below the network epoch");
         }
 
         // Read only for members: anyone can sign metadata for an endpoint they made up.
@@ -1109,9 +1110,10 @@ impl DocsMembership {
         self.inner
             .reader
             .visit_key(RELAY_CONFIG_KEY, |content| {
-                if let Some(record) =
-                    select_relay_config(&known, [content], vk, self.inner.network_id)
-                {
+                let record: SignedRelayConfig = parse_content(content)?;
+                verify_relay_config(vk, self.inner.network_id, &record)
+                    .map_err(EntryRejection::Unverified)?;
+                if known.is_superseded_by(&record) {
                     known = KnownRelayConfig::Signed(record.clone());
                     newer = Some(record);
                 }

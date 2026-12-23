@@ -69,8 +69,6 @@ pub(super) enum EntryRejection {
     Unverified(anyhow::Error),
     #[error("member is not active")]
     NotActive,
-    #[error("below the network epoch")]
-    OutdatedEpoch,
 }
 
 pub(super) fn parse_content<T: DeserializeOwned>(content: &[u8]) -> Result<T, EntryRejection> {

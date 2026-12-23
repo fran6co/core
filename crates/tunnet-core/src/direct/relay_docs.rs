@@ -98,6 +98,12 @@ impl KnownRelayConfig {
         }
     }
 
+    /// Whether a verified `record` is newer than what is known.
+    pub fn is_superseded_by(&self, record: &SignedRelayConfig) -> bool {
+        self.signed()
+            .is_none_or(|known| record.sequence > known.sequence)
+    }
+
     /// Policy this network imposes on its members.
     pub fn network_policy(&self) -> Option<EffectiveRelayPolicy> {
         match self {
@@ -111,33 +117,6 @@ impl KnownRelayConfig {
 /// Shared between a network's membership doc (writer) and the relay runtime
 /// (reader), without either owning the other.
 pub type RelayConfigCell = std::sync::Arc<parking_lot::RwLock<KnownRelayConfig>>;
-
-/// Newest record among `current` and the verified `candidates` (raw doc
-/// values). Lower or equal sequences never replace a known signed record.
-pub fn select_relay_config(
-    current: &KnownRelayConfig,
-    candidates: impl IntoIterator<Item = impl AsRef<[u8]>>,
-    vk: &VerifyingKey,
-    network_id: Uuid,
-) -> Option<SignedRelayConfig> {
-    let mut newest = current.signed().cloned();
-    for bytes in candidates {
-        let Ok(candidate) = serde_json::from_slice::<SignedRelayConfig>(bytes.as_ref()) else {
-            continue;
-        };
-        if let Err(error) = verify_relay_config(vk, network_id, &candidate) {
-            tracing::debug!(%error, "ignoring invalid network relay config record");
-            continue;
-        }
-        if newest
-            .as_ref()
-            .is_none_or(|n| candidate.sequence > n.sequence)
-        {
-            newest = Some(candidate);
-        }
-    }
-    newest.filter(|n| current.signed().is_none_or(|c| n.sequence > c.sequence))
-}
 
 /// Persist a verified record. The file carries relay tokens: owner-only.
 pub fn persist_relay_config(paths: &StatePaths, record: &SignedRelayConfig) -> anyhow::Result<()> {
@@ -237,29 +216,17 @@ mod tests {
     }
 
     #[test]
-    fn select_ignores_lower_sequences_and_invalid_records() {
-        let (sk, vk) = generate_coordinator_keypair();
-        let (other_sk, _) = generate_coordinator_keypair();
-        let nid = Uuid::nil();
-        let json = |r: &SignedRelayConfig| serde_json::to_vec(r).unwrap();
-        let low = sign_relay_config(&sk, nid, 1, EffectiveRelayPolicy::N0).unwrap();
-        let high = sign_relay_config(&sk, nid, 2, EffectiveRelayPolicy::Disabled).unwrap();
-        let forged = sign_relay_config(&other_sk, nid, 9, EffectiveRelayPolicy::N0).unwrap();
-
-        let picked = select_relay_config(
-            &KnownRelayConfig::Unpublished,
-            [json(&low), json(&high), json(&forged), b"garbage".to_vec()],
-            &vk,
-            nid,
-        );
-        assert_eq!(picked, Some(high.clone()));
-        let known = KnownRelayConfig::Signed(high.clone());
-        assert_eq!(select_relay_config(&known, [json(&low)], &vk, nid), None);
-        assert_eq!(select_relay_config(&known, [json(&high)], &vk, nid), None);
-        assert_eq!(
-            select_relay_config(&KnownRelayConfig::Unreadable, [json(&low)], &vk, nid),
-            Some(low)
-        );
+    fn only_a_higher_sequence_supersedes_a_known_record() {
+        let (sk, _) = generate_coordinator_keypair();
+        let signed = |sequence| {
+            sign_relay_config(&sk, Uuid::nil(), sequence, EffectiveRelayPolicy::N0).unwrap()
+        };
+        let known = KnownRelayConfig::Signed(signed(2));
+        assert!(!known.is_superseded_by(&signed(1)));
+        assert!(!known.is_superseded_by(&signed(2)));
+        assert!(known.is_superseded_by(&signed(3)));
+        assert!(KnownRelayConfig::Unpublished.is_superseded_by(&signed(1)));
+        assert!(KnownRelayConfig::Unreadable.is_superseded_by(&signed(1)));
     }
 
     #[test]
