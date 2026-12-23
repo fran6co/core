@@ -16,6 +16,7 @@ use iroh::endpoint::Connection;
 use iroh::protocol::{AcceptError, ProtocolHandler, Router};
 use iroh_blobs::BlobsProtocol;
 use iroh_blobs::store::fs::FsStore;
+use iroh_docs::engine::LiveEvent;
 use iroh_docs::protocol::Docs;
 use iroh_docs::store::Query;
 use iroh_docs::{AuthorId, api::Doc};
@@ -75,6 +76,81 @@ enum Transport {
     /// As a real node: refuses whoever is not authenticated, and keeps itself
     /// authenticated with its peers.
     Authenticated,
+    /// The same, but passes entries on without ever giving their content.
+    WithholdingContent,
+}
+
+impl Transport {
+    fn is_authenticated(self) -> bool {
+        matches!(self, Self::Authenticated | Self::WithholdingContent)
+    }
+}
+
+/// Refuses every request, but closes the store as the real protocol does.
+#[derive(Debug, Clone)]
+struct NoContent(FsStore);
+
+impl ProtocolHandler for NoContent {
+    async fn accept(&self, conn: Connection) -> Result<(), AcceptError> {
+        conn.close(0u32.into(), b"withheld");
+        Ok(())
+    }
+
+    async fn shutdown(&self) {
+        self.0.shutdown().await.ok();
+    }
+}
+
+/// A node that was stopped, with everything it saved.
+struct StoppedNode {
+    state_dir: tempfile::TempDir,
+    namespace_id: String,
+}
+
+impl StoppedNode {
+    /// Everything it saved, as a backup would hold it.
+    fn copy(&self) -> Self {
+        fn copy_dir(from: &std::path::Path, to: &std::path::Path) {
+            std::fs::create_dir_all(to).unwrap();
+            for entry in std::fs::read_dir(from).unwrap() {
+                let entry = entry.unwrap();
+                let to = to.join(entry.file_name());
+                if entry.file_type().unwrap().is_dir() {
+                    copy_dir(&entry.path(), &to);
+                } else {
+                    std::fs::copy(entry.path(), to).unwrap();
+                }
+            }
+        }
+        let state_dir = tempfile::tempdir().unwrap();
+        copy_dir(self.state_dir.path(), state_dir.path());
+        Self {
+            state_dir,
+            namespace_id: self.namespace_id.clone(),
+        }
+    }
+
+    /// Bootstraps the node from its saved state, after `change`.
+    async fn start_on(
+        self,
+        disco: &MemoryLookup,
+        transport: Transport,
+        coord_sk: Option<SigningKey>,
+        change: impl FnOnce(&mut DirectState),
+    ) -> NodeFixture {
+        let paths = StatePaths::from_dir(self.state_dir.path().to_path_buf());
+        let (identity, persisted, _tier) = load_agent(
+            &paths,
+            SealPolicy {
+                allow_encrypt: false,
+            },
+        )
+        .unwrap();
+        let mut direct = persisted.direct_networks().first().unwrap().clone();
+        direct.namespace_id = Some(self.namespace_id);
+        change(&mut direct);
+        start_node(self.state_dir, identity, disco, direct, coord_sk, transport).await
+    }
 }
 
 struct NodeFixture {
@@ -111,27 +187,20 @@ impl NodeFixture {
         coord_sk: Option<SigningKey>,
         change: impl FnOnce(&mut DirectState),
     ) -> Self {
-        let Self {
-            _tmp: tmp,
-            paths,
-            endpoint,
-            docs,
-            router,
-            ..
-        } = self;
-        router.shutdown().await.unwrap();
-        endpoint.close().await;
-        let (identity, persisted, _tier) = load_agent(
-            &paths,
-            SealPolicy {
-                allow_encrypt: false,
-            },
-        )
-        .unwrap();
-        let mut direct = persisted.direct_networks().first().unwrap().clone();
-        direct.namespace_id = Some(docs.namespace_id().to_string());
-        change(&mut direct);
-        start_node(tmp, identity, disco, direct, coord_sk, transport).await
+        self.stop()
+            .await
+            .start_on(disco, transport, coord_sk, change)
+            .await
+    }
+
+    async fn stop(self) -> StoppedNode {
+        let namespace_id = self.docs.namespace_id().to_string();
+        self.router.shutdown().await.unwrap();
+        self.endpoint.close().await;
+        StoppedNode {
+            state_dir: self._tmp,
+            namespace_id,
+        }
     }
 }
 
@@ -243,7 +312,7 @@ async fn start_node(
         auth.insert(trusted.unwrap().clone(), direct.network_id);
     }
     let mut endpoint = Endpoint::builder(iroh::endpoint::presets::Minimal);
-    if transport == Transport::Authenticated {
+    if transport.is_authenticated() {
         endpoint = endpoint.hooks(DirectAuthHook::new(auth.clone()));
     }
     let endpoint = endpoint
@@ -307,15 +376,18 @@ async fn start_node(
     .await
     .unwrap();
 
-    if transport == Transport::Authenticated {
+    if transport.is_authenticated() {
         spawn_seed_auth(endpoint.clone(), auth.clone(), &docs);
     }
 
-    let blobs_proto = BlobsProtocol::new(&blobs, None);
     let mut builder = Router::builder(endpoint.clone())
-        .accept(iroh_blobs::ALPN, blobs_proto)
         .accept(GOSSIP_ALPN, gossip)
         .accept(DOCS_ALPN, docs_engine);
+    if transport == Transport::WithholdingContent {
+        builder = builder.accept(iroh_blobs::ALPN, NoContent(blobs.clone()));
+    } else {
+        builder = builder.accept(iroh_blobs::ALPN, BlobsProtocol::new(&blobs, None));
+    }
     if transport != Transport::Open {
         let mut map = HashMap::new();
         map.insert(direct.network_id, docs.clone());
@@ -789,7 +861,15 @@ impl SharedDocument {
     }
 
     /// Admits a member that is a running node, and starts it.
-    async fn start_member(&self, mut entry: MembershipEntry) -> NodeFixture {
+    async fn start_member(&self, entry: MembershipEntry) -> NodeFixture {
+        self.start_member_over(self.transport, entry).await
+    }
+
+    async fn start_member_over(
+        &self,
+        transport: Transport,
+        mut entry: MembershipEntry,
+    ) -> NodeFixture {
         let identity = AgentIdentity::generate();
         entry.endpoint_id = identity.endpoint_id_hex();
         let hostname = entry.hostname.clone();
@@ -801,7 +881,7 @@ impl SharedDocument {
             &hostname,
             &admission,
         );
-        spawn_node(identity, &self.disco, state, None, self.transport).await
+        spawn_node(identity, &self.disco, state, None, transport).await
     }
 
     /// Starts a node admitted on bob's address after him, up to the point
@@ -1999,6 +2079,221 @@ async fn a_removal_reaches_a_member_once_the_restarted_coordinator_can() {
     })
     .await;
     dave.shutdown().await;
+    coord.shutdown().await;
+}
+
+/// Whether `node` holds the entry the coordinator filed under `key`, without
+/// its content.
+async fn lacks_content(node: &NodeFixture, key: &str, content: iroh_blobs::Hash) -> bool {
+    let docs = node.docs.docs_protocol();
+    let doc = docs.open(node.docs.namespace_id()).await.unwrap().unwrap();
+    let entry = doc.get_one(Query::all().key_exact(key)).await.unwrap();
+    entry.is_some_and(|entry| entry.content_hash() == content)
+        && !node.blobs.has(content).await.unwrap()
+}
+
+#[tokio::test]
+async fn a_removal_takes_effect_where_the_removed_person_withheld_its_content() {
+    let net = SharedDocument::between(Transport::Authenticated).await;
+    let mallory = member_at(&net.genesis, "mallory", 3);
+    let mallory = net
+        .start_member_over(Transport::WithholdingContent, mallory)
+        .await;
+    let dave = net.start_member(member_at(&net.genesis, "dave", 4)).await;
+    for node in [&mallory, &dave] {
+        wait_until("every member", || member_ids(node).len() == 5).await;
+    }
+
+    // Dave is away while mallory is removed, and meets her first.
+    let dave = dave.stop().await;
+    net.coord.docs.kick_peer(&mallory.self_id).await.unwrap();
+    wait_until("mallory's removal at mallory", || {
+        mallory.docs.network_epoch() == 1
+            && mallory.docs.revoked_snapshot().contains(&mallory.self_id)
+    })
+    .await;
+    let mut signed = Vec::new();
+    for key in [
+        "meta/epoch".to_string(),
+        format!("revocations/{}", mallory.self_id),
+    ] {
+        let content = signed_by_coordinator(&net, &key).await;
+        signed.push((key, content));
+    }
+    let coord_sk = net.coord_sk.clone();
+    let coord = net.coord.stop().await;
+    let disco = MemoryLookup::new();
+    disco.add_endpoint_info(mallory.endpoint.addr());
+    let dave = dave
+        .start_on(&disco, Transport::Authenticated, None, |_| {})
+        .await;
+    let (doc, _) = open_as_member(&dave).await;
+    doc.start_sync(vec![mallory.endpoint.id().into()])
+        .await
+        .unwrap();
+    let given = tokio::time::timeout(Duration::from_secs(90), async {
+        for (key, content) in &signed {
+            while !lacks_content(&dave, key, *content).await {
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        }
+    });
+    given.await.expect("mallory must hand over the entries");
+    assert!(member_ids(&dave).contains(&mallory.self_id));
+
+    let coord = coord
+        .start_on(&disco, Transport::Authenticated, Some(coord_sk), |_| {})
+        .await;
+
+    wait_until("mallory's removal at dave", || {
+        dave.docs.revoked_snapshot().contains(&mallory.self_id)
+            && dave.docs.network_epoch() == 1
+            && !member_ids(&dave).contains(&mallory.self_id)
+    })
+    .await;
+    wait_until("the remaining members at dave", || {
+        member_ids(&dave).len() == 4
+    })
+    .await;
+    for node in [mallory, dave, coord] {
+        node.shutdown().await;
+    }
+}
+
+/// The content of the coordinator's own entry for `key`.
+async fn signed_by_coordinator(net: &SharedDocument, key: &str) -> iroh_blobs::Hash {
+    let author = net.coord.docs.docs_protocol().author_default().await;
+    let own = Query::author(author.unwrap()).key_exact(key);
+    let entry = net.doc.get_one(own).await.unwrap();
+    entry.expect("an entry of the coordinator").content_hash()
+}
+
+#[tokio::test]
+async fn a_revocation_the_coordinator_cannot_read_is_fetched_and_no_longer_blocks_a_repair() {
+    let net = SharedDocument::between(Transport::Authenticated).await;
+    let (alice, bob) = (net.alice.endpoint_id.clone(), net.bob.endpoint_id.clone());
+    let dave = net.start_member(member_at(&net.genesis, "dave", 3)).await;
+    wait_until("every member at dave", || member_ids(&dave).len() == 4).await;
+    let author = CoordinatorAuthor::new(&net).await;
+    author.remove_bob_leaving_behind(&alice).await;
+    // Only dave has the content of the revocation that counts.
+    let revocation = Revocation {
+        endpoint_id: bob.clone(),
+        network_epoch: 1,
+        reason: "kicked, as only dave can tell".into(),
+        sig: String::new(),
+    };
+    let revocation = sign_revocation(&net.coord_sk, revocation).unwrap();
+    let content = serde_json::to_vec(&revocation).unwrap();
+    let len = content.len() as u64;
+    let hash = dave.blobs.add_bytes(content).await.unwrap().hash;
+    let key = format!("revocations/{bob}");
+    net.doc
+        .set_hash(author.author, key, hash, len)
+        .await
+        .unwrap();
+    let (disco, coord_sk) = (net.disco.clone(), net.coord_sk.clone());
+
+    let coord = net.restart_reaching(&disco).await;
+    wait_until("bob's revocation at the coordinator", || {
+        coord.docs.revoked_snapshot().contains(&bob)
+    })
+    .await;
+    let coord = coord
+        .restart_on(&disco, Transport::Authenticated, Some(coord_sk), |_| {})
+        .await;
+
+    let members = member_ids(&coord);
+    assert!(members.contains(&alice));
+    assert!(!members.contains(&bob));
+    dave.shutdown().await;
+    coord.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_coordinator_restored_from_a_backup_catches_up_with_its_members() {
+    let net = SharedDocument::between(Transport::Authenticated).await;
+    let bob = net.bob.endpoint_id.clone();
+    let dave = net.start_member(member_at(&net.genesis, "dave", 3)).await;
+    wait_until("every member at dave", || member_ids(&dave).len() == 4).await;
+    let (disco, coord_sk) = (net.disco.clone(), net.coord_sk.clone());
+    let start = async |node: StoppedNode, disco: &MemoryLookup| {
+        node.start_on(
+            disco,
+            Transport::Authenticated,
+            Some(coord_sk.clone()),
+            |_| {},
+        )
+        .await
+    };
+    let coord = net.coord.stop().await;
+    let backup = coord.copy();
+    let coord = start(coord, &disco).await;
+    coord.docs.kick_peer(&bob).await.unwrap();
+    wait_until("bob's removal at dave", || {
+        dave.docs.network_epoch() == 1 && dave.docs.revoked_snapshot().contains(&bob)
+    })
+    .await;
+    coord.shutdown().await;
+
+    // Out of reach at first, because iroh-docs dials those it remembers once.
+    let disco = MemoryLookup::new();
+    let restored = start(backup, &disco).await;
+    assert!(member_ids(&restored).contains(&bob));
+    // Not needed to pass: it lets the first attempts fail.
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    disco.add_endpoint_info(dave.endpoint.addr());
+
+    wait_until("bob's removal at the restored coordinator", || {
+        restored.docs.revoked_snapshot().contains(&bob) && !member_ids(&restored).contains(&bob)
+    })
+    .await;
+    wait_until("the coordinator's own new grant", || {
+        restored.docs.current_grant().unwrap().network_epoch == 1
+    })
+    .await;
+    dave.shutdown().await;
+    restored.shutdown().await;
+}
+
+#[tokio::test]
+async fn someone_removed_cannot_sync_with_the_coordinator() {
+    let net = SharedDocument::between(Transport::Authenticated).await;
+    let mallory = net
+        .start_member(member_at(&net.genesis, "mallory", 3))
+        .await;
+    wait_until("every member at mallory", || {
+        member_ids(&mallory).len() == 4
+    })
+    .await;
+    net.coord.docs.kick_peer(&mallory.self_id).await.unwrap();
+    wait_until("mallory's removal at mallory", || {
+        mallory.docs.revoked_snapshot().contains(&mallory.self_id)
+    })
+    .await;
+    let disco = net.disco.clone();
+    let coord = net.restart_reaching(&disco).await;
+
+    let (doc, _) = open_as_member(&mallory).await;
+    let mut events = doc.subscribe().await.unwrap();
+    let asked = std::time::SystemTime::now();
+    doc.start_sync(vec![coord.endpoint.id().into()])
+        .await
+        .unwrap();
+    let answer = tokio::time::timeout(Duration::from_secs(90), async {
+        loop {
+            if let LiveEvent::SyncFinished(sync) = events.next().await.unwrap().unwrap()
+                && sync.peer == coord.endpoint.id()
+                && sync.started >= asked
+            {
+                return sync.result;
+            }
+        }
+    });
+
+    let answer = answer.await.expect("an answer from the coordinator");
+    assert!(answer.is_err(), "synced with someone removed: {answer:?}");
+    mallory.shutdown().await;
     coord.shutdown().await;
 }
 
