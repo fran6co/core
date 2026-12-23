@@ -47,6 +47,7 @@ pub struct PendingJoin {
     pub endpoint_id: String,
     pub hostname: String,
     pub invite_hash: String,
+    /// As of when they last asked.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub doubt: Option<JoinDoubt>,
 }
@@ -151,6 +152,12 @@ impl JoinSnapshot {
             .iter()
             .map(|m| (m.endpoint_id.as_str(), m.ipv4));
         members.chain(self.also_held.iter().map(|(id, ip)| (id.as_str(), *ip)))
+    }
+
+    /// Why a person has to decide on `endpoint_id` whatever the invite: it
+    /// cannot be told from someone removed.
+    pub(crate) fn doubt(&self, endpoint_id: &str) -> Option<JoinDoubt> {
+        may_have_been_removed(&self.revoked, endpoint_id).then_some(JoinDoubt::MayHaveBeenRemoved)
     }
 
     /// Whether an admission decided on earlier may still be published.
@@ -494,9 +501,8 @@ fn decide_locked(
     }
 
     let approved = inner.disk.approved.contains(endpoint_id);
-    // A newcomer cannot be told from someone removed, so a person decides.
-    let doubtful = may_have_been_removed(&snapshot.revoked, endpoint_id);
-    if doubtful && !approved {
+    let doubt = snapshot.doubt(endpoint_id);
+    if doubt.is_some() && !approved {
         if !inner
             .disk
             .pending
@@ -509,13 +515,13 @@ fn decide_locked(
                  this endpoint id, which may have deleted this endpoint's own removal"
             );
         }
-        return wait_for_approval(inner, endpoint_id, hostname, hash);
+        return wait_for_approval(inner, endpoint_id, hostname, hash, doubt);
     }
 
     // Bound to this endpoint, which needs no second approval to retry.
     let redeemed = !reusable && inner.disk.invites.get(&hash).is_some_and(|rec| rec.claimed);
     if admission == InviteAdmission::ApprovalRequired && !approved && !redeemed {
-        return wait_for_approval(inner, endpoint_id, hostname, hash);
+        return wait_for_approval(inner, endpoint_id, hostname, hash, doubt);
     }
 
     let ipv4 = inner
@@ -547,13 +553,14 @@ fn wait_for_approval(
     endpoint_id: &str,
     hostname: String,
     invite_hash: String,
+    doubt: Option<JoinDoubt>,
 ) -> Result<JoinDecision, &'static str> {
     inner.disk.pending.retain(|p| p.endpoint_id != endpoint_id);
     inner.disk.pending.push(PendingJoin {
         endpoint_id: endpoint_id.to_string(),
         hostname,
         invite_hash,
-        doubt: None,
+        doubt,
     });
     persist(inner).map_err(|_| "persist_failed")?;
     Ok(JoinDecision::Pending)

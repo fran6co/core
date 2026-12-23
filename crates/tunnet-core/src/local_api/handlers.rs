@@ -18,6 +18,7 @@ use tunnet_common::local_api::{
 
 use super::auth::PeerIdentity;
 use super::state::LocalApiState;
+use crate::direct::JoinPublisher;
 use crate::node::CoreNode;
 use crate::send::UploadError;
 
@@ -1153,12 +1154,20 @@ pub(crate) async fn direct_requests(
     let direct = state.node.persisted.require_direct_network(network)?;
     let authority = authority_for(state, direct.network_id)?;
     let list = authority.pending().await;
+    // A removal may have arrived since they last asked.
+    let membership = state
+        .node
+        .docs_for(direct.network_id)
+        .map(JoinPublisher::snapshot);
     Ok(list
         .into_iter()
         .map(|p| DirectPendingInfo {
+            doubt: membership
+                .as_ref()
+                .and_then(|membership| membership.doubt(&p.endpoint_id))
+                .or(p.doubt),
             endpoint_id: p.endpoint_id,
             hostname: p.hostname,
-            doubt: None,
         })
         .collect())
 }

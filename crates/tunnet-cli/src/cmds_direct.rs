@@ -245,7 +245,13 @@ pub async fn run_requests(args: RequestsArgs, state_dir: Option<&str>) -> anyhow
 }
 
 fn pending_line(index: usize, pending: &DirectPendingInfo) -> String {
-    format!("{index}: {} {}", pending.endpoint_id, pending.hostname)
+    // Chosen by the joiner, who could otherwise hide or fake what follows.
+    let hostname = pending.hostname.replace(char::is_control, "\u{fffd}");
+    let mut line = format!("{index}: {} {hostname}", pending.endpoint_id);
+    if let Some(doubt) = pending.doubt {
+        line.push_str(&format!("\n   Warning: {doubt}"));
+    }
+    line
 }
 
 pub async fn run_accept(args: AcceptArgs, state_dir: Option<&str>) -> anyhow::Result<()> {
