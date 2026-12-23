@@ -484,7 +484,7 @@ async fn uploads_of_an_earlier_run_are_removed_at_start() {
 
     UploadArea::open(&paths, ProcessRights::Ordinary);
 
-    assert!(!paths.uploads_dir().exists());
+    assert!(names_in(&paths.uploads_dir()).is_empty());
 }
 
 /// Shows the uploads directory as alice's, and all else as root's.

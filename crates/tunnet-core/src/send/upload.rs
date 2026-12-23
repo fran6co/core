@@ -18,8 +18,8 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tunnet_common::upload::{MAX_UPLOAD_HEADER_BYTES, SendContent, SendFileRequest, UploadEntry};
 use uuid::Uuid;
 
-use super::disk::{DiskSpace, create_private_dir, disk_space};
-use super::inbox::{DaemonDir, ProcessRights};
+use super::disk::{DiskSpace, disk_space};
+use super::inbox::{DaemonDir, InboxError, ProcessRights, Readers, prepare_private};
 use super::received_name::{NameRules, UnsafeName, check_received_name};
 use super::{SendManager, TransferRecord};
 use crate::state::StatePaths;
@@ -56,6 +56,8 @@ pub enum UploadError {
     Busy,
     #[error("not enough free disk space to send this")]
     DiskFull,
+    #[error("this daemon cannot take in files: {0}")]
+    Area(#[from] InboxError),
     #[error("{0}")]
     Target(#[source] anyhow::Error),
     #[error("could not take in the upload")]
@@ -119,15 +121,29 @@ impl UploadArea {
         let dir = paths.uploads_dir();
         Self {
             rights,
-            dir: DaemonDir::new(std::path::absolute(&dir).unwrap_or(dir)),
+            dir: DaemonDir::new(
+                std::path::absolute(&dir).unwrap_or(dir),
+                Readers::Administrators,
+            ),
             slots: Arc::new(Semaphore::new(MAX_UPLOADS)),
             limits: Limits::default(),
         }
     }
 
     fn remove_leftovers(&self) {
-        let _ = self.rights;
-        remove_dir(self.dir.path());
+        match self.prepare_dir() {
+            Ok(dir) => clear_dir(&dir),
+            Err(error) => {
+                tracing::warn!(%error, "cannot take uploads from local clients until this is fixed");
+            }
+        }
+    }
+
+    fn prepare_dir(&self) -> Result<PathBuf, InboxError> {
+        match self.rights {
+            ProcessRights::Privileged => self.dir.prepare(),
+            ProcessRights::Ordinary => prepare_private(self.dir.path()),
+        }
     }
 
     /// Opens the area as root would, if `look` shows the files as root's.
@@ -161,7 +177,7 @@ impl UploadArea {
         send.resolve_targets(&request.target)
             .map_err(UploadError::Target)?;
 
-        let mut upload = StagedUpload::create(self.dir.path(), self.limits, slot)?;
+        let mut upload = StagedUpload::create(&self.prepare_dir()?, self.limits, slot)?;
         match request.content {
             SendContent::File { size } => {
                 upload.receive_file(None, size, &mut body).await?;
@@ -225,8 +241,8 @@ impl StagedUpload {
             limits,
             slot: Some(slot),
         };
-        create_private_dir(uploads)
-            .and_then(|()| create_private_dir(&upload.dir))
+        // Nobody else can enter `uploads`, whatever the mode of what is in it.
+        std::fs::create_dir(&upload.dir)
             .with_context(|| format!("create {}", upload.dir.display()))
             .map_err(UploadError::Daemon)?;
         Ok(upload)
@@ -303,6 +319,17 @@ fn remove_dir(dir: &Path) {
             tracing::warn!(%error, dir = %dir.display(), "cannot remove uploaded files");
         }
         _ => {}
+    }
+}
+
+fn clear_dir(dir: &Path) {
+    let entries = std::fs::read_dir(dir).into_iter().flatten().flatten();
+    for entry in entries {
+        if entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+            remove_dir(&entry.path());
+        } else if let Err(error) = std::fs::remove_file(entry.path()) {
+            tracing::warn!(%error, file = %entry.path().display(), "cannot remove an uploaded file");
+        }
     }
 }
 

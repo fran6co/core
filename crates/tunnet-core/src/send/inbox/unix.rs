@@ -5,15 +5,23 @@ use std::io;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Component, Path, PathBuf};
 
-use super::InboxError;
+use super::{InboxError, Readers};
 
 const ROOT: u32 = 0;
 const STICKY: u32 = 0o1000;
 const WRITABLE_BY_OTHERS: u32 = 0o022;
-const DIRECTORY_MODE: u32 = 0o755;
 const FILE_MODE: u32 = 0o644;
 /// As many as Linux follows in one path.
 const MAX_LINKS: usize = 40;
+
+impl Readers {
+    fn directory_mode(self) -> u32 {
+        match self {
+            Self::Everyone => 0o755,
+            Self::Administrators => 0o700,
+        }
+    }
+}
 
 /// What a path names, without following it if it is a link.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -135,14 +143,18 @@ fn check_step(path: &Path, entry: &Entry) -> Result<(), InboxError> {
 }
 
 /// Returns the directory that `inbox` leads to, after creating what is missing.
-pub(super) fn prepare(inbox: &Path, look: Look) -> Result<PathBuf, InboxError> {
-    prepare_if(inbox, look, |_| true)
+pub(super) fn prepare(inbox: &Path, readers: Readers, look: Look) -> Result<PathBuf, InboxError> {
+    prepare_if(inbox, readers, look, |_| true)
 }
 
 /// Like [`prepare`], for a path it returned before, which must still lead to
 /// itself. Nothing is created anywhere else.
-pub(super) fn prepare_accepted(accepted: &Path, look: Look) -> Result<PathBuf, InboxError> {
-    prepare_if(accepted, look, |resolved| match resolved {
+pub(super) fn prepare_accepted(
+    accepted: &Path,
+    readers: Readers,
+    look: Look,
+) -> Result<PathBuf, InboxError> {
+    prepare_if(accepted, readers, look, |resolved| match resolved {
         Resolved::Directory(dir) => dir == accepted,
         Resolved::Missing(dir) => accepted.starts_with(dir),
     })
@@ -150,6 +162,7 @@ pub(super) fn prepare_accepted(accepted: &Path, look: Look) -> Result<PathBuf, I
 
 fn prepare_if(
     inbox: &Path,
+    readers: Readers,
     look: Look,
     accept: impl Fn(&Resolved) -> bool,
 ) -> Result<PathBuf, InboxError> {
@@ -163,8 +176,14 @@ fn prepare_if(
             });
         }
         match resolved {
-            Resolved::Directory(inbox) => return Ok(inbox),
-            Resolved::Missing(dir) => match create_dir(&dir) {
+            Resolved::Directory(dir) => {
+                if readers == Readers::Administrators {
+                    let mode = Permissions::from_mode(readers.directory_mode());
+                    std::fs::set_permissions(&dir, mode).map_err(InboxError::io(&dir))?;
+                }
+                return Ok(dir);
+            }
+            Resolved::Missing(dir) => match create_dir(&dir, readers) {
                 // Something else took the name first: look at it again.
                 Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
                 created => created.map_err(InboxError::io(&dir))?,
@@ -173,23 +192,28 @@ fn prepare_if(
     }
 }
 
-/// Like [`prepare`], but the daemon owns its default inbox and never made it a link.
-pub(super) fn prepare_default(inbox: &Path, look: Look) -> Result<PathBuf, InboxError> {
+/// Like [`prepare`], for a directory of the daemon's own, which it never makes a link.
+pub(super) fn prepare_default(
+    inbox: &Path,
+    readers: Readers,
+    look: Look,
+) -> Result<PathBuf, InboxError> {
     if std::fs::symlink_metadata(inbox).is_ok_and(|meta| meta.is_symlink()) {
         return Err(InboxError::Link(inbox.to_path_buf()));
     }
-    prepare(inbox, look)
+    prepare(inbox, readers, look)
 }
 
-/// Creates a directory that only root can write to and everyone can read.
+/// Creates a directory that only root can write to and `readers` can read.
 /// Neither the umask nor a default access list can give more, from the moment
 /// it exists; they may give less, which is put right.
-pub(super) fn create_dir(dir: &Path) -> io::Result<()> {
-    DirBuilder::new().mode(DIRECTORY_MODE).create(dir)?;
-    std::fs::set_permissions(dir, Permissions::from_mode(DIRECTORY_MODE))
+pub(super) fn create_dir(dir: &Path, readers: Readers) -> io::Result<()> {
+    let mode = readers.directory_mode();
+    DirBuilder::new().mode(mode).create(dir)?;
+    std::fs::set_permissions(dir, Permissions::from_mode(mode))
 }
 
-/// Like [`create_dir`], for a file.
+/// Like [`create_dir`], for a file that everyone can read.
 pub(super) fn create_file(path: &Path) -> io::Result<File> {
     let file = OpenOptions::new()
         .write(true)

@@ -7,7 +7,7 @@ fn under_windows_rules_a_privileged_daemon_accepts_only_the_default_inbox() {
     let policy = InboxPolicy {
         rights: ProcessRights::Privileged,
         rules: InboxRules::Windows,
-        default: DaemonDir::new(dir.path().join("default")),
+        default: DaemonDir::new(dir.path().join("default"), Readers::Everyone),
         #[cfg(unix)]
         look: look_as_root,
     };

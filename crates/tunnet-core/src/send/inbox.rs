@@ -11,8 +11,6 @@ use crate::state::StatePaths;
 mod unix;
 #[cfg(windows)]
 mod windows;
-#[cfg(windows)]
-pub(super) use windows::create_private_dir;
 
 /// Whether this process has rights that ordinary accounts lack.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -57,7 +55,7 @@ impl InboxRules {
     };
 }
 
-/// Why a directory cannot be the inbox.
+/// Why a directory cannot be the inbox, or hold uploads.
 #[derive(Debug, thiserror::Error)]
 pub enum InboxError {
     #[error("{} is not an absolute path", .0.display())]
@@ -102,11 +100,19 @@ pub struct InboxPolicy {
     look: unix::Look,
 }
 
+/// Who may read a directory that only administrators can change.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Readers {
+    Everyone,
+    Administrators,
+}
+
 /// A directory that a privileged process makes for itself, and uses only while
 /// nobody but an administrator can change it or what it leads to.
 #[derive(Debug, Clone)]
 pub(super) struct DaemonDir {
     path: PathBuf,
+    readers: Readers,
     /// The directory that `path` led to when it was first accepted.
     #[cfg(unix)]
     accepted: OnceLock<PathBuf>,
@@ -115,9 +121,10 @@ pub(super) struct DaemonDir {
 }
 
 impl DaemonDir {
-    pub(super) fn new(path: PathBuf) -> Self {
+    pub(super) fn new(path: PathBuf, readers: Readers) -> Self {
         Self {
             path,
+            readers,
             #[cfg(unix)]
             accepted: OnceLock::new(),
             #[cfg(unix)]
@@ -130,18 +137,18 @@ impl DaemonDir {
     }
 
     /// Creates the directory if it is missing, and returns the path to use.
-    fn prepare(&self) -> Result<PathBuf, InboxError> {
+    pub(super) fn prepare(&self) -> Result<PathBuf, InboxError> {
         #[cfg(unix)]
         {
             if let Some(accepted) = self.accepted.get() {
-                return unix::prepare_accepted(accepted, self.look);
+                return unix::prepare_accepted(accepted, self.readers, self.look);
             }
-            let target = unix::prepare_default(&self.path, self.look)?;
+            let target = unix::prepare_default(&self.path, self.readers, self.look)?;
             let _ = self.accepted.set(target.clone());
             Ok(target)
         }
         #[cfg(windows)]
-        windows::prepare_default(&self.path)
+        windows::prepare_default(&self.path, self.readers)
     }
 
     #[cfg(all(test, unix))]
@@ -162,7 +169,7 @@ impl InboxPolicy {
         Self {
             rights,
             rules: InboxRules::LOCAL,
-            default: DaemonDir::new(default),
+            default: DaemonDir::new(default, Readers::Everyone),
             #[cfg(unix)]
             look: unix::look,
         }
@@ -193,7 +200,7 @@ impl InboxPolicy {
             (ProcessRights::Privileged, None) => self.default.prepare(),
             #[cfg(unix)]
             (ProcessRights::Privileged, Some(accepted)) if self.rules == InboxRules::Unix => {
-                unix::prepare_accepted(accepted, self.look)
+                unix::prepare_accepted(accepted, Readers::Everyone, self.look)
             }
             _ => self.prepare(inbox.unwrap_or(self.default.path())),
         }
@@ -209,7 +216,7 @@ impl InboxPolicy {
         }
         #[cfg(unix)]
         if self.rules == InboxRules::Unix {
-            return unix::prepare(inbox, self.look);
+            return unix::prepare(inbox, Readers::Everyone, self.look);
         }
         Err(InboxError::NotTheDefault(self.default.path.clone()))
     }
@@ -219,7 +226,7 @@ impl InboxPolicy {
     pub(super) fn create_dir(&self, dir: &Path) -> std::io::Result<()> {
         #[cfg(unix)]
         if self.rights == ProcessRights::Privileged {
-            return unix::create_dir(dir);
+            return unix::create_dir(dir, Readers::Everyone);
         }
         // On Windows it inherits the access list of the inbox.
         std::fs::create_dir(dir)
@@ -251,6 +258,27 @@ impl InboxPolicy {
             ..self
         }
     }
+}
+
+/// Creates `dir` for this account and administrators only, if it is missing.
+/// Unlike [`DaemonDir::prepare`], does not check who owns one that exists.
+pub(super) fn prepare_private(dir: &Path) -> Result<PathBuf, InboxError> {
+    #[cfg(unix)]
+    let created = unix::create_dir(dir, Readers::Administrators);
+    #[cfg(windows)]
+    let created = windows::create_private_dir(dir);
+    match created {
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+        created => created.map_err(InboxError::io(dir))?,
+    }
+    let meta = std::fs::symlink_metadata(dir).map_err(InboxError::io(dir))?;
+    if meta.is_symlink() {
+        return Err(InboxError::Link(dir.to_path_buf()));
+    }
+    if !meta.is_dir() {
+        return Err(InboxError::NotADirectory(dir.to_path_buf()));
+    }
+    Ok(dir.to_path_buf())
 }
 
 fn home_inbox() -> PathBuf {
