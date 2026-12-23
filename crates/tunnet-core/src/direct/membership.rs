@@ -300,6 +300,8 @@ struct AppliedMembership {
     left_out: HashMap<String, LeftOutMember>,
     /// See [`EffectiveMembership::left_behind`].
     left_behind: HashMap<String, SignedMemberRecord>,
+    /// See [`DocsMembership::filed_revocations`].
+    filed_revocations: HashSet<String>,
 }
 
 impl AppliedMembership {
@@ -366,6 +368,7 @@ struct ReadMembership {
     members: HashMap<String, StoredMember>,
     left_out: HashMap<String, LeftOutMember>,
     left_behind: HashMap<String, SignedMemberRecord>,
+    filed_revocations: HashSet<String>,
 }
 
 struct DocsInner {
@@ -884,6 +887,11 @@ impl DocsMembership {
         &self,
         entry: &MembershipEntry,
     ) -> anyhow::Result<(NetworkGrant, String, SignedMemberRecord)> {
+        let filed = Query::author(self.inner.author).key_exact(revocation_key(&entry.endpoint_id));
+        let filed = self.filed_revocations(filed).await?;
+        if !filed.is_empty() {
+            self.change_membership(|applied| applied.filed_revocations.extend(filed));
+        }
         self.join_snapshot().check_still_valid(entry)?;
         let newest = self.newest_record(&entry.endpoint_id).await?;
         let grant = self.issue_grant(
@@ -945,7 +953,11 @@ impl DocsMembership {
         JoinSnapshot {
             members: applied.members.values().map(StoredMember::entry).collect(),
             also_held,
-            revoked: applied.revoked.clone(),
+            revoked: applied
+                .revoked
+                .union(&applied.filed_revocations)
+                .cloned()
+                .collect(),
         }
     }
 
@@ -1259,6 +1271,18 @@ impl DocsMembership {
         .await
     }
 
+    /// The ids under which this node filed a revocation, readable or not. On the
+    /// coordinator that alone proves a removal, since nobody else can write as
+    /// its author.
+    async fn filed_revocations(&self, query: impl Into<Query>) -> anyhow::Result<HashSet<String>> {
+        let keys = self.inner.reader.keys(query).await?;
+        let ids = keys.iter().filter_map(|key| match EntryKey::parse(key) {
+            Ok(EntryKey::Revocation(id)) => Some(id.to_string()),
+            _ => None,
+        });
+        Ok(ids.collect())
+    }
+
     /// How many entries that this node filed as a revocation do not prove one.
     /// Those of other authors do not count: any member can file one.
     async fn unread_revocations(&self) -> anyhow::Result<usize> {
@@ -1413,6 +1437,9 @@ impl DocsMembership {
             )
             .await?;
 
+        let own = Query::author(self.inner.author).key_prefix(REVOCATIONS_PREFIX);
+        let filed_revocations = self.filed_revocations(own).await?;
+
         let members = records
             .into_iter()
             .map(|(endpoint_id, record)| {
@@ -1432,6 +1459,7 @@ impl DocsMembership {
             members,
             left_out,
             left_behind,
+            filed_revocations,
         })
     }
 
@@ -1446,6 +1474,7 @@ impl DocsMembership {
         applied.members = read.members;
         applied.revoked = read.revoked;
         applied.left_behind = read.left_behind;
+        applied.filed_revocations = read.filed_revocations;
         if read.epoch > 0 {
             applied.epoch = read.epoch;
         }

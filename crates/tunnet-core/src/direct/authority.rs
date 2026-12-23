@@ -136,6 +136,8 @@ pub struct JoinSnapshot {
     pub members: Vec<MembershipEntry>,
     /// The addresses of others who are admitted, and the coordinator's own.
     pub also_held: Vec<(String, Ipv4Addr)>,
+    /// Everyone the coordinator removed, even if it cannot read by which
+    /// revocation.
     pub revoked: HashSet<String>,
 }
 
