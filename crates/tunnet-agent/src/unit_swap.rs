@@ -1,10 +1,14 @@
 //! Exchanging the installed programs for another version, one step at a time.
 //!
-//! The daemon can be stopped between any two steps.
+//! A crash or a power cut can fall between any two steps, so each is on disk
+//! before the next begins, and their order keeps this true: while a pending
+//! update is recorded, the complete previous version is saved. A daemon that
+//! starts and finds the record can then always restore it.
 
 use std::path::{Path, PathBuf};
 
 use anyhow::Result;
+use tunnet_common::persistence::{atomic_copy, sync_directory};
 use tunnet_core::StatePaths;
 
 use crate::auto_update::{PendingUpdate, write_pending};
@@ -39,11 +43,13 @@ impl Step {
                     std::fs::remove_dir_all(&previous)?;
                 }
                 std::fs::create_dir_all(&previous)?;
+                sync_directory(host.paths.update_dir())?;
+                sync_directory(host.paths.root())?;
             }
             Self::SavePrevious(program) => {
                 let installed = host.install_dir.join(program);
                 if installed.is_file() {
-                    std::fs::copy(&installed, previous.join(program))?;
+                    atomic_copy(&installed, previous.join(program))?;
                 }
             }
             Self::RecordPending(pending) => write_pending(&host.paths, pending)?,
@@ -67,18 +73,18 @@ impl Step {
 pub(crate) fn activation(payload: &Path, pending: PendingUpdate) -> Vec<Step> {
     let mut steps = vec![Step::ClearPrevious];
     steps.extend(PROGRAMS.map(Step::SavePrevious));
+    steps.push(Step::RecordPending(pending));
     steps.extend(PROGRAMS.map(|program| Step::Install {
         program,
         from: payload.join(program),
     }));
-    steps.push(Step::RecordPending(pending));
     steps
 }
 
 /// Steps that put the saved programs back.
 pub(crate) fn restoration() -> Vec<Step> {
     let mut steps = Vec::from(PROGRAMS.map(Step::Restore));
-    steps.extend([Step::DropPrevious, Step::ForgetPending]);
+    steps.extend([Step::ForgetPending, Step::DropPrevious]);
     steps
 }
 
@@ -89,24 +95,34 @@ pub(crate) fn activate(host: &UpdateHost, payload: &Path, pending: PendingUpdate
         .iter()
         .try_for_each(|step| step.run(host))
         .and_then(|()| host.restart_service());
-    if let Err(error) = activated {
-        for step in restoration() {
-            let _ = step.run(host);
-        }
-        // The update worker stopped the service before it called this.
-        #[cfg(windows)]
-        let _ = host.restart_service();
-        return Err(
-            error.context("Core activation failed; restored the previous installation unit")
-        );
-    }
-    Ok(())
+    let Err(error) = activated else {
+        return Ok(());
+    };
+    // Without a record, no installed file was touched.
+    let restored = if host.paths.update_pending_file().exists() {
+        restoration().iter().try_for_each(|step| step.run(host))
+    } else {
+        Ok(())
+    };
+    // The update worker stopped the service before it called this.
+    #[cfg(windows)]
+    let _ = host.restart_service();
+    Err(match restored {
+        Ok(()) => error.context("Core activation failed; the previous version is still installed"),
+        Err(restore_error) => error.context(format!(
+            "Core activation failed; the next start restores the previous version, because \
+             restoring it now failed too: {restore_error:#}"
+        )),
+    })
 }
 
 pub(crate) fn forget_pending(paths: &StatePaths) -> Result<()> {
     let pending = paths.update_pending_file();
     if pending.exists() {
         std::fs::remove_file(&pending)?;
+        if let Err(error) = sync_directory(paths.update_dir()) {
+            tracing::warn!(?error, "could not sync the update directory");
+        }
     }
     Ok(())
 }
@@ -120,6 +136,17 @@ pub(crate) fn drop_previous(paths: &StatePaths) {
     }
 }
 
+#[cfg(not(windows))]
+fn replace_program(src: &Path, dest: &Path) -> Result<()> {
+    atomic_copy(src, dest)?;
+    Ok(())
+}
+
+/// Windows cannot rename over a running program, so the old one is moved out of
+/// the way first. A power cut between the two renames leaves nothing at `dest`,
+/// and one soon after them can leave an incomplete file there. No daemon starts
+/// then, so nothing restores the previous version.
+#[cfg(windows)]
 fn replace_program(src: &Path, dest: &Path) -> Result<()> {
     let staged = dest.with_extension("replacement");
     let rejected = dest.with_extension("replaced");

@@ -52,15 +52,20 @@ pub(crate) fn check_pending(host: &UpdateHost) -> Result<PendingCheck> {
         return Ok(PendingCheck::NothingPending);
     }
 
-    let mut pending: PendingUpdate =
-        serde_json::from_slice(&std::fs::read(&pending_path).context("read update pending")?)
-            .context("parse update pending")?;
+    let record = std::fs::read(&pending_path).context("read update pending")?;
+    let mut pending: PendingUpdate = match serde_json::from_slice(&record) {
+        Ok(pending) => pending,
+        Err(error) => {
+            tracing::error!(%error, "unreadable record of a pending update; rolling back");
+            return rollback(host);
+        }
+    };
 
     if pending.to_version != host.version
         || pending.api_version != tunnet_common::local_api::API_VERSION
     {
-        tracing::error!(expected = %pending.to_version, running = %host.version, "activated Core unit failed version/API verification; rolling back");
-        return rollback(host, &pending);
+        tracing::error!(from = %pending.from_version, expected = %pending.to_version, running = %host.version, "activated Core unit failed version/API verification; rolling back");
+        return rollback(host);
     }
 
     // A healthy first start would have cleared the pending update.
@@ -74,7 +79,7 @@ pub(crate) fn check_pending(host: &UpdateHost) -> Result<PendingCheck> {
             to = %pending.to_version,
             "new version did not become healthy on its first start; reverting"
         );
-        return rollback(host, &pending);
+        return rollback(host);
     }
 
     let window = Duration::from_secs(pending.health_window_secs.max(1));
@@ -140,13 +145,12 @@ fn mark_update_success(paths: &StatePaths, pending: &PendingUpdate) -> Result<()
     Ok(())
 }
 
-fn rollback(host: &UpdateHost, pending: &PendingUpdate) -> Result<PendingCheck> {
+fn rollback(host: &UpdateHost) -> Result<PendingCheck> {
     if !host.paths.update_previous_dir().exists() {
         tracing::error!("cannot roll back Core update: previous installation unit missing");
         unit_swap::forget_pending(&host.paths)?;
         return Ok(PendingCheck::NothingPending);
     }
-    tracing::warn!(restored = %pending.from_version, rejected = %pending.to_version, "reverting Core update");
     #[cfg(windows)]
     crate::core_update::schedule_rollback(&host.paths)?;
     #[cfg(not(windows))]
