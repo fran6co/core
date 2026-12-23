@@ -11,8 +11,8 @@ use anyhow::Context;
 use ed25519_dalek::VerifyingKey;
 use iroh::EndpointAddr;
 use iroh::endpoint::{
-    AfterHandshakeOutcome, BeforeConnectOutcome, Connection, EndpointHooks, RecvStream, SendStream,
-    Side,
+    AfterHandshakeOutcome, BeforeConnectOutcome, Connection, ConnectionError, EndpointHooks,
+    RecvStream, SendStream, Side,
 };
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
@@ -206,21 +206,46 @@ async fn write_response(send: &mut SendStream, ok: bool) -> anyhow::Result<()> {
     write_frame(send, if ok { b"ok" } else { b"no" }).await
 }
 
+/// Closes a connection on [`AUTH_ALPN`] whose grant was refused. It may
+/// overtake the answer.
+pub const CLOSE_GRANT_REFUSED: u32 = 401;
+
+#[derive(Debug, thiserror::Error)]
+pub enum AuthClientError {
+    /// The peer answered. It does not say whether the grant is out of date or
+    /// this node was removed.
+    #[error("the peer refused the grant")]
+    Refused,
+    #[error("no answer to the grant: {0:#}")]
+    NoAnswer(anyhow::Error),
+}
+
 /// Client side: authenticate with a network grant, then close.
 pub async fn run_auth_client(
     conn: &Connection,
     grant: NetworkGrant,
     _local_endpoint_hex: &str,
-) -> anyhow::Result<()> {
+) -> Result<(), AuthClientError> {
+    match present_grant(conn, grant).await {
+        Ok(answer) if answer == b"ok" => Ok(()),
+        Ok(_) => Err(AuthClientError::Refused),
+        Err(error) => Err(match conn.close_reason() {
+            Some(ConnectionError::ApplicationClosed(close))
+                if close.error_code == CLOSE_GRANT_REFUSED.into() =>
+            {
+                AuthClientError::Refused
+            }
+            _ => AuthClientError::NoAnswer(error),
+        }),
+    }
+}
+
+async fn present_grant(conn: &Connection, grant: NetworkGrant) -> anyhow::Result<Vec<u8>> {
     let (mut send, mut recv) = conn.open_bi().await.context("open auth stream")?;
     let payload = serde_json::to_vec(&AuthClientHello { grant })?;
     write_frame(&mut send, &payload).await?;
     send.finish()?;
-    let resp = read_frame(&mut recv, 64).await?;
-    if resp.as_slice() != b"ok" {
-        anyhow::bail!("auth rejected by peer");
-    }
-    Ok(())
+    read_frame(&mut recv, 64).await
 }
 
 /// Server handshake: verify signed grant for claimed network, then close.

@@ -15,9 +15,10 @@ use parking_lot::Mutex;
 use tokio::sync::watch;
 use uuid::Uuid;
 
-use super::auth::{AUTH_ALPN, AuthCache, run_auth_client};
+use super::auth::{AUTH_ALPN, AuthCache, AuthClientError, CLOSE_GRANT_REFUSED, run_auth_client};
 use super::grants::NetworkGrant;
 use super::membership::{DocsMembership, WeakDocsMembership};
+use super::missing_content::fetch_missing_content;
 
 /// Compute topic hash hex from network name + secret hex.
 pub fn topic_from_name_secret(network_name: &str, secret_hex: &str) -> String {
@@ -85,10 +86,14 @@ const MAX_CONCURRENT_DIALS: usize = 16;
 /// Presents this node's current grant to every peer. A coordinator also syncs
 /// the membership document with each of them, when it starts and after each
 /// removal. Peers that cannot be reached are tried again until they can.
+///
+/// Every node also asks the peers it has synced with for the membership content
+/// it still lacks.
 pub fn spawn_seed_auth(endpoint: Endpoint, auth: AuthCache, docs: &DocsMembership) {
     let mut grant_rx = docs.subscribe_grant();
     let mut published_rx = docs.subscribe_published();
     let stopping = docs.stopping();
+    let keep_content_complete = fetch_missing_content(endpoint.clone(), docs.downgrade());
     let mut peers = PeerAuthentication {
         endpoint,
         auth,
@@ -126,6 +131,7 @@ pub fn spawn_seed_auth(endpoint: Endpoint, auth: AuthCache, docs: &DocsMembershi
         tokio::select! {
             () = stopping.cancelled() => {}
             () = keep_authenticated => {}
+            () = keep_content_complete => {}
         }
     });
 }
@@ -166,14 +172,7 @@ impl PeerAuthentication {
         let now = Instant::now();
         let due: Vec<String> = peers
             .into_iter()
-            .filter(|peer| {
-                let sync_is_due = docs.awaits_sync(peer)
-                    && self
-                        .sync_attempts
-                        .get(peer)
-                        .is_none_or(|attempt| attempt.next <= now);
-                !self.presented.contains(peer) || sync_is_due
-            })
+            .filter(|peer| !self.presented.contains(peer) || self.sync_is_due(&docs, peer, now))
             .collect();
         drop(docs);
 
@@ -192,7 +191,8 @@ impl PeerAuthentication {
             let batch: Vec<EndpointId> = batch
                 .into_iter()
                 .flatten()
-                .filter(|peer| self.accept(&docs, peer))
+                .filter(|(peer, answer)| self.note_answer(&docs, peer, *answer))
+                .map(|(peer, _)| peer)
                 .collect();
             if !batch.is_empty()
                 && let Err(error) = docs.sync_with(batch).await
@@ -202,18 +202,35 @@ impl PeerAuthentication {
         }
     }
 
-    /// Records that `peer` accepted the grant, and returns whether to sync the
-    /// document with it.
-    fn accept(&mut self, docs: &DocsMembership, peer: &EndpointId) -> bool {
+    fn sync_is_due(&self, docs: &DocsMembership, peer: &str, now: Instant) -> bool {
+        docs.awaits_sync(peer)
+            && self
+                .sync_attempts
+                .get(peer)
+                .is_none_or(|attempt| attempt.next <= now)
+    }
+
+    /// Records what `peer` answered, and returns whether to sync the document
+    /// with it.
+    ///
+    /// A refusal does not stop that: this node's grant may be out of date
+    /// because it was restored from a backup, and only a sync brings the new
+    /// one. It lets nobody in: `peer` is still a member here, and each side
+    /// takes the connection only from those in its own [`AuthCache`].
+    fn note_answer(&mut self, docs: &DocsMembership, peer: &EndpointId, answer: Answer) -> bool {
         let id = peer.to_string();
-        self.auth.insert(id.clone(), self.network_id);
+        if answer == Answer::Accepted {
+            self.auth.insert(id.clone(), self.network_id);
+        }
         // In this order, so that a removal in the meantime wins.
         if docs.revoked_snapshot().contains(&id) {
             self.auth.remove_network(&id, self.network_id);
             return false;
         }
-        self.presented.insert(id.clone());
-        if !docs.awaits_sync(&id) {
+        if answer == Answer::Accepted {
+            self.presented.insert(id.clone());
+        }
+        if !self.sync_is_due(docs, &id, Instant::now()) {
             return false;
         }
         let now = Instant::now();
@@ -231,30 +248,46 @@ impl PeerAuthentication {
     }
 }
 
-/// The peer, if it accepted `grant`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Answer {
+    Accepted,
+    Refused,
+}
+
+/// The peer and what it answered to `grant`, if it did.
 async fn authenticate(
     endpoint: &Endpoint,
     peer: String,
     grant: &NetworkGrant,
     self_id: &str,
-) -> Option<EndpointId> {
+) -> Option<(EndpointId, Answer)> {
     let Ok(id) = peer.parse::<EndpointId>() else {
         tracing::warn!(%peer, "invalid peer endpoint id");
         return None;
     };
     let handshake = async {
         let conn = endpoint.connect(id, AUTH_ALPN).await?;
-        let accepted = run_auth_client(&conn, grant.clone(), self_id).await;
-        match accepted {
-            Ok(()) => conn.close(0u32.into(), b"auth_ok"),
-            Err(_) => conn.close(401u32.into(), b"auth_failed"),
+        match run_auth_client(&conn, grant.clone(), self_id).await {
+            Ok(()) => {
+                conn.close(0u32.into(), b"auth_ok");
+                Ok(Answer::Accepted)
+            }
+            Err(error) => {
+                conn.close(CLOSE_GRANT_REFUSED.into(), b"auth_failed");
+                match error {
+                    AuthClientError::Refused => Ok(Answer::Refused),
+                    AuthClientError::NoAnswer(error) => Err(error),
+                }
+            }
         }
-        accepted
     };
     match tokio::time::timeout(AUTHENTICATION_LIMIT, handshake).await {
-        Ok(Ok(())) => {
-            tracing::info!(%peer, "peer AUTH ok");
-            Some(id)
+        Ok(Ok(answer)) => {
+            match answer {
+                Answer::Accepted => tracing::info!(%peer, "peer AUTH ok"),
+                Answer::Refused => tracing::debug!(%peer, "peer AUTH refused"),
+            }
+            Some((id, answer))
         }
         Ok(Err(error)) => {
             tracing::debug!(?error, %peer, "peer AUTH failed");

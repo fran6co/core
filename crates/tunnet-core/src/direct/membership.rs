@@ -52,6 +52,7 @@ use crate::direct::grants::{
     sign_grant, sign_member_metadata, sign_member_record, sign_revocation, verify_genesis,
     verify_revocation, verifying_key_from_hex,
 };
+use crate::direct::missing_content::ContentRequests;
 use crate::direct::relay_docs::{
     KnownRelayConfig, RELAY_CONFIG_KEY, RelayConfigCell, SignedRelayConfig, persist_relay_config,
     sign_relay_config, verify_relay_config,
@@ -161,6 +162,19 @@ pub struct MembershipEntry {
 
 fn default_active() -> String {
     "active".into()
+}
+
+/// Everything filed where membership is derived from.
+fn membership_entries() -> [Query; 3] {
+    [
+        Query::all().key_exact(epoch_key()).build(),
+        Query::all().key_prefix(REVOCATIONS_PREFIX).build(),
+        Query::all().key_prefix(PEERS_PREFIX).build(),
+    ]
+}
+
+fn decides_membership(key: &[u8]) -> bool {
+    EntryKey::parse(key).is_ok_and(|key| !matches!(key, EntryKey::Metadata(_)))
 }
 
 fn genesis_key() -> Bytes {
@@ -316,8 +330,11 @@ struct DocsInner {
     /// When the coordinator last had something for every peer to receive: as it
     /// started, or after a removal.
     published: tokio::sync::watch::Sender<SystemTime>,
-    /// Peers that have completed a sync begun after `published`.
+    /// Peers that have completed a sync begun after `published`. They may still
+    /// lack the content, which each asks for by itself until it has an answer:
+    /// see [`crate::direct::missing_content`].
     reached: Mutex<HashSet<String>>,
+    content_requests: Arc<ContentRequests>,
     /// See [`DocsMembership::sign_exclusively`].
     signing: tokio::sync::Mutex<()>,
     rebuild_order: Mutex<RebuildOrder>,
@@ -545,6 +562,7 @@ impl DocsMembership {
                 relay_publish: tokio::sync::Mutex::new(()),
                 published: tokio::sync::watch::Sender::new(SystemTime::now()),
                 reached: Mutex::default(),
+                content_requests: Arc::default(),
                 signing: tokio::sync::Mutex::new(()),
                 rebuild_order: Mutex::default(),
                 stopping: tokio_util::sync::CancellationToken::new(),
@@ -601,6 +619,7 @@ impl DocsMembership {
         // the event stream.
         let bg = membership.downgrade();
         let cancel = membership.inner.stopping.clone();
+        let content_requests = membership.content_requests();
         tokio::spawn(async move {
             let mut kick_tick = tokio::time::interval(std::time::Duration::from_secs(5));
             tokio::pin!(events);
@@ -610,10 +629,13 @@ impl DocsMembership {
                     _ = cancel.cancelled() => break,
                     ev = events.next() => {
                         if let Some(Ok(LiveEvent::SyncFinished(sync))) = &ev
-                            && sync.result.is_ok()
                             && let Some(bg) = bg.upgrade()
                         {
-                            bg.note_sync(&sync.peer, sync.started);
+                            if sync.result.is_ok() {
+                                bg.note_sync(&sync.peer, sync.started);
+                            }
+                            // One that failed may have brought entries as well.
+                            bg.inner.content_requests.ask(sync.peer);
                         }
                         match ev {
                             Some(Ok(LiveEvent::InsertLocal { .. }))
@@ -622,19 +644,9 @@ impl DocsMembership {
                             | Some(Ok(LiveEvent::PendingContentReady))
                             | Some(Ok(LiveEvent::SyncFinished(_))) => {
                                 let Some(bg) = bg.upgrade() else { break };
-                                let resync = async {
-                                    if let Err(e) = bg.rebuild_from_doc().await {
-                                        tracing::debug!(?e, "docs membership rebuild");
-                                        return;
-                                    }
-                                    bg.project_runtime(&auth, &routes, &acl, &policy);
-                                    if let Err(e) = bg.sync_firewall_policy().await {
-                                        tracing::debug!(?e, "docs firewall policy sync");
-                                    }
-                                };
                                 tokio::select! {
                                     _ = cancel.cancelled() => break,
-                                    () = resync => {}
+                                    () = bg.resync(&auth, &routes, &acl, &policy) => {}
                                 }
                             }
                             Some(Ok(LiveEvent::NeighborUp(pk))) => {
@@ -648,6 +660,13 @@ impl DocsMembership {
                                 break;
                             }
                             None => break,
+                        }
+                    }
+                    () = content_requests.fetched() => {
+                        let Some(bg) = bg.upgrade() else { break };
+                        tokio::select! {
+                            _ = cancel.cancelled() => break,
+                            () = bg.resync(&auth, &routes, &acl, &policy) => {}
                         }
                     }
                     _ = kick_tick.tick() => {
@@ -669,6 +688,24 @@ impl DocsMembership {
             .await
             .context("start syncing the membership document")?;
         Ok((membership, replica.created_ticket, replica.namespace))
+    }
+
+    /// Applies what the document now says, here and to the rest of the node.
+    async fn resync(
+        &self,
+        auth: &AuthCache,
+        routes: &RoutingTable,
+        acl: &AclEngine,
+        policy: &tunnet_common::policy::PolicyBundle,
+    ) {
+        if let Err(e) = self.rebuild_from_doc().await {
+            tracing::debug!(?e, "docs membership rebuild");
+            return;
+        }
+        self.project_runtime(auth, routes, acl, policy);
+        if let Err(e) = self.sync_firewall_policy().await {
+            tracing::debug!(?e, "docs firewall policy sync");
+        }
     }
 
     pub async fn publish_genesis(&self, genesis: &Genesis) -> anyhow::Result<()> {
@@ -1199,11 +1236,7 @@ impl DocsMembership {
         };
         let mut derivation =
             MembershipDerivation::new(genesis, coordinator, Timestamp::now(), held);
-        for query in [
-            Query::all().key_exact(epoch_key()),
-            Query::all().key_prefix(REVOCATIONS_PREFIX),
-            Query::all().key_prefix(PEERS_PREFIX),
-        ] {
+        for query in membership_entries() {
             self.inner
                 .reader
                 .visit(
@@ -1539,6 +1572,27 @@ impl DocsMembership {
         }
     }
 
+    pub(super) fn content_requests(&self) -> Arc<ContentRequests> {
+        self.inner.content_requests.clone()
+    }
+
+    pub(super) fn coordinator(&self) -> Option<EndpointId> {
+        self.inner.coordinator_endpoint_id.as_ref()?.parse().ok()
+    }
+
+    pub(super) fn blobs(&self) -> FsStore {
+        self.inner.reader.blobs().clone()
+    }
+
+    /// Content that decides who is a member, and that this node holds only the
+    /// entries of.
+    pub(super) async fn missing_content(&self) -> anyhow::Result<Vec<iroh_blobs::Hash>> {
+        self.inner
+            .reader
+            .missing(membership_entries(), decides_membership)
+            .await
+    }
+
     /// Syncs the document with `peers`. iroh-docs adds the few it remembers,
     /// and never tries again those that do not answer.
     pub(crate) async fn sync_with(&self, peers: Vec<EndpointId>) -> anyhow::Result<()> {
@@ -1754,6 +1808,9 @@ impl crate::direct::join::JoinPublisher for DocsMembership {
 #[cfg(test)]
 mod tests {
     use iroh::Endpoint;
+    use iroh::address_lookup::memory::MemoryLookup;
+    use iroh::protocol::Router;
+    use iroh_blobs::BlobsProtocol;
 
     use super::*;
     use crate::acl::SelfIdentity;
@@ -1761,12 +1818,15 @@ mod tests {
     use crate::direct::grants::{
         GENESIS_SCHEMA_VERSION, generate_coordinator_keypair, sign_genesis,
     };
+    use crate::direct::missing_content::fetch_missing_content;
     use crate::identity::AgentIdentity;
 
     /// A coordinator whose membership was only opened: it has no background
     /// task, so nothing but the test changes what it holds.
     struct OpenedCoordinator {
         _state_dir: tempfile::TempDir,
+        endpoint: Endpoint,
+        lookup: MemoryLookup,
         docs: DocsMembership,
         genesis: Genesis,
     }
@@ -1838,8 +1898,10 @@ mod tests {
                 created_at: now,
             };
 
+            let lookup = MemoryLookup::new();
             let endpoint = Endpoint::builder(iroh::endpoint::presets::Minimal)
                 .secret_key(iroh::SecretKey::from_bytes(&identity.secret_bytes))
+                .address_lookup(lookup.clone())
                 .bind()
                 .await
                 .unwrap();
@@ -1848,7 +1910,7 @@ mod tests {
             let blobs = FsStore::load(&blobs_dir).await.unwrap();
             let gossip = Gossip::builder().spawn(endpoint.clone());
             let docs = Docs::memory()
-                .spawn(endpoint, (*blobs).clone(), gossip.clone())
+                .spawn(endpoint.clone(), (*blobs).clone(), gossip.clone())
                 .await
                 .unwrap();
             let routes = RoutingTable::new();
@@ -1886,6 +1948,8 @@ mod tests {
             .unwrap();
             Self {
                 _state_dir: state_dir,
+                endpoint,
+                lookup,
                 docs,
                 genesis,
             }
@@ -1893,8 +1957,13 @@ mod tests {
 
         async fn admit(&self, hostname: &str, host: u32) -> String {
             let endpoint_id = AgentIdentity::generate().endpoint_id_hex();
+            self.admit_endpoint(&endpoint_id, hostname, host).await;
+            endpoint_id
+        }
+
+        async fn admit_endpoint(&self, endpoint_id: &str, hostname: &str, host: u32) {
             let entry = MembershipEntry {
-                endpoint_id: endpoint_id.clone(),
+                endpoint_id: endpoint_id.into(),
                 hostname: hostname.into(),
                 ipv4: address(&self.genesis, host),
                 tags: vec![],
@@ -1904,7 +1973,6 @@ mod tests {
                 ssh_host_key: None,
             };
             self.docs.admit_peer(&entry).await.unwrap();
-            endpoint_id
         }
 
         fn is_member(&self, endpoint_id: &str) -> bool {
@@ -1927,6 +1995,57 @@ mod tests {
 
         assert!(coordinator.is_member(&alice));
         assert_eq!(docs.network_epoch(), 1);
+    }
+
+    #[tokio::test]
+    async fn missing_content_needs_no_other_sync_when_the_first_attempt_fails() {
+        let node = OpenedCoordinator::new().await;
+        let content = b"a statement about someone";
+        let peer_dir = tempfile::tempdir().unwrap();
+        let peer_blobs = FsStore::load(peer_dir.path()).await.unwrap();
+        let hash = peer_blobs.add_bytes(&content[..]).await.unwrap().hash;
+        let peer = Endpoint::builder(iroh::endpoint::presets::Minimal)
+            .bind()
+            .await
+            .unwrap();
+        let router = Router::builder(peer.clone())
+            .accept(iroh_blobs::ALPN, BlobsProtocol::new(&peer_blobs, None))
+            .spawn();
+        node.admit_endpoint(&peer.id().to_string(), "peer", 2).await;
+        let inner = &node.docs.inner;
+        inner
+            .doc
+            .set_hash(
+                inner.author,
+                format!("{REVOCATIONS_PREFIX}{}", endpoint(7)),
+                hash,
+                content.len() as u64,
+            )
+            .await
+            .unwrap();
+        assert_eq!(node.docs.missing_content().await.unwrap(), [hash]);
+
+        // What one completed sync leaves behind.
+        inner.content_requests.ask(peer.id());
+        let give_an_address_later = async {
+            // Not needed to pass: it lets the first attempt fail.
+            tokio::time::sleep(std::time::Duration::from_secs(4)).await;
+            assert!(!node.docs.blobs().has(hash).await.unwrap());
+            node.lookup.add_endpoint_info(peer.addr());
+            inner.content_requests.fetched().await;
+        };
+        tokio::select! {
+            () = fetch_missing_content(node.endpoint.clone(), node.docs.downgrade()) => {
+                panic!("stopped fetching while the membership is in use")
+            }
+            fetched = tokio::time::timeout(
+                std::time::Duration::from_secs(90),
+                give_an_address_later,
+            ) => fetched.expect("the content must be fetched"),
+        }
+
+        assert!(node.docs.missing_content().await.unwrap().is_empty());
+        router.shutdown().await.unwrap();
     }
 
     fn address(genesis: &Genesis, host: u32) -> Ipv4Addr {

@@ -1,10 +1,12 @@
 //! The only way membership code reads content from the shared document.
 
+use std::collections::HashSet;
 use std::time::{Duration, Instant};
 
 use anyhow::Context;
 use bytes::Bytes;
 use futures_util::StreamExt;
+use iroh_blobs::Hash;
 use iroh_blobs::api::blobs::BlobStatus;
 use iroh_blobs::store::fs::FsStore;
 use iroh_docs::api::Doc;
@@ -77,6 +79,39 @@ impl DocumentReader {
             |_, content| visit(content?),
         )
         .await
+    }
+
+    /// The content that entries matching `queries` lack, if `select` accepts
+    /// their key.
+    pub(super) async fn missing(
+        &self,
+        queries: impl IntoIterator<Item = Query>,
+        select: impl Fn(&[u8]) -> bool,
+    ) -> anyhow::Result<Vec<Hash>> {
+        let mut missing = HashSet::new();
+        for query in queries {
+            let entries = self
+                .doc
+                .get_many(query)
+                .await
+                .context("query membership document")?;
+            tokio::pin!(entries);
+            while let Some(entry) = entries.next().await {
+                let entry = entry.context("read membership document entry")?;
+                // An honest writer states the real length.
+                if select(entry.key())
+                    && entry.content_len() <= MAX_CONTENT_LEN
+                    && matches!(self.content(&entry).await?, Err(EntryRejection::NotArrived))
+                {
+                    missing.insert(entry.content_hash());
+                }
+            }
+        }
+        Ok(missing.into_iter().collect())
+    }
+
+    pub(super) fn blobs(&self) -> &FsStore {
+        &self.blobs
     }
 
     /// The length claimed by the entry is its writer's choice, so only the size
