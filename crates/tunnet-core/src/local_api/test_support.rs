@@ -83,7 +83,7 @@ impl ApiFixture {
             serves: node.serves.clone(),
             tunnels: node.tunnels.clone(),
             send: node.send.clone(),
-            uploads: UploadArea::open(&node.paths),
+            uploads: UploadArea::open(&node.paths, rights),
             data_plane: Arc::new(NoDaemon),
             bootstrap: Arc::new(NoDaemon),
             events: tokio::sync::broadcast::channel(16).0,

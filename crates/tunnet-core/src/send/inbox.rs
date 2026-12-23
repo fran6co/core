@@ -97,12 +97,57 @@ impl InboxError {
 pub struct InboxPolicy {
     rights: ProcessRights,
     rules: InboxRules,
-    default: PathBuf,
-    /// The directory that `default` led to when it was first accepted.
-    #[cfg(unix)]
-    default_target: OnceLock<PathBuf>,
+    default: DaemonDir,
     #[cfg(unix)]
     look: unix::Look,
+}
+
+/// A directory that a privileged process makes for itself, and uses only while
+/// nobody but an administrator can change it or what it leads to.
+#[derive(Debug, Clone)]
+pub(super) struct DaemonDir {
+    path: PathBuf,
+    /// The directory that `path` led to when it was first accepted.
+    #[cfg(unix)]
+    accepted: OnceLock<PathBuf>,
+    #[cfg(unix)]
+    look: unix::Look,
+}
+
+impl DaemonDir {
+    pub(super) fn new(path: PathBuf) -> Self {
+        Self {
+            path,
+            #[cfg(unix)]
+            accepted: OnceLock::new(),
+            #[cfg(unix)]
+            look: unix::look,
+        }
+    }
+
+    pub(super) fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// Creates the directory if it is missing, and returns the path to use.
+    fn prepare(&self) -> Result<PathBuf, InboxError> {
+        #[cfg(unix)]
+        {
+            if let Some(accepted) = self.accepted.get() {
+                return unix::prepare_accepted(accepted, self.look);
+            }
+            let target = unix::prepare_default(&self.path, self.look)?;
+            let _ = self.accepted.set(target.clone());
+            Ok(target)
+        }
+        #[cfg(windows)]
+        windows::prepare_default(&self.path)
+    }
+
+    #[cfg(all(test, unix))]
+    pub(super) fn with_look(self, look: unix::Look) -> Self {
+        Self { look, ..self }
+    }
 }
 
 impl InboxPolicy {
@@ -117,24 +162,22 @@ impl InboxPolicy {
         Self {
             rights,
             rules: InboxRules::LOCAL,
-            default,
-            #[cfg(unix)]
-            default_target: OnceLock::new(),
+            default: DaemonDir::new(default),
             #[cfg(unix)]
             look: unix::look,
         }
     }
 
     pub fn default_inbox(&self) -> &Path {
-        &self.default
+        self.default.path()
     }
 
     /// The setting to keep for a chosen inbox: `None` for the default one, and
     /// otherwise, in a privileged process, the path that was checked.
     pub(super) fn choose(&self, inbox: PathBuf) -> Result<Option<PathBuf>, InboxError> {
-        let chosen = Some(inbox).filter(|inbox| *inbox != self.default);
+        let chosen = Some(inbox).filter(|inbox| inbox != self.default.path());
         let checked = match &chosen {
-            Some(inbox) => self.prepare(Some(inbox)).map(Some),
+            Some(inbox) => self.prepare(inbox).map(Some),
             None => self.prepare_again(None).map(|_| None),
         };
         match self.rights {
@@ -146,46 +189,29 @@ impl InboxPolicy {
     /// Like [`Self::prepare`], for the inbox in force. A privileged process only
     /// accepts the very directory it accepted before, not where it leads now.
     pub(super) fn prepare_again(&self, inbox: Option<&Path>) -> Result<PathBuf, InboxError> {
-        #[cfg(unix)]
-        if self.rights == ProcessRights::Privileged {
-            self.check_rules(inbox)?;
-            let accepted = inbox.or(self.default_target.get().map(PathBuf::as_path));
-            if let Some(accepted) = accepted {
-                return unix::prepare_accepted(accepted, self.look);
+        match (self.rights, inbox) {
+            (ProcessRights::Privileged, None) => self.default.prepare(),
+            #[cfg(unix)]
+            (ProcessRights::Privileged, Some(accepted)) if self.rules == InboxRules::Unix => {
+                unix::prepare_accepted(accepted, self.look)
             }
+            _ => self.prepare(inbox.unwrap_or(self.default.path())),
         }
-        let target = self.prepare(inbox)?;
-        #[cfg(unix)]
-        if inbox.is_none() {
-            let _ = self.default_target.set(target.clone());
-        }
-        Ok(target)
     }
 
-    fn check_rules(&self, inbox: Option<&Path>) -> Result<(), InboxError> {
-        if self.rules == InboxRules::Windows && inbox.is_some() {
-            return Err(InboxError::NotTheDefault(self.default.clone()));
-        }
-        Ok(())
-    }
-
-    /// Creates `inbox`, or the default one, if it is missing, and returns the
-    /// path to write to. In a privileged process that path contains no link,
-    /// and only an administrator can change what it leads to.
-    fn prepare(&self, inbox: Option<&Path>) -> Result<PathBuf, InboxError> {
+    /// Creates `inbox` if it is missing, and returns the path to write to. In a
+    /// privileged process that path contains no link, and only an administrator
+    /// can change what it leads to.
+    fn prepare(&self, inbox: &Path) -> Result<PathBuf, InboxError> {
         if self.rights == ProcessRights::Ordinary {
-            let inbox = inbox.unwrap_or(&self.default);
             std::fs::create_dir_all(inbox).map_err(InboxError::io(inbox))?;
             return Ok(inbox.to_path_buf());
         }
-        self.check_rules(inbox)?;
         #[cfg(unix)]
-        return match inbox {
-            Some(inbox) => unix::prepare(inbox, self.look),
-            None => unix::prepare_default(&self.default, self.look),
-        };
-        #[cfg(windows)]
-        windows::prepare_default(&self.default)
+        if self.rules == InboxRules::Unix {
+            return unix::prepare(inbox, self.look);
+        }
+        Err(InboxError::NotTheDefault(self.default.path.clone()))
     }
 
     /// Creates a directory for received files. Fails if anything has the name.
@@ -211,7 +237,11 @@ impl InboxPolicy {
     /// Reads owners and modes through `look`, so that a test can pass for root.
     #[cfg(all(test, unix))]
     pub(super) fn with_look(self, look: unix::Look) -> Self {
-        Self { look, ..self }
+        Self {
+            look,
+            default: self.default.with_look(look),
+            ..self
+        }
     }
 
     #[cfg(all(test, unix))]
@@ -231,7 +261,7 @@ fn home_inbox() -> PathBuf {
 }
 
 #[cfg(all(test, unix))]
-pub(super) use unix::look_as_root;
+pub(super) use unix::{Look, look_as_root};
 
 #[cfg(test)]
 mod tests;

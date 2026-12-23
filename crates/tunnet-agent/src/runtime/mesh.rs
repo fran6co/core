@@ -469,7 +469,7 @@ pub(crate) async fn start_mesh(
             serves: node.serves.clone(),
             tunnels: node.tunnels.clone(),
             send: node.send.clone(),
-            uploads: tunnet_core::UploadArea::open(&node.paths),
+            uploads: tunnet_core::UploadArea::open(&node.paths, args.rights),
             data_plane: data_plane_control.clone(),
             bootstrap,
             events: events_tx.clone(),

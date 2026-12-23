@@ -111,7 +111,7 @@ async fn an_uploaded_directory_is_not_held_in_memory() {
     )
     .await
     .unwrap();
-    let area = UploadArea::open(&paths);
+    let area = UploadArea::open(&paths, ProcessRights::Ordinary);
 
     for content_key in [None, Some("5a".repeat(32))] {
         send.set_content_key(content_key.clone());

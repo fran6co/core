@@ -19,6 +19,7 @@ use tunnet_common::upload::{MAX_UPLOAD_HEADER_BYTES, SendContent, SendFileReques
 use uuid::Uuid;
 
 use super::disk::{DiskSpace, create_private_dir, disk_space};
+use super::inbox::{DaemonDir, ProcessRights};
 use super::received_name::{NameRules, UnsafeName, check_received_name};
 use super::{SendManager, TransferRecord};
 use crate::state::StatePaths;
@@ -100,22 +101,42 @@ impl Limits {
 
 /// Where uploads are received.
 pub struct UploadArea {
-    pub(super) dir: PathBuf,
+    rights: ProcessRights,
+    pub(super) dir: DaemonDir,
     pub(super) slots: Arc<Semaphore>,
     pub(super) limits: Limits,
 }
 
 impl UploadArea {
     /// Removes what an earlier run of the daemon left behind.
-    pub fn open(paths: &StatePaths) -> Self {
+    pub fn open(paths: &StatePaths, rights: ProcessRights) -> Self {
+        let area = Self::new(paths, rights);
+        area.remove_leftovers();
+        area
+    }
+
+    fn new(paths: &StatePaths, rights: ProcessRights) -> Self {
         let dir = paths.uploads_dir();
-        let dir = std::path::absolute(&dir).unwrap_or(dir);
-        remove_dir(&dir);
         Self {
-            dir,
+            rights,
+            dir: DaemonDir::new(std::path::absolute(&dir).unwrap_or(dir)),
             slots: Arc::new(Semaphore::new(MAX_UPLOADS)),
             limits: Limits::default(),
         }
+    }
+
+    fn remove_leftovers(&self) {
+        let _ = self.rights;
+        remove_dir(self.dir.path());
+    }
+
+    /// Opens the area as root would, if `look` shows the files as root's.
+    #[cfg(all(test, unix))]
+    pub(super) fn open_as_root(paths: &StatePaths, look: super::inbox::Look) -> Self {
+        let mut area = Self::new(paths, ProcessRights::Privileged);
+        area.dir = area.dir.with_look(look);
+        area.remove_leftovers();
+        area
     }
 
     /// Receives an upload in the format of [`tunnet_common::upload`], and offers
@@ -140,7 +161,7 @@ impl UploadArea {
         send.resolve_targets(&request.target)
             .map_err(UploadError::Target)?;
 
-        let mut upload = StagedUpload::create(&self.dir, self.limits, slot)?;
+        let mut upload = StagedUpload::create(self.dir.path(), self.limits, slot)?;
         match request.content {
             SendContent::File { size } => {
                 upload.receive_file(None, size, &mut body).await?;

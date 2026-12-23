@@ -200,7 +200,10 @@ type Body = stream::BoxStream<'static, Result<Bytes, Infallible>>;
 impl Uploads {
     async fn spawn() -> Self {
         let (sender, receiver) = Node::spawn_pair().await;
-        let area = UploadArea::open(&StatePaths::from_dir(sender.tmp.path().join("state")));
+        let area = UploadArea::open(
+            &StatePaths::from_dir(sender.tmp.path().join("state")),
+            ProcessRights::Ordinary,
+        );
         std::fs::create_dir(sender.tmp.path().join("state")).unwrap();
         Self {
             sender,
@@ -229,7 +232,10 @@ fn staged_files(area: &UploadArea) -> Vec<PathBuf> {
         let entries = std::fs::read_dir(dir).into_iter().flatten();
         entries.map(|entry| entry.unwrap().path()).collect()
     };
-    list(&area.dir).iter().flat_map(|dir| list(dir)).collect()
+    list(area.dir.path())
+        .iter()
+        .flat_map(|dir| list(dir))
+        .collect()
 }
 
 /// Checks that no upload is stored or became a transfer, once all have ended.
@@ -238,7 +244,7 @@ async fn expect_nothing_left(area: &UploadArea, sender: &Node, receiver: &Node) 
     let _all = tokio::time::timeout(Duration::from_secs(20), all)
         .await
         .expect("every upload ends");
-    if let Ok(mut left) = std::fs::read_dir(&area.dir) {
+    if let Ok(mut left) = std::fs::read_dir(area.dir.path()) {
         assert!(left.next().is_none(), "{:?}", staged_files(area));
     }
     for node in [sender, receiver] {
@@ -473,7 +479,7 @@ async fn uploads_of_an_earlier_run_are_removed_at_start() {
     std::fs::create_dir_all(&left).unwrap();
     std::fs::write(left.join("0"), "secret").unwrap();
 
-    UploadArea::open(&paths);
+    UploadArea::open(&paths, ProcessRights::Ordinary);
 
     assert!(!paths.uploads_dir().exists());
 }
