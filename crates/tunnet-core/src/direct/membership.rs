@@ -239,6 +239,17 @@ pub struct DocsMembership {
     inner: Arc<DocsInner>,
 }
 
+/// Keeps overlapping rebuilds from undoing each other. Rebuilds are numbered as
+/// they start reading; zero means none.
+///
+/// Not a lock held while reading: iroh-docs never answers a query that is still
+/// queued when it shuts down, and every later rebuild would then wait forever.
+#[derive(Default)]
+struct RebuildOrder {
+    last_started: u64,
+    last_applied: u64,
+}
+
 struct DocsInner {
     docs: Docs,
     gossip: Gossip,
@@ -280,6 +291,7 @@ struct DocsInner {
     relay_publish: tokio::sync::Mutex<()>,
     /// Serialises kicks so concurrent kicks cannot reuse an epoch or sequence.
     kick_lock: tokio::sync::Mutex<()>,
+    rebuild_order: Mutex<RebuildOrder>,
     /// Stops the live-event task, including work in flight, at node shutdown.
     live_events: tokio_util::sync::CancellationToken,
 }
@@ -484,6 +496,7 @@ impl DocsMembership {
                 relay_runtime,
                 relay_publish: tokio::sync::Mutex::new(()),
                 kick_lock: tokio::sync::Mutex::new(()),
+                rebuild_order: Mutex::default(),
                 live_events: tokio_util::sync::CancellationToken::new(),
             }),
         };
@@ -963,7 +976,24 @@ impl DocsMembership {
         Ok(())
     }
 
+    /// Derives membership from the document and applies it.
     pub async fn rebuild_from_doc(&self) -> anyhow::Result<()> {
+        let started_before = self.inner.rebuild_order.lock().last_started;
+        while !self.try_rebuild(started_before).await? {}
+        Ok(())
+    }
+
+    /// Whether membership now reflects the document as it was when the rebuild
+    /// numbered `started_before` was the latest to have started, or newer.
+    ///
+    /// What a rebuild applies depends on what the node held when it began, so
+    /// it applies nothing if another one has changed that in the meantime.
+    async fn try_rebuild(&self, started_before: u64) -> anyhow::Result<bool> {
+        let (rebuild, applied_at_start) = {
+            let mut order = self.inner.rebuild_order.lock();
+            order.last_started += 1;
+            (order.last_started, order.last_applied)
+        };
         let coord_vk = verifying_key_from_hex(&self.inner.coordinator_verifying_key)
             .context("coordinator verifying key")?;
 
@@ -1083,6 +1113,11 @@ impl DocsMembership {
                 );
             }
         }
+        let mut order = self.inner.rebuild_order.lock();
+        if order.last_applied != applied_at_start {
+            return Ok(order.last_applied > started_before);
+        }
+        order.last_applied = rebuild;
         *self.inner.members.lock() = map;
         *self.inner.revoked.lock() = revoked;
         if epoch > 0 {
@@ -1091,7 +1126,7 @@ impl DocsMembership {
         if let Some(record) = adopted_self {
             self.adopt_self_record(&record);
         }
-        Ok(())
+        Ok(true)
     }
 
     /// What this node knows about the network relay config.
