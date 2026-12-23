@@ -47,9 +47,11 @@ mod ssh;
 #[cfg(feature = "updater")]
 mod auto_update;
 #[cfg(feature = "updater")]
-mod cmds_update;
-#[cfg(feature = "updater")]
 mod core_update;
+#[cfg(feature = "updater")]
+mod unit_swap;
+#[cfg(feature = "updater")]
+mod update_host;
 
 #[cfg(feature = "local-api")]
 mod api_bootstrap;
@@ -110,7 +112,7 @@ use clap::Parser;
 pub fn run_cli() {
     install_crypto_provider();
 
-    #[cfg(feature = "updater")]
+    #[cfg(all(feature = "updater", windows))]
     match crate::core_update::maybe_run_activation_worker() {
         Ok(true) => return,
         Ok(false) => {}

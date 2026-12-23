@@ -36,6 +36,16 @@ pub fn atomic_copy(source: impl AsRef<Path>, destination: impl AsRef<Path>) -> i
     Ok(copied)
 }
 
+/// Makes files created, renamed or removed in `directory` stay so after a power
+/// cut. Windows has no equivalent, so there it does nothing.
+pub fn sync_directory(directory: impl AsRef<Path>) -> io::Result<()> {
+    #[cfg(unix)]
+    fs::File::open(directory)?.sync_all()?;
+    #[cfg(not(unix))]
+    let _ = directory;
+    Ok(())
+}
+
 fn write_with_options(options: OpenOptions, path: &Path, contents: &[u8]) -> io::Result<()> {
     let mut file = options.open(path)?;
     file.write_all(contents)?;

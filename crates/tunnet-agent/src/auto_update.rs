@@ -1,18 +1,20 @@
+use std::path::Path;
 use std::time::Duration;
 
-use anyhow::{Context, Result};
+use anyhow::{Result, anyhow, ensure};
 use serde::{Deserialize, Serialize};
+use tokio::sync::Notify;
+use tokio::time::Instant;
 use tunnet_core::StatePaths;
 
-#[cfg(not(windows))]
-use crate::cmds_update::apply_service_reload;
+use crate::unit_swap;
+use crate::update_host::UpdateHost;
 
-const DEFAULT_HEALTH_SECS: u64 = 30;
+/// How long a new version has to load its network and stay up.
+const HEALTH_WINDOW_SECS: u64 = 30;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-struct PendingUpdate {
-    #[serde(with = "jiff::fmt::serde::timestamp::second::required")]
-    installed_at_unix: jiff::Timestamp,
+pub(crate) struct PendingUpdate {
     from_version: String,
     to_version: String,
     api_version: u32,
@@ -20,204 +22,215 @@ struct PendingUpdate {
     boots: u32,
 }
 
-pub fn on_agent_start(paths: &StatePaths) -> Result<()> {
-    let pending_path = paths.update_pending_file();
-    if !pending_path.exists() {
-        return Ok(());
+impl PendingUpdate {
+    pub(crate) fn new(from: &str, to: &str, target_api_version: u32) -> Self {
+        Self {
+            from_version: from.into(),
+            to_version: to.into(),
+            api_version: target_api_version,
+            health_window_secs: HEALTH_WINDOW_SECS,
+            boots: 0,
+        }
     }
+}
 
-    let mut pending: PendingUpdate =
-        serde_json::from_slice(&std::fs::read(&pending_path).context("read update pending")?)
-            .context("parse update pending")?;
+/// What a starting daemon finds out about an update installed before it.
+pub(crate) enum PendingCheck {
+    NothingPending,
+    /// This is the update's first start.
+    OnTrial(Trial),
+    /// The previous version is installed again, and the service is restarting
+    /// into it. This process must not go on.
+    RolledBack,
+}
 
-    if pending.to_version != env!("CARGO_PKG_VERSION")
-        || pending.api_version != tunnet_common::local_api::API_VERSION
-    {
-        tracing::error!(expected = %pending.to_version, running = env!("CARGO_PKG_VERSION"), "activated Core unit failed version/API verification; rolling back");
-        rollback(paths, &pending)?;
-        return Ok(());
+/// Checks the pending update, if any. Every call counts as a start, so a
+/// process makes it once, before loading the network: a version that fails to
+/// load must have been counted to be rolled back at its next start.
+///
+/// A record concerns the version it replaced and the one on trial. Any other
+/// version was installed by a person since, and is left alone.
+///
+/// An error means that the update can be neither tried nor undone. The running
+/// version goes on without a trial, and every later start tries again.
+pub(crate) fn check_pending(host: &UpdateHost) -> Result<PendingCheck> {
+    let record = host.paths.update_pending_file();
+    if !record.exists() {
+        return Ok(PendingCheck::NothingPending);
     }
-
-    let elapsed = jiff::Timestamp::now()
-        .duration_since(pending.installed_at_unix)
-        .as_secs()
-        .max(0) as u64;
-    let window = pending.health_window_secs.max(1);
-
-    pending.boots = pending.boots.saturating_add(1);
-    write_pending(paths, &pending)?;
-
-    if pending.boots > 1 && elapsed < window {
-        tracing::error!(
-            boots = pending.boots,
-            elapsed_secs = elapsed,
-            window_secs = window,
+    let mut pending = match read_pending(&record) {
+        Ok(pending) => pending,
+        Err(error) => {
+            tracing::error!(?error, "the record of a pending update is unreadable");
+            return check_without_record(host);
+        }
+    };
+    if host.version != pending.to_version {
+        if host.version == pending.from_version {
+            return rollback(host);
+        }
+        tracing::warn!(
+            running = %host.version,
             from = %pending.from_version,
             to = %pending.to_version,
-            "new version unstable within health window; reverting"
+            "another version was installed since the update; dropping its record"
         );
-        rollback(paths, &pending)?;
-        return Ok(());
+        return abandon(host);
     }
 
-    if elapsed >= window {
-        mark_update_success(paths, &pending)?;
-        return Ok(());
+    if pending.api_version != tunnet_common::local_api::API_VERSION {
+        tracing::error!(version = %host.version, "the new version has another API version than announced; rolling back");
+        return rollback(host);
+    }
+    // A healthy first start would have cleared the pending update.
+    if pending.boots > 0 {
+        tracing::error!(
+            from = %pending.from_version,
+            to = %pending.to_version,
+            "the new version did not become healthy on its first start; rolling back"
+        );
+        return rollback(host);
+    }
+    pending.boots = 1;
+    if let Err(error) = write_pending(&host.paths, &pending) {
+        tracing::error!(
+            ?error,
+            "the first start of the new version cannot be counted; rolling back"
+        );
+        return rollback(host);
     }
 
-    let remaining = window - elapsed;
-    let paths = paths.clone();
-    let pending_clone = pending.clone();
-    tokio::spawn(async move {
-        tokio::time::sleep(Duration::from_secs(remaining)).await;
-        if let Err(e) = mark_update_success(&paths, &pending_clone) {
-            tracing::warn!(?e, "failed to clear update pending after health window");
-        } else {
-            tracing::info!(
-                to = %pending_clone.to_version,
-                "auto-update healthy; previous binary discarded"
-            );
-            crate::core_update::publish_complete().await;
-        }
-    });
-
-    Ok(())
+    let window = Duration::from_secs(pending.health_window_secs.max(1));
+    Ok(PendingCheck::OnTrial(Trial {
+        paths: host.paths.clone(),
+        pending,
+        window,
+        deadline: Instant::now() + window,
+    }))
 }
 
-fn mark_update_success(paths: &StatePaths, pending: &PendingUpdate) -> Result<()> {
-    let pending_path = paths.update_pending_file();
-    if !pending_path.exists() {
-        return Ok(());
-    }
-    if let Ok(bytes) = std::fs::read(&pending_path)
-        && let Ok(current) = serde_json::from_slice::<PendingUpdate>(&bytes)
-        && current.to_version != pending.to_version
-    {
-        return Ok(());
-    }
-    let _ = std::fs::remove_file(&pending_path);
-    let prev = paths.update_previous_dir();
-    if prev.exists() {
-        let _ = std::fs::remove_dir_all(&prev);
-    }
-    Ok(())
-}
-
-fn rollback(paths: &StatePaths, pending: &PendingUpdate) -> Result<()> {
-    #[cfg(windows)]
-    {
-        let _ = pending;
-        crate::core_update::schedule_rollback(paths)?;
-        Ok(())
-    }
-    #[cfg(not(windows))]
-    {
-        revert_to_previous(paths, Some(pending))
-    }
-}
-
-pub fn revert_to_previous_worker(paths: &StatePaths) -> Result<()> {
-    revert_to_previous(paths, None)
-}
-
-fn revert_to_previous(paths: &StatePaths, pending: Option<&PendingUpdate>) -> Result<()> {
-    let previous = paths.update_previous_dir();
-    if !previous.exists() {
-        tracing::error!("cannot roll back Core update: previous installation unit missing");
-        let _ = std::fs::remove_file(paths.update_pending_file());
-        return Ok(());
-    }
-
-    #[cfg(windows)]
-    let install = tunnet_service::installed_bin_dir(None);
-    #[cfg(not(windows))]
-    let install = std::env::current_exe()?
-        .parent()
-        .context("current_exe has no parent")?
-        .to_path_buf();
-    restore_unit(&previous, &install, core_unit_names())?;
-    let _ = std::fs::remove_dir_all(&previous);
-    let _ = std::fs::remove_file(paths.update_pending_file());
-
-    if let Some(pending) = pending {
-        tracing::warn!(restored = %pending.from_version, rejected = %pending.to_version, "reverted Core update; restarting service");
+/// Decides by the programs alone. The installed daemon is the running one: if
+/// it is the saved one, a rollback was interrupted. If it is the staged one,
+/// this start belongs to the update, and cannot be counted. Otherwise nothing
+/// connects it to the update.
+fn check_without_record(host: &UpdateHost) -> Result<PendingCheck> {
+    if unit_swap::daemon_is_saved(host)? || unit_swap::daemon_is_staged(host)? {
+        rollback(host)
     } else {
-        tracing::warn!("reverted Core update; restarting service");
+        tracing::warn!(running = %host.version, "the update did not install this version; dropping its record");
+        abandon(host)
+    }
+}
+
+/// Forgets the update and keeps what is installed.
+fn abandon(host: &UpdateHost) -> Result<PendingCheck> {
+    unit_swap::forget_pending(&host.paths)?;
+    unit_swap::drop_previous(&host.paths);
+    Ok(PendingCheck::NothingPending)
+}
+
+/// Fails while an update is pending: another one would save the version on
+/// trial as the one to go back to.
+pub(crate) fn ensure_nothing_pending(paths: &StatePaths) -> Result<()> {
+    ensure!(
+        !paths.update_pending_file().exists(),
+        "an update is installed but not confirmed yet; it is confirmed or rolled back once the \
+         daemon has restarted into it"
+    );
+    Ok(())
+}
+
+/// The first start of a new version, up to the end of its health window.
+pub(crate) struct Trial {
+    paths: StatePaths,
+    pending: PendingUpdate,
+    window: Duration,
+    deadline: Instant,
+}
+
+impl Trial {
+    /// Marks the update healthy at the end of the health window if `loaded`
+    /// was notified by then. Otherwise resolves to the reason it failed: the
+    /// process then has to exit, and the next start rolls the update back.
+    pub(crate) async fn failure(self, loaded: &Notify) -> anyhow::Error {
+        if tokio::time::timeout_at(self.deadline, loaded.notified())
+            .await
+            .is_err()
+        {
+            return anyhow!(
+                "Tunnet {} did not load its network within {}s of its first start; the next start restores {}",
+                self.pending.to_version,
+                self.window.as_secs(),
+                self.pending.from_version
+            );
+        }
+        tokio::time::sleep_until(self.deadline).await;
+        match unit_swap::forget_pending(&self.paths) {
+            Ok(()) => {
+                unit_swap::drop_previous(&self.paths);
+                tracing::info!(to = %self.pending.to_version, "auto-update healthy; previous binary discarded");
+                crate::core_update::publish_complete().await;
+            }
+            Err(error) => {
+                let error = error.context("the update is healthy, but cannot be confirmed");
+                crate::core_update::report_failure(&self.paths, &error).await;
+            }
+        }
+        std::future::pending().await
+    }
+}
+
+/// Restores the saved programs and restarts into them. If they already are the
+/// installed ones, this process runs them, and goes on.
+///
+/// So every restart follows a change to the installed programs that leaves
+/// nothing to restore, and cannot lead to another one.
+fn rollback(host: &UpdateHost) -> Result<PendingCheck> {
+    if !unit_swap::has_saved_daemon(host) {
+        tracing::error!("cannot roll back the update: the previous version was not saved");
+        return abandon(host);
+    }
+    if unit_swap::all_restored(host)? {
+        return abandon(host);
     }
     #[cfg(windows)]
-    let _ = tunnet_service::start(None);
+    crate::core_update::schedule_rollback(&host.paths)?;
     #[cfg(not(windows))]
-    let _ = apply_service_reload(true);
-    Ok(())
+    revert_to_previous(host)?;
+    Ok(PendingCheck::RolledBack)
 }
 
-fn restore_unit(
-    previous: &std::path::Path,
-    install: &std::path::Path,
-    names: &[&str],
-) -> Result<()> {
-    for name in names {
-        let source = previous.join(name);
-        if source.is_file() {
-            replace_install_file(&source, &install.join(name))?;
+pub(crate) fn revert_to_previous(host: &UpdateHost) -> Result<()> {
+    ensure!(
+        unit_swap::has_saved_daemon(host),
+        "the previous version was not saved"
+    );
+    for step in unit_swap::restoration() {
+        if let Err(error) = step.run(host) {
+            if !unit_swap::all_restored(host)? {
+                return Err(error);
+            }
+            // The restored version tries again to delete the record.
+            tracing::error!(?error, "could not delete the record of the update");
+            break;
         }
     }
-    Ok(())
-}
-
-pub(crate) fn replace_install_file(src: &std::path::Path, dest: &std::path::Path) -> Result<()> {
-    let staged = dest.with_extension("replacement");
-    let rejected = dest.with_extension("replaced");
-    let _ = std::fs::remove_file(&staged);
-    let _ = std::fs::remove_file(&rejected);
-    std::fs::copy(src, &staged)?;
-    if dest.exists() {
-        std::fs::rename(dest, &rejected)?;
+    tracing::warn!("reverted Core update; restarting service");
+    if let Err(error) = host.restart_service() {
+        tracing::error!(?error, "could not restart into the restored version");
     }
-    std::fs::rename(staged, dest)?;
-    let _ = std::fs::remove_file(rejected);
     Ok(())
 }
 
-#[cfg(windows)]
-fn core_unit_names() -> &'static [&'static str] {
-    &["tunnet.exe", "tunnetd.exe"]
-}
-#[cfg(not(windows))]
-fn core_unit_names() -> &'static [&'static str] {
-    &["tunnet", "tunnetd"]
+fn read_pending(record: &Path) -> Result<PendingUpdate> {
+    Ok(serde_json::from_slice(&std::fs::read(record)?)?)
 }
 
-fn write_pending(paths: &StatePaths, pending: &PendingUpdate) -> Result<()> {
+pub(crate) fn write_pending(paths: &StatePaths, pending: &PendingUpdate) -> Result<()> {
     std::fs::create_dir_all(paths.update_dir())?;
     let json = serde_json::to_vec_pretty(pending)?;
     tunnet_common::persistence::atomic_write(paths.update_pending_file(), json)?;
     Ok(())
-}
-
-pub fn stage_pending(
-    paths: &StatePaths,
-    from: &str,
-    to: &str,
-    target_api_version: u32,
-    health_window_secs: u64,
-) -> Result<()> {
-    std::fs::create_dir_all(paths.update_dir())?;
-    write_pending(
-        paths,
-        &PendingUpdate {
-            installed_at_unix: jiff::Timestamp::now(),
-            from_version: from.into(),
-            to_version: to.into(),
-            api_version: target_api_version,
-            health_window_secs: if health_window_secs == 0 {
-                DEFAULT_HEALTH_SECS
-            } else {
-                health_window_secs
-            },
-            boots: 0,
-        },
-    )
 }
 
 #[cfg(test)]
@@ -225,36 +238,198 @@ mod tests {
     use super::*;
 
     #[test]
-    fn rollback_restores_the_complete_previous_unit() {
-        let temp = tempfile::tempdir().unwrap();
-        let previous = temp.path().join("previous");
-        let install = temp.path().join("bin");
-        std::fs::create_dir_all(&previous).unwrap();
-        std::fs::create_dir_all(&install).unwrap();
-        for name in ["tunnet", "tunnetd"] {
-            std::fs::write(previous.join(name), format!("old-{name}")).unwrap();
-            std::fs::write(install.join(name), format!("new-{name}")).unwrap();
-        }
-        restore_unit(&previous, &install, &["tunnet", "tunnetd"]).unwrap();
-        for name in ["tunnet", "tunnetd"] {
-            assert_eq!(
-                std::fs::read_to_string(install.join(name)).unwrap(),
-                format!("old-{name}")
-            );
-        }
-    }
-
-    #[test]
     fn pending_update_records_the_target_api_version() {
         let temp = tempfile::tempdir().unwrap();
         let paths = StatePaths::resolve(Some(temp.path().to_str().unwrap()));
         let target_api_version = tunnet_common::local_api::API_VERSION + 1;
 
-        stage_pending(&paths, "1.2.3", "2.0.0", target_api_version, 30).unwrap();
+        write_pending(
+            &paths,
+            &PendingUpdate::new("1.2.3", "2.0.0", target_api_version),
+        )
+        .unwrap();
 
         let pending: PendingUpdate =
             serde_json::from_slice(&std::fs::read(paths.update_pending_file()).unwrap()).unwrap();
         assert_eq!(pending.to_version, "2.0.0");
         assert_eq!(pending.api_version, target_api_version);
+    }
+
+    #[cfg(not(windows))]
+    fn rollback_restarts_once(manager: tunnet_service::ServiceManager) {
+        use crate::update_host::test_support::{TestInstall, write_unit};
+
+        let install = TestInstall::new(manager, "new");
+        write_unit(&install.paths().update_previous_dir(), "old");
+        write_pending(&install.paths(), &PendingUpdate::new("old", "new", 1)).unwrap();
+
+        revert_to_previous(&install.host()).unwrap();
+
+        assert_eq!(install.installed(), ["old", "old"]);
+        assert!(!install.paths().update_pending_file().exists());
+        install.assert_restarted_once_into("old");
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn a_rollback_restarts_the_systemd_service_once() {
+        rollback_restarts_once(tunnet_service::ServiceManager::Systemd);
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn a_rollback_restarts_the_launchd_service_once() {
+        rollback_restarts_once(tunnet_service::ServiceManager::Launchd);
+    }
+}
+
+#[cfg(all(test, not(windows)))]
+mod start_tests {
+    use tunnet_service::ServiceManager;
+
+    use super::*;
+    use crate::update_host::test_support::{ReadOnly, TestInstall, write_program, write_unit};
+
+    const OLD: &str = "1.0.0";
+    const TRIAL: &str = "2.0.0";
+    const THIRD: &str = "5.0.0";
+
+    #[derive(Debug, Clone, Copy, PartialEq)]
+    enum Record {
+        Valid,
+        Missing,
+        Unreadable,
+    }
+
+    #[derive(Debug, PartialEq)]
+    enum Outcome {
+        Continues,
+        OnTrial,
+        RolledBack,
+        /// Continues, but the record could not be dealt with.
+        Stuck,
+    }
+
+    /// A node on which an update from `OLD` to `TRIAL` was installed, and then
+    /// possibly `running` by hand.
+    fn updated_install(running: &str, record: Record) -> TestInstall {
+        let install = TestInstall::new(ServiceManager::Systemd, running);
+        let paths = install.paths();
+        write_unit(&paths.update_staging_dir().join("payload"), TRIAL);
+        write_unit(&paths.update_previous_dir(), OLD);
+        let api_version = tunnet_common::local_api::API_VERSION;
+        write_pending(&paths, &PendingUpdate::new(OLD, TRIAL, api_version)).unwrap();
+        match record {
+            Record::Valid => {}
+            Record::Missing => std::fs::remove_file(paths.update_pending_file()).unwrap(),
+            Record::Unreadable => std::fs::write(paths.update_pending_file(), "{").unwrap(),
+        }
+        install
+    }
+
+    /// Starts the installed daemon.
+    fn start(install: &TestInstall) -> Outcome {
+        let [_, daemon] = install.installed();
+        match check_pending(&install.host_running(&daemon)) {
+            Ok(PendingCheck::NothingPending) => Outcome::Continues,
+            Ok(PendingCheck::OnTrial(_)) => Outcome::OnTrial,
+            Ok(PendingCheck::RolledBack) => Outcome::RolledBack,
+            Err(_) => Outcome::Stuck,
+        }
+    }
+
+    #[test]
+    fn a_start_treats_a_record_by_the_version_that_runs() {
+        use Outcome::*;
+        use Record::*;
+
+        let expected = [
+            (OLD, Valid, Continues, OLD),
+            (OLD, Missing, Continues, OLD),
+            (OLD, Unreadable, Continues, OLD),
+            (TRIAL, Valid, OnTrial, TRIAL),
+            (TRIAL, Missing, Continues, TRIAL),
+            (TRIAL, Unreadable, RolledBack, OLD),
+            (THIRD, Valid, Continues, THIRD),
+            (THIRD, Missing, Continues, THIRD),
+            (THIRD, Unreadable, Continues, THIRD),
+        ];
+        let mut wrong = Vec::new();
+        for (running, record, outcome, installed) in expected {
+            let install = updated_install(running, record);
+            let actual = start(&install);
+
+            let paths = install.paths();
+            let restarts = usize::from(outcome == RolledBack);
+            let kept = outcome == OnTrial;
+            if actual != outcome
+                || install.installed() != [installed, installed]
+                || install.service_calls().len() != restarts
+                || paths.update_pending_file().exists() != kept
+                || (record != Missing && paths.update_previous_dir().exists() != kept)
+            {
+                wrong.push((running, record, actual, install.installed()));
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
+    #[test]
+    fn the_old_version_finishes_an_interrupted_restore() {
+        for record in [Record::Valid, Record::Unreadable] {
+            let install = updated_install(OLD, record);
+            write_program(&install.install_dir(), "tunnet", "echo tunnet 2.0.0");
+
+            assert_eq!(start(&install), Outcome::RolledBack);
+
+            assert_eq!(install.installed(), [OLD, OLD], "{record:?}");
+            install.assert_restarted_once_into(OLD);
+            assert_eq!(start(&install), Outcome::Continues);
+        }
+    }
+
+    #[test]
+    fn a_version_with_another_api_than_recorded_is_rolled_back() {
+        let install = updated_install(TRIAL, Record::Valid);
+        let other_api = tunnet_common::local_api::API_VERSION + 1;
+        write_pending(&install.paths(), &PendingUpdate::new(OLD, TRIAL, other_api)).unwrap();
+
+        assert_eq!(start(&install), Outcome::RolledBack);
+        assert_eq!(install.installed(), [OLD, OLD]);
+    }
+
+    #[test]
+    fn a_start_that_cannot_be_counted_is_rolled_back_once() {
+        let install = updated_install(TRIAL, Record::Valid);
+        let Some(_state) = ReadOnly::new(install.paths().update_dir()) else {
+            return;
+        };
+
+        assert_eq!(start(&install), Outcome::RolledBack);
+        assert_eq!(install.installed(), [OLD, OLD]);
+
+        // The record cannot be deleted either, and must not lead to more.
+        for _ in 0..3 {
+            assert_eq!(start(&install), Outcome::Stuck);
+        }
+        assert_eq!(install.installed(), [OLD, OLD]);
+        install.assert_restarted_once_into(OLD);
+    }
+
+    #[test]
+    fn a_start_that_can_be_neither_counted_nor_rolled_back_goes_on() {
+        let install = updated_install(TRIAL, Record::Valid);
+        let (Some(_state), Some(_programs)) = (
+            ReadOnly::new(install.paths().update_dir()),
+            ReadOnly::new(install.install_dir()),
+        ) else {
+            return;
+        };
+
+        for _ in 0..3 {
+            assert_eq!(start(&install), Outcome::Stuck);
+        }
+        assert_eq!(install.installed(), [TRIAL, TRIAL]);
+        assert_eq!(install.service_calls(), []);
     }
 }

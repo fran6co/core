@@ -12,12 +12,14 @@
 )]
 
 mod api_ready;
+mod manager;
 mod paths;
 
 #[cfg(windows)]
 mod win_service;
 
 pub use api_ready::wait_for_local_api;
+pub use manager::{ServiceCommand, ServiceManager, restart_command};
 pub use paths::{resolve_state_dir, system_state_dir, wipe_state_dir};
 
 #[cfg(windows)]
@@ -68,9 +70,7 @@ pub fn is_admin() -> bool {
     }
 }
 
-#[cfg(target_os = "linux")]
 const SERVICE_NAME: &str = "tunnet";
-#[cfg(target_os = "macos")]
 const LAUNCHD_LABEL: &str = "com.tunnet.agent";
 
 /// Snapshot of the OS-managed Tunnet service (systemd / launchd / SCM).
@@ -93,17 +93,6 @@ impl ServiceProbe {
 
 pub fn install(state_dir: Option<&str>) -> anyhow::Result<()> {
     install_inner(state_dir, true)
-}
-
-/// Rewrite the service unit without printing the install banner.
-#[cfg(target_os = "linux")]
-pub fn refresh_unit(state_dir: Option<&str>) -> anyhow::Result<()> {
-    install_inner(state_dir, false)
-}
-
-#[cfg(not(target_os = "linux"))]
-pub fn refresh_unit(state_dir: Option<&str>) -> anyhow::Result<()> {
-    install_inner(state_dir, false)
 }
 
 fn install_inner(state_dir: Option<&str>, announce: bool) -> anyhow::Result<()> {

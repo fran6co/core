@@ -1,10 +1,15 @@
 //! Daemon entry (`tunnetd`) - run args and agent lifecycle.
 
+use std::sync::Arc;
+
 use anyhow::Context;
 use clap::Parser;
-use tunnet_core::StatePaths;
+use tokio::sync::Notify;
+use tunnet_core::{PersistedState, StatePaths};
 
-use crate::runtime::AgentRuntime;
+use crate::auto_update::PendingCheck;
+use crate::runtime::{AgentConfig, AgentRuntime};
+use crate::update_host::UpdateHost;
 
 #[derive(Parser, Debug)]
 #[command(
@@ -141,12 +146,64 @@ pub async fn run_with_shutdown(
     args: RunArgs,
     state_dir: Option<&str>,
     shutdown: Option<tokio_util::sync::CancellationToken>,
-    mut on_ready: Option<tokio::sync::oneshot::Sender<()>>,
+    on_ready: Option<tokio::sync::oneshot::Sender<()>>,
 ) -> anyhow::Result<()> {
     let paths = paths(state_dir);
     paths.ensure()?;
 
     let config = agent_config(args, &paths);
+    run_daemon(config, UpdateHost::current(paths)?, shutdown, on_ready).await
+}
+
+/// Runs the agent, under the health check of a pending update if there is one.
+async fn run_daemon(
+    config: AgentConfig,
+    host: UpdateHost,
+    shutdown: Option<tokio_util::sync::CancellationToken>,
+    on_ready: Option<tokio::sync::oneshot::Sender<()>>,
+) -> anyhow::Result<()> {
+    let check = match crate::auto_update::check_pending(&host) {
+        Ok(check) => check,
+        Err(error) => {
+            let error = error.context("a pending update can be neither confirmed nor undone");
+            crate::core_update::report_failure(&host.paths, &error).await;
+            PendingCheck::NothingPending
+        }
+    };
+    let paths = host.paths;
+    let loaded = Arc::new(Notify::new());
+    let agent = run_agent(config, paths.clone(), shutdown, on_ready, loaded.clone());
+    match check {
+        PendingCheck::NothingPending => agent.await,
+        PendingCheck::RolledBack => {
+            anyhow::bail!("this version of Tunnet was rolled back; the previous one is installed")
+        }
+        PendingCheck::OnTrial(trial) => {
+            // The runtime treats unreadable state as belonging to no network.
+            PersistedState::try_load(&paths).context("read network state")?;
+            // A task of its own, so that a load that blocks its thread cannot
+            // keep the trial from ending.
+            let mut agent = tokio::spawn(agent);
+            tokio::select! {
+                result = &mut agent => result.context("agent task")?,
+                failure = trial.failure(&loaded) => {
+                    agent.abort();
+                    Err(failure)
+                }
+            }
+        }
+    }
+}
+
+/// Notifies `loaded` once the Local API answers and the network, if this
+/// daemon belongs to one, is up.
+async fn run_agent(
+    config: AgentConfig,
+    paths: StatePaths,
+    shutdown: Option<tokio_util::sync::CancellationToken>,
+    mut on_ready: Option<tokio::sync::oneshot::Sender<()>>,
+    loaded: Arc<Notify>,
+) -> anyhow::Result<()> {
     let runtime = AgentRuntime::start(config, shutdown.clone()).await?;
     let handle = runtime.handle();
 
@@ -166,6 +223,7 @@ pub async fn run_with_shutdown(
     )
     .await
     .context("start Local Management API")?;
+    loaded.notify_one();
     if let Some(tx) = on_ready.take() {
         let _ = tx.send(());
     }
@@ -179,12 +237,12 @@ pub async fn run_with_shutdown(
     Ok(())
 }
 
-fn agent_config(args: RunArgs, paths: &StatePaths) -> crate::runtime::AgentConfig {
+fn agent_config(args: RunArgs, paths: &StatePaths) -> AgentConfig {
     let hostname = args
         .hostname
         .filter(|h| !h.trim().is_empty())
         .or_else(crate::runtime::default_hostname);
-    crate::runtime::AgentConfig {
+    AgentConfig {
         state_dir: paths.root().to_path_buf(),
         hostname,
         ifname: args.ifname,
@@ -353,5 +411,267 @@ mod tests {
         assert_eq!(body.lines().count(), 100);
         assert!(body.contains("line-0000"));
         assert!(body.contains("line-0099"));
+    }
+}
+
+#[cfg(all(test, not(windows)))]
+mod update_tests {
+    use std::time::{Duration, Instant};
+
+    use tokio::sync::{Mutex, MutexGuard, oneshot};
+    use tokio::task::JoinHandle;
+    use tokio_util::sync::CancellationToken;
+    use tunnet_service::ServiceManager;
+
+    use super::*;
+    use crate::runtime::DataPlaneMode;
+    use crate::update_host::test_support::{ReadOnly, TestInstall, write_unit};
+
+    /// Longer than any start below should take to end by itself.
+    const PATIENCE: Duration = Duration::from_secs(10);
+
+    /// The Local API endpoint is one per process.
+    static ONE_DAEMON: Mutex<()> = Mutex::const_new(());
+
+    /// An installation whose binaries were just replaced by this version.
+    async fn updated_install(window: Duration) -> (TestInstall, MutexGuard<'static, ()>) {
+        let guard = ONE_DAEMON.lock().await;
+        let install = TestInstall::new(ServiceManager::Systemd, "new");
+        tunnet_core::local_api::transport::set_api_path_override(
+            install.runtime_dir().join("tunnetd.sock"),
+        );
+        write_unit(&install.paths().update_previous_dir(), "old");
+        // Installed long before its first start.
+        let pending = serde_json::json!({
+            "installed_at_unix": 0,
+            "from_version": "0.0.1",
+            "to_version": env!("CARGO_PKG_VERSION"),
+            "api_version": tunnet_common::local_api::API_VERSION,
+            "health_window_secs": window.as_secs(),
+            "boots": 0,
+        });
+        std::fs::write(install.paths().update_pending_file(), pending.to_string()).unwrap();
+        (install, guard)
+    }
+
+    async fn join_a_network(install: &TestInstall) {
+        let args = crate::cmds_direct::CreateArgs {
+            hostname: Some("updated".into()),
+            open: false,
+            network_name: Some("update-test".into()),
+            secret: None,
+            cidr: None,
+            no_encrypt_state: true,
+        };
+        let paths = install.paths();
+        crate::cmds_direct::persist_direct_create(args, paths.root().to_str())
+            .await
+            .unwrap();
+    }
+
+    struct Daemon {
+        task: JoinHandle<anyhow::Result<()>>,
+        shutdown: CancellationToken,
+        ready: oneshot::Receiver<()>,
+    }
+
+    impl Daemon {
+        fn start(install: &TestInstall) -> Self {
+            let config = AgentConfig {
+                metrics_bind: "127.0.0.1:0".into(),
+                no_mdns: true,
+                no_encrypt_state: true,
+                ..AgentConfig::new(install.paths().root())
+                    .with_hostname("updated")
+                    .with_data_plane(DataPlaneMode::Disabled)
+            };
+            let shutdown = CancellationToken::new();
+            let (ready_tx, ready) = oneshot::channel();
+            Self {
+                task: tokio::spawn(run_daemon(
+                    config,
+                    install.host(),
+                    Some(shutdown.clone()),
+                    Some(ready_tx),
+                )),
+                shutdown,
+                ready,
+            }
+        }
+
+        /// `None` if the daemon had to be killed.
+        async fn ended_by_itself(mut self) -> Option<anyhow::Result<()>> {
+            match tokio::time::timeout(PATIENCE, &mut self.task).await {
+                Ok(result) => Some(result.unwrap()),
+                Err(_) => {
+                    self.task.abort();
+                    None
+                }
+            }
+        }
+
+        async fn stop(self) {
+            self.shutdown.cancel();
+            self.task.await.unwrap().unwrap();
+        }
+    }
+
+    async fn wait_until(limit: Duration, condition: impl Fn() -> bool) -> bool {
+        tokio::time::timeout(limit, async {
+            while !condition() {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .is_ok()
+    }
+
+    fn assert_undecided(install: &TestInstall) {
+        assert_eq!(install.installed(), ["new", "new"]);
+        assert_eq!(install.service_calls(), []);
+        assert!(install.paths().update_pending_file().exists());
+        assert!(install.paths().update_previous_dir().exists());
+    }
+
+    fn assert_rolled_back(install: &TestInstall) {
+        assert_eq!(install.installed(), ["old", "old"]);
+        assert!(!install.paths().update_pending_file().exists());
+        install.assert_restarted_once_into("old");
+    }
+
+    fn assert_kept(install: &TestInstall) {
+        assert_eq!(install.installed(), ["new", "new"]);
+        assert_eq!(install.service_calls(), []);
+        assert!(!install.paths().update_previous_dir().exists());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_version_that_cannot_load_its_network_is_rolled_back_at_its_next_start() {
+        let (install, _guard) = updated_install(Duration::from_secs(30)).await;
+        join_a_network(&install).await;
+        std::fs::write(install.paths().secrets_file(), "unreadable").unwrap();
+
+        let first = Daemon::start(&install).ended_by_itself().await;
+        assert!(first.expect("the daemon stops").is_err());
+        assert_undecided(&install);
+
+        Daemon::start(&install).ended_by_itself().await;
+        assert_rolled_back(&install);
+    }
+
+    /// Makes loading block for as long as nothing writes to `tunnet.toml`.
+    struct BlockedConfig(std::path::PathBuf);
+
+    impl BlockedConfig {
+        fn new(paths: &StatePaths) -> Self {
+            use std::os::unix::ffi::OsStrExt;
+
+            let path = paths.config_toml_file();
+            let _ = std::fs::remove_file(&path);
+            let c_path = std::ffi::CString::new(path.as_os_str().as_bytes()).unwrap();
+            // SAFETY: `c_path` is a valid C string for the duration of the call.
+            assert_eq!(unsafe { libc::mkfifo(c_path.as_ptr(), 0o600) }, 0);
+            Self(path)
+        }
+    }
+
+    impl Drop for BlockedConfig {
+        /// Frees the blocked threads, which the test runtime waits for.
+        fn drop(&mut self) {
+            use std::os::unix::fs::OpenOptionsExt;
+
+            let _ = std::fs::OpenOptions::new()
+                .write(true)
+                .custom_flags(libc::O_NONBLOCK)
+                .open(&self.0);
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_version_that_hangs_while_loading_is_rolled_back() {
+        let (install, _guard) = updated_install(Duration::from_secs(1)).await;
+        join_a_network(&install).await;
+        let _blocked = BlockedConfig::new(&install.paths());
+
+        let first = Daemon::start(&install).ended_by_itself().await;
+        assert_undecided(&install);
+
+        Daemon::start(&install).ended_by_itself().await;
+        assert_rolled_back(&install);
+        // launchd has no start timeout, so the daemon has to give up itself.
+        assert!(first.expect("the daemon gives up").is_err());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_version_that_cannot_read_its_network_state_is_rolled_back() {
+        let (install, _guard) = updated_install(Duration::from_secs(1)).await;
+        join_a_network(&install).await;
+        std::fs::write(install.paths().state_file(), "unreadable").unwrap();
+
+        let first = Daemon::start(&install).ended_by_itself().await;
+        assert_undecided(&install);
+
+        Daemon::start(&install).ended_by_itself().await;
+        assert_rolled_back(&install);
+        assert!(first.expect("the daemon gives up").is_err());
+    }
+
+    async fn is_kept_after_its_first_health_window(
+        install: &TestInstall,
+        window: Duration,
+        loading: Duration,
+    ) {
+        let started = Instant::now();
+        let mut daemon = Daemon::start(install);
+        let pending = install.paths().update_pending_file();
+
+        let decided = wait_until(window + loading, || !pending.exists()).await;
+        let elapsed = started.elapsed();
+
+        assert!(decided, "the update was never marked healthy");
+        assert!(elapsed >= window, "marked healthy after only {elapsed:?}");
+        assert!(daemon.ready.try_recv().is_ok(), "the Local API is not up");
+        assert_kept(install);
+        daemon.stop().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_version_that_loads_and_stays_up_is_kept() {
+        let window = Duration::from_secs(5);
+        let (install, _guard) = updated_install(window).await;
+        join_a_network(&install).await;
+        is_kept_after_its_first_health_window(&install, window, PATIENCE).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_version_without_a_network_to_load_is_kept() {
+        let window = Duration::from_secs(1);
+        let (install, _guard) = updated_install(window).await;
+        is_kept_after_its_first_health_window(&install, window, PATIENCE).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_update_that_cannot_be_undone_is_an_error_in_the_status() {
+        use tunnet_common::local_api::CoreUpdatePhase;
+
+        let (install, _guard) = updated_install(Duration::from_secs(1)).await;
+        let (Some(_state), Some(_programs)) = (
+            ReadOnly::new(install.paths().update_dir()),
+            ReadOnly::new(install.install_dir()),
+        ) else {
+            return;
+        };
+
+        let mut daemon = Daemon::start(&install);
+        tokio::time::timeout(PATIENCE, &mut daemon.ready)
+            .await
+            .expect("the daemon starts")
+            .unwrap();
+
+        let (events, _) = tokio::sync::broadcast::channel(1);
+        let updater = crate::core_update::CoreUpdater::shared(install.paths(), events);
+        assert_eq!(updater.status().await.phase, CoreUpdatePhase::Error);
+        assert_undecided(&install);
+        daemon.stop().await;
     }
 }

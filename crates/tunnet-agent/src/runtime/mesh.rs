@@ -207,11 +207,6 @@ pub(crate) async fn start_mesh(
         let _ = config_store.apply_remote(&agent_cfg, remote);
     }
 
-    #[cfg(feature = "updater")]
-    if let Err(e) = crate::auto_update::on_agent_start(&node.paths) {
-        tracing::warn!(?e, "auto-update pending check failed");
-    }
-
     // Request configured self tags from control plane (best-effort, one-shot).
     if !is_direct && !agent_cfg.tags.self_tags.is_empty() {
         let wanted: Vec<String> = agent_cfg
