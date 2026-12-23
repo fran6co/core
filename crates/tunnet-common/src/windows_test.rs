@@ -88,7 +88,6 @@ pub fn describe(path: &Path) -> String {
 pub const CLOSED_STATE_DIR: &str =
     "D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;;0x1200a0;;;S-1-5-32-545)";
 pub const CLOSED: &str = "D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)";
-pub const CLOSED_BUT_READABLE: &str = "D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;0x1200a9;;;BU)";
 
 /// A file or directory of an administrator that an ordinary account had full
 /// control of elsewhere. It looks as if it was made where it is, but the account

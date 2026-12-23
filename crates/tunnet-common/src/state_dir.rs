@@ -7,6 +7,10 @@
 use std::fmt;
 use std::path::Path;
 
+/// The name of a file that says which old directory still has to be emptied. It
+/// was `moved-from` until this version worked.
+pub const LEFT_BEHIND: &str = "left-behind";
+
 /// The SID of the account that Windows services run as by default.
 pub const SYSTEM: &str = "S-1-5-18";
 /// The SID of the Administrators group.
@@ -106,6 +110,7 @@ pub enum Distrust {
     BelongsTo(String),
     ChangeableByOthers,
     OpenToOthers,
+    ClosedToAdministrators,
 }
 
 impl fmt::Display for Distrust {
@@ -118,6 +123,7 @@ impl fmt::Display for Distrust {
             }
             Self::ChangeableByOthers => f.write_str("ordinary accounts can change it"),
             Self::OpenToOthers => f.write_str("ordinary accounts can use it"),
+            Self::ClosedToAdministrators => f.write_str("administrators cannot open it"),
         }
     }
 }

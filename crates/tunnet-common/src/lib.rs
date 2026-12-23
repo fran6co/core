@@ -1,5 +1,7 @@
 pub mod agent_policy;
 pub mod edge;
+#[cfg(any(windows, test))]
+pub mod installation;
 pub mod invite;
 pub mod ipv6;
 pub mod local_api;

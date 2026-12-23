@@ -8,9 +8,7 @@ use std::os::windows::fs::OpenOptionsExt;
 use std::os::windows::io::{AsRawHandle, FromRawHandle};
 use std::path::{Path, PathBuf};
 
-use windows::Win32::Foundation::{
-    ERROR_ALREADY_EXISTS, ERROR_NOT_ALL_ASSIGNED, GetLastError, HANDLE, HLOCAL,
-};
+use windows::Win32::Foundation::{ERROR_ALREADY_EXISTS, HANDLE, HLOCAL};
 use windows::Win32::NetworkManagement::NetManagement::{
     LOCALGROUP_MEMBERS_INFO_0, MAX_PREFERRED_LENGTH, NetApiBufferFree, NetLocalGroupGetMembers,
 };
@@ -19,26 +17,27 @@ use windows::Win32::Security::Authorization::{
     ConvertStringSidToSidW, GetSecurityInfo, SDDL_REVISION_1, SE_FILE_OBJECT,
 };
 use windows::Win32::Security::{
-    ACCESS_ALLOWED_ACE, ACE_HEADER, ACL, AdjustTokenPrivileges, DACL_SECURITY_INFORMATION, GetAce,
-    GetTokenInformation, LUID_AND_ATTRIBUTES, LookupAccountSidW, LookupPrivilegeValueW,
-    OBJECT_SECURITY_INFORMATION, OWNER_SECURITY_INFORMATION, PROTECTED_DACL_SECURITY_INFORMATION,
-    PSECURITY_DESCRIPTOR, PSID, SE_BACKUP_NAME, SE_PRIVILEGE_ENABLED, SE_RESTORE_NAME,
-    SECURITY_ATTRIBUTES, SID_NAME_USE, SetKernelObjectSecurity, TOKEN_ADJUST_PRIVILEGES,
-    TOKEN_ELEVATION, TOKEN_QUERY, TOKEN_USER, TokenElevation, TokenUser,
+    ACCESS_ALLOWED_ACE, ACE_HEADER, ACL, DACL_SECURITY_INFORMATION, GetAce, GetTokenInformation,
+    LookupAccountSidW, OBJECT_SECURITY_INFORMATION, OWNER_SECURITY_INFORMATION,
+    PROTECTED_DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID, SECURITY_ATTRIBUTES,
+    SID_NAME_USE, SetKernelObjectSecurity, TOKEN_ELEVATION, TOKEN_QUERY, TOKEN_USER,
+    TokenElevation, TokenUser,
 };
 use windows::Win32::Storage::FileSystem::{
     BY_HANDLE_FILE_INFORMATION, CreateDirectoryW, FILE_ACCESS_RIGHTS, FILE_APPEND_DATA,
-    FILE_DISPOSITION_INFO, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
-    FILE_FLAGS_AND_ATTRIBUTES, FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ,
-    FILE_SHARE_WRITE, FileDispositionInfo, GetFileInformationByHandle, GetFinalPathNameByHandleW,
-    READ_CONTROL, ReOpenFile, SetFileInformationByHandle, VOLUME_NAME_NT, WRITE_DAC, WRITE_OWNER,
+    FILE_DISPOSITION_FLAG_DELETE, FILE_DISPOSITION_FLAG_IGNORE_READONLY_ATTRIBUTE,
+    FILE_DISPOSITION_FLAG_POSIX_SEMANTICS, FILE_DISPOSITION_INFO_EX,
+    FILE_DISPOSITION_INFO_EX_FLAGS, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
+    FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
+    FileDispositionInfoEx, GetFileInformationByHandle, GetFinalPathNameByHandleW, READ_CONTROL,
+    ReOpenFile, SetFileInformationByHandle, VOLUME_NAME_NT, WRITE_DAC, WRITE_OWNER,
 };
 use windows::Win32::System::LibraryLoader::{
     LOAD_LIBRARY_SEARCH_SYSTEM32, SetDefaultDllDirectories,
 };
 use windows::Win32::System::SystemInformation::GetSystemDirectoryW;
 use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
-use windows::core::{Error, Owned, PCWSTR, PWSTR};
+use windows::core::{Owned, PCWSTR, PWSTR};
 
 use crate::state_dir::{
     ADMINISTRATORS, Administrators, Entry, Grant, Kind, Readers, access, is_system_or_group,
@@ -202,17 +201,24 @@ fn information(file: &File) -> io::Result<BY_HANDLE_FILE_INFORMATION> {
     Ok(info)
 }
 
-/// Deletes an open file, whatever path led to it, once it is closed. Needs
-/// `DELETE`.
+/// Deletes an open file, whatever path led to it and also if others have it open.
+/// Needs `DELETE`.
 pub fn delete_open(file: &File) -> io::Result<()> {
-    let disposition = FILE_DISPOSITION_INFO { DeleteFile: true };
+    let flags = [
+        FILE_DISPOSITION_FLAG_DELETE,
+        FILE_DISPOSITION_FLAG_POSIX_SEMANTICS,
+        FILE_DISPOSITION_FLAG_IGNORE_READONLY_ATTRIBUTE,
+    ];
+    let disposition = FILE_DISPOSITION_INFO_EX {
+        Flags: FILE_DISPOSITION_INFO_EX_FLAGS(flags.iter().fold(0, |all, flag| all | flag.0)),
+    };
     // SAFETY: the handle is open and the structure has the given size.
     unsafe {
         SetFileInformationByHandle(
             HANDLE(file.as_raw_handle()),
-            FileDispositionInfo,
+            FileDispositionInfoEx,
             (&raw const disposition).cast(),
-            size_of::<FILE_DISPOSITION_INFO>() as u32,
+            size_of_val(&disposition) as u32,
         )?;
     }
     Ok(())
@@ -226,7 +232,8 @@ pub fn reopen(file: &File, access: FILE_ACCESS_RIGHTS) -> io::Result<File> {
             HANDLE(file.as_raw_handle()),
             access.0,
             FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-            FILE_FLAGS_AND_ATTRIBUTES(0),
+            // Also opens directories.
+            FILE_FLAG_BACKUP_SEMANTICS,
         )?;
         Ok(File::from_raw_handle(again.0))
     }
@@ -361,80 +368,6 @@ pub(crate) fn name_of_group(sid: &str) -> io::Result<Vec<u16>> {
 
 fn wide(text: &OsStr) -> Vec<u16> {
     text.encode_wide().chain([0]).collect()
-}
-
-/// Lets this process open, change and move every file, whatever its access list
-/// says, until this is dropped. Needs an elevated process.
-pub struct BackupRights {
-    token: Owned<HANDLE>,
-    before: BackupPrivileges,
-}
-
-/// A `TOKEN_PRIVILEGES` with room for two.
-#[repr(C)]
-#[derive(Clone, Copy, Default)]
-struct BackupPrivileges {
-    count: u32,
-    privileges: [LUID_AND_ATTRIBUTES; 2],
-}
-
-impl BackupRights {
-    pub fn acquire() -> io::Result<Self> {
-        let mut wanted = BackupPrivileges {
-            count: 2,
-            ..Default::default()
-        };
-        let mut rights = Self {
-            token: Owned::default(),
-            before: BackupPrivileges::default(),
-        };
-        // SAFETY: `token` receives a handle that `Owned` closes, and both
-        // structures have the layout and size that the call expects.
-        unsafe {
-            for (name, privilege) in [SE_BACKUP_NAME, SE_RESTORE_NAME]
-                .into_iter()
-                .zip(&mut wanted.privileges)
-            {
-                LookupPrivilegeValueW(PCWSTR::null(), name, &mut privilege.Luid)?;
-                privilege.Attributes = SE_PRIVILEGE_ENABLED;
-            }
-            OpenProcessToken(
-                GetCurrentProcess(),
-                TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY,
-                &mut *rights.token,
-            )?;
-            let mut returned = 0;
-            AdjustTokenPrivileges(
-                *rights.token,
-                false,
-                Some((&raw const wanted).cast()),
-                size_of::<BackupPrivileges>() as u32,
-                Some((&raw mut rights.before).cast()),
-                Some(&mut returned),
-            )?;
-            // The call succeeds even if the process does not have them.
-            if GetLastError() == ERROR_NOT_ALL_ASSIGNED {
-                return Err(Error::from_hresult(ERROR_NOT_ALL_ASSIGNED.to_hresult()).into());
-            }
-        }
-        Ok(rights)
-    }
-}
-
-impl Drop for BackupRights {
-    fn drop(&mut self) {
-        // SAFETY: the token is open and `before` was filled by the same call.
-        let _ = unsafe {
-            AdjustTokenPrivileges(
-                *self.token,
-                false,
-                Some((&raw const self.before).cast()),
-                0,
-                None,
-                None,
-            )
-        };
-    }
 }
 
 /// # Safety
