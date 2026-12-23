@@ -808,6 +808,44 @@ async fn a_network_that_was_left_meanwhile_does_not_come_back() {
     coordinator.stop().await;
 }
 
+/// A task or a hook that still had the old routes or policy could go on
+/// serving by them.
+#[tokio::test(flavor = "multi_thread")]
+async fn nothing_holds_the_routes_and_the_policy_of_the_mesh_before() {
+    let (coordinator, member) = network_of_two().await;
+    let coordinator_id = coordinator.dir.id();
+    let handle = member.runtime.handle();
+    eventually("the coordinator answers a ping", || async {
+        handle.ping_peer(&coordinator_id).await.is_ok()
+    })
+    .await;
+    let (policy, mut routes, docs) = member
+        .mesh(|mesh| {
+            let node = &mesh.node;
+            let docs = node.direct.values().next().unwrap().docs.downgrade();
+            let policy = Arc::downgrade(&node.acl.bundle);
+            (policy, node.routes.subscribe_changes(), docs)
+        })
+        .await;
+    let invite = coordinator.invite("home", Invite::OneTime).await;
+
+    member.join_command(&invite).await.unwrap();
+
+    eventually("the old policy is gone", || async {
+        policy.upgrade().is_none()
+    })
+    .await;
+    eventually("the old document is gone", || async {
+        docs.upgrade().is_none()
+    })
+    .await;
+    let gone = async { while routes.changed().await.is_ok() {} };
+    let gone = tokio::time::timeout(PATIENCE, gone).await;
+    gone.expect("something still has the old routes");
+    member.stop().await;
+    coordinator.stop().await;
+}
+
 /// Nobody has to know that they are a healthy member before they join again.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_healthy_member_who_joins_again_keeps_everything() {
