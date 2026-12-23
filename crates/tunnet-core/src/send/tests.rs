@@ -92,6 +92,17 @@ impl Node {
     ) -> Self {
         let tmp = tempfile::tempdir().unwrap();
         let policy = policy(&StatePaths::from_dir(tmp.path().join("state")));
+        let inbox = Some(tmp.path().join("area/inbox"));
+        Self::open(lookup, serving, policy, tmp, inbox).await
+    }
+
+    async fn open(
+        lookup: &MemoryLookup,
+        serving: Serving,
+        policy: InboxPolicy,
+        tmp: tempfile::TempDir,
+        inbox: Option<PathBuf>,
+    ) -> Self {
         let endpoint = Endpoint::builder(iroh::endpoint::presets::Minimal)
             .address_lookup(lookup.clone())
             .bind()
@@ -118,7 +129,7 @@ impl Node {
             endpoint_hex,
             SendConfig {
                 consent: SendConsentMode::AutoAccept,
-                inbox: Some(tmp.path().join("area/inbox")),
+                inbox,
                 pin_blobs: false,
             },
             policy,
@@ -928,4 +939,53 @@ async fn a_privileged_daemon_keeps_and_uses_the_path_it_checked() {
     let (offer, hash) = node.file_offer("photo.jpg", "pixels").await;
     let saved = node.mgr.export_to_inbox(&offer, hash).await.unwrap();
     assert_eq!(saved, root.join("area/album/photo.jpg"));
+}
+
+/// A privileged node whose state directory is `area`, with its default inbox.
+#[cfg(unix)]
+async fn node_with_the_default_inbox(tmp: tempfile::TempDir) -> Node {
+    let policy = posing_as_root(&StatePaths::from_dir(tmp.path().join("area")));
+    assert!(policy.default_inbox().starts_with(tmp.path()));
+    Node::open(&MemoryLookup::new(), Serving::Normally, policy, tmp, None).await
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_privileged_daemon_creates_its_default_inbox_for_all_to_read() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let node = node_with_the_default_inbox(tempfile::tempdir().unwrap()).await;
+
+    let inbox = std::fs::symlink_metadata(node.mgr.inbox_path()).unwrap();
+    assert!(inbox.is_dir());
+    assert_eq!(inbox.permissions().mode() & 0o7777, 0o755);
+    let (offer, hash) = node.file_offer("photo.jpg", "pixels").await;
+    node.mgr.export_to_inbox(&offer, hash).await.unwrap();
+    assert_eq!(node.received(), [file("inbox/photo.jpg", "pixels")]);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_default_inbox_that_is_a_link_fails_transfers_until_it_is_removed() {
+    let tmp = tempfile::tempdir().unwrap();
+    let link = tmp.path().join("area/inbox");
+    std::fs::create_dir(tmp.path().join("area")).unwrap();
+    set_mode(&tmp.path().join("area"), 0o755);
+    std::fs::create_dir(tmp.path().join("elsewhere")).unwrap();
+    set_mode(&tmp.path().join("elsewhere"), 0o755);
+    std::os::unix::fs::symlink(tmp.path().join("elsewhere"), &link).unwrap();
+    let node = node_with_the_default_inbox(tmp).await;
+    let (offer, hash) = node.file_offer("photo.jpg", "pixels").await;
+
+    let refused = node.mgr.export_to_inbox(&offer, hash).await;
+
+    let elsewhere = std::fs::read_dir(node.tmp.path().join("elsewhere")).unwrap();
+    assert_eq!(elsewhere.count(), 0);
+    let refused = anyhow::Error::from(refused.unwrap_err());
+    let reason = format!("cannot use the inbox: {} is a link", link.display());
+    assert!(format!("{refused:#}").ends_with(&reason), "{refused:#}");
+
+    std::fs::remove_file(&link).unwrap();
+    node.mgr.export_to_inbox(&offer, hash).await.unwrap();
+    assert_eq!(node.received(), [file("inbox/photo.jpg", "pixels")]);
 }
