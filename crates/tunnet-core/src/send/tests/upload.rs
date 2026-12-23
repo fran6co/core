@@ -7,7 +7,7 @@ use futures_util::stream;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tunnet_client::TunnetClient;
 use tunnet_common::upload::{
-    MAX_UPLOAD_HEADER_BYTES, SendContent, UPLOAD_CONTENT_TYPE, UploadEntry, encode_upload_header,
+    MAX_UPLOAD_HEADER_BYTES, UPLOAD_CONTENT_TYPE, UploadEntry, encode_upload_header,
 };
 
 use super::super::disk::DiskSpace;
@@ -56,7 +56,7 @@ async fn a_file_sent_by_a_client_arrives_intact(#[case] content_key: Option<Stri
     mesh.sender.mgr.set_content_key(content_key.clone());
     mesh.receiver.mgr.set_content_key(content_key);
     let source = mesh.sender.tmp.path().join("été 2024.jpg");
-    let content = "0123456789abcde\n".repeat(200_000);
+    let content = "0123456789abcde\n".repeat(40_000);
     std::fs::write(&source, &content).unwrap();
     let link = mesh.sender.tmp.path().join("link.jpg");
     std::os::unix::fs::symlink(&source, &link).unwrap();
@@ -396,13 +396,13 @@ async fn similar_names_do_not_conflict() {
     assert_eq!(sent[0].size, files.len() as u64);
 }
 
-/// Repeats the last piece for ever.
-fn endless(first: Vec<u8>, then: Bytes, pause: Duration) -> Body {
-    let more = stream::unfold((), move |()| {
-        let then = then.clone();
+/// Goes on for ever with the pieces that `next` makes from their number.
+fn endless(first: Vec<u8>, next: impl Fn(u64) -> Bytes + Send + 'static, pause: Duration) -> Body {
+    let more = stream::unfold(0, move |number| {
+        let piece = next(number);
         async move {
             tokio::time::sleep(pause).await;
-            Some((Ok(then), ()))
+            Some((Ok(piece), number + 1))
         }
     });
     in_one_piece(first).chain(more).boxed()
@@ -418,22 +418,23 @@ async fn an_upload_that_stalls_is_dropped(#[case] pause: Duration) {
     let start = upload_of("a.jpg", SendContent::File { size: 1 << 20 });
 
     // At a byte per millisecond, the next 16 KiB take far longer than the limit.
-    let body = endless(start, Bytes::from_static(b"x"), pause);
+    let body = endless(start, |_| Bytes::from_static(b"x"), pause);
     let refused = uploads.refusal(body).await;
 
     assert!(matches!(refused, UploadError::Stalled), "{refused}");
 }
 
 #[rstest]
-#[case::many("a")]
-#[case::long(&"long name ".repeat(1000))]
+#[case::many(1)]
+#[case::long(10_000)]
 #[tokio::test]
-async fn an_endless_list_of_names_is_dropped(#[case] name: &str) {
+async fn an_endless_list_of_names_is_dropped(#[case] len: usize) {
     let mut uploads = Uploads::spawn().await;
     uploads.area.limits.names = 100_000;
     let start = upload_of("photos", SendContent::Directory);
 
-    let body = endless(start, entry(name, 0), Duration::ZERO);
+    let numbered = move |number| entry(&format!("{}{number}", "x".repeat(len)), 0);
+    let body = endless(start, numbered, Duration::ZERO);
     let refused = uploads.refusal(body).await;
 
     assert!(matches!(refused, UploadError::TooManyNames), "{refused}");

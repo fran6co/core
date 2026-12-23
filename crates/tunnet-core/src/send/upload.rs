@@ -4,6 +4,8 @@
 //! The blob store cannot take that place: it keeps what an interrupted import
 //! has written.
 
+use std::cmp::Ordering;
+use std::collections::BTreeMap;
 use std::fmt::Display;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -29,11 +31,11 @@ pub(super) const MAX_UPLOADS: usize = 8;
 /// and how long an upload waits for its turn.
 const STALL_LIMIT: Duration = Duration::from_secs(60);
 const PROGRESS_BYTES: usize = 16 * 1024;
-/// Memory for the names in one upload, about 300,000 files with paths of 50
+/// Memory for the names in one upload, about 230,000 files with paths of 50
 /// bytes.
 const NAMES_LIMIT_BYTES: usize = 32 * 1024 * 1024;
 /// What a file costs in memory besides the bytes of its name.
-const ENTRY_BYTES: usize = 64;
+const ENTRY_BYTES: usize = 96;
 /// Uploads leave this much of the disk free, or a twentieth of a small one.
 const SPARE_DISK_BYTES: u64 = 1024 * 1024 * 1024;
 const SPARE_DISK_FRACTION: u64 = 20;
@@ -50,6 +52,8 @@ pub enum UploadError {
     Malformed(String),
     #[error("unsafe file name {name:?}: {reason}")]
     UnsafeName { name: String, reason: UnsafeName },
+    #[error("{0:?} is in the upload twice, or as a file and a directory")]
+    ConflictingName(String),
     #[error("too many files, or too long names, for one transfer")]
     TooManyNames,
     #[error("too many uploads at once; try again later")]
@@ -180,7 +184,7 @@ impl UploadArea {
         let mut upload = StagedUpload::create(&self.prepare_dir()?, self.limits, slot)?;
         match request.content {
             SendContent::File { size } => {
-                upload.receive_file(None, size, &mut body).await?;
+                upload.receive_file(size, &mut body).await?;
                 match body.header().await? {
                     UploadEntry::End => {}
                     UploadEntry::File { .. } => {
@@ -191,7 +195,8 @@ impl UploadArea {
             SendContent::Directory => {
                 while let UploadEntry::File { name, size } = body.header().await? {
                     check_name(&name)?;
-                    upload.receive_file(Some(name), size, &mut body).await?;
+                    upload.add_name(name, size)?;
+                    upload.receive_file(size, &mut body).await?;
                 }
             }
         }
@@ -216,16 +221,42 @@ fn check_name(name: &str) -> Result<(), UploadError> {
 /// Dropping it deletes them.
 pub(super) struct StagedUpload {
     dir: PathBuf,
-    pub(super) files: Vec<StagedFile>,
+    file_count: usize,
+    /// The files of a directory.
+    pub(super) names: BTreeMap<EntryName, StagedFile>,
     names_bytes: usize,
     limits: Limits,
     slot: Option<OwnedSemaphorePermit>,
 }
 
+#[derive(Debug, Clone, Copy)]
 pub(super) struct StagedFile {
-    /// `None` for a file that is sent on its own.
-    pub(super) name: Option<String>,
+    pub(super) index: usize,
     pub(super) size: u64,
+}
+
+/// A `/`-separated name. In their order, what is below a directory comes right
+/// after the directory's own name.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct EntryName(pub(super) String);
+
+impl EntryName {
+    fn contains(&self, other: &Self) -> bool {
+        let below = other.0.strip_prefix(&self.0);
+        below.is_some_and(|below| below.is_empty() || below.starts_with('/'))
+    }
+}
+
+impl Ord for EntryName {
+    fn cmp(&self, other: &Self) -> Ordering {
+        self.0.split('/').cmp(other.0.split('/'))
+    }
+}
+
+impl PartialOrd for EntryName {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
 }
 
 impl StagedUpload {
@@ -236,7 +267,8 @@ impl StagedUpload {
     ) -> Result<Self, UploadError> {
         let upload = Self {
             dir: uploads.join(Uuid::new_v4().to_string()),
-            files: Vec::new(),
+            file_count: 0,
+            names: BTreeMap::new(),
             names_bytes: 0,
             limits,
             slot: Some(slot),
@@ -260,9 +292,28 @@ impl StagedUpload {
         self.limits.check_disk(&self.dir, bytes)
     }
 
+    /// Names the next file.
+    fn add_name(&mut self, name: String, size: u64) -> Result<(), UploadError> {
+        self.names_bytes += ENTRY_BYTES + name.len();
+        if self.names_bytes > self.limits.names {
+            return Err(UploadError::TooManyNames);
+        }
+        let name = EntryName(name);
+        // As long as no two names conflict, one that does conflicts with a neighbour.
+        let before = self.names.range(..=&name).next_back();
+        let after = self.names.range(&name..).next();
+        if before.is_some_and(|(before, _)| before.contains(&name))
+            || after.is_some_and(|(after, _)| name.contains(after))
+        {
+            return Err(UploadError::ConflictingName(name.0));
+        }
+        let index = self.file_count;
+        self.names.insert(name, StagedFile { index, size });
+        Ok(())
+    }
+
     async fn receive_file<S, E>(
         &mut self,
-        name: Option<String>,
         size: u64,
         body: &mut UploadReader<'_, S>,
     ) -> Result<(), UploadError>
@@ -270,13 +321,9 @@ impl StagedUpload {
         S: Stream<Item = Result<Bytes, E>> + Unpin,
         E: Display,
     {
-        self.names_bytes += ENTRY_BYTES + name.as_ref().map_or(0, String::len);
-        if self.names_bytes > self.limits.names {
-            return Err(UploadError::TooManyNames);
-        }
         self.check_disk(size)?;
-        let path = self.file_path(self.files.len());
-        self.files.push(StagedFile { name, size });
+        let path = self.file_path(self.file_count);
+        self.file_count += 1;
 
         let mut file = tokio::fs::File::create_new(&path)
             .await

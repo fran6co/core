@@ -24,7 +24,7 @@ use tunnet_common::send::{
     ConsentDecision, SEND_ALPN, SendBlobFormat, SendConsentMode, SendWireMsg, TransferDecision,
     TransferDone, TransferOffer,
 };
-use tunnet_common::upload::SendFileRequest;
+use tunnet_common::upload::{SendContent, SendFileRequest};
 use tunnet_common::ws::ClientMsg;
 use uuid::Uuid;
 
@@ -1232,7 +1232,9 @@ impl SendManager {
         upload: StagedUpload,
         request: SendFileRequest,
     ) -> Result<Vec<TransferRecord>, UploadError> {
-        let imported = self.import_upload(upload, request.name).await?;
+        let imported = self
+            .import_upload(upload, request.name, request.content)
+            .await?;
         let peers = self
             .resolve_targets(&request.target)
             .map_err(UploadError::Target)?;
@@ -1245,44 +1247,48 @@ impl SendManager {
         &self,
         mut upload: StagedUpload,
         file_name: String,
+        content: SendContent,
     ) -> Result<ImportedBlob, UploadError> {
         let content_key = self.content_key();
         // With a key, an encrypted copy exists besides the one in the store.
         let copies = if content_key.is_some() { 2 } else { 1 };
-        let files = std::mem::take(&mut upload.files);
+        let names = std::mem::take(&mut upload.names);
         // Before the first import, because the store does not give anything back.
-        let largest = files.iter().map(|file| file.size).max().unwrap_or(0);
+        let largest = match content {
+            SendContent::File { size } => size,
+            SendContent::Directory => names.values().map(|file| file.size).max().unwrap_or(0),
+        };
         upload.check_disk(largest.saturating_mul(copies))?;
-        let mut collection = Collection::default();
-        let mut total_size = 0;
-        for (index, file) in files.into_iter().enumerate() {
+
+        let import = async |index| -> Result<Hash, UploadError> {
             let path = upload.file_path(index);
-            let hash = add_file(
-                &self.inner.store,
-                &path,
-                content_key.as_deref(),
-                upload.dir(),
-            )
-            .await
-            .map_err(UploadError::Daemon)?;
+            let store = &self.inner.store;
+            let hash = add_file(store, &path, content_key.as_deref(), upload.dir())
+                .await
+                .map_err(UploadError::Daemon)?;
             let _ = tokio::fs::remove_file(&path).await;
-            total_size += file.size;
-            match file.name {
-                Some(name) => collection.push(name, hash),
-                None => {
-                    return Ok(ImportedBlob {
-                        hash,
-                        format: SendBlobFormat::Blob,
-                        file_name,
-                        size: total_size,
-                        is_directory: false,
-                    });
+            Ok(hash)
+        };
+        match content {
+            SendContent::File { size } => Ok(ImportedBlob {
+                hash: import(0).await?,
+                format: SendBlobFormat::Blob,
+                file_name,
+                size,
+                is_directory: false,
+            }),
+            SendContent::Directory => {
+                let mut collection = Collection::default();
+                let mut total_size = 0;
+                for (name, file) in names {
+                    collection.push(name.0, import(file.index).await?);
+                    total_size += file.size;
                 }
+                self.import_collection(collection, file_name, total_size)
+                    .await
+                    .map_err(UploadError::Daemon)
             }
         }
-        self.import_collection(collection, file_name, total_size)
-            .await
-            .map_err(UploadError::Daemon)
     }
 
     async fn gc_retained_tags(&self) {

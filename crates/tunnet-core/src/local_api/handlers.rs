@@ -40,6 +40,7 @@ pub(crate) fn upload_error(e: UploadError) -> ApiError {
         | UploadError::Stalled
         | UploadError::Malformed(_)
         | UploadError::UnsafeName { .. }
+        | UploadError::ConflictingName(_)
         | UploadError::TooManyNames => ApiErrorCode::InvalidRequest,
         UploadError::Busy | UploadError::DiskFull | UploadError::Area(_) => ApiErrorCode::Internal,
         UploadError::Daemon(cause) => {
