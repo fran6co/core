@@ -2,6 +2,7 @@ use iroh::Endpoint;
 use iroh::address_lookup::memory::MemoryLookup;
 use iroh::endpoint::{ConnectOptions, QuicTransportConfig};
 use iroh::protocol::{AcceptError, Router};
+use iroh_blobs::provider::events::{EventMask, EventSender, ProviderMessage, ThrottleMode};
 use rstest::rstest;
 use tunnet_common::policy::PolicyBundle;
 use tunnet_common::{DnsConfig, PeerEntry};
@@ -12,7 +13,16 @@ use crate::acl::SelfIdentity;
 #[derive(Debug, Clone, Copy)]
 enum SendProtocol {
     Offers,
-    Blobs,
+    Blobs(Serving),
+}
+
+/// How a node serves the files it offers.
+#[derive(Debug, Clone, Copy)]
+enum Serving {
+    Normally,
+    Never,
+    /// Waits this long before each block of 16 KiB.
+    Slowly(Duration),
 }
 
 #[derive(Clone)]
@@ -31,7 +41,30 @@ impl ProtocolHandler for SendHandler {
     async fn accept(&self, conn: Connection) -> Result<(), AcceptError> {
         match self.protocol {
             SendProtocol::Offers => self.mgr.handle_offer_connection(conn).await,
-            SendProtocol::Blobs => self.mgr.handle_blobs_connection(conn).await,
+            SendProtocol::Blobs(Serving::Normally) => self.mgr.handle_blobs_connection(conn).await,
+            SendProtocol::Blobs(Serving::Never) => {
+                conn.closed().await;
+            }
+            SendProtocol::Blobs(Serving::Slowly(delay)) => {
+                let mask = EventMask {
+                    throttle: ThrottleMode::Intercept,
+                    ..EventMask::DEFAULT
+                };
+                let (events, mut requests) = EventSender::channel(1, mask);
+                let blobs = BlobsProtocol::new(self.mgr.inner.store.as_ref(), Some(events));
+                let throttle = async {
+                    while let Some(request) = requests.recv().await {
+                        if let ProviderMessage::Throttle(block) = request {
+                            tokio::time::sleep(delay).await;
+                            block.tx.send(Ok(())).await.ok();
+                        }
+                    }
+                };
+                tokio::select! {
+                    served = blobs.accept(conn) => served?,
+                    () = throttle => {}
+                }
+            }
         }
         Ok(())
     }
@@ -48,6 +81,10 @@ struct Node {
 
 impl Node {
     async fn spawn(lookup: &MemoryLookup) -> Self {
+        Self::spawn_serving(lookup, Serving::Normally).await
+    }
+
+    async fn spawn_serving(lookup: &MemoryLookup, serving: Serving) -> Self {
         let tmp = tempfile::tempdir().unwrap();
         let endpoint = Endpoint::builder(iroh::endpoint::presets::Minimal)
             .address_lookup(lookup.clone())
@@ -87,7 +124,7 @@ impl Node {
         };
         let router = Router::builder(endpoint)
             .accept(SEND_ALPN, handler(SendProtocol::Offers))
-            .accept(iroh_blobs::ALPN, handler(SendProtocol::Blobs))
+            .accept(iroh_blobs::ALPN, handler(SendProtocol::Blobs(serving)))
             .spawn();
         Self {
             tmp,
@@ -99,8 +136,13 @@ impl Node {
 
     /// Two nodes that are members of the same network.
     async fn spawn_pair() -> (Self, Self) {
+        Self::spawn_pair_with_sender(Serving::Normally).await
+    }
+
+    async fn spawn_pair_with_sender(serving: Serving) -> (Self, Self) {
         let lookup = MemoryLookup::new();
-        let (sender, receiver) = (Self::spawn(&lookup).await, Self::spawn(&lookup).await);
+        let sender = Self::spawn_serving(&lookup, serving).await;
+        let receiver = Self::spawn(&lookup).await;
         sender.add_peer(&receiver, "receiver");
         receiver.add_peer(&sender, "sender");
         (sender, receiver)
@@ -184,6 +226,10 @@ impl Node {
             .await
             .unwrap();
         (conn, send, recv)
+    }
+
+    fn limit_stalls_to(&self, limit: Duration) {
+        *self.mgr.inner.download_stall_limit.lock() = limit;
     }
 
     fn ask_before_receiving(&self) {
@@ -702,4 +748,73 @@ async fn a_peer_that_stops_reading_does_not_hang_the_final_answer() {
         matches!(reports.last(), Some(ClientMsg::TransferComplete { .. })),
         "{reports:?}"
     );
+}
+
+const STALLED: &str = "the download stalled: no new data arrived for too long";
+
+#[tokio::test]
+async fn a_sender_that_never_serves_its_file_fails_the_transfer_on_both_sides() {
+    let (sender, receiver) = Node::spawn_pair_with_sender(Serving::Never).await;
+    receiver.limit_stalls_to(Duration::from_secs(1));
+    let source = sender.tmp.path().join("photo.jpg");
+    std::fs::write(&source, "pixels").unwrap();
+
+    sender
+        .mgr
+        .send_file(&source, "receiver", None)
+        .await
+        .unwrap();
+
+    let received = receiver.finished_transfer().await;
+    assert_eq!(received.status, TransferStatus::Failed);
+    assert_eq!(received.error.as_deref(), Some(STALLED));
+    let sent = sender.finished_transfer().await;
+    assert_eq!(sent.status, TransferStatus::Failed);
+    assert_eq!(sent.error.as_deref(), Some(STALLED));
+    assert_eq!(receiver.received(), []);
+}
+
+#[tokio::test]
+async fn the_stall_limit_covers_opening_the_blob_connection() {
+    let lookup = MemoryLookup::new();
+    let receiver = Node::spawn(&lookup).await;
+    receiver.limit_stalls_to(Duration::from_millis(300));
+    let silent = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    let peer = iroh::SecretKey::generate().public();
+    lookup.add_endpoint_info(
+        iroh::EndpointAddr::new(peer).with_ip_addr(silent.local_addr().unwrap()),
+    );
+
+    let result = receiver
+        .mgr
+        .download_from_peer(peer, Hash::new("pixels"), BlobFormat::Raw, 6, "t")
+        .await;
+
+    assert_eq!(result.unwrap_err().to_string(), STALLED);
+}
+
+#[tokio::test]
+async fn a_slow_download_that_keeps_moving_completes() {
+    const BLOCKS: u32 = 25;
+    let delay = Duration::from_millis(100);
+    let limit = Duration::from_secs(1);
+    let (sender, receiver) = Node::spawn_pair_with_sender(Serving::Slowly(delay)).await;
+    receiver.limit_stalls_to(limit);
+    let source = sender.tmp.path().join("photo.jpg");
+    let content = "0123456789abcdef".repeat(1024 * BLOCKS as usize);
+    std::fs::write(&source, &content).unwrap();
+
+    let started = Instant::now();
+    sender
+        .mgr
+        .send_file(&source, "receiver", None)
+        .await
+        .unwrap();
+
+    let received = receiver.finished_transfer().await;
+    assert_eq!(received.status, TransferStatus::Completed, "{received:?}");
+    assert!(started.elapsed() > 2 * limit, "{:?}", started.elapsed());
+    let sent = sender.finished_transfer().await;
+    assert_eq!(sent.status, TransferStatus::Completed, "{sent:?}");
+    assert!(receiver.received() == [file("inbox/photo.jpg", &content)]);
 }
