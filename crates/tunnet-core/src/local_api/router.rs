@@ -1060,7 +1060,7 @@ async fn direct_connect_allow(
     State(state): State<ApiState>,
     Json(body): Json<DirectConnectContactRequest>,
 ) -> ApiResult<Json<OkResponse>> {
-    peer.require_cap(STATUS_READ)?;
+    peer.require_cap(NETWORK_ADMIT)?;
     let message =
         crate::direct::connect::allow_contact(&state, &body.contact_id).map_err(map_anyhow)?;
     Ok(Json(result_ok(message)))
@@ -1101,7 +1101,7 @@ async fn direct_connect_rotate(
     Extension(peer): Extension<PeerIdentity>,
     State(state): State<ApiState>,
 ) -> ApiResult<Json<DirectContactResponse>> {
-    peer.require_cap(STATUS_READ)?;
+    peer.require_elevated()?;
     let contact_id = crate::direct::connect::rotate_identity(&state)
         .await
         .map_err(map_anyhow)?;
@@ -1257,5 +1257,109 @@ mod managed_routes {
     ) -> ApiResult<Json<JsonPayload>> {
         peer.require_cap(POLICY_WRITE)?;
         Ok(Json(state.bootstrap.policy_op(body).await?))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use axum::http::Method;
+    use rstest::rstest;
+    use serde_json::json;
+
+    use super::super::test_support::{
+        ApiFixture, ApiRouter, body_text, expect_denied, json_request,
+    };
+    use super::*;
+    use crate::agent_config::load_connect_allowlist;
+    use crate::direct::contact::{contact_id_from_endpoint, contact_id_from_hex};
+
+    #[rstest]
+    #[tokio::test]
+    async fn replacing_the_identity_is_refused_without_the_administrator_role(
+        #[values(
+            PeerIdentity::OtherUser,
+            PeerIdentity::AdminUser,
+            PeerIdentity::Unverified
+        )]
+        caller: PeerIdentity,
+    ) {
+        let api = ApiFixture::new().await;
+        let before = api.stored_endpoint_id();
+
+        let request = json_request(Method::POST, "/v1/direct/connect/rotate", json!({}));
+        let response = api.call(ApiRouter::Mesh, caller, request).await;
+
+        expect_denied(response).await;
+        assert_eq!(api.stored_endpoint_id(), before);
+    }
+
+    #[rstest]
+    #[tokio::test]
+    async fn an_administrator_replaces_the_identity(
+        #[values(PeerIdentity::Elevated, PeerIdentity::Owner)] caller: PeerIdentity,
+    ) {
+        let api = ApiFixture::new().await;
+        let before = api.stored_endpoint_id();
+
+        let request = json_request(Method::POST, "/v1/direct/connect/rotate", json!({}));
+        let response = api.call(ApiRouter::Mesh, caller, request).await;
+
+        assert_eq!(response.status(), StatusCode::OK);
+        let replaced: DirectContactResponse =
+            serde_json::from_str(&body_text(response).await).unwrap();
+        let after = api.stored_endpoint_id();
+        assert_ne!(after, before);
+        assert_eq!(replaced.contact_id, contact_id_from_hex(&after).unwrap());
+    }
+
+    #[rstest]
+    #[tokio::test]
+    async fn preapproving_a_contact_is_refused_to_callers_who_may_not_accept_one(
+        #[values(PeerIdentity::OtherUser, PeerIdentity::Unverified)] caller: PeerIdentity,
+    ) {
+        let api = ApiFixture::new().await;
+        let contact = contact_id_from_endpoint(&iroh::SecretKey::generate().public());
+        let mut refusals = Vec::new();
+
+        for (path, body) in [
+            (
+                format!("/v1/direct/connect/pending/{contact}/accept"),
+                json!({}),
+            ),
+            (
+                format!("/v1/direct/connect/pending/{contact}/deny"),
+                json!({}),
+            ),
+            (
+                "/v1/direct/connect/allow".into(),
+                json!({ "contact_id": contact }),
+            ),
+        ] {
+            let request = json_request(Method::POST, &path, body);
+            let response = api.call(ApiRouter::Mesh, caller, request).await;
+            refusals.push(expect_denied(response).await.message);
+        }
+
+        assert_eq!(refusals[2], refusals[0]);
+        assert_eq!(refusals[2], refusals[1]);
+        assert!(load_connect_allowlist(&api.state.node.paths).is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_local_api_admin_user_preapproves_a_contact() {
+        let api = ApiFixture::new().await;
+        let contact = contact_id_from_endpoint(&iroh::SecretKey::generate().public());
+
+        let request = json_request(
+            Method::POST,
+            "/v1/direct/connect/allow",
+            json!({ "contact_id": contact }),
+        );
+        let response = api
+            .call(ApiRouter::Mesh, PeerIdentity::AdminUser, request)
+            .await;
+
+        assert_eq!(response.status(), StatusCode::OK);
+        assert!(load_connect_allowlist(&api.state.node.paths).contains(&contact));
     }
 }
