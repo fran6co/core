@@ -55,7 +55,8 @@ const PROGRESS_THROTTLE: Duration = Duration::from_secs(1);
 const WRITE_BUFFER_BYTES: usize = 1024 * 1024;
 /// How long a download may go without new data.
 const DOWNLOAD_STALL_LIMIT: Duration = Duration::from_secs(60);
-/// How long the receiver waits for the sender to take one of its answers.
+/// How long the receiver waits for the sender to take one of its answers, a
+/// refusal included.
 const ANSWER_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Why an accepted transfer failed. The message is sent to the peer, so local
@@ -647,7 +648,7 @@ impl SendManager {
             conn.close(1u32.into(), b"not_member");
             return;
         }
-        let (mut send, mut recv) = match conn.accept_bi().await {
+        let (send, mut recv) = match conn.accept_bi().await {
             Ok(s) => s,
             Err(e) => {
                 tracing::debug!(?e, "send accept_bi closed");
@@ -718,21 +719,9 @@ impl SendManager {
                 }
             }
             ConsentDecision::Deny => {
-                let id = offer.transfer_id.clone();
-                let _ = write_wire(
-                    &mut send,
-                    &SendWireMsg::Decision(TransferDecision {
-                        transfer_id: id.clone(),
-                        accepted: false,
-                        reason: Some("denied by consent policy".into()),
-                    }),
-                )
-                .await;
-                self.reject(
-                    &id,
-                    Some("denied".into()),
-                    "denied by consent policy".into(),
-                );
+                let reason = "denied by consent policy";
+                self.reject(&offer.transfer_id, Some("denied".into()), reason.into());
+                deliver(send, refusal(offer.transfer_id, reason.into())).await;
             }
             ConsentDecision::Prompt => {
                 self.inner.pending.lock().insert(
@@ -788,28 +777,22 @@ impl SendManager {
             .context("transfer missing after accept")
     }
 
+    /// Refuses a pending offer. The transfer has ended before its sender is told,
+    /// which takes at most [`ANSWER_TIMEOUT`].
     pub async fn reject_pending(
         &self,
         transfer_id: &str,
         reason: Option<String>,
     ) -> anyhow::Result<()> {
-        let mut pending = self
+        let pending = self
             .inner
             .pending
             .lock()
             .remove(transfer_id)
             .with_context(|| format!("no pending transfer `{transfer_id}`"))?;
         let reason = reason.unwrap_or_else(|| "rejected".into());
-        write_wire(
-            &mut pending.send,
-            &SendWireMsg::Decision(TransferDecision {
-                transfer_id: transfer_id.to_string(),
-                accepted: false,
-                reason: Some(reason.clone()),
-            }),
-        )
-        .await?;
-        self.reject(transfer_id, Some(reason.clone()), reason);
+        self.reject(transfer_id, Some(reason.clone()), reason.clone());
+        deliver(pending.send, refusal(transfer_id.into(), reason)).await;
         Ok(())
     }
 
@@ -834,16 +817,13 @@ impl SendManager {
                 self.emit_local(LocalEvent::TransferCompleted {
                     id: transfer_id.clone(),
                 });
-                deliver_done(
-                    send,
-                    TransferDone {
-                        transfer_id,
-                        status: "completed".into(),
-                        error: None,
-                        inbox_path: Some(inbox_str),
-                    },
-                )
-                .await;
+                let done = TransferDone {
+                    transfer_id,
+                    status: "completed".into(),
+                    error: None,
+                    inbox_path: Some(inbox_str),
+                };
+                deliver(send, SendWireMsg::Done(done)).await;
                 Ok(())
             }
             Err(e) => {
@@ -853,16 +833,13 @@ impl SendManager {
                 let e = anyhow::Error::from(e);
                 self.fail(&transfer_id, format!("{e:#}"), peer_reason.clone());
                 if sender_listens {
-                    deliver_done(
-                        send,
-                        TransferDone {
-                            transfer_id,
-                            status: "failed".into(),
-                            error: Some(peer_reason),
-                            inbox_path: None,
-                        },
-                    )
-                    .await;
+                    let done = TransferDone {
+                        transfer_id,
+                        status: "failed".into(),
+                        error: Some(peer_reason),
+                        inbox_path: None,
+                    };
+                    deliver(send, SendWireMsg::Done(done)).await;
                 }
                 Err(e)
             }
@@ -1416,19 +1393,27 @@ async fn write_wire(send: &mut SendStream, msg: &SendWireMsg) -> anyhow::Result<
     Ok(())
 }
 
-/// Sends the final answer and waits until the peer has it: dropping the last
+fn refusal(transfer_id: String, reason: String) -> SendWireMsg {
+    SendWireMsg::Decision(TransferDecision {
+        transfer_id,
+        accepted: false,
+        reason: Some(reason),
+    })
+}
+
+/// Sends the last answer and waits until the peer has it: dropping the last
 /// handle to a connection closes it at once and discards unacknowledged data.
-async fn deliver_done(mut send: SendStream, done: TransferDone) {
+async fn deliver(mut send: SendStream, answer: SendWireMsg) {
     let delivery = async {
-        write_wire(&mut send, &SendWireMsg::Done(done)).await?;
+        write_wire(&mut send, &answer).await?;
         send.finish()?;
         send.stopped().await?;
         anyhow::Ok(())
     };
     match tokio::time::timeout(ANSWER_TIMEOUT, delivery).await {
         Ok(Ok(())) => {}
-        Ok(Err(e)) => tracing::debug!(?e, "deliver final answer"),
-        Err(_) => tracing::debug!("the sender did not take the final answer in time"),
+        Ok(Err(e)) => tracing::debug!(?e, "deliver the last answer"),
+        Err(_) => tracing::debug!("the sender did not take the last answer in time"),
     }
 }
 
