@@ -1,8 +1,9 @@
 //! Opens the files a caller sends, and streams them to the daemon.
 
-use std::fs::Metadata;
+use std::fs::{File, Metadata};
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::SystemTime;
 
 use anyhow::{Context, bail, ensure};
@@ -11,6 +12,8 @@ use http_body_util::channel::Sender;
 use serde::Serialize;
 use tokio::io::AsyncReadExt;
 use tunnet_common::upload::{SendContent, SendFileRequest, UploadEntry, encode_upload_header};
+
+use crate::source_dir::{EntryKind, SourceDir, open_chosen};
 
 const CHUNK_BYTES: usize = 256 * 1024;
 
@@ -28,8 +31,35 @@ enum Source {
 }
 
 struct SourceFile {
-    path: PathBuf,
+    place: Place,
     stamp: Stamp,
+}
+
+#[derive(Clone)]
+enum Place {
+    /// Named by the caller, so a link there is followed.
+    Chosen(PathBuf),
+    Below(Arc<SourceDir>, PathBuf),
+}
+
+impl Place {
+    fn open(&self) -> anyhow::Result<(File, Stamp)> {
+        let opened = match self {
+            Self::Chosen(path) => open_chosen(path),
+            Self::Below(dir, name) => dir.open_file(name),
+        };
+        let file = opened.with_context(|| format!("open {}", self.path().display()))?;
+        let meta = file.metadata()?;
+        ensure!(meta.is_file(), "{} is not a file", self.path().display());
+        Ok((file, Stamp::of(&meta)))
+    }
+
+    fn path(&self) -> PathBuf {
+        match self {
+            Self::Chosen(path) => path.clone(),
+            Self::Below(dir, name) => dir.path_of(name),
+        }
+    }
 }
 
 /// Tells whether a file is still the one that was listed.
@@ -61,7 +91,7 @@ impl Upload {
         let source = if meta.is_dir() {
             Source::Directory(list_files(path)?)
         } else if meta.is_file() {
-            Source::File(SourceFile::open(path.to_path_buf())?)
+            Source::File(SourceFile::open(Place::Chosen(path.to_path_buf()))?)
         } else {
             bail!("{} is neither a file nor a directory", path.display());
         };
@@ -108,12 +138,9 @@ impl Upload {
 }
 
 impl SourceFile {
-    fn open(path: PathBuf) -> anyhow::Result<Self> {
-        let stamp = std::fs::File::open(&path)
-            .and_then(|file| file.metadata())
-            .map(|meta| Stamp::of(&meta))
-            .with_context(|| format!("open {}", path.display()))?;
-        Ok(Self { path, stamp })
+    fn open(place: Place) -> anyhow::Result<Self> {
+        let (_, stamp) = place.open()?;
+        Ok(Self { place, stamp })
     }
 
     async fn stream(
@@ -121,10 +148,12 @@ impl SourceFile {
         header: &impl Serialize,
         body: &mut Sender<Bytes, io::Error>,
     ) -> Result<(), Interrupted> {
-        let mut file = tokio::fs::File::open(&self.path)
+        let place = self.place.clone();
+        let (file, stamp) = tokio::task::spawn_blocking(move || place.open())
             .await
-            .with_context(|| format!("open {}", self.path.display()))?;
-        self.check_unchanged(&file).await?;
+            .context("open a file to send")??;
+        self.check_unchanged(&stamp)?;
+        let mut file = tokio::fs::File::from_std(file);
         send_header(header, body).await?;
         let mut left = self.stamp.len;
         loop {
@@ -134,7 +163,7 @@ impl SourceFile {
             let read = file
                 .read_buf(&mut chunk)
                 .await
-                .with_context(|| format!("read {}", self.path.display()))?;
+                .with_context(|| format!("read {}", self.place.path().display()))?;
             if read == 0 {
                 break;
             }
@@ -146,17 +175,20 @@ impl SourceFile {
         if left > 0 {
             return Err(anyhow::Error::msg(self.changed()).into());
         }
-        Ok(self.check_unchanged(&file).await?)
+        let meta = file.metadata().await.context("check a file sent")?;
+        Ok(self.check_unchanged(&Stamp::of(&meta))?)
     }
 
-    async fn check_unchanged(&self, file: &tokio::fs::File) -> anyhow::Result<()> {
-        let meta = file.metadata().await?;
-        ensure!(Stamp::of(&meta) == self.stamp, self.changed());
+    fn check_unchanged(&self, stamp: &Stamp) -> anyhow::Result<()> {
+        ensure!(*stamp == self.stamp, self.changed());
         Ok(())
     }
 
     fn changed(&self) -> String {
-        format!("{} changed while it was being sent", self.path.display())
+        format!(
+            "{} changed while it was being sent",
+            self.place.path().display()
+        )
     }
 }
 
@@ -174,18 +206,24 @@ impl Stamp {
 }
 
 fn list_files(root: &Path) -> anyhow::Result<Vec<(String, SourceFile)>> {
+    let source = SourceDir::open(root).with_context(|| format!("open {}", root.display()))?;
+    let source = Arc::new(source);
     let mut files = Vec::new();
-    let mut dirs = vec![(String::new(), root.to_path_buf())];
+    let mut dirs = vec![(String::new(), PathBuf::new())];
     while let Some((prefix, dir)) = dirs.pop() {
-        let reading = || format!("read {}", dir.display());
-        for entry in std::fs::read_dir(&dir).with_context(reading)? {
-            let entry = entry.with_context(reading)?;
-            let kind = entry.file_type().with_context(reading)?;
-            let name = format!("{prefix}{}", entry.file_name().to_string_lossy());
-            if kind.is_dir() {
-                dirs.push((format!("{name}/"), entry.path()));
-            } else if kind.is_file() {
-                files.push((name, SourceFile::open(entry.path())?));
+        let entries = source
+            .list(&dir)
+            .with_context(|| format!("read {}", source.path_of(&dir).display()))?;
+        for (entry, kind) in entries {
+            let name = format!("{prefix}{}", entry.to_string_lossy());
+            let entry = dir.join(entry);
+            match kind {
+                EntryKind::Directory => dirs.push((format!("{name}/"), entry)),
+                EntryKind::File => {
+                    let place = Place::Below(source.clone(), entry);
+                    files.push((name, SourceFile::open(place)?));
+                }
+                EntryKind::Other => {}
             }
         }
     }

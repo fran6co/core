@@ -7,6 +7,7 @@
 mod client;
 #[cfg(feature = "managed")]
 mod managed;
+mod source_dir;
 mod transport;
 mod upload;
 
