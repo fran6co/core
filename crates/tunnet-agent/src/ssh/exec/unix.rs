@@ -88,6 +88,7 @@ fn session_command(req: &LaunchRequest) -> anyhow::Result<Command> {
 
 pub fn spawn_shell(req: &LaunchRequest) -> anyhow::Result<SessionProcess> {
     let (master, slave) = open_pty(req.width, req.height)?;
+    let terminal = Terminal::new(master)?;
     let mut cmd = session_command(req)?;
     apply_shell_env(&mut cmd, req);
     let slave_in = slave.try_clone().context("clone pty slave")?;
@@ -100,7 +101,7 @@ pub fn spawn_shell(req: &LaunchRequest) -> anyhow::Result<SessionProcess> {
         .spawn()
         .context("spawn SSH session child")?;
     Ok(SessionProcess {
-        terminal: Terminal::new(master)?,
+        terminal,
         _shell: shell,
     })
 }
