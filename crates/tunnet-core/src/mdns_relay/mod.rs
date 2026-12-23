@@ -182,12 +182,13 @@ mod tests {
         relay.await.unwrap_err();
 
         let is_down = async {
-            loop {
-                let status = daemon.status().map(|status| status.recv());
-                if !matches!(status, Ok(Ok(DaemonStatus::Running))) {
+            // A daemon that ends in the meantime never answers. The next
+            // question then cannot even be asked.
+            while let Ok(status) = daemon.status() {
+                let answer = tokio::time::timeout(Duration::from_millis(100), status.recv_async());
+                if matches!(answer.await, Ok(Ok(DaemonStatus::Shutdown))) {
                     break;
                 }
-                tokio::time::sleep(Duration::from_millis(20)).await;
             }
         };
         let is_down = tokio::time::timeout(Duration::from_secs(10), is_down).await;
