@@ -679,11 +679,7 @@ impl CoreNode {
         #[cfg(feature = "tunnel")]
         let tunnels = TunnelManager::new(pool.clone());
 
-        let blobs_dir = paths.blobs_dir();
-        std::fs::create_dir_all(&blobs_dir)?;
-        let blobs = iroh_blobs::store::fs::FsStore::load(&blobs_dir)
-            .await
-            .map_err(|e| anyhow::anyhow!("open shared FsStore: {e}"))?;
+        let blobs = crate::blob_store::open(&paths.blobs_dir()).await?;
 
         let gossip = iroh_gossip::net::Gossip::builder().spawn(endpoint.clone());
         let docs_dir = paths.docs_root_dir();

@@ -181,11 +181,7 @@ impl SendManager {
         config: SendConfig,
         inbox_policy: InboxPolicy,
     ) -> anyhow::Result<Self> {
-        std::fs::create_dir_all(&blobs_dir)
-            .with_context(|| format!("mkdir blobs {}", blobs_dir.display()))?;
-        let store = FsStore::load(&blobs_dir)
-            .await
-            .map_err(|e| anyhow::anyhow!("open FsStore: {e}"))?;
+        let store = crate::blob_store::open(&blobs_dir).await?;
         Self::from_store(
             store,
             pool,
