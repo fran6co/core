@@ -203,7 +203,7 @@ impl SendManager {
     ) -> anyhow::Result<Self> {
         let checked = match config.inbox.clone() {
             Some(inbox) => inbox_policy.choose(inbox).map(|inbox| config.inbox = inbox),
-            None => inbox_policy.prepare(None).map(drop),
+            None => inbox_policy.prepare_again(None).map(drop),
         };
         if let Err(error) = checked {
             tracing::warn!(%error, "cannot use the inbox; transfers will fail until it is fixed");
@@ -1053,7 +1053,7 @@ impl SendManager {
         let inbox = self.config().inbox;
         self.inner
             .inbox_policy
-            .prepare(inbox.as_deref())
+            .prepare_again(inbox.as_deref())
             .context("cannot use the inbox")
             .map_err(ReceiveError::Save)
     }

@@ -136,8 +136,33 @@ fn check_step(path: &Path, entry: &Entry) -> Result<(), InboxError> {
 
 /// Returns the directory that `inbox` leads to, after creating what is missing.
 pub(super) fn prepare(inbox: &Path, look: Look) -> Result<PathBuf, InboxError> {
+    prepare_if(inbox, look, |_| true)
+}
+
+/// Like [`prepare`], for a path it returned before, which must still lead to
+/// itself. Nothing is created anywhere else.
+pub(super) fn prepare_accepted(accepted: &Path, look: Look) -> Result<PathBuf, InboxError> {
+    prepare_if(accepted, look, |resolved| match resolved {
+        Resolved::Directory(dir) => dir == accepted,
+        Resolved::Missing(dir) => accepted.starts_with(dir),
+    })
+}
+
+fn prepare_if(
+    inbox: &Path,
+    look: Look,
+    accept: impl Fn(&Resolved) -> bool,
+) -> Result<PathBuf, InboxError> {
     loop {
-        match resolve(inbox, look)? {
+        let resolved = resolve(inbox, look)?;
+        if !accept(&resolved) {
+            let (Resolved::Directory(target) | Resolved::Missing(target)) = resolved;
+            return Err(InboxError::LeadsElsewhere {
+                path: inbox.to_path_buf(),
+                target,
+            });
+        }
+        match resolved {
             Resolved::Directory(inbox) => return Ok(inbox),
             Resolved::Missing(dir) => match create_dir(&dir) {
                 // Something else took the name first: look at it again.

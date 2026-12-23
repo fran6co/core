@@ -2,6 +2,8 @@
 
 use std::fs::File;
 use std::path::{Path, PathBuf};
+#[cfg(unix)]
+use std::sync::OnceLock;
 
 use crate::state::StatePaths;
 
@@ -68,6 +70,8 @@ pub enum InboxError {
     WritableByOthers(PathBuf),
     #[error("{} is a link", .0.display())]
     Link(PathBuf),
+    #[error("{} now leads to {}", path.display(), target.display())]
+    LeadsElsewhere { path: PathBuf, target: PathBuf },
     #[error("{} is not a directory", .0.display())]
     NotADirectory(PathBuf),
     #[error("{} goes through too many links", .0.display())]
@@ -92,6 +96,9 @@ pub struct InboxPolicy {
     rights: ProcessRights,
     rules: InboxRules,
     default: PathBuf,
+    /// The directory that `default` led to when it was first accepted.
+    #[cfg(unix)]
+    default_target: OnceLock<PathBuf>,
     #[cfg(unix)]
     look: unix::Look,
 }
@@ -110,6 +117,8 @@ impl InboxPolicy {
             rules: InboxRules::LOCAL,
             default,
             #[cfg(unix)]
+            default_target: OnceLock::new(),
+            #[cfg(unix)]
             look: unix::look,
         }
     }
@@ -122,27 +131,52 @@ impl InboxPolicy {
     /// otherwise, in a privileged process, the path that was checked.
     pub(super) fn choose(&self, inbox: PathBuf) -> Result<Option<PathBuf>, InboxError> {
         let chosen = Some(inbox).filter(|inbox| *inbox != self.default);
-        match (self.rights, self.prepare(chosen.as_deref())) {
-            (ProcessRights::Privileged, prepared) => {
-                let checked = prepared?;
-                Ok(chosen.map(|_| checked))
-            }
-            (ProcessRights::Ordinary, _) => Ok(chosen),
+        let checked = match &chosen {
+            Some(inbox) => self.prepare(Some(inbox)).map(Some),
+            None => self.prepare_again(None).map(|_| None),
+        };
+        match self.rights {
+            ProcessRights::Privileged => checked,
+            ProcessRights::Ordinary => Ok(chosen),
         }
+    }
+
+    /// Like [`Self::prepare`], for the inbox in force. A privileged process only
+    /// accepts the very directory it accepted before, not where it leads now.
+    pub(super) fn prepare_again(&self, inbox: Option<&Path>) -> Result<PathBuf, InboxError> {
+        #[cfg(unix)]
+        if self.rights == ProcessRights::Privileged {
+            self.check_rules(inbox)?;
+            let accepted = inbox.or(self.default_target.get().map(PathBuf::as_path));
+            if let Some(accepted) = accepted {
+                return unix::prepare_accepted(accepted, self.look);
+            }
+        }
+        let target = self.prepare(inbox)?;
+        #[cfg(unix)]
+        if inbox.is_none() {
+            let _ = self.default_target.set(target.clone());
+        }
+        Ok(target)
+    }
+
+    fn check_rules(&self, inbox: Option<&Path>) -> Result<(), InboxError> {
+        if self.rules == InboxRules::Windows && inbox.is_some() {
+            return Err(InboxError::NotTheDefault(self.default.clone()));
+        }
+        Ok(())
     }
 
     /// Creates `inbox`, or the default one, if it is missing, and returns the
     /// path to write to. In a privileged process that path contains no link,
     /// and only an administrator can change what it leads to.
-    pub(super) fn prepare(&self, inbox: Option<&Path>) -> Result<PathBuf, InboxError> {
+    fn prepare(&self, inbox: Option<&Path>) -> Result<PathBuf, InboxError> {
         if self.rights == ProcessRights::Ordinary {
             let inbox = inbox.unwrap_or(&self.default);
             std::fs::create_dir_all(inbox).map_err(InboxError::io(inbox))?;
             return Ok(inbox.to_path_buf());
         }
-        if self.rules == InboxRules::Windows && inbox.is_some() {
-            return Err(InboxError::NotTheDefault(self.default.clone()));
-        }
+        self.check_rules(inbox)?;
         #[cfg(unix)]
         return match inbox {
             Some(inbox) => unix::prepare(inbox, self.look),

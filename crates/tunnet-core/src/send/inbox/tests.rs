@@ -9,6 +9,8 @@ fn under_windows_rules_a_privileged_daemon_accepts_only_the_default_inbox() {
         rules: InboxRules::Windows,
         default: dir.path().join("default"),
         #[cfg(unix)]
+        default_target: OnceLock::new(),
+        #[cfg(unix)]
         look: look_as_root,
     };
 
