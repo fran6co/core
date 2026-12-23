@@ -135,6 +135,9 @@ pub struct TransferRecord {
     pub inbox_path: Option<String>,
     pub started_at: jiff::Timestamp,
     pub completed_at: Option<jiff::Timestamp>,
+    /// Whether to tell the control plane more about it. False if the report of
+    /// the offer was dropped.
+    reported: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -405,13 +408,17 @@ impl SendManager {
             .insert(record.transfer_id.clone(), record);
     }
 
-    /// Files an offer, unless its id belongs to a transfer that has not ended:
-    /// the sender chose the id.
-    fn register_offer(&self, record: TransferRecord) -> bool {
+    /// Files an offer and reports it, unless its id belongs to a transfer that
+    /// has not ended: the sender chose the id.
+    fn register_offer(&self, mut record: TransferRecord, report: ClientMsg) -> bool {
         let mut transfers = self.inner.transfers.lock();
         let id = &record.transfer_id;
         if transfers.get(id).is_some_and(|t| !t.status.is_final()) {
             return false;
+        }
+        record.reported = self.inner.reports.send_if_it_fits(report);
+        if !record.reported {
+            tracing::warn!(peer = %record.peer_endpoint_id, "too many reports wait; the control plane will not hear of an offer");
         }
         transfers.insert(id.clone(), record);
         true
@@ -428,13 +435,16 @@ impl SendManager {
 
     /// Tells the control plane that a file it asked for was never offered.
     pub fn report_unsent(&self, transfer_id: String, error: String) {
-        self.inner
-            .reports
-            .send_unless_many(ClientMsg::TransferFailed {
-                transfer_id,
-                error,
-                rejected: false,
-            });
+        let report = ClientMsg::TransferFailed {
+            transfer_id,
+            error,
+            rejected: false,
+        };
+        if !self.inner.reports.send_if_it_fits(report) {
+            tracing::warn!(
+                "too many reports wait; the control plane will not hear of a file that was not sent"
+            );
+        }
     }
 
     /// Records that a transfer completed. `reported` goes to the control plane.
@@ -462,7 +472,8 @@ impl SendManager {
         self.end(id, TransferStatus::Rejected, error, None, report);
     }
 
-    /// Records how a transfer ended, and reports it. Only its first end counts.
+    /// Records how a transfer ended, and reports it if the control plane knows
+    /// about it. Only its first end counts.
     fn end(
         &self,
         id: &str,
@@ -471,7 +482,7 @@ impl SendManager {
         inbox_path: Option<String>,
         report: ClientMsg,
     ) {
-        {
+        let reported = {
             let mut transfers = self.inner.transfers.lock();
             let Some(t) = transfers.get_mut(id).filter(|t| !t.status.is_final()) else {
                 return;
@@ -483,18 +494,24 @@ impl SendManager {
             if status == TransferStatus::Completed {
                 t.percent = 100.0;
             }
+            t.reported
+        };
+        if reported {
+            self.inner.reports.send(report);
         }
-        self.inner.reports.send(report);
     }
 
-    fn update_progress(&self, id: &str, bytes: u64, total: u64) {
+    /// Returns whether to report the progress.
+    fn update_progress(&self, id: &str, bytes: u64, total: u64) -> bool {
         let mut guard = self.inner.transfers.lock();
-        if let Some(t) = guard.get_mut(id) {
-            t.bytes_transferred = bytes;
-            if total > 0 {
-                t.percent = (bytes as f32 / total as f32) * 100.0;
-            }
+        let Some(t) = guard.get_mut(id) else {
+            return false;
+        };
+        t.bytes_transferred = bytes;
+        if total > 0 {
+            t.percent = (bytes as f32 / total as f32) * 100.0;
         }
+        t.reported
     }
 
     /// Resolve target hostname / IP / endpoint id / `tag:foo` to peer endpoint ids.
@@ -590,6 +607,7 @@ impl SendManager {
                 inbox_path: None,
                 started_at: jiff::Timestamp::now(),
                 completed_at: None,
+                reported: true,
             };
             self.upsert(record.clone());
             self.emit_local(LocalEvent::TransferCreated {
@@ -761,16 +779,9 @@ impl SendManager {
             inbox_path: None,
             started_at: jiff::Timestamp::now(),
             completed_at: None,
+            reported: false,
         };
-        if !self.register_offer(record) {
-            let reason = "a transfer with this id is still in progress";
-            deliver(send, refusal(offer.transfer_id, reason.into())).await;
-            return;
-        }
-        self.emit_local(LocalEvent::TransferCreated {
-            id: offer.transfer_id.clone(),
-        });
-        self.inner.reports.send(ClientMsg::TransferOffer {
+        let report = ClientMsg::TransferOffer {
             transfer_id: offer.transfer_id.clone(),
             sender_endpoint_id: offer.sender_endpoint_id.clone(),
             receiver_endpoint_id: Some(self.inner.self_endpoint_id.clone()),
@@ -779,6 +790,14 @@ impl SendManager {
             blake3_hash: offer.hash.clone(),
             status: "pending".into(),
             message: offer.message.clone(),
+        };
+        if !self.register_offer(record, report) {
+            let reason = "a transfer with this id is still in progress";
+            deliver(send, refusal(offer.transfer_id, reason.into())).await;
+            return;
+        }
+        self.emit_local(LocalEvent::TransferCreated {
+            id: offer.transfer_id.clone(),
         });
 
         let consent = self.decide_consent(&peer_hex);
@@ -1058,7 +1077,7 @@ impl SendManager {
         {
             match item {
                 iroh_blobs::api::remote::GetProgressItem::Progress(bytes) => {
-                    self.update_progress(transfer_id, bytes, total);
+                    let reported = self.update_progress(transfer_id, bytes, total);
                     let pct = if total > 0 {
                         (bytes as f32 / total as f32) * 100.0
                     } else {
@@ -1071,14 +1090,14 @@ impl SendManager {
                             id: transfer_id.to_string(),
                             bytes,
                         });
-                        self.inner
-                            .reports
-                            .send_if_room(ClientMsg::TransferProgress {
+                        if reported {
+                            self.inner.reports.send_now(ClientMsg::TransferProgress {
                                 transfer_id: transfer_id.to_string(),
                                 percent: pct,
                                 bytes_transferred: bytes,
                                 bytes_total: Some(total),
                             });
+                        }
                     }
                     if bytes > received {
                         received = bytes;
