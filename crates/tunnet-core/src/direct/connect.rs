@@ -5,7 +5,7 @@ use std::collections::HashSet;
 #[cfg(feature = "local_api")]
 use anyhow::Context;
 #[cfg(feature = "local_api")]
-use iroh::EndpointId;
+use iroh::{EndpointId, endpoint::RecvStream};
 use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 
@@ -158,41 +158,56 @@ fn require_member(
     Ok(())
 }
 
-/// Asks a member of the network to connect. The request carries this node's
-/// network grant, which holds the network's content key, so nobody else is
-/// dialled.
+/// Dials a member of the network and sends `message` with this node's network
+/// grant. Returns the stream for the answer.
+///
+/// The grant holds the network's content key. So nobody else is dialled, and
+/// someone removed before it is sent does not get it either.
 #[cfg(feature = "local_api")]
-pub async fn request_connect(state: &LocalApiState, contact_id: &str) -> anyhow::Result<String> {
-    let direct = state.node.persisted.require_direct_network(None)?;
-    let peer = parse_contact_id(contact_id).context("parse contact id")?;
+async fn send_to_member(
+    state: &LocalApiState,
+    network: &DirectState,
+    peer: EndpointId,
+    mut message: serde_json::Value,
+) -> anyhow::Result<RecvStream> {
     let docs = state
         .node
-        .docs_for(direct.network_id)
+        .docs_for(network.network_id)
         .context("the network is not running")?;
-    require_member(docs, direct, &peer)?;
-    let grant = docs.current_grant().context("missing network grant")?;
-    let hostname = direct.hostname.clone();
-    let self_hex = state.node.endpoint_id_hex();
-
+    require_member(docs, network, &peer)?;
     let conn = state
         .node
         .endpoint
         .connect(peer, CONNECT_ALPN)
         .await
         .context("dial contact")?;
+    let (mut send, recv) = conn.open_bi().await.context("open bi")?;
 
-    let (mut send, mut recv) = conn.open_bi().await.context("open bi")?;
-    let req = serde_json::json!({
-        "grant": grant,
+    require_member(docs, network, &peer)?;
+    let grant = docs.current_grant().context("missing network grant")?;
+    message["grant"] = serde_json::to_value(grant)?;
+    let bytes = serde_json::to_vec(&message)?;
+    send.write_all(&(bytes.len() as u32).to_be_bytes()).await?;
+    send.write_all(&bytes).await?;
+    send.finish()?;
+    Ok(recv)
+}
+
+/// Initiate a connect dial to a remote contact id.
+#[cfg(feature = "local_api")]
+pub async fn request_connect(state: &LocalApiState, contact_id: &str) -> anyhow::Result<String> {
+    let direct = state.node.persisted.require_direct_network(None)?;
+    let peer = parse_contact_id(contact_id).context("parse contact id")?;
+    let hostname = direct.hostname.clone();
+    let self_hex = state.node.endpoint_id_hex();
+
+    let request = serde_json::json!({
         "type": "connect_request",
         "contact_id": contact_id_from_endpoint(&state.node.endpoint.id()),
         "endpoint_id": self_hex,
         "hostname": hostname,
     });
-    let bytes = serde_json::to_vec(&req)?;
-    send.write_all(&(bytes.len() as u32).to_be_bytes()).await?;
-    send.write_all(&bytes).await?;
-    send.finish()?;
+    let mut recv = send_to_member(state, direct, peer, request).await?;
 
     let mut len_buf = [0u8; 4];
     recv.read_exact(&mut len_buf).await?;
@@ -406,7 +421,7 @@ mod tests {
     use axum::response::Response;
     use iroh::Endpoint;
     use iroh::address_lookup::memory::MemoryLookup;
-    use iroh::endpoint::{Incoming, presets};
+    use iroh::endpoint::{Connection, Incoming, presets};
     use rstest::rstest;
     use serde_json::{Value, json};
     use tunnet_common::local_api::{ApiError, ApiErrorCode, OkResponse};
@@ -488,7 +503,7 @@ mod tests {
         }
     }
 
-    async fn receive(conn: &iroh::endpoint::Connection, answer: &str) -> anyhow::Result<String> {
+    async fn receive(conn: &Connection, answer: &str) -> anyhow::Result<String> {
         let (mut send, mut recv) = conn.accept_bi().await?;
         let mut len = [0; 4];
         recv.read_exact(&mut len).await?;
