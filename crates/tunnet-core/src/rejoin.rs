@@ -144,3 +144,142 @@ impl ReplacedNetwork {
         Ok(())
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use iroh_docs::{Capability, DocTicket, NamespaceId};
+    use tunnet_common::EffectiveRelayPolicy;
+    use uuid::Uuid;
+
+    use super::*;
+    use crate::direct::{generate_coordinator_keypair, sign_relay_config};
+    use crate::state::tests::test_direct;
+
+    const HOME: Uuid = Uuid::from_u128(1);
+    const DOCUMENT: [u8; 32] = [1; 32];
+
+    struct Saved {
+        _dir: tempfile::TempDir,
+        paths: StatePaths,
+        key: ed25519_dalek::SigningKey,
+        home: DirectState,
+    }
+
+    fn ticket(document: [u8; 32]) -> Option<String> {
+        let capability = Capability::Read(NamespaceId::from(&document));
+        let coordinator = iroh::SecretKey::generate().public();
+        Some(DocTicket::new(capability, vec![coordinator.into()]).to_string())
+    }
+
+    fn save(paths: &StatePaths, identity: &AgentIdentity, home: &DirectState) {
+        let networks = vec![home.clone()];
+        let state = PersistedState::Direct { networks };
+        let policy = SealPolicy {
+            allow_encrypt: false,
+        };
+        persist_agent(paths, identity, state, policy).unwrap();
+    }
+
+    /// A member with one network, on the record with sequence 5.
+    fn saved() -> Saved {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = StatePaths::from_dir(dir.path().to_path_buf());
+        let identity = AgentIdentity::generate();
+        let (key, verifying_key) = generate_coordinator_keypair();
+        let mut home = test_direct("home", HOME, "10.21.0.0/24", "10.21.0.5");
+        home.coordinator = false;
+        home.genesis.coordinator_verifying_key = hex::encode(verifying_key.to_bytes());
+        home.self_record.endpoint_id = identity.endpoint_id_hex();
+        home.self_record.sequence = 5;
+        home.network_grant = Some("grant 5".into());
+        home.doc_ticket = ticket(DOCUMENT);
+        home.namespace_id = Some(NamespaceId::from(&DOCUMENT).to_string());
+        save(&paths, &identity, &home);
+        Saved {
+            _dir: dir,
+            paths,
+            key,
+            home,
+        }
+    }
+
+    impl Saved {
+        fn load(&self) -> DirectState {
+            let (_, state, _) = load_agent(&self.paths, keep_seal()).unwrap();
+            state.direct_networks()[0].clone()
+        }
+
+        fn admitted_with(&self, sequence: u64, document: [u8; 32]) -> DirectState {
+            let mut joined = self.home.clone();
+            joined.self_record.sequence = sequence;
+            joined.network_grant = Some(format!("grant {sequence}"));
+            joined.doc_ticket = ticket(document);
+            joined.namespace_id = None;
+            joined
+        }
+    }
+
+    /// A removal signs new records for all, also while a join waits.
+    #[test]
+    fn a_record_signed_after_the_admission_is_kept_if_it_is_from_the_same_document() {
+        for (admitted, document, expected) in [
+            (6, DOCUMENT, 6),
+            (4, DOCUMENT, 5),
+            // The coordinator lost all it had signed.
+            (4, [2; 32], 4),
+        ] {
+            let saved = saved();
+
+            let joined = saved.admitted_with(admitted, document);
+            replace_direct_network(&saved.paths, joined, None).unwrap();
+
+            let now = saved.load();
+            assert_eq!(now.self_record.sequence, expected);
+            assert_eq!(now.network_grant, Some(format!("grant {expected}")));
+            let document = NamespaceId::from(&document).to_string();
+            assert_eq!(now.namespace_id, Some(document));
+        }
+    }
+
+    #[test]
+    fn a_relay_config_replaces_only_an_older_one_until_it_is_restored() {
+        let saved = saved();
+        let signed = |sequence| {
+            let policy = EffectiveRelayPolicy::Disabled;
+            sign_relay_config(&saved.key, HOME, sequence, policy).unwrap()
+        };
+        let sequence_now = || {
+            let vk = saved.key.verifying_key();
+            let known = load_persisted_relay_config(&saved.paths, HOME, &vk);
+            known.signed().map(|record| record.sequence)
+        };
+        let replace = |relay_config| {
+            let joined = saved.admitted_with(6, DOCUMENT);
+            replace_direct_network(&saved.paths, joined, Some(&signed(relay_config))).unwrap()
+        };
+
+        let first = replace(3);
+        assert_eq!(sequence_now(), Some(3));
+        replace(2);
+        assert_eq!(sequence_now(), Some(3));
+
+        replace(4).restore().unwrap();
+        assert_eq!(sequence_now(), Some(3));
+        first.restore().unwrap();
+        assert_eq!(sequence_now(), None);
+        assert_eq!(saved.load().self_record.sequence, 5);
+    }
+
+    #[test]
+    fn nothing_is_replaced_once_the_identity_was_changed() {
+        let saved = saved();
+        save(&saved.paths, &AgentIdentity::generate(), &saved.home);
+        let before = std::fs::read(saved.paths.state_file()).unwrap();
+        let joined = saved.admitted_with(6, DOCUMENT);
+
+        check_replaceable(&saved.paths, &joined).unwrap_err();
+        assert!(replace_direct_network(&saved.paths, joined, None).is_err());
+
+        assert_eq!(std::fs::read(saved.paths.state_file()).unwrap(), before);
+    }
+}

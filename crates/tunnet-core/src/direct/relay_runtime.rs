@@ -572,6 +572,31 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn an_abandoned_connection_does_not_leave_its_relays_behind() {
+        let (rt, _cell, endpoint) = runtime_with(custom("https://a.example.com")).await;
+        let lent = with_token("https://b.example.com", "b");
+        let url: RelayUrl = lent.url.parse().unwrap();
+        let (connecting, started) = tokio::sync::oneshot::channel();
+        let connect = async {
+            connecting.send(()).unwrap();
+            std::future::pending::<()>().await;
+        };
+
+        let policy = EffectiveRelayPolicy::Custom(vec![lent]);
+        tokio::select! {
+            () = rt.with_tokens_of(&policy, connect) => {}
+            started = started => started.unwrap(),
+        }
+
+        // Looking takes it away, so it is put back.
+        while let Some(config) = endpoint.remove_relay(&url).await {
+            endpoint.insert_relay(url.clone(), config).await;
+            tokio::task::yield_now().await;
+        }
+        endpoint.close().await;
+    }
+
+    #[tokio::test]
     async fn reapply_follows_the_cells() {
         let (rt, cell, endpoint) = runtime_with(custom("https://a.example.com")).await;
         *cell.write() = signed(custom("https://b.example.com"), 1);

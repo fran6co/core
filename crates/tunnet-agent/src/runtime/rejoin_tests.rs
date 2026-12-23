@@ -32,7 +32,9 @@ use super::mesh::MeshSession;
 use super::{AgentConfig, AgentLifecycle, AgentRuntime, DataPlaneMode};
 use crate::actors::test_support::real_state_dir_modified;
 use crate::api_bootstrap::AgentBootstrapOps;
-use crate::cmds_direct::{CreateArgs, JoinArgs, persist_direct_create, persist_direct_join};
+use crate::cmds_direct::{
+    CreateArgs, JoinArgs, LeaveArgs, persist_direct_create, persist_direct_join,
+};
 
 /// Longer than anything below should take, so that only a hang ends it.
 const PATIENCE: Duration = Duration::from_secs(90);
@@ -762,8 +764,16 @@ async fn a_network_that_was_left_meanwhile_does_not_come_back() {
     let invite = coordinator.invite("home", Invite::Reusable).await;
     let join = member.ask_for_approval(&coordinator, &invite).await;
 
-    let policy = SealPolicy::from_env_and_flag(true);
-    leave_direct_network(&member.dir.paths(), policy, Some("home")).unwrap();
+    let handle = member.runtime.handle();
+    let mut leave = std::pin::pin!(handle.leave(LeaveArgs {
+        network: Some("home".into()),
+        name: None,
+    }));
+    // As while the mesh is switched from one state to another.
+    let switching = handle.inner.phase.write().await;
+    assert!(poll!(&mut leave).is_pending());
+    drop(switching);
+    leave.await.unwrap();
     let left = std::fs::read(member.dir.paths().state_file()).unwrap();
     let authority = coordinator.authority("home").await;
     authority.approve(&member.dir.id()).await.unwrap();
