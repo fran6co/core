@@ -56,6 +56,8 @@ impl<'a> EntryKey<'a> {
 /// Why one document entry was ignored. Never carries text from the entry.
 #[derive(Debug, thiserror::Error)]
 pub(super) enum EntryRejection {
+    #[error("content has not arrived yet")]
+    NotArrived,
     #[error("stored content cannot be read")]
     Unreadable,
     #[error("unrecognized key")]
