@@ -1259,3 +1259,55 @@ mod managed_routes {
         Ok(Json(state.bootstrap.policy_op(body).await?))
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use axum::http::Method;
+    use rstest::rstest;
+    use serde_json::json;
+
+    use super::super::test_support::{
+        ApiFixture, ApiRouter, body_text, expect_denied, json_request,
+    };
+    use super::*;
+    use crate::direct::contact::contact_id_from_hex;
+
+    #[rstest]
+    #[tokio::test]
+    async fn replacing_the_identity_is_refused_without_the_administrator_role(
+        #[values(
+            PeerIdentity::OtherUser,
+            PeerIdentity::AdminUser,
+            PeerIdentity::Unverified
+        )]
+        caller: PeerIdentity,
+    ) {
+        let api = ApiFixture::new().await;
+        let before = api.stored_endpoint_id();
+
+        let request = json_request(Method::POST, "/v1/direct/connect/rotate", json!({}));
+        let response = api.call(ApiRouter::Mesh, caller, request).await;
+
+        expect_denied(response).await;
+        assert_eq!(api.stored_endpoint_id(), before);
+    }
+
+    #[rstest]
+    #[tokio::test]
+    async fn an_administrator_replaces_the_identity(
+        #[values(PeerIdentity::Elevated, PeerIdentity::Owner)] caller: PeerIdentity,
+    ) {
+        let api = ApiFixture::new().await;
+        let before = api.stored_endpoint_id();
+
+        let request = json_request(Method::POST, "/v1/direct/connect/rotate", json!({}));
+        let response = api.call(ApiRouter::Mesh, caller, request).await;
+
+        assert_eq!(response.status(), StatusCode::OK);
+        let replaced: DirectContactResponse =
+            serde_json::from_str(&body_text(response).await).unwrap();
+        let after = api.stored_endpoint_id();
+        assert_ne!(after, before);
+        assert_eq!(replaced.contact_id, contact_id_from_hex(&after).unwrap());
+    }
+}
