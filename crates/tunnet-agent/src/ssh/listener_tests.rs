@@ -101,6 +101,14 @@ impl Mesh {
         })
     }
 
+    /// Does nothing for a while. A shell does not look for it here by itself.
+    fn pause() -> String {
+        let path = std::env::var_os("PATH").unwrap();
+        let mut places = std::env::split_paths(&path).map(|dir| dir.join("sleep"));
+        let sleep = places.find(|sleep| sleep.exists()).unwrap();
+        format!("'{}' 0.1", sleep.display())
+    }
+
     /// A command that ignores that its terminal is gone, and does `what` again
     /// and again until this test ends.
     fn stubborn(&self, what: &str) -> String {
@@ -111,7 +119,8 @@ impl Mesh {
     /// A command that ends when its terminal is gone, or else with this test.
     fn idle(&self) -> String {
         let dir = self.dir.path().display();
-        format!("echo $$; while [ -t 0 ] && [ -d '{dir}' ]; do sleep 0.1; done")
+        let pause = Self::pause();
+        format!("echo $$; while [ -t 0 ] && [ -d '{dir}' ]; do {pause}; done")
     }
 
     /// Also whether the server let the client in.
@@ -294,7 +303,7 @@ async fn a_shell_ends_when_its_client_closes_the_channel() {
     let mesh = Mesh::new().await;
     let mut ssh = mesh.start(true, USER).await.unwrap();
     let (client, _) = mesh.log_in().await;
-    let (channel, shell) = Shell::run(&client, &mesh.stubborn("sleep 0.1")).await;
+    let (channel, shell) = Shell::run(&client, &mesh.stubborn(&Mesh::pause())).await;
     let session = ssh.next_session().await;
 
     channel.close().await.unwrap();
@@ -302,6 +311,28 @@ async fn a_shell_ends_when_its_client_closes_the_channel() {
     shell.ends().await;
     assert_eq!(ssh.next_end(&session).await, "ended");
     assert!(!client.is_closed());
+    ssh.server.stop().await;
+}
+
+/// Each key is a message of its own.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_shell_takes_any_number_of_keys() {
+    let mesh = Mesh::new().await;
+    let mut ssh = mesh.start(true, USER).await.unwrap();
+    let (client, _) = mesh.log_in().await;
+    let command = "echo $$; while read -r line && [ \"$line\" != done ]; do :; done";
+    let (channel, _shell) = Shell::run(&client, command).await;
+    let session = ssh.next_session().await;
+    let (mut output, input) = channel.split();
+    let echo = tokio::spawn(async move { while output.wait().await.is_some() {} });
+
+    for _ in 0..500 {
+        input.data(&b"\n"[..]).await.unwrap();
+    }
+    input.data(&b"done\n"[..]).await.unwrap();
+
+    assert_eq!(ssh.next_end(&session).await, "ended");
+    echo.await.unwrap();
     ssh.server.stop().await;
 }
 
@@ -375,7 +406,7 @@ async fn a_shell_that_cannot_be_killed_holds_up_nobody(#[case] end: End) {
     let mesh = Mesh::new().await;
     let mut ssh = mesh.start(true, USER).await.unwrap();
     let (client, _) = mesh.log_in().await;
-    let command = mesh.stubborn("sleep 0.1");
+    let command = mesh.stubborn(&Mesh::pause());
     let (channel, shell) = Shell::run(&client, &command).await;
     let session = ssh.next_session().await;
     forbid_signals();
