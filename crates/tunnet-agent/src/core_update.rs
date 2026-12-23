@@ -769,4 +769,77 @@ mod activation_tests {
     async fn a_program_of_another_version_is_not_installed() {
         activation_with_a_program_that("echo program 98.0.0", "98.0.0").await;
     }
+
+    fn updater(paths: StatePaths) -> Arc<CoreUpdater> {
+        let (events, _) = tokio::sync::broadcast::channel(8);
+        Arc::new(CoreUpdater::new(paths, events))
+    }
+
+    fn record_pending_update(paths: &StatePaths) {
+        let pending = PendingUpdate::new("old", NEW, tunnet_common::local_api::API_VERSION);
+        crate::auto_update::write_pending(paths, &pending).unwrap();
+    }
+
+    /// Requests an update and tells whether it got as far as staging.
+    async fn request(updater: &Arc<CoreUpdater>) -> (anyhow::Result<CoreUpdateStatus>, bool) {
+        let mut staged = false;
+        let stage = async {
+            staged = true;
+            Ok(())
+        };
+        let result = updater.update(stage, async { Ok(()) }).await;
+        (result, staged)
+    }
+
+    #[tokio::test]
+    async fn a_request_is_refused_while_an_update_is_pending() {
+        let install = TestInstall::new(ServiceManager::Systemd, NEW);
+        record_pending_update(&install.paths());
+        let updater = updater(install.paths());
+
+        let (result, staged) = request(&updater).await;
+
+        assert!(result.is_err() && !staged);
+        // The update on trial is still what the status is about.
+        let status = updater.status().await;
+        assert_eq!(status.phase, CoreUpdatePhase::HealthCheck);
+        assert_eq!(status.error, None);
+    }
+
+    #[tokio::test]
+    async fn a_request_waits_for_the_activation_before_it() {
+        let install = TestInstall::new(ServiceManager::Systemd, "old");
+        let paths = install.paths();
+        let updater = updater(install.paths());
+        let activate = async move {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            record_pending_update(&paths);
+            Ok(())
+        };
+        updater.update(async { Ok(()) }, activate).await.unwrap();
+
+        let (result, staged) = request(&updater).await;
+
+        assert!(result.is_err() && !staged);
+    }
+
+    #[tokio::test]
+    async fn an_activation_keeps_the_saved_version_of_a_pending_one() {
+        let install = TestInstall::new(ServiceManager::Systemd, "old");
+        let paths = install.paths();
+        stage_release(&paths, &release_for_this_platform(), ARCHIVE);
+        activate_staged(&install.host(), matches_digest)
+            .await
+            .unwrap();
+        let saved =
+            || std::fs::read_to_string(paths.update_previous_dir().join("tunnetd")).unwrap();
+        assert!(saved().contains("tunnetd old"));
+
+        let second = activate_staged(&install.host(), matches_digest).await;
+
+        assert!(saved().contains("tunnetd old"), "{}", saved());
+        assert!(second.is_err());
+        assert!(paths.update_pending_file().exists());
+        assert_eq!(install.installed(), [NEW, NEW]);
+    }
 }
