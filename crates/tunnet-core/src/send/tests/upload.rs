@@ -383,6 +383,30 @@ async fn names_that_cannot_exist_together_fail_the_upload_at_once(
     assert_eq!(refused.to_string(), reason);
 }
 
+#[rstest]
+#[case::unsafe_name(&["../"], "unsafe file name \"../é")]
+#[case::twice(&["", ""], "\"é")]
+#[tokio::test]
+async fn a_very_long_name_is_shortened_when_an_upload_is_refused(
+    #[case] starts: &[&str],
+    #[case] quoted: &str,
+) {
+    let uploads = Uploads::spawn().await;
+    let names: Vec<_> = starts
+        .iter()
+        .map(|start| format!("{start}{}", "é".repeat(20_000)))
+        .collect();
+    let files: Vec<_> = names.iter().map(|name| (name.as_str(), "x")).collect();
+
+    let refused = uploads
+        .refusal(in_one_piece(directory_upload(&files)))
+        .await
+        .to_string();
+
+    assert!(refused.starts_with(quoted), "{refused:.200}");
+    names::assert_short(&refused);
+}
+
 #[tokio::test]
 async fn similar_names_do_not_conflict() {
     let uploads = Uploads::spawn().await;

@@ -556,8 +556,8 @@ impl ProtocolHandler for RecordingHandler {
 }
 
 #[derive(Clone)]
-struct SendOfferHandler {
-    send: SendManager,
+pub(crate) struct SendOfferHandler {
+    pub(crate) send: SendManager,
 }
 
 impl fmt::Debug for SendOfferHandler {

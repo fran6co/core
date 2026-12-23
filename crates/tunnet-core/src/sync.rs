@@ -321,6 +321,9 @@ pub fn spawn_managed_driver(
         let pools: Vec<crate::iroh_pool::ConnPool> =
             pool.into_iter().chain(tunnel_pool.clone()).collect();
 
+        #[cfg(feature = "send")]
+        let mut transfers = send.clone().map(crate::send::TransferTasks::new);
+
         let mut heartbeat = tokio::time::interval(Duration::from_secs(15));
         heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         // Don't fire immediately; WS connect already slides last_heartbeat_at.
@@ -329,6 +332,9 @@ pub fn spawn_managed_driver(
         let mut poll_ticker = tokio::time::interval(Duration::from_secs(poll_secs.max(5)));
         poll_ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         poll_ticker.tick().await;
+        // The channel to the control plane stays full while it is out of reach.
+        // Members still change then, by polling, so state that is reported again
+        // later is dropped instead of waited for.
         loop {
             tokio::select! {
                 _ = poll_ticker.tick() => {
@@ -393,12 +399,10 @@ pub fn spawn_managed_driver(
                                         .unwrap_or_default();
                                     let config =
                                         store.apply_remote(&local, m.agent_policy.clone());
-                                    let _ = client_tx
-                                        .send(ClientMsg::EffectiveConfigReport {
-                                            config,
-                                            reported_at: jiff::Timestamp::now(),
-                                        })
-                                        .await;
+                                    let _ = client_tx.try_send(ClientMsg::EffectiveConfigReport {
+                                        config,
+                                        reported_at: jiff::Timestamp::now(),
+                                    });
                                 }
                             } else if snap
                                 .network_revisions
@@ -418,12 +422,10 @@ pub fn spawn_managed_driver(
                                     .unwrap_or_default();
                                 let config =
                                     store.apply_remote(&local, snap.agent_policy.clone());
-                                let _ = client_tx
-                                    .send(ClientMsg::EffectiveConfigReport {
-                                        config,
-                                        reported_at: jiff::Timestamp::now(),
-                                    })
-                                    .await;
+                                let _ = client_tx.try_send(ClientMsg::EffectiveConfigReport {
+                                    config,
+                                    reported_at: jiff::Timestamp::now(),
+                                });
                                 }
                             }
                         }
@@ -471,7 +473,7 @@ pub fn spawn_managed_driver(
                             break;
                         }
                         ServerMsg::Ping { nonce } => {
-                            let _ = client_tx.send(ClientMsg::Pong { nonce }).await;
+                            let _ = client_tx.try_send(ClientMsg::Pong { nonce });
                             if let Some(client) = &poll_client {
                                 match client.poll(revisions.load().org.0).await {
                                     Ok(snap) => {
@@ -510,12 +512,10 @@ pub fn spawn_managed_driver(
                                                     &local,
                                                     m.agent_policy.clone(),
                                                 );
-                                                let _ = client_tx
-                                                    .send(ClientMsg::EffectiveConfigReport {
-                                                        config,
-                                                        reported_at: jiff::Timestamp::now(),
-                                                    })
-                                                    .await;
+                                                let _ = client_tx.try_send(ClientMsg::EffectiveConfigReport {
+                                                    config,
+                                                    reported_at: jiff::Timestamp::now(),
+                                                });
                                             }
                                         }
                                     }
@@ -722,13 +722,7 @@ pub fn spawn_managed_driver(
                                     }
                                     Err(e) => {
                                         tracing::warn!(?e, %transfer_id, "SendFile failed");
-                                        let _ = client_tx
-                                            .send(ClientMsg::TransferFailed {
-                                                transfer_id,
-                                                error: e.to_string(),
-                                                rejected: false,
-                                            })
-                                            .await;
+                                        mgr.report_unsent(transfer_id, e.to_string());
                                     }
                                 }
                             }
@@ -746,10 +740,8 @@ pub fn spawn_managed_driver(
                         }
                         #[cfg(feature = "send")]
                         ServerMsg::AcceptTransfer { transfer_id } => {
-                            if let Some(mgr) = &send
-                                && let Err(e) = mgr.accept_pending(&transfer_id).await
-                            {
-                                tracing::warn!(?e, %transfer_id, "AcceptTransfer failed");
+                            if let Some(transfers) = &mut transfers {
+                                transfers.accept(&transfer_id);
                             }
                         }
                         #[cfg(not(feature = "send"))]
@@ -761,10 +753,8 @@ pub fn spawn_managed_driver(
                             transfer_id,
                             reason,
                         } => {
-                            if let Some(mgr) = &send
-                                && let Err(e) = mgr.reject_pending(&transfer_id, reason).await
-                            {
-                                tracing::warn!(?e, %transfer_id, "RejectTransfer failed");
+                            if let Some(transfers) = &mut transfers {
+                                transfers.reject(&transfer_id, reason);
                             }
                         }
                         #[cfg(not(feature = "send"))]
@@ -808,12 +798,10 @@ pub fn spawn_managed_driver(
                                     .flatten()
                                     .unwrap_or_default();
                                 let config = store.apply_remote(&local, policy);
-                                let _ = client_tx
-                                    .send(ClientMsg::EffectiveConfigReport {
-                                        config,
-                                        reported_at: jiff::Timestamp::now(),
-                                    })
-                                    .await;
+                                let _ = client_tx.try_send(ClientMsg::EffectiveConfigReport {
+                                    config,
+                                    reported_at: jiff::Timestamp::now(),
+                                });
                                 tracing::info!("AgentConfigUpdate applied");
                             }
                         }
@@ -827,19 +815,26 @@ pub fn spawn_managed_driver(
                         .as_ref()
                         .map(|p| p.heartbeat_counters())
                         .unwrap_or((0, 0, 0));
-                    let _ = client_tx.send(ClientMsg::Heartbeat {
+                    let _ = client_tx.try_send(ClientMsg::Heartbeat {
                         active_conns,
                         bytes_tx,
                         bytes_rx,
-                    }).await;
-                    if let Some(pool) = tunnel_pool.as_ref() {
+                    });
+                    // Usage that cannot be reported now stays in the meter.
+                    if let Some(pool) = tunnel_pool.as_ref()
+                        && let Ok(room) = client_tx.try_reserve()
+                    {
                         let bytes = pool.cloud_relay_meter().take();
                         if bytes > 0 {
-                            let _ = client_tx.send(ClientMsg::CloudRelayUsage { bytes }).await;
+                            room.send(ClientMsg::CloudRelayUsage { bytes });
                         }
                     }
                 }
             }
+        }
+        #[cfg(feature = "send")]
+        if let Some(transfers) = &mut transfers {
+            transfers.stop().await;
         }
         transport_cancel.cancel();
         let _ = transport_task.await;

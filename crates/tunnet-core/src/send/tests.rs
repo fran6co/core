@@ -4,6 +4,7 @@ use iroh::endpoint::{ConnectOptions, QuicTransportConfig};
 use iroh::protocol::{AcceptError, Router};
 use iroh_blobs::provider::events::{EventMask, EventSender, ProviderMessage, ThrottleMode};
 use rstest::rstest;
+use tokio::sync::Semaphore;
 use tunnet_common::policy::PolicyBundle;
 use tunnet_common::{DnsConfig, PeerEntry};
 
@@ -11,22 +12,42 @@ use super::*;
 use crate::acl::SelfIdentity;
 use crate::state::StatePaths;
 
+#[cfg(feature = "managed")]
+mod control;
+mod interrupted;
+mod names;
+mod refusals;
+mod removals;
+mod reports;
 #[cfg(all(unix, feature = "local_api"))]
 mod upload;
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 enum SendProtocol {
     Offers,
     Blobs(Serving),
 }
 
 /// How a node serves the files it offers.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 enum Serving {
     Normally,
     Never,
     /// Waits this long before each block of 16 KiB.
     Slowly(Duration),
+    /// Takes a permit for each block of 16 KiB.
+    WhenAllowed(Arc<Semaphore>),
+}
+
+impl Serving {
+    async fn wait_before_block(&self) {
+        match self {
+            Self::Normally => {}
+            Self::Never => std::future::pending().await,
+            Self::Slowly(delay) => tokio::time::sleep(*delay).await,
+            Self::WhenAllowed(blocks) => blocks.acquire().await.unwrap().forget(),
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -43,13 +64,13 @@ impl std::fmt::Debug for SendHandler {
 
 impl ProtocolHandler for SendHandler {
     async fn accept(&self, conn: Connection) -> Result<(), AcceptError> {
-        match self.protocol {
+        match &self.protocol {
             SendProtocol::Offers => self.mgr.handle_offer_connection(conn).await,
             SendProtocol::Blobs(Serving::Normally) => self.mgr.handle_blobs_connection(conn).await,
             SendProtocol::Blobs(Serving::Never) => {
                 conn.closed().await;
             }
-            SendProtocol::Blobs(Serving::Slowly(delay)) => {
+            SendProtocol::Blobs(serving @ (Serving::Slowly(_) | Serving::WhenAllowed(_))) => {
                 let mask = EventMask {
                     throttle: ThrottleMode::Intercept,
                     ..EventMask::DEFAULT
@@ -59,7 +80,7 @@ impl ProtocolHandler for SendHandler {
                 let throttle = async {
                     while let Some(request) = requests.recv().await {
                         if let ProviderMessage::Throttle(block) = request {
-                            tokio::time::sleep(delay).await;
+                            serving.wait_before_block().await;
                             block.tx.send(Ok(())).await.ok();
                         }
                     }
@@ -210,7 +231,6 @@ impl Node {
     }
 
     /// Waits until the transfer `id` has ended on this node.
-    #[cfg(all(unix, feature = "local_api"))]
     async fn finished(&self, id: &str) -> TransferRecord {
         let finished = tokio::time::timeout(Duration::from_secs(20), async {
             loop {
@@ -269,6 +289,21 @@ impl Node {
             .await
             .unwrap();
         (conn, send, recv)
+    }
+
+    /// Like [`Self::offer_without_reading`], with room for a "yes" and no more.
+    async fn offer_reading_only_the_decision(
+        &self,
+        peer: &Self,
+        offer: TransferOffer,
+    ) -> (Connection, SendStream, RecvStream) {
+        let decision = SendWireMsg::Decision(TransferDecision {
+            transfer_id: offer.transfer_id.clone(),
+            accepted: true,
+            reason: None,
+        });
+        let window = size_of::<u32>() + decision.encode().unwrap().len();
+        self.offer_without_reading(peer, offer, window).await
     }
 
     fn limit_stalls_to(&self, limit: Duration) {
@@ -920,14 +955,8 @@ async fn a_peer_that_stops_reading_does_not_hang_the_final_answer() {
     receiver.mgr.set_client_tx(client_tx);
     let (offer, _) = sender.file_offer("photo.jpg", "pixels").await;
     let id = offer.transfer_id.clone();
-    let decision = SendWireMsg::Decision(TransferDecision {
-        transfer_id: id.clone(),
-        accepted: true,
-        reason: None,
-    });
-    let decision_only = size_of::<u32>() + decision.encode().unwrap().len();
     let _peer = sender
-        .offer_without_reading(&receiver, offer, decision_only)
+        .offer_reading_only_the_decision(&receiver, offer)
         .await;
     receiver.wait_for_question(&id).await;
 
@@ -988,6 +1017,47 @@ async fn the_stall_limit_covers_opening_the_blob_connection() {
         .await;
 
     assert_eq!(result.unwrap_err().to_string(), STALLED);
+}
+
+/// Asks the store about a file it has while its disk does not answer: opening
+/// the pipe that takes the place of the data waits until something writes to it.
+#[cfg(unix)]
+#[tokio::test]
+async fn checking_what_has_arrived_before_does_not_count_as_a_stall() {
+    let tmp = tempfile::tempdir().unwrap();
+    let blobs = tmp.path().join("blobs");
+    let store = FsStore::load(&blobs).await.unwrap();
+    // Too large to be kept in the database.
+    let hash = store.add_bytes(vec![b'x'; 100_000]).await.unwrap().hash;
+    store.shutdown().await.unwrap();
+    let data = blobs.join(format!("data/{}.data", hash.to_hex()));
+    std::fs::remove_file(&data).unwrap();
+    let path = std::ffi::CString::new(data.to_str().unwrap()).unwrap();
+    // SAFETY: the path is NUL-terminated.
+    assert_eq!(unsafe { libc::mkfifo(path.as_ptr(), 0o600) }, 0);
+    let lookup = MemoryLookup::new();
+    let sender = Node::spawn(&lookup).await;
+    let policy = ordinary(&StatePaths::from_dir(tmp.path().join("state")));
+    let inbox = Some(tmp.path().join("area/inbox"));
+    let receiver = Node::open(&lookup, Serving::Normally, policy, tmp, inbox).await;
+    let peer = sender.router.endpoint().id();
+    let pool = &receiver.mgr.inner.pool;
+    pool.get_alpn(peer, iroh_blobs::ALPN).await.unwrap();
+
+    let mgr = receiver.mgr.clone();
+    let download = tokio::spawn(async move {
+        mgr.download_from_peer(peer, hash, BlobFormat::Raw, 100_000, "t")
+            .await
+    });
+    // The clock moves on once the download waits for nothing but the disk.
+    tokio::time::pause();
+    tokio::time::sleep(2 * DOWNLOAD_STALL_LIMIT).await;
+    tokio::time::resume();
+    let disk = std::thread::spawn(move || File::options().write(true).open(data).unwrap());
+
+    let ended = tokio::time::timeout(Duration::from_secs(20), download).await;
+    ended.expect("the download ends").unwrap().unwrap();
+    disk.join().unwrap();
 }
 
 #[tokio::test]

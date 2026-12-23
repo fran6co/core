@@ -977,7 +977,7 @@ mod tests {
         let client = TunnetClient::with_path(&socket);
         let error = tokio::select! {
             biased;
-            _ = daemon.accept() => panic!("asked the daemon to send {}", path.display()),
+            _ = daemon.accept() => panic!("asked the daemon to send it"),
             sent = client.transfers_send(path, "receiver", None) => sent.unwrap_err(),
         };
         format!("{error:#}")
