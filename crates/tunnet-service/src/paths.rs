@@ -130,10 +130,12 @@ pub fn daemon_outdated(state_dir: Option<&str>) -> anyhow::Result<bool> {
 /// staged `tunnetd` path. This is the only path SCM should run.
 #[cfg(windows)]
 pub fn stage_daemon_exe(state_dir: Option<&str>) -> anyhow::Result<PathBuf> {
-    let source = {
-        let s = resolve_daemon_exe()?;
-        s.canonicalize().unwrap_or(s)
-    };
+    let source = resolve_daemon_exe()?;
+    stage_from(&source.canonicalize().unwrap_or(source), state_dir)
+}
+
+#[cfg(windows)]
+fn stage_from(source: &Path, state_dir: Option<&str>) -> anyhow::Result<PathBuf> {
     let dest_dir = installed_bin_dir(state_dir);
     std::fs::create_dir_all(&dest_dir)
         .map_err(|e| anyhow::anyhow!("create {}: {e}", dest_dir.display()))?;
@@ -145,7 +147,7 @@ pub fn stage_daemon_exe(state_dir: Option<&str>) -> anyhow::Result<PathBuf> {
         .zip(dest.canonicalize().ok())
         .is_some_and(|(a, b)| a == b);
     if !source_is_dest {
-        tunnet_common::persistence::atomic_copy(&source, &dest).map_err(|error| {
+        tunnet_common::persistence::atomic_copy(source, &dest).map_err(|error| {
             anyhow::anyhow!("copy {} to {}: {error}", source.display(), dest.display())
         })?;
     }
@@ -321,5 +323,92 @@ mod tests {
             let dir = system_state_dir();
             assert!(dir.ends_with("tunnet"), "got {}", dir.display());
         }
+    }
+}
+
+#[cfg(all(test, windows))]
+mod windows_tests {
+    use tunnet_common::windows_test::{OrdinaryAccount, program_data};
+
+    use super::*;
+
+    struct Machine {
+        user: OrdinaryAccount,
+        /// The `tunnetd.exe` to install.
+        source: PathBuf,
+        state_dir: PathBuf,
+        _dir: tempfile::TempDir,
+    }
+
+    impl Machine {
+        fn new() -> Option<Self> {
+            let user = OrdinaryAccount::create()?;
+            let dir = tempfile::tempdir().unwrap();
+            let source = dir.path().join(daemon_name());
+            std::fs::write(&source, "daemon").unwrap();
+            Some(Self {
+                user,
+                source,
+                state_dir: program_data(dir.path()).join("tunnet"),
+                _dir: dir,
+            })
+        }
+
+        fn install(&self) -> anyhow::Result<PathBuf> {
+            stage_from(&self.source, self.state_dir.to_str())
+        }
+    }
+
+    #[test]
+    fn an_ordinary_account_cannot_add_to_the_state_directory_after_an_installation() {
+        let Some(machine) = Machine::new() else {
+            return;
+        };
+
+        let installed = machine.install().unwrap();
+
+        for dir in [&machine.state_dir, &machine.state_dir.join("bin")] {
+            let added = machine
+                .user
+                .act(|| std::fs::write(dir.join("added.dll"), ""));
+            assert!(added.is_err(), "added to {}", dir.display());
+        }
+        // Everyone runs the client from there.
+        let program = machine.user.act(|| std::fs::read_to_string(installed));
+        assert_eq!(program.unwrap(), "daemon");
+    }
+
+    #[test]
+    fn nothing_is_installed_into_the_state_directory_of_an_ordinary_account() {
+        let Some(machine) = Machine::new() else {
+            return;
+        };
+        let bin = machine.state_dir.join("bin");
+        machine.user.act(|| std::fs::create_dir_all(&bin)).unwrap();
+
+        let installed = machine.install();
+
+        assert!(!bin.join(daemon_name()).exists(), "a program was installed");
+        let error = installed.unwrap_err().to_string();
+        assert!(error.contains("belongs to"), "{error}");
+    }
+
+    #[test]
+    fn a_library_planted_next_to_the_programs_is_gone_after_an_installation() {
+        let Some(machine) = Machine::new() else {
+            return;
+        };
+        let bin = machine.state_dir.join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let planted = bin.join("version.dll");
+        machine
+            .user
+            .act(|| std::fs::write(&planted, "planted"))
+            .unwrap();
+
+        let installed = machine.install().unwrap();
+
+        assert!(!planted.exists(), "the daemon could load it");
+        assert_eq!(std::fs::read_to_string(installed).unwrap(), "daemon");
     }
 }

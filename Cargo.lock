@@ -8089,6 +8089,7 @@ version = "0.10.5"
 dependencies = [
  "anyhow",
  "libc",
+ "tempfile",
  "tunnet-common",
  "windows-service",
  "windows-sys 0.61.2",

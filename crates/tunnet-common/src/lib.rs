@@ -14,6 +14,8 @@ pub mod signing;
 pub mod upload;
 #[cfg(windows)]
 pub mod windows_security;
+#[cfg(all(windows, any(test, feature = "test-util")))]
+pub mod windows_test;
 pub mod ws;
 
 pub use agent_policy::{

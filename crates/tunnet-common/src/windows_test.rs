@@ -1,0 +1,301 @@
+//! For tests of what other accounts can do on Windows. They need rights to
+//! create an account, which an elevated process has.
+
+use std::ffi::{OsStr, OsString};
+use std::fs::OpenOptions;
+use std::os::windows::ffi::OsStrExt;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
+
+use windows::Win32::Foundation::{HANDLE, WAIT_OBJECT_0};
+use windows::Win32::Security::{
+    ImpersonateLoggedOnUser, LOGON32_LOGON_INTERACTIVE, LOGON32_PROVIDER_DEFAULT, LogonUserW,
+    RevertToSelf,
+};
+use windows::Win32::System::Threading::{
+    CREATE_NO_WINDOW, CREATE_PROCESS_LOGON_FLAGS, CREATE_UNICODE_ENVIRONMENT,
+    CreateProcessWithLogonW, GetExitCodeProcess, PROCESS_INFORMATION, STARTUPINFOW,
+    WaitForSingleObject,
+};
+use windows::core::{Owned, PCWSTR, PWSTR, w};
+
+use crate::windows_security::{SecurityDescriptor, process_is_elevated};
+
+/// The access list of `%ProgramData%`: Users may read everything, add files and
+/// directories, and have full access to what they add.
+const PROGRAM_DATA: &str = "O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICIIO;GA;;;CO)\
+     (A;OICI;0x1200a9;;;BU)(A;CI;0x116;;;BU)";
+
+/// Creates a directory with the access list of `%ProgramData%` in `parent`.
+pub fn program_data(parent: &Path) -> PathBuf {
+    let dir = parent.join("ProgramData");
+    create_dir(&dir, PROGRAM_DATA);
+    dir
+}
+
+/// Creates a directory with the given owner and access list, in SDDL.
+pub fn create_dir(dir: &Path, sddl: &str) {
+    let created = SecurityDescriptor::parse(sddl).unwrap().create_dir(dir);
+    assert!(created.unwrap(), "{} exists already", dir.display());
+}
+
+/// Whether the Local API of a daemon answers.
+pub fn daemon_answers() -> bool {
+    use std::io::{Read, Write};
+
+    let pipe = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(r"\\.\pipe\tunnetd");
+    let Ok(mut pipe) = pipe else {
+        return false;
+    };
+    let mut status = [0; 12];
+    let request = b"GET /v1/meta HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n";
+    pipe.write_all(request).is_ok()
+        && pipe.read_exact(&mut status).is_ok()
+        && &status == b"HTTP/1.1 200"
+}
+
+/// Waits until a daemon answers or `ended`. Returns whether it answers.
+pub fn wait_for_daemon(mut ended: impl FnMut() -> bool) -> bool {
+    let deadline = Instant::now() + Duration::from_secs(120);
+    loop {
+        if daemon_answers() {
+            return true;
+        }
+        if ended() {
+            return false;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the daemon neither answers nor ends"
+        );
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
+/// The name of the daemon's pipe is the same for all of them, so tests that
+/// start one take turns.
+pub fn one_daemon_at_a_time() -> std::fs::File {
+    let turn = std::env::temp_dir().join("tunnet-test-daemon.lock");
+    let turn = OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(turn)
+        .unwrap();
+    turn.lock().unwrap();
+    turn
+}
+
+/// A local account without special rights, deleted when this is dropped.
+pub struct OrdinaryAccount {
+    name: String,
+    password: String,
+    token: Owned<HANDLE>,
+}
+
+impl OrdinaryAccount {
+    /// `None` where the tests are not elevated, which is a failure in CI.
+    pub fn create() -> Option<Self> {
+        if !process_is_elevated().unwrap() {
+            assert!(
+                std::env::var_os("CI").is_none(),
+                "nothing was tested: in CI these tests must run elevated"
+            );
+            return None;
+        }
+        // `net` asks a question about passwords of more than 14 characters.
+        let random = uuid::Uuid::new_v4().simple().to_string();
+        let name = format!("tn-{}", &random[..12]);
+        let password = format!("Tn1!{}", &random[12..22]);
+        net(&["user", &name, &password, "/add"]);
+        // From here on, dropping it deletes the account.
+        let mut account = Self {
+            name,
+            password,
+            token: Owned::default(),
+        };
+        // SAFETY: the strings are NUL-terminated and outlive the call, and
+        // `token` receives a handle that `Owned` closes.
+        unsafe {
+            LogonUserW(
+                PCWSTR(wide(&account.name).as_ptr()),
+                w!("."),
+                PCWSTR(wide(&account.password).as_ptr()),
+                LOGON32_LOGON_INTERACTIVE,
+                LOGON32_PROVIDER_DEFAULT,
+                &mut *account.token,
+            )
+            .unwrap();
+        }
+        Some(account)
+    }
+
+    /// Runs `action` on this thread with the rights of the account.
+    pub fn act<T>(&self, action: impl FnOnce() -> T) -> T {
+        struct Revert;
+        impl Drop for Revert {
+            fn drop(&mut self) {
+                // SAFETY: no preconditions.
+                if unsafe { RevertToSelf() }.is_err() {
+                    // The thread must not go on with the wrong rights.
+                    std::process::abort();
+                }
+            }
+        }
+        // SAFETY: the token is open.
+        unsafe { ImpersonateLoggedOnUser(*self.token) }.unwrap();
+        let _revert = Revert;
+        action()
+    }
+
+    /// Starts a program as the account, in `dir`, where it writes its output.
+    /// The account needs access to both.
+    pub fn start(
+        &self,
+        program: &Path,
+        args: &[&OsStr],
+        env: &[(&str, &OsStr)],
+        dir: &Path,
+    ) -> AccountProcess {
+        let output = dir.join("output.txt");
+        let shell = std::env::var_os("ComSpec").unwrap();
+        // The outer quotes are for `cmd /s`, which removes only them.
+        let mut command = quoted(&shell);
+        command.push(" /d /s /c \"");
+        command.push(quoted(program.as_os_str()));
+        for arg in args {
+            command.push(" ");
+            command.push(quoted(arg));
+        }
+        command.push(" > ");
+        command.push(quoted(output.as_os_str()));
+        command.push(" 2>&1\"");
+        let mut command = wide(&command);
+        assert!(command.len() <= 1024, "too long for this system call");
+
+        let startup = STARTUPINFOW {
+            cb: size_of::<STARTUPINFOW>() as u32,
+            ..Default::default()
+        };
+        let mut process = PROCESS_INFORMATION::default();
+        // SAFETY: every string is NUL-terminated and outlives the call, as does
+        // the environment, which ends with an empty string.
+        unsafe {
+            CreateProcessWithLogonW(
+                PCWSTR(wide(&self.name).as_ptr()),
+                w!("."),
+                PCWSTR(wide(&self.password).as_ptr()),
+                CREATE_PROCESS_LOGON_FLAGS(0),
+                PCWSTR(wide(&shell).as_ptr()),
+                Some(PWSTR(command.as_mut_ptr())),
+                CREATE_UNICODE_ENVIRONMENT | CREATE_NO_WINDOW,
+                Some(environment(env).as_ptr().cast()),
+                PCWSTR(wide(dir).as_ptr()),
+                &startup,
+                &mut process,
+            )
+            .unwrap();
+            let _thread = Owned::new(process.hThread);
+            AccountProcess {
+                process: Owned::new(process.hProcess),
+                id: process.dwProcessId,
+                output,
+            }
+        }
+    }
+}
+
+impl Drop for OrdinaryAccount {
+    fn drop(&mut self) {
+        let _ = Command::new("net")
+            .args(["user", &self.name, "/delete"])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    }
+}
+
+/// A program that runs as another account. It is stopped when this is dropped.
+pub struct AccountProcess {
+    process: Owned<HANDLE>,
+    id: u32,
+    output: PathBuf,
+}
+
+impl AccountProcess {
+    /// The exit code, or `None` while it runs.
+    pub fn exit_code(&self, wait: Duration) -> Option<u32> {
+        let mut code = 0;
+        // SAFETY: the handle is open.
+        unsafe {
+            if WaitForSingleObject(*self.process, wait.as_millis() as u32) != WAIT_OBJECT_0 {
+                return None;
+            }
+            GetExitCodeProcess(*self.process, &mut code).unwrap();
+        }
+        Some(code)
+    }
+
+    /// What it has written to its output and error streams.
+    pub fn output(&self) -> String {
+        let output = std::fs::read(&self.output).unwrap_or_default();
+        String::from_utf8_lossy(&output).into_owned()
+    }
+}
+
+impl Drop for AccountProcess {
+    fn drop(&mut self) {
+        if self.exit_code(Duration::ZERO).is_none() {
+            // The program is a child of the shell that writes its output.
+            let _ = Command::new("taskkill")
+                .args(["/t", "/f", "/pid", &self.id.to_string()])
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status();
+            self.exit_code(Duration::from_secs(30));
+        }
+    }
+}
+
+fn net(args: &[&str]) {
+    let output = Command::new("net").args(args).output().unwrap();
+    assert!(
+        output.status.success(),
+        "net {}: {}",
+        args[0],
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+fn quoted(text: &OsStr) -> OsString {
+    let mut quoted = OsString::from("\"");
+    quoted.push(text);
+    quoted.push("\"");
+    quoted
+}
+
+fn wide(text: impl AsRef<OsStr>) -> Vec<u16> {
+    text.as_ref().encode_wide().chain([0]).collect()
+}
+
+/// The variables of this process with `changes`, for a new process.
+fn environment(changes: &[(&str, &OsStr)]) -> Vec<u16> {
+    let kept = std::env::vars_os().filter(|(name, _)| {
+        let changed = |(change, _): &(&str, &OsStr)| name.eq_ignore_ascii_case(change);
+        !changes.iter().any(changed)
+    });
+    let changes = changes
+        .iter()
+        .map(|(name, value)| (OsString::from(name), OsString::from(value)));
+    let mut block = Vec::new();
+    for (mut variable, value) in kept.chain(changes) {
+        variable.push("=");
+        variable.push(value);
+        block.extend(wide(&variable));
+    }
+    block.push(0);
+    block
+}

@@ -494,3 +494,69 @@ mod tests {
         assert!(confine_script(&base, Path::new("sub")).await.is_err());
     }
 }
+
+#[cfg(all(test, windows))]
+mod windows_tests {
+    use std::process::Command;
+
+    use tunnet_common::windows_test::{OrdinaryAccount, program_data};
+
+    use super::*;
+
+    fn write_script(dir: &Path, name: &str) {
+        std::fs::write(dir.join(name), "@echo {}\r\n").unwrap();
+    }
+
+    fn icacls(path: &Path, args: &[&str]) {
+        let output = Command::new("icacls").arg(path).args(args).output();
+        let output = output.unwrap();
+        assert!(output.status.success(), "{output:?}");
+    }
+
+    /// Lets only SYSTEM and Administrators use `dir`.
+    fn close(dir: &Path) {
+        let full = ["*S-1-5-18:(OI)(CI)F", "*S-1-5-32-544:(OI)(CI)F"];
+        icacls(dir, &["/inheritance:r", "/grant:r", full[0], full[1]]);
+    }
+
+    #[tokio::test]
+    async fn only_scripts_that_administrators_alone_can_change_are_accepted() {
+        let Some(user) = OrdinaryAccount::create() else {
+            return;
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let scripts = program_data(dir.path());
+        user.act(|| write_script(&scripts, "planted.cmd"));
+        write_script(&scripts, "trusted.cmd");
+        write_script(&scripts, "changeable.cmd");
+        close(&scripts);
+        let changeable = scripts.join("changeable.cmd");
+        icacls(&changeable, &["/grant", "*S-1-5-32-545:M"]);
+
+        let base = trusted_scripts_dir(&scripts).await.unwrap();
+        let mut accepted = Vec::new();
+        for script in discover_scripts(&base).await {
+            if confine_script(&base, &script.path).await.is_ok() {
+                accepted.push(script.name);
+            }
+        }
+
+        assert_eq!(accepted, ["trusted.cmd"]);
+    }
+
+    #[tokio::test]
+    async fn a_directory_that_ordinary_accounts_can_add_to_is_rejected() {
+        let Some(user) = OrdinaryAccount::create() else {
+            return;
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let open = program_data(dir.path());
+        let planted = open.join("planted");
+        user.act(|| std::fs::create_dir(&planted)).unwrap();
+
+        assert!(trusted_scripts_dir(&open).await.is_err());
+        assert!(trusted_scripts_dir(&planted).await.is_err());
+        close(&open);
+        assert!(trusted_scripts_dir(&open).await.is_ok());
+    }
+}

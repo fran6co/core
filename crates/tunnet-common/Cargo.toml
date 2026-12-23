@@ -17,6 +17,8 @@ default = ["managed"]
 # Wire types for the Managed-mode control plane and the Managed-only Local API
 # endpoints.
 managed = []
+# Accounts and directories for the Windows tests of other crates.
+test-util = []
 
 [dependencies]
 atomic-write-file.workspace = true
