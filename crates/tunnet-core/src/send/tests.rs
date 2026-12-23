@@ -1,5 +1,6 @@
 use iroh::Endpoint;
 use iroh::address_lookup::memory::MemoryLookup;
+use iroh::endpoint::{ConnectOptions, QuicTransportConfig};
 use iroh::protocol::{AcceptError, Router};
 use rstest::rstest;
 use tunnet_common::policy::PolicyBundle;
@@ -155,6 +156,34 @@ impl Node {
             SendWireMsg::Done(done) => done,
             other => panic!("expected the final answer, got {other:?}"),
         }
+    }
+
+    /// Makes an offer as a peer that never reads the answers, and lets at most
+    /// `window` bytes of them be sent. Hold the result to keep it connected.
+    async fn offer_without_reading(
+        &self,
+        peer: &Self,
+        offer: TransferOffer,
+        window: usize,
+    ) -> (Connection, SendStream, RecvStream) {
+        let peer: EndpointId = peer.mgr.inner.self_endpoint_id.parse().unwrap();
+        let transport = QuicTransportConfig::builder()
+            .stream_receive_window(u32::try_from(window).unwrap().into())
+            .build();
+        let options = ConnectOptions::new().with_transport_config(transport);
+        let conn = self
+            .router
+            .endpoint()
+            .connect_with_opts(peer, SEND_ALPN, options)
+            .await
+            .unwrap()
+            .await
+            .unwrap();
+        let (mut send, recv) = conn.open_bi().await.unwrap();
+        write_wire(&mut send, &SendWireMsg::Offer(offer))
+            .await
+            .unwrap();
+        (conn, send, recv)
     }
 
     fn ask_before_receiving(&self) {
@@ -620,4 +649,57 @@ async fn an_empty_file_and_a_large_one_arrive_intact() {
     assert_eq!(std::fs::read(photos.join("empty")).unwrap(), b"");
     let saved = std::fs::read_to_string(photos.join("large")).unwrap();
     assert!(saved == large, "{} bytes of {}", saved.len(), large.len());
+}
+
+#[tokio::test]
+async fn a_peer_that_never_reads_does_not_hang_the_acceptance() {
+    let (sender, receiver) = Node::spawn_pair().await;
+    receiver.ask_before_receiving();
+    let (offer, _) = sender.file_offer("photo.jpg", "pixels").await;
+    let id = offer.transfer_id.clone();
+    let _peer = sender.offer_without_reading(&receiver, offer, 0).await;
+    receiver.wait_for_question(&id).await;
+
+    tokio::time::timeout(Duration::from_secs(20), receiver.mgr.accept_pending(&id))
+        .await
+        .expect("accepting returns")
+        .expect_err("the peer never learns that it may send");
+
+    let received = receiver.finished_transfer().await;
+    assert_eq!(received.status, TransferStatus::Failed);
+}
+
+#[tokio::test]
+async fn a_peer_that_stops_reading_does_not_hang_the_final_answer() {
+    let (sender, receiver) = Node::spawn_pair().await;
+    receiver.ask_before_receiving();
+    let (client_tx, mut client_rx) = mpsc::channel(16);
+    receiver.mgr.set_client_tx(client_tx);
+    let (offer, _) = sender.file_offer("photo.jpg", "pixels").await;
+    let id = offer.transfer_id.clone();
+    let decision = SendWireMsg::Decision(TransferDecision {
+        transfer_id: id.clone(),
+        accepted: true,
+        reason: None,
+    });
+    let decision_only = size_of::<u32>() + decision.encode().unwrap().len();
+    let _peer = sender
+        .offer_without_reading(&receiver, offer, decision_only)
+        .await;
+    receiver.wait_for_question(&id).await;
+
+    let received = tokio::time::timeout(Duration::from_secs(20), receiver.mgr.accept_pending(&id))
+        .await
+        .expect("accepting returns")
+        .unwrap();
+
+    assert_eq!(received.status, TransferStatus::Completed);
+    let mut reports = Vec::new();
+    while let Ok(report) = client_rx.try_recv() {
+        reports.push(report);
+    }
+    assert!(
+        matches!(reports.last(), Some(ClientMsg::TransferComplete { .. })),
+        "{reports:?}"
+    );
 }
