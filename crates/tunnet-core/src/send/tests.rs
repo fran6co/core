@@ -818,3 +818,27 @@ async fn a_slow_download_that_keeps_moving_completes() {
     assert_eq!(sent.status, TransferStatus::Completed, "{sent:?}");
     assert!(receiver.received() == [file("inbox/photo.jpg", &content)]);
 }
+
+#[tokio::test]
+async fn giving_up_on_a_dial_does_not_block_later_ones() {
+    let lookup = MemoryLookup::new();
+    let receiver = Node::spawn(&lookup).await;
+    receiver.limit_stalls_to(Duration::from_millis(300));
+    let silent = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    let peer = iroh::SecretKey::generate().public();
+    lookup.add_endpoint_info(
+        iroh::EndpointAddr::new(peer).with_ip_addr(silent.local_addr().unwrap()),
+    );
+    receiver
+        .mgr
+        .download_from_peer(peer, Hash::new("pixels"), BlobFormat::Raw, 6, "t")
+        .await
+        .unwrap_err();
+
+    let dial = receiver.mgr.inner.pool.get_alpn(peer, iroh_blobs::ALPN);
+
+    tokio::time::timeout(Duration::from_secs(20), dial)
+        .await
+        .expect("a later dial ends")
+        .expect_err("nobody answers there");
+}
