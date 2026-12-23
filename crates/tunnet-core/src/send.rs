@@ -32,8 +32,10 @@ use crate::iroh_pool::ConnPool;
 use crate::routing::RoutingTable;
 use crate::transport_auth::TransportAuth;
 
+mod inbox;
 mod received_name;
 
+pub use inbox::{InboxError, InboxPolicy, ProcessRights};
 use received_name::{NameRules, UnsafeName, check_received_name};
 
 const SENDER_TTL: Duration = Duration::from_secs(60 * 60);
@@ -112,28 +114,20 @@ pub enum TransferDirection {
     Inbound,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct SendConfig {
     pub consent: SendConsentMode,
-    pub inbox_path: PathBuf,
+    /// `None` for the default inbox of the [`InboxPolicy`].
+    pub inbox: Option<PathBuf>,
     pub pin_blobs: bool,
 }
 
-impl Default for SendConfig {
-    fn default() -> Self {
-        Self {
-            consent: SendConsentMode::Prompt,
-            inbox_path: default_inbox_path(),
-            pin_blobs: false,
-        }
-    }
-}
-
-fn default_inbox_path() -> PathBuf {
-    if let Ok(home) = std::env::var("HOME").or_else(|_| std::env::var("USERPROFILE")) {
-        return PathBuf::from(home).join("Tunnet").join("inbox");
-    }
-    PathBuf::from("./Tunnet/inbox")
+/// New values for some of the send settings. `None` keeps the current one.
+#[derive(Debug, Clone, Default)]
+pub struct SendConfigChange {
+    pub consent: Option<SendConsentMode>,
+    pub inbox: Option<PathBuf>,
+    pub pin_blobs: Option<bool>,
 }
 
 #[derive(Clone)]
@@ -152,6 +146,7 @@ struct SendInner {
     self_endpoint_id: String,
     content_key: Mutex<Option<String>>,
     config: Mutex<SendConfig>,
+    inbox_policy: InboxPolicy,
     /// [`DOWNLOAD_STALL_LIMIT`], except in tests.
     download_stall_limit: Mutex<Duration>,
     transfers: Mutex<HashMap<String, TransferRecord>>,
@@ -178,13 +173,23 @@ impl SendManager {
         acl: AclEngine,
         self_endpoint_id: String,
         config: SendConfig,
+        inbox_policy: InboxPolicy,
     ) -> anyhow::Result<Self> {
         std::fs::create_dir_all(&blobs_dir)
             .with_context(|| format!("mkdir blobs {}", blobs_dir.display()))?;
         let store = FsStore::load(&blobs_dir)
             .await
             .map_err(|e| anyhow::anyhow!("open FsStore: {e}"))?;
-        Self::from_store(store, pool, routes, acl, self_endpoint_id, config).await
+        Self::from_store(
+            store,
+            pool,
+            routes,
+            acl,
+            self_endpoint_id,
+            config,
+            inbox_policy,
+        )
+        .await
     }
 
     pub async fn from_store(
@@ -193,9 +198,16 @@ impl SendManager {
         routes: RoutingTable,
         acl: AclEngine,
         self_endpoint_id: String,
-        config: SendConfig,
+        mut config: SendConfig,
+        inbox_policy: InboxPolicy,
     ) -> anyhow::Result<Self> {
-        std::fs::create_dir_all(&config.inbox_path).ok();
+        let checked = match config.inbox.clone() {
+            Some(inbox) => inbox_policy.choose(inbox).map(|inbox| config.inbox = inbox),
+            None => inbox_policy.prepare_again(None).map(drop),
+        };
+        if let Err(error) = checked {
+            tracing::warn!(%error, "cannot use the inbox; transfers will fail until it is fixed");
+        }
         let blobs = BlobsProtocol::new(store.as_ref(), None);
         let transport = TransportAuth::managed(&routes);
         let mgr = Self {
@@ -209,6 +221,7 @@ impl SendManager {
                 self_endpoint_id,
                 content_key: Mutex::new(None),
                 config: Mutex::new(config),
+                inbox_policy,
                 download_stall_limit: Mutex::new(DOWNLOAD_STALL_LIMIT),
                 transfers: Mutex::new(HashMap::new()),
                 retained_tags: Mutex::new(Vec::new()),
@@ -247,9 +260,30 @@ impl SendManager {
         self.inner.config.lock().clone()
     }
 
-    pub fn set_config(&self, cfg: SendConfig) {
-        std::fs::create_dir_all(&cfg.inbox_path).ok();
-        *self.inner.config.lock() = cfg;
+    /// The inbox in force, whether or not it can be used.
+    pub fn inbox_path(&self) -> PathBuf {
+        self.config()
+            .inbox
+            .unwrap_or_else(|| self.inner.inbox_policy.default_inbox().to_path_buf())
+    }
+
+    /// Applies the whole change, or nothing if the new inbox cannot be used.
+    pub fn change_config(&self, change: SendConfigChange) -> Result<(), InboxError> {
+        let inbox = change
+            .inbox
+            .map(|inbox| self.inner.inbox_policy.choose(inbox))
+            .transpose()?;
+        let mut config = self.inner.config.lock();
+        if let Some(consent) = change.consent {
+            config.consent = consent;
+        }
+        if let Some(inbox) = inbox {
+            config.inbox = inbox;
+        }
+        if let Some(pin_blobs) = change.pin_blobs {
+            config.pin_blobs = pin_blobs;
+        }
+        Ok(())
     }
 
     pub fn set_content_key(&self, key: Option<String>) {
@@ -993,7 +1027,6 @@ impl SendManager {
         offer: &TransferOffer,
         hash: Hash,
     ) -> Result<PathBuf, ReceiveError> {
-        let inbox = self.inner.config.lock().inbox_path.clone();
         let safe_name = sanitize_file_name(&offer.file_name);
         ensure_safe_name(&safe_name)?;
         if offer.is_directory || offer.format == SendBlobFormat::HashSeq {
@@ -1003,14 +1036,26 @@ impl SendManager {
             for (name, _) in collection.iter() {
                 ensure_safe_name(name)?;
             }
+            let inbox = self.prepare_inbox()?;
             self.save_collection(&collection, &inbox, &safe_name)
                 .await
                 .map_err(ReceiveError::Save)
         } else {
+            let inbox = self.prepare_inbox()?;
             self.save_blob(hash, &inbox, &safe_name)
                 .await
                 .map_err(ReceiveError::Save)
         }
+    }
+
+    /// Checks the inbox again: it may have changed since it was set.
+    fn prepare_inbox(&self) -> Result<PathBuf, ReceiveError> {
+        let inbox = self.config().inbox;
+        self.inner
+            .inbox_policy
+            .prepare_again(inbox.as_deref())
+            .context("cannot use the inbox")
+            .map_err(ReceiveError::Save)
     }
 
     async fn save_collection(
@@ -1019,9 +1064,10 @@ impl SendManager {
         inbox: &Path,
         safe_name: &str,
     ) -> anyhow::Result<PathBuf> {
-        create_inbox(inbox)?;
-        let (dest_dir, ()) = create_unique(&inbox.join(safe_name), |dir| std::fs::create_dir(dir))
-            .with_context(|| format!("create {safe_name:?} in {}", inbox.display()))?;
+        let (dest_dir, ()) = create_unique(&inbox.join(safe_name), |dir| {
+            self.inner.inbox_policy.create_dir(dir)
+        })
+        .with_context(|| format!("create {safe_name:?} in {}", inbox.display()))?;
         if let Err(e) = self.write_collection(collection, &dest_dir).await {
             if let Err(e) = std::fs::remove_dir_all(&dest_dir) {
                 tracing::warn!(?e, dir = %dest_dir.display(), "remove partial transfer");
@@ -1037,9 +1083,10 @@ impl SendManager {
         inbox: &Path,
         safe_name: &str,
     ) -> anyhow::Result<PathBuf> {
-        create_inbox(inbox)?;
-        let (target, file) = create_unique(&inbox.join(safe_name), |f| File::create_new(f))
-            .with_context(|| format!("create {safe_name:?} in {}", inbox.display()))?;
+        let (target, file) = create_unique(&inbox.join(safe_name), |file| {
+            self.inner.inbox_policy.create_file(file)
+        })
+        .with_context(|| format!("create {safe_name:?} in {}", inbox.display()))?;
         if let Err(e) = self.write_blob(hash, file).await {
             if let Err(e) = std::fs::remove_file(&target) {
                 tracing::warn!(?e, file = %target.display(), "remove partial transfer");
@@ -1054,13 +1101,20 @@ impl SendManager {
         collection: &Collection,
         dest_dir: &Path,
     ) -> anyhow::Result<()> {
+        let policy = &self.inner.inbox_policy;
         for (name, hash) in collection.iter() {
-            let target = dest_dir.join(name);
-            if let Some(parent) = target.parent() {
-                std::fs::create_dir_all(parent)
-                    .with_context(|| format!("create {}", parent.display()))?;
+            let (parents, file_name) = name.rsplit_once('/').unwrap_or(("", name));
+            let mut dir = dest_dir.to_path_buf();
+            for parent in parents.split_terminator('/') {
+                dir.push(parent);
+                match policy.create_dir(&dir) {
+                    Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+                    created => created.with_context(|| format!("create {}", dir.display()))?,
+                }
             }
-            let file = File::create_new(&target).with_context(|| format!("create {name:?}"))?;
+            let file = policy
+                .create_file(&dir.join(file_name))
+                .with_context(|| format!("create {name:?}"))?;
             self.write_blob(*hash, file)
                 .await
                 .with_context(|| format!("write {name:?}"))?;
@@ -1295,10 +1349,6 @@ fn parse_hash(hex_hash: &str) -> Option<Hash> {
     let mut bytes = [0u8; 32];
     hex::decode_to_slice(hex_hash, &mut bytes).ok()?;
     Some(Hash::from_bytes(bytes))
-}
-
-fn create_inbox(inbox: &Path) -> anyhow::Result<()> {
-    std::fs::create_dir_all(inbox).with_context(|| format!("create inbox {}", inbox.display()))
 }
 
 /// Creates `path`, or the first variant of it that is free. `create` must fail

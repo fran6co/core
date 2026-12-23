@@ -61,7 +61,10 @@ pub use node::DirectNetworkRuntime;
 pub use node::{CoreNode, CoreNodeConfig};
 pub use routing::{PeerInfo, RoutingTable};
 #[cfg(feature = "send")]
-pub use send::{SendConfig, SendManager, TransferDirection, TransferRecord, TransferStatus};
+pub use send::{
+    InboxError, InboxPolicy, ProcessRights, SendConfig, SendConfigChange, SendManager,
+    TransferDirection, TransferRecord, TransferStatus,
+};
 #[cfg(feature = "serve")]
 pub use serve::{ServeAcl, ServeManager};
 #[cfg(feature = "managed")]

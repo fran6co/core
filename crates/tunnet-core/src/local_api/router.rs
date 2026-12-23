@@ -30,10 +30,12 @@ use tunnet_common::local_api::{
     SshRecordingsResponse, SshSessionsParams, SshSessionsResponse, TransfersResponse,
     TunnelOffRequest, TunnelStartRequest, TunnelsResponse, UpdateRequest, ValidateConfigRequest,
 };
+use tunnet_common::send::SendConsentMode;
 
 use super::auth::PeerIdentity;
 use super::handlers::{self, map_anyhow, result_ok};
 use super::state::LocalApiState;
+use crate::send::SendConfigChange;
 
 type ApiState = Arc<LocalApiState>;
 
@@ -735,12 +737,7 @@ async fn send_config(
     State(state): State<ApiState>,
 ) -> ApiResult<Json<tunnet_common::local_api::SendConfigInfo>> {
     peer.require_cap(SEND)?;
-    let cfg = state.send.config();
-    Ok(Json(tunnet_common::local_api::SendConfigInfo {
-        consent: cfg.consent.as_str().into(),
-        inbox_path: cfg.inbox_path.display().to_string(),
-        pin_blobs: cfg.pin_blobs,
-    }))
+    Ok(Json(handlers::send_config_info(&state.send)))
 }
 
 async fn send_set_config(
@@ -748,32 +745,24 @@ async fn send_set_config(
     State(state): State<ApiState>,
     Json(body): Json<SendSetConfigRequest>,
 ) -> ApiResult<Json<tunnet_common::local_api::SendConfigInfo>> {
-    peer.require_cap(SEND)?;
-    let mut cfg = state.send.config();
-    if let Some(c) = body.consent {
-        match tunnet_common::send::SendConsentMode::parse(&c) {
-            Some(m) => cfg.consent = m,
-            None => {
-                return Err(handlers::api_err(
-                    ApiErrorCode::InvalidRequest,
-                    format!("invalid consent mode: {c}"),
-                )
-                .into());
-            }
-        }
-    }
-    if let Some(p) = body.inbox_path {
-        cfg.inbox_path = std::path::PathBuf::from(p);
-    }
-    if let Some(p) = body.pin_blobs {
-        cfg.pin_blobs = p;
-    }
-    state.send.set_config(cfg.clone());
-    Ok(Json(tunnet_common::local_api::SendConfigInfo {
-        consent: cfg.consent.as_str().into(),
-        inbox_path: cfg.inbox_path.display().to_string(),
-        pin_blobs: cfg.pin_blobs,
-    }))
+    peer.require_elevated()?;
+    let refused = |reason: String| handlers::api_err(ApiErrorCode::InvalidRequest, reason);
+    let consent = match body.consent {
+        Some(mode) => Some(
+            SendConsentMode::parse(&mode)
+                .ok_or_else(|| refused(format!("invalid consent mode: {mode}")))?,
+        ),
+        None => None,
+    };
+    state
+        .send
+        .change_config(SendConfigChange {
+            consent,
+            inbox: body.inbox_path.map(Into::into),
+            pin_blobs: body.pin_blobs,
+        })
+        .map_err(|e| refused(format!("cannot use the inbox: {e}")))?;
+    Ok(Json(handlers::send_config_info(&state.send)))
 }
 
 async fn direct_invite(
@@ -1311,6 +1300,94 @@ mod tests {
         let after = api.stored_endpoint_id();
         assert_ne!(after, before);
         assert_eq!(replaced.contact_id, contact_id_from_hex(&after).unwrap());
+    }
+
+    #[rstest]
+    #[tokio::test]
+    async fn changing_the_send_settings_is_refused_without_the_administrator_role(
+        #[values(PeerIdentity::OtherUser, PeerIdentity::AdminUser)] caller: PeerIdentity,
+        #[values(
+            json!({ "consent": "auto_accept" }),
+            json!({ "inbox_path": "/dev/null/inbox" }),
+            json!({ "pin_blobs": true })
+        )]
+        change: serde_json::Value,
+    ) {
+        let api = ApiFixture::new().await;
+        let before = send_settings(&api).await;
+
+        let request = json_request(Method::PUT, "/v1/send/config", change);
+        let response = api.call(ApiRouter::Mesh, caller, request).await;
+
+        expect_denied(response, LIFECYCLE).await;
+        assert_eq!(send_settings(&api).await, before);
+    }
+
+    #[rstest]
+    #[tokio::test]
+    async fn an_administrator_changes_the_send_settings(
+        #[values(PeerIdentity::Elevated, PeerIdentity::Owner)] caller: PeerIdentity,
+    ) {
+        let api = ApiFixture::new().await;
+        let before = send_settings(&api).await;
+
+        let change = json!({ "consent": "deny", "pin_blobs": true });
+        let request = json_request(Method::PUT, "/v1/send/config", change);
+        let response = api.call(ApiRouter::Mesh, caller, request).await;
+
+        assert_eq!(response.status(), StatusCode::OK);
+        let changed = json!({
+            "consent": "deny",
+            "inbox_path": before["inbox_path"],
+            "pin_blobs": true,
+        });
+        assert_eq!(send_settings(&api).await, changed);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_privileged_daemon_refuses_an_unsafe_inbox_and_keeps_its_settings() {
+        use crate::send::ProcessRights;
+        use std::os::unix::fs::PermissionsExt;
+
+        let api = ApiFixture::with_rights(ProcessRights::Privileged).await;
+        let before = send_settings(&api).await;
+        let inbox = api.state.node.paths.root().with_file_name("open to all");
+        std::fs::create_dir(&inbox).unwrap();
+        std::fs::set_permissions(&inbox, std::fs::Permissions::from_mode(0o777)).unwrap();
+
+        let change = json!({ "consent": "auto_accept", "inbox_path": inbox, "pin_blobs": true });
+        let request = json_request(Method::PUT, "/v1/send/config", change);
+        let response = api
+            .call(ApiRouter::Mesh, PeerIdentity::Elevated, request)
+            .await;
+
+        let status = response.status();
+        let body = body_text(response).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "not refused: {body}");
+        let error: ApiError = serde_json::from_str(&body).unwrap();
+        assert_eq!(error.code, ApiErrorCode::InvalidRequest);
+        let reason = error
+            .message
+            .strip_prefix("cannot use the inbox: ")
+            .unwrap();
+        // The user running the tests owns the first step of the path that is refused.
+        let foreign = reason.contains(" is owned by uid ");
+        assert!(
+            foreign || reason.ends_with(" is writable by group or others"),
+            "{reason}"
+        );
+        assert_eq!(send_settings(&api).await, before);
+    }
+
+    /// The send settings, as the API shows them to an ordinary account.
+    async fn send_settings(api: &ApiFixture) -> serde_json::Value {
+        let request = json_request(Method::GET, "/v1/send/config", json!(null));
+        let response = api
+            .call(ApiRouter::Mesh, PeerIdentity::OtherUser, request)
+            .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        serde_json::from_str(&body_text(response).await).unwrap()
     }
 
     #[rstest]

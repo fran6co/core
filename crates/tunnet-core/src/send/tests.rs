@@ -9,6 +9,7 @@ use tunnet_common::{DnsConfig, PeerEntry};
 
 use super::*;
 use crate::acl::SelfIdentity;
+use crate::state::StatePaths;
 
 #[derive(Debug, Clone, Copy)]
 enum SendProtocol {
@@ -81,11 +82,27 @@ struct Node {
 
 impl Node {
     async fn spawn(lookup: &MemoryLookup) -> Self {
-        Self::spawn_serving(lookup, Serving::Normally).await
+        Self::spawn_with(lookup, Serving::Normally, ordinary).await
     }
 
-    async fn spawn_serving(lookup: &MemoryLookup, serving: Serving) -> Self {
+    async fn spawn_with(
+        lookup: &MemoryLookup,
+        serving: Serving,
+        policy: fn(&StatePaths) -> InboxPolicy,
+    ) -> Self {
         let tmp = tempfile::tempdir().unwrap();
+        let policy = policy(&StatePaths::from_dir(tmp.path().join("state")));
+        let inbox = Some(tmp.path().join("area/inbox"));
+        Self::open(lookup, serving, policy, tmp, inbox).await
+    }
+
+    async fn open(
+        lookup: &MemoryLookup,
+        serving: Serving,
+        policy: InboxPolicy,
+        tmp: tempfile::TempDir,
+        inbox: Option<PathBuf>,
+    ) -> Self {
         let endpoint = Endpoint::builder(iroh::endpoint::presets::Minimal)
             .address_lookup(lookup.clone())
             .bind()
@@ -112,9 +129,10 @@ impl Node {
             endpoint_hex,
             SendConfig {
                 consent: SendConsentMode::AutoAccept,
-                inbox_path: tmp.path().join("area/inbox"),
+                inbox,
                 pin_blobs: false,
             },
+            policy,
         )
         .await
         .unwrap();
@@ -136,13 +154,20 @@ impl Node {
 
     /// Two nodes that are members of the same network.
     async fn spawn_pair() -> (Self, Self) {
-        Self::spawn_pair_with_sender(Serving::Normally).await
+        Self::spawn_pair_with(Serving::Normally, ordinary).await
     }
 
     async fn spawn_pair_with_sender(serving: Serving) -> (Self, Self) {
+        Self::spawn_pair_with(serving, ordinary).await
+    }
+
+    async fn spawn_pair_with(
+        serving: Serving,
+        receiver_policy: fn(&StatePaths) -> InboxPolicy,
+    ) -> (Self, Self) {
         let lookup = MemoryLookup::new();
-        let sender = Self::spawn_serving(&lookup, serving).await;
-        let receiver = Self::spawn(&lookup).await;
+        let sender = Self::spawn_with(&lookup, serving, ordinary).await;
+        let receiver = Self::spawn_with(&lookup, Serving::Normally, receiver_policy).await;
         sender.add_peer(&receiver, "receiver");
         receiver.add_peer(&sender, "sender");
         (sender, receiver)
@@ -233,10 +258,12 @@ impl Node {
     }
 
     fn ask_before_receiving(&self) {
-        self.mgr.set_config(SendConfig {
-            consent: SendConsentMode::Prompt,
-            ..self.mgr.config()
-        });
+        self.mgr
+            .change_config(SendConfigChange {
+                consent: Some(SendConsentMode::Prompt),
+                ..Default::default()
+            })
+            .unwrap();
     }
 
     async fn wait_for_question(&self, transfer_id: &str) {
@@ -322,6 +349,22 @@ impl Node {
     }
 }
 
+fn ordinary(paths: &StatePaths) -> InboxPolicy {
+    InboxPolicy::new(ProcessRights::Ordinary, paths)
+}
+
+/// Judges the inbox as root would, if the files of the tests were root's.
+#[cfg(unix)]
+fn posing_as_root(paths: &StatePaths) -> InboxPolicy {
+    InboxPolicy::new(ProcessRights::Privileged, paths).with_look(inbox::look_as_root)
+}
+
+#[cfg(unix)]
+fn set_mode(path: &Path, mode: u32) {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+}
+
 fn file(name: &str, text: &str) -> (String, Option<String>) {
     (name.into(), Some(text.into()))
 }
@@ -332,9 +375,10 @@ fn directory(name: &str) -> (String, Option<String>) {
 
 #[tokio::test]
 async fn opening_a_manager_uses_the_given_inbox_and_leaves_the_real_one_alone() {
-    let real_inbox = SendConfig::default().inbox_path;
+    let policy = ordinary(&StatePaths::resolve(None));
+    let real_inbox = policy.default_inbox();
     let modified = || {
-        std::fs::metadata(&real_inbox)
+        std::fs::metadata(real_inbox)
             .and_then(|m| m.modified())
             .ok()
     };
@@ -841,4 +885,257 @@ async fn giving_up_on_a_dial_does_not_block_later_ones() {
         .await
         .expect("a later dial ends")
         .expect_err("nobody answers there");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn an_inbox_that_became_unsafe_fails_the_next_transfer() {
+    let (sender, receiver) = Node::spawn_pair_with(Serving::Normally, posing_as_root).await;
+    let (offer, hash) = receiver.file_offer("photo.jpg", "pixels").await;
+    receiver.mgr.export_to_inbox(&offer, hash).await.unwrap();
+    let area = receiver.tmp.path().join("area").canonicalize().unwrap();
+
+    set_mode(&area, 0o777);
+    let source = sender.tmp.path().join("photo.jpg");
+    std::fs::write(&source, "pixels").unwrap();
+    sender
+        .mgr
+        .send_file(&source, "receiver", None)
+        .await
+        .unwrap();
+
+    let received = receiver.finished_transfer().await;
+    assert_eq!(receiver.received(), [file("inbox/photo.jpg", "pixels")]);
+    assert_eq!(received.status, TransferStatus::Failed);
+    let reason = format!(
+        "could not save the transfer: cannot use the inbox: {} is writable by group or others",
+        area.display()
+    );
+    assert_eq!(received.error, Some(reason));
+    let sent = sender.finished_transfer().await;
+    assert_eq!(sent.status, TransferStatus::Failed);
+    assert_eq!(sent.error.as_deref(), Some("could not save the transfer"));
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_privileged_daemon_keeps_and_uses_the_path_it_checked() {
+    let node = Node::spawn_with(&MemoryLookup::new(), Serving::Normally, posing_as_root).await;
+    let root = node.tmp.path().canonicalize().unwrap();
+    std::fs::create_dir(root.join("area/album")).unwrap();
+    set_mode(&root.join("area/album"), 0o755);
+    let link = root.join("link");
+    std::os::unix::fs::symlink("area/inbox/../album", &link).unwrap();
+
+    node.mgr
+        .change_config(SendConfigChange {
+            inbox: Some(link),
+            ..Default::default()
+        })
+        .unwrap();
+
+    assert_eq!(node.mgr.inbox_path(), root.join("area/album"));
+    let (offer, hash) = node.file_offer("photo.jpg", "pixels").await;
+    let saved = node.mgr.export_to_inbox(&offer, hash).await.unwrap();
+    assert_eq!(saved, root.join("area/album/photo.jpg"));
+}
+
+/// A privileged node whose state directory is `area`, with its default inbox.
+#[cfg(unix)]
+async fn node_with_the_default_inbox(tmp: tempfile::TempDir) -> Node {
+    let policy = posing_as_root(&StatePaths::from_dir(tmp.path().join("area")));
+    assert!(policy.default_inbox().starts_with(tmp.path()));
+    Node::open(&MemoryLookup::new(), Serving::Normally, policy, tmp, None).await
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_privileged_daemon_creates_its_default_inbox_for_all_to_read() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let node = node_with_the_default_inbox(tempfile::tempdir().unwrap()).await;
+
+    let inbox = std::fs::symlink_metadata(node.mgr.inbox_path()).unwrap();
+    assert!(inbox.is_dir());
+    assert_eq!(inbox.permissions().mode() & 0o7777, 0o755);
+    let (offer, hash) = node.file_offer("photo.jpg", "pixels").await;
+    node.mgr.export_to_inbox(&offer, hash).await.unwrap();
+    assert_eq!(node.received(), [file("inbox/photo.jpg", "pixels")]);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_default_inbox_that_is_a_link_fails_transfers_until_it_is_removed() {
+    let tmp = tempfile::tempdir().unwrap();
+    let link = tmp.path().join("area/inbox");
+    std::fs::create_dir(tmp.path().join("area")).unwrap();
+    set_mode(&tmp.path().join("area"), 0o755);
+    std::fs::create_dir(tmp.path().join("elsewhere")).unwrap();
+    set_mode(&tmp.path().join("elsewhere"), 0o755);
+    std::os::unix::fs::symlink(tmp.path().join("elsewhere"), &link).unwrap();
+    let node = node_with_the_default_inbox(tmp).await;
+    let (offer, hash) = node.file_offer("photo.jpg", "pixels").await;
+
+    let refused = node.mgr.export_to_inbox(&offer, hash).await;
+
+    let elsewhere = std::fs::read_dir(node.tmp.path().join("elsewhere")).unwrap();
+    assert_eq!(elsewhere.count(), 0);
+    let refused = anyhow::Error::from(refused.unwrap_err());
+    let reason = format!("cannot use the inbox: {} is a link", link.display());
+    assert!(format!("{refused:#}").ends_with(&reason), "{refused:#}");
+
+    std::fs::remove_file(&link).unwrap();
+    node.mgr.export_to_inbox(&offer, hash).await.unwrap();
+    assert_eq!(node.received(), [file("inbox/photo.jpg", "pixels")]);
+}
+
+/// Gives everything created in `dir` from now on the mode that `create` asks
+/// for, limited to `limit` instead of to the umask.
+#[cfg(target_os = "linux")]
+fn set_default_access(dir: &Path, limit: u16) {
+    use std::os::unix::ffi::OsStrExt;
+
+    const VERSION: u32 = 2;
+    const OWNER: u16 = 0x01;
+    const GROUP: u16 = 0x04;
+    const OTHERS: u16 = 0x20;
+    let mut list = VERSION.to_le_bytes().to_vec();
+    for (who, rights) in [(OWNER, limit >> 6), (GROUP, limit >> 3), (OTHERS, limit)] {
+        list.extend(who.to_le_bytes());
+        list.extend((rights & 0o7).to_le_bytes());
+        list.extend(u32::MAX.to_le_bytes());
+    }
+    let path = std::ffi::CString::new(dir.as_os_str().as_bytes()).unwrap();
+    // SAFETY: both strings are NUL-terminated and `list` has the given length.
+    let result = unsafe {
+        libc::setxattr(
+            path.as_ptr(),
+            c"system.posix_acl_default".as_ptr(),
+            list.as_ptr().cast(),
+            list.len(),
+            0,
+        )
+    };
+    assert_eq!(result, 0, "{}", std::io::Error::last_os_error());
+}
+
+#[cfg(target_os = "linux")]
+#[rstest]
+#[case::lax(0o777)]
+#[case::strict(0o700)]
+#[tokio::test]
+async fn only_root_can_write_to_what_a_privileged_daemon_receives(#[case] default_access: u16) {
+    use std::os::unix::fs::PermissionsExt;
+
+    let node = Node::spawn_with(&MemoryLookup::new(), Serving::Normally, posing_as_root).await;
+    let inbox = node.mgr.inbox_path();
+    set_default_access(&inbox, default_access);
+    let (photo, photo_hash) = node.file_offer("photo.jpg", "pixels").await;
+    let (photos, photos_hash) = node
+        .directory_offer(&[("a/b/1.jpg", "one"), ("a/2.jpg", "two")])
+        .await;
+
+    node.mgr.export_to_inbox(&photo, photo_hash).await.unwrap();
+    node.mgr
+        .export_to_inbox(&photos, photos_hash)
+        .await
+        .unwrap();
+
+    let modes = [
+        "photo.jpg",
+        "photos",
+        "photos/a",
+        "photos/a/b",
+        "photos/a/b/1.jpg",
+        "photos/a/2.jpg",
+    ]
+    .map(|name| {
+        let meta = std::fs::metadata(inbox.join(name)).unwrap();
+        format!("{name} {:o}", meta.permissions().mode() & 0o7777)
+    });
+    assert_eq!(
+        modes,
+        [
+            "photo.jpg 644",
+            "photos 755",
+            "photos/a 755",
+            "photos/a/b 755",
+            "photos/a/b/1.jpg 644",
+            "photos/a/2.jpg 644",
+        ]
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn under_windows_rules_a_daemon_can_start_with_the_default_inbox_named() {
+    let tmp = tempfile::tempdir().unwrap();
+    let policy = posing_as_root(&StatePaths::from_dir(tmp.path().join("area")));
+    let policy = policy.with_windows_rules();
+    let default = policy.default_inbox().to_path_buf();
+    assert!(default.starts_with(tmp.path()));
+    let lookup = MemoryLookup::new();
+    let node = Node::open(&lookup, Serving::Normally, policy, tmp, Some(default)).await;
+    let (offer, hash) = node.file_offer("photo.jpg", "pixels").await;
+
+    let saved = node.mgr.export_to_inbox(&offer, hash).await;
+
+    saved.map_err(anyhow::Error::from).unwrap();
+    assert_eq!(node.received(), [file("inbox/photo.jpg", "pixels")]);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_privileged_daemon_keeps_the_checked_path_of_the_inbox_it_starts_with() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    std::fs::create_dir(root.join("album")).unwrap();
+    set_mode(&root.join("album"), 0o755);
+    std::os::unix::fs::symlink("album", root.join("link")).unwrap();
+    let policy = posing_as_root(&StatePaths::from_dir(root.join("state")));
+    let lookup = MemoryLookup::new();
+
+    let link = Some(root.join("link"));
+    let node = Node::open(&lookup, Serving::Normally, policy, tmp, link).await;
+
+    assert_eq!(node.mgr.inbox_path(), root.join("album"));
+}
+
+#[cfg(unix)]
+#[rstest]
+#[case::chosen("album", "album")]
+#[case::default("state", "state/inbox")]
+#[tokio::test]
+async fn an_inbox_that_leads_elsewhere_than_when_it_was_checked_is_refused(
+    #[case] replaced: &str,
+    #[case] inbox: &str,
+) {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    for dir in ["state", "album", "elsewhere"] {
+        std::fs::create_dir(root.join(dir)).unwrap();
+        set_mode(&root.join(dir), 0o755);
+    }
+    let policy = posing_as_root(&StatePaths::from_dir(root.join("state")));
+    assert_eq!(policy.default_inbox(), root.join("state/inbox"));
+    let lookup = MemoryLookup::new();
+    let chosen = Some(root.join(inbox)).filter(|inbox| inbox != policy.default_inbox());
+    let node = Node::open(&lookup, Serving::Normally, policy, tmp, chosen).await;
+    let (offer, hash) = node.file_offer("photo.jpg", "pixels").await;
+    node.mgr.export_to_inbox(&offer, hash).await.unwrap();
+
+    std::fs::rename(root.join(replaced), root.join("moved")).unwrap();
+    std::os::unix::fs::symlink("elsewhere", root.join(replaced)).unwrap();
+    let refused = node.mgr.export_to_inbox(&offer, hash).await;
+
+    let refused = anyhow::Error::from(refused.expect_err("it leads elsewhere"));
+    let now = root.join(inbox.replacen(replaced, "elsewhere", 1));
+    let reason = format!(
+        "could not save the transfer: cannot use the inbox: {} now leads to {}",
+        root.join(inbox).display(),
+        now.display()
+    );
+    assert_eq!(format!("{refused:#}"), reason);
+    let elsewhere = std::fs::read_dir(root.join("elsewhere")).unwrap();
+    assert_eq!(elsewhere.count(), 0);
 }

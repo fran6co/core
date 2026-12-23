@@ -168,6 +168,17 @@ pub(crate) fn transfer_info(r: crate::send::TransferRecord) -> TransferInfo {
     }
 }
 
+pub(crate) fn send_config_info(
+    send: &crate::send::SendManager,
+) -> tunnet_common::local_api::SendConfigInfo {
+    let config = send.config();
+    tunnet_common::local_api::SendConfigInfo {
+        consent: config.consent.as_str().into(),
+        inbox_path: send.inbox_path().display().to_string(),
+        pin_blobs: config.pin_blobs,
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn start_serve(
     state: &LocalApiState,

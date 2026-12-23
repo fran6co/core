@@ -9,6 +9,12 @@ use crate::metrics::AgentMetrics;
 
 /// Minimal offline `CoreNode` for actor lifecycle tests.
 pub async fn test_node() -> (tunnet_core::CoreNode, tempfile::TempDir) {
+    test_node_with_rights(tunnet_core::ProcessRights::Ordinary).await
+}
+
+pub async fn test_node_with_rights(
+    rights: tunnet_core::ProcessRights,
+) -> (tunnet_core::CoreNode, tempfile::TempDir) {
     let identity = tunnet_core::AgentIdentity::generate();
     let endpoint = iroh::Endpoint::builder(iroh::endpoint::presets::N0)
         .bind()
@@ -43,9 +49,10 @@ pub async fn test_node() -> (tunnet_core::CoreNode, tempfile::TempDir) {
         acl.clone(),
         identity.endpoint_id_hex(),
         tunnet_core::SendConfig {
-            inbox_path: tmp.path().join("inbox"),
+            inbox: Some(tmp.path().join("inbox")),
             ..Default::default()
         },
+        tunnet_core::InboxPolicy::new(rights, &paths),
     )
     .await
     .expect("open send manager");
@@ -89,7 +96,9 @@ pub fn test_metrics() -> AgentMetrics {
 
 /// When the default inbox, in the real home, last changed. `None` if absent.
 pub fn real_inbox_modified() -> Option<std::time::SystemTime> {
-    std::fs::metadata(tunnet_core::SendConfig::default().inbox_path)
+    let paths = tunnet_core::StatePaths::resolve(None);
+    let policy = tunnet_core::InboxPolicy::new(tunnet_core::ProcessRights::Ordinary, &paths);
+    std::fs::metadata(policy.default_inbox())
         .and_then(|m| m.modified())
         .ok()
 }

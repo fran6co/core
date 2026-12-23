@@ -72,6 +72,8 @@ pub struct ConfigArgs {
     /// Consent mode: auto_accept | prompt | deny
     #[arg(long)]
     pub consent: Option<String>,
+    /// Directory for received files. A daemon with administrator rights refuses
+    /// one that other accounts could change
     #[arg(long)]
     pub inbox: Option<String>,
     #[arg(long)]

@@ -61,6 +61,7 @@ pub struct AgentConfig {
     pub no_encrypt_state: bool,
     pub data_plane: DataPlaneMode,
     pub send: tunnet_core::SendConfig,
+    pub rights: tunnet_core::ProcessRights,
 }
 
 impl AgentConfig {
@@ -82,6 +83,7 @@ impl AgentConfig {
             no_encrypt_state: false,
             data_plane: DataPlaneMode::Enabled,
             send: tunnet_core::SendConfig::default(),
+            rights: tunnet_core::ProcessRights::current(),
         }
     }
 
@@ -584,7 +586,7 @@ mod tests {
         let runtime = AgentRuntime::start(
             AgentConfig {
                 send: tunnet_core::SendConfig {
-                    inbox_path: dir.path().join("inbox"),
+                    inbox: Some(dir.path().join("inbox")),
                     ..Default::default()
                 },
                 ..AgentConfig::new(dir.path())
@@ -639,6 +641,42 @@ mod tests {
             real_inbox
         );
 
+        runtime.shutdown().await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_privileged_daemon_starts_with_an_unsafe_default_inbox() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let state_dir = dir.path().join("state");
+        let elsewhere = dir.path().join("elsewhere");
+        std::fs::create_dir(&state_dir).unwrap();
+        std::fs::create_dir(&elsewhere).unwrap();
+        std::os::unix::fs::symlink(&elsewhere, state_dir.join("inbox")).unwrap();
+        let config = AgentConfig {
+            rights: tunnet_core::ProcessRights::Privileged,
+            ..AgentConfig::new(&state_dir)
+                .with_hostname("unsafe-inbox")
+                .with_data_plane(DataPlaneMode::Disabled)
+        };
+        let policy =
+            tunnet_core::InboxPolicy::new(config.rights, &StatePaths::from_dir(state_dir.clone()));
+        assert_eq!(policy.default_inbox(), state_dir.join("inbox"));
+
+        let runtime = AgentRuntime::start(config, None).await.expect("start");
+        let handle = runtime.handle();
+        handle
+            .create(CreateRequest {
+                hostname: Some("unsafe-inbox".into()),
+                network_name: Some("unsafe-inbox".into()),
+                no_encrypt_state: true,
+                ..CreateRequest::default()
+            })
+            .await
+            .expect("create a network");
+
+        assert_eq!(handle.snapshot().await.lifecycle, AgentLifecycle::Running);
+        assert_eq!(std::fs::read_dir(&elsewhere).unwrap().count(), 0);
         runtime.shutdown().await;
     }
 }

@@ -163,7 +163,8 @@ pub fn stage_daemon_exe(state_dir: Option<&str>) -> anyhow::Result<PathBuf> {
     Ok(dest)
 }
 
-/// Wipe enrollment/config state under `dir`, preserving `bin/` (staged service binaries).
+/// Wipe enrollment/config state under `dir`, preserving `bin/` (staged service
+/// binaries) and the default inbox of a privileged daemon.
 pub fn wipe_state_dir(dir: &Path) -> anyhow::Result<()> {
     if !dir.exists() {
         return Ok(());
@@ -173,7 +174,8 @@ pub fn wipe_state_dir(dir: &Path) -> anyhow::Result<()> {
     {
         let entry = entry.map_err(|e| anyhow::anyhow!("read {}: {e}", dir.display()))?;
         let path = entry.path();
-        if entry.file_name() == "bin" {
+        let name = entry.file_name();
+        if name == "bin" || name == tunnet_common::send::INBOX_DIR_NAME {
             continue;
         }
         if path.is_dir() {
@@ -218,7 +220,7 @@ fn find_on_path(name: &str) -> Option<PathBuf> {
 mod tests {
     use std::path::PathBuf;
 
-    use super::{newest_workspace_daemon, system_state_dir};
+    use super::{newest_workspace_daemon, system_state_dir, wipe_state_dir};
 
     fn test_root() -> PathBuf {
         std::env::temp_dir().join(format!(
@@ -274,6 +276,37 @@ mod tests {
         let found = newest_workspace_daemon(&debug_dir, name);
         let _ = std::fs::remove_dir_all(&root);
         assert_eq!(found.as_deref(), Some(release.as_path()));
+    }
+
+    #[test]
+    fn a_reset_keeps_only_the_installed_programs_and_the_received_files() {
+        let state = test_root();
+        for file in [
+            "bin/tunnetd",
+            "inbox/photo.jpg",
+            "inbox/album/1.jpg",
+            "state.json",
+            "blobs/blobs.db",
+        ] {
+            let path = state.join(file);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(&path, file).unwrap();
+        }
+
+        let wiped = wipe_state_dir(&state);
+
+        let kept = |file: &str| std::fs::read_to_string(state.join(file)).ok();
+        let received = [kept("inbox/photo.jpg"), kept("inbox/album/1.jpg")];
+        let program = kept("bin/tunnetd");
+        let state_left = [state.join("state.json"), state.join("blobs")].map(|path| path.exists());
+        std::fs::remove_dir_all(&state).unwrap();
+        wiped.unwrap();
+        assert_eq!(program.as_deref(), Some("bin/tunnetd"));
+        assert_eq!(state_left, [false, false]);
+        assert_eq!(
+            received.each_ref().map(Option::as_deref),
+            [Some("inbox/photo.jpg"), Some("inbox/album/1.jpg")]
+        );
     }
 
     #[test]

@@ -89,6 +89,10 @@ impl StatePaths {
     pub fn blobs_dir(&self) -> PathBuf {
         self.dir.join("blobs")
     }
+    /// Default inbox of a privileged daemon. Wiping the state directory keeps it.
+    pub fn inbox_dir(&self) -> PathBuf {
+        self.dir.join(tunnet_common::send::INBOX_DIR_NAME)
+    }
     /// Shared iroh-docs store root (one engine across all networks).
     pub fn docs_root_dir(&self) -> PathBuf {
         self.dir.join("docs")
