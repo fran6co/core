@@ -8,6 +8,7 @@ mod client;
 #[cfg(feature = "managed")]
 mod managed;
 mod transport;
+mod upload;
 
 pub use client::TunnetClient;
 pub use transport::{default_api_path, endpoint_reachable};

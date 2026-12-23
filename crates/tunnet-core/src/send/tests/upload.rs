@@ -1,7 +1,16 @@
-//! Sending through the Local API, over a real socket.
+//! Sending through the Local API.
 
+use std::convert::Infallible;
+
+use bytes::Bytes;
+use futures_util::stream;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tunnet_client::TunnetClient;
+use tunnet_common::upload::{
+    MAX_UPLOAD_HEADER_BYTES, SendContent, UPLOAD_CONTENT_TYPE, UploadEntry, encode_upload_header,
+};
 
+use super::super::upload::MAX_UPLOADS;
 use super::*;
 use crate::local_api::test_support::ApiFixture;
 use crate::local_api::{AdminUsers, LocalApiServer, server};
@@ -12,7 +21,7 @@ struct Mesh {
     receiver: Node,
     socket: PathBuf,
     _server: LocalApiServer,
-    _api: ApiFixture,
+    api: ApiFixture,
 }
 
 impl Mesh {
@@ -28,7 +37,7 @@ impl Mesh {
             receiver,
             socket,
             _server: server,
-            _api: api,
+            api,
         }
     }
 
@@ -116,16 +125,246 @@ async fn a_directory_sent_by_a_client_arrives_intact(#[case] content_key: Option
 }
 
 #[tokio::test]
-async fn a_client_learns_that_the_target_is_unknown() {
+async fn a_client_learns_why_it_was_refused_while_it_still_sends() {
     let mesh = Mesh::spawn().await;
-    let source = mesh.sender.tmp.path().join("photo.jpg");
-    std::fs::write(&source, "pixels").unwrap();
+    let source = mesh.sender.tmp.path().join("photo.raw");
+    let file = File::create(&source).unwrap();
+    file.set_len(256 * 1024 * 1024).unwrap();
 
-    let refused = mesh
-        .client()
-        .transfers_send(&source, "nobody", None)
+    for _ in 0..20 {
+        let refused = mesh
+            .client()
+            .transfers_send(&source, "nobody", None)
+            .await
+            .unwrap_err();
+
+        assert_eq!(refused.to_string(), "peer not found: nobody");
+    }
+}
+
+#[tokio::test]
+async fn a_client_that_goes_away_half_way_leaves_nothing() {
+    let mesh = Mesh::spawn().await;
+    let area = &mesh.api.state.uploads;
+    let mut connection = tokio::net::UnixStream::connect(&mesh.socket).await.unwrap();
+    let head = format!(
+        "POST /v1/transfers/send HTTP/1.1\r\nhost: tunnetd\r\n\
+         content-type: {UPLOAD_CONTENT_TYPE}\r\ntransfer-encoding: chunked\r\n\r\n"
+    );
+    let photos = directory_upload(&[("a.jpg", "pixels"), ("b.jpg", "more pixels")]);
+    let half = &photos[..photos.len() - 20];
+    let chunk = [format!("{:x}\r\n", half.len()).as_bytes(), half, b"\r\n"].concat();
+    connection.write_all(head.as_bytes()).await.unwrap();
+    connection.write_all(&chunk).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(20), async {
+        while staged_files(area).len() < 2 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("both files arrive");
+
+    drop(connection);
+
+    expect_nothing_left(area, &mesh.sender, &mesh.receiver).await;
+}
+
+#[tokio::test]
+async fn an_answer_reaches_a_client_that_writes_all_before_it_reads() {
+    let mesh = Mesh::spawn().await;
+    let mut connection = tokio::net::UnixStream::connect(&mesh.socket).await.unwrap();
+    let body = r#"{"path":"/etc/shadow","target":"receiver"}"#;
+    let request = format!(
+        "POST /v1/transfers/send HTTP/1.1\r\nhost: tunnetd\r\nconnection: close\r\n\
+         content-type: application/json\r\ncontent-length: {}\r\n\r\n{body}",
+        body.len()
+    );
+    connection.write_all(request.as_bytes()).await.unwrap();
+    let mut answer = String::new();
+    connection.read_to_string(&mut answer).await.unwrap();
+
+    assert!(answer.starts_with("HTTP/1.1 400"), "{answer}");
+    assert!(answer.contains("update the client"), "{answer}");
+}
+
+/// Two nodes, and an upload area of the sending one.
+struct Uploads {
+    sender: Node,
+    receiver: Node,
+    area: UploadArea,
+}
+
+type Body = stream::BoxStream<'static, Result<Bytes, Infallible>>;
+
+impl Uploads {
+    async fn spawn() -> Self {
+        let (sender, receiver) = Node::spawn_pair().await;
+        let area = UploadArea::open(&StatePaths::from_dir(sender.tmp.path().join("state")));
+        std::fs::create_dir(sender.tmp.path().join("state")).unwrap();
+        Self {
+            sender,
+            receiver,
+            area,
+        }
+    }
+
+    async fn receive(&self, mut body: Body) -> Result<Vec<TransferRecord>, UploadError> {
+        self.area.receive(&self.sender.mgr, &mut body).await
+    }
+
+    /// Why `body` is refused. Checks that it leaves nothing behind.
+    async fn refusal(&self, body: Body) -> UploadError {
+        let refused = tokio::time::timeout(Duration::from_secs(20), self.receive(body))
+            .await
+            .expect("an answer")
+            .expect_err("a refusal");
+        expect_nothing_left(&self.area, &self.sender, &self.receiver).await;
+        refused
+    }
+}
+
+fn staged_files(area: &UploadArea) -> Vec<PathBuf> {
+    let list = |dir: &Path| -> Vec<PathBuf> {
+        let entries = std::fs::read_dir(dir).into_iter().flatten();
+        entries.map(|entry| entry.unwrap().path()).collect()
+    };
+    list(&area.dir).iter().flat_map(|dir| list(dir)).collect()
+}
+
+/// Checks that no upload is stored or became a transfer, once all have ended.
+async fn expect_nothing_left(area: &UploadArea, sender: &Node, receiver: &Node) {
+    let all = area.slots.acquire_many(MAX_UPLOADS as u32);
+    let _all = tokio::time::timeout(Duration::from_secs(20), all)
         .await
-        .unwrap_err();
+        .expect("every upload ends");
+    if let Ok(mut left) = std::fs::read_dir(&area.dir) {
+        assert!(left.next().is_none(), "{:?}", staged_files(area));
+    }
+    for node in [sender, receiver] {
+        let transfers = [node.mgr.list_active(), node.mgr.list_history()].concat();
+        assert!(transfers.is_empty(), "{transfers:?}");
+    }
+}
 
-    assert_eq!(refused.to_string(), "peer not found: nobody");
+fn in_one_piece(bytes: impl Into<Bytes>) -> Body {
+    stream::iter([Ok(bytes.into())]).boxed()
+}
+
+fn upload_of(name: &str, content: SendContent) -> Vec<u8> {
+    let request = SendFileRequest {
+        target: "receiver".into(),
+        message: None,
+        name: name.into(),
+        content,
+    };
+    encode_upload_header(&request).unwrap().to_vec()
+}
+
+fn entry(name: &str, size: u64) -> Bytes {
+    let name = name.into();
+    encode_upload_header(&UploadEntry::File { name, size }).unwrap()
+}
+
+fn end() -> Bytes {
+    encode_upload_header(&UploadEntry::End).unwrap()
+}
+
+fn directory_upload(files: &[(&str, &str)]) -> Vec<u8> {
+    let mut upload = upload_of("photos", SendContent::Directory);
+    for (name, text) in files {
+        upload.extend(entry(name, text.len() as u64));
+        upload.extend(text.as_bytes());
+    }
+    upload.extend(end());
+    upload
+}
+
+fn file_upload(name: &str, text: &str) -> Vec<u8> {
+    let size = text.len() as u64;
+    let mut upload = upload_of(name, SendContent::File { size });
+    upload.extend(text.as_bytes());
+    upload.extend(end());
+    upload
+}
+
+#[tokio::test]
+async fn an_upload_may_arrive_in_pieces_of_any_size() {
+    for upload in [
+        file_upload("a.jpg", "pixels"),
+        directory_upload(&[("a/b.jpg", "pixels"), ("empty", ""), ("c", "more")]),
+    ] {
+        for size in [1, 7, upload.len()] {
+            let uploads = Uploads::spawn().await;
+            let pieces: Vec<_> = upload.chunks(size).map(Bytes::copy_from_slice).collect();
+
+            uploads
+                .receive(stream::iter(pieces).map(Ok).boxed())
+                .await
+                .unwrap();
+
+            let received = uploads.receiver.finished_transfer().await;
+            assert_eq!(received.status, TransferStatus::Completed, "{received:?}");
+        }
+    }
+}
+
+#[rstest]
+#[case::file(file_upload("a.jpg", "pixels"))]
+#[case::directory(directory_upload(&[("a/b.jpg", "pixels"), ("empty", "")]))]
+#[tokio::test]
+async fn an_upload_cut_off_anywhere_leaves_nothing(#[case] upload: Vec<u8>) {
+    let uploads = Uploads::spawn().await;
+    for len in 0..upload.len() {
+        let cut = upload[..len].to_vec();
+
+        let refused = uploads.refusal(in_one_piece(cut)).await;
+
+        assert!(matches!(refused, UploadError::CutOff), "{len}: {refused}");
+    }
+}
+
+#[rstest]
+#[case::path(br#"{"target":"receiver","path":"/etc/shadow"}"#.to_vec())]
+#[case::extra_path(
+    br#"{"target":"receiver","name":"a","content":"directory","path":"/etc/shadow"}"#.to_vec()
+)]
+#[case::not_json(b"pixels".to_vec())]
+#[case::too_long(vec![b' '; MAX_UPLOAD_HEADER_BYTES + 1])]
+#[tokio::test]
+async fn a_malformed_header_fails_the_upload(#[case] header: Vec<u8>) {
+    let uploads = Uploads::spawn().await;
+    let mut upload = u32::try_from(header.len()).unwrap().to_be_bytes().to_vec();
+    upload.extend(header);
+
+    let refused = uploads.refusal(in_one_piece(upload)).await;
+
+    assert!(matches!(refused, UploadError::Malformed(_)), "{refused}");
+}
+
+#[tokio::test]
+async fn data_after_the_end_fails_the_upload() {
+    let uploads = Uploads::spawn().await;
+    let mut upload = directory_upload(&[("a", "one")]);
+    upload.push(b'x');
+    let two = in_one_piece(directory_upload(&[("a", "one")]))
+        .chain(in_one_piece(end()))
+        .boxed();
+
+    for upload in [in_one_piece(upload), two] {
+        let refused = uploads.refusal(upload).await;
+        assert!(matches!(refused, UploadError::Malformed(_)), "{refused}");
+    }
+}
+
+#[tokio::test]
+async fn uploads_of_an_earlier_run_are_removed_at_start() {
+    let tmp = tempfile::tempdir().unwrap();
+    let paths = StatePaths::from_dir(tmp.path().to_path_buf());
+    let left = paths.uploads_dir().join("left");
+    std::fs::create_dir_all(&left).unwrap();
+    std::fs::write(left.join("0"), "secret").unwrap();
+
+    UploadArea::open(&paths);
+
+    assert!(!paths.uploads_dir().exists());
 }

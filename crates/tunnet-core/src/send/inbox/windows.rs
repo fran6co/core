@@ -34,6 +34,10 @@ use super::InboxError;
 /// Users may read, here and below; nothing is inherited from above.
 const INBOX_SECURITY: PCWSTR = w!("O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FRFX;;;BU)");
 
+/// Full access for the owner, SYSTEM and Administrators, here and below;
+/// nothing is inherited from above.
+const PRIVATE_SECURITY: PCWSTR = w!("D:P(A;OICI;FA;;;OW)(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)");
+
 pub(super) fn process_is_elevated() -> windows::core::Result<bool> {
     let mut elevation = TOKEN_ELEVATION::default();
     let mut returned = 0;
@@ -62,11 +66,17 @@ pub(super) fn prepare_default(inbox: &Path) -> Result<PathBuf, InboxError> {
     if let Some(state_dir) = inbox.parent() {
         open_owned_by_administrators(state_dir)?;
     }
-    let security = InboxSecurity::new().map_err(InboxError::io(inbox))?;
+    let security = DirectorySecurity::parse(INBOX_SECURITY).map_err(InboxError::io(inbox))?;
     security.create(inbox).map_err(InboxError::io(inbox))?;
     let dir = open_owned_by_administrators(inbox)?;
     security.apply_to(&dir).map_err(InboxError::io(inbox))?;
     Ok(inbox.to_path_buf())
+}
+
+/// Creates `dir` for its owner and administrators only. Succeeds if something
+/// already has that name.
+pub(in crate::send) fn create_private_dir(dir: &Path) -> std::io::Result<()> {
+    DirectorySecurity::parse(PRIVATE_SECURITY)?.create(dir)
 }
 
 /// Opens a directory that is not a link and that an administrator owns.
@@ -112,17 +122,18 @@ fn owned_by_administrators(dir: &File) -> std::io::Result<bool> {
     }
 }
 
-/// [`INBOX_SECURITY`], parsed.
-struct InboxSecurity(Owned<HLOCAL>);
+/// Who owns a directory and who may use it.
+struct DirectorySecurity(Owned<HLOCAL>);
 
-impl InboxSecurity {
-    fn new() -> std::io::Result<Self> {
+impl DirectorySecurity {
+    /// `sddl` must be NUL-terminated, as the constants above are.
+    fn parse(sddl: PCWSTR) -> std::io::Result<Self> {
         let mut descriptor = PSECURITY_DESCRIPTOR::default();
         // SAFETY: the string is NUL-terminated; the descriptor is a new
         // allocation that `Owned` frees with LocalFree.
         unsafe {
             ConvertStringSecurityDescriptorToSecurityDescriptorW(
-                INBOX_SECURITY,
+                sddl,
                 SDDL_REVISION_1,
                 &mut descriptor,
                 None,
@@ -172,7 +183,10 @@ mod tests {
         }
         let dir = tempfile::tempdir().unwrap();
         let state_dir = dir.path().join("state");
-        InboxSecurity::new().unwrap().create(&state_dir).unwrap();
+        DirectorySecurity::parse(INBOX_SECURITY)
+            .unwrap()
+            .create(&state_dir)
+            .unwrap();
         let inbox = state_dir.join("inbox");
 
         prepare_default(&inbox).unwrap();

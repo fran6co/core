@@ -2,9 +2,10 @@
 
 use std::convert::Infallible;
 use std::sync::Arc;
+use std::time::Duration;
 
-use axum::extract::{Extension, Path, Query, State};
-use axum::http::StatusCode;
+use axum::extract::{Extension, Path, Query, Request, State};
+use axum::http::{StatusCode, header};
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post};
@@ -25,12 +26,13 @@ use tunnet_common::local_api::{
     DirectRelayTokenRequest, DirectRelaysResponse, DirectRelaysSetRequest, MetaInfo,
     NetworkCreateRequest, NetworkJoinRequest, NetworkLeaveRequest, NetworksResponse, NodeSummary,
     OkResponse, PeersResponse, ResetRequest, RouteAddRequest, RouteAddedResponse,
-    SendAcceptRequest, SendFileRequest, SendRejectRequest, SendSetConfigRequest, ServeStartRequest,
-    ServesResponse, SshAuthPollRequest, SshAuthPollResponse, SshCastResponse, SshRecordingsParams,
+    SendAcceptRequest, SendRejectRequest, SendSetConfigRequest, ServeStartRequest, ServesResponse,
+    SshAuthPollRequest, SshAuthPollResponse, SshCastResponse, SshRecordingsParams,
     SshRecordingsResponse, SshSessionsParams, SshSessionsResponse, TransfersResponse,
     TunnelOffRequest, TunnelStartRequest, TunnelsResponse, UpdateRequest, ValidateConfigRequest,
 };
 use tunnet_common::send::SendConsentMode;
+use tunnet_common::upload::UPLOAD_CONTENT_TYPE;
 
 use super::auth::PeerIdentity;
 use super::handlers::{self, map_anyhow, result_ok};
@@ -38,6 +40,9 @@ use super::state::LocalApiState;
 use crate::send::SendConfigChange;
 
 type ApiState = Arc<LocalApiState>;
+
+/// How long a client whose upload was refused may go on writing.
+const REFUSAL_GRACE: Duration = Duration::from_secs(5);
 
 pub fn app(state: ApiState) -> Router {
     let router = Router::new()
@@ -677,17 +682,37 @@ async fn transfers_list(
 async fn transfers_send(
     Extension(peer): Extension<PeerIdentity>,
     State(state): State<ApiState>,
-    Json(body): Json<SendFileRequest>,
+    request: Request,
 ) -> ApiResult<Json<TransfersResponse>> {
-    peer.require_cap(SEND)?;
-    let records = state
-        .send
-        .send_file(std::path::Path::new(&body.path), &body.target, body.message)
-        .await
-        .map_err(map_anyhow)?;
-    Ok(Json(TransfersResponse {
-        transfers: records.into_iter().map(handlers::transfer_info).collect(),
-    }))
+    let content_type = request.headers().get(header::CONTENT_TYPE).cloned();
+    let mut body = request.into_body().into_data_stream();
+    let sent = async {
+        peer.require_cap(SEND)?;
+        if content_type.is_none_or(|t| t != UPLOAD_CONTENT_TYPE) {
+            return Err(handlers::api_err(
+                ApiErrorCode::InvalidRequest,
+                "this daemon only sends files whose contents the client uploads; update the client",
+            ));
+        }
+        state
+            .uploads
+            .receive(&state.send, &mut body)
+            .await
+            .map_err(handlers::upload_error)
+    }
+    .await;
+    match sent {
+        Ok(records) => Ok(Json(TransfersResponse {
+            transfers: records.into_iter().map(handlers::transfer_info).collect(),
+        })),
+        Err(refusal) => {
+            // Closing the connection while the client still writes could lose the answer.
+            tokio::spawn(tokio::time::timeout(REFUSAL_GRACE, async move {
+                while let Some(Ok(_)) = body.next().await {}
+            }));
+            Err(refusal.into())
+        }
+    }
 }
 
 async fn transfers_history(

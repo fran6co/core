@@ -11,6 +11,7 @@ pub mod recording;
 pub mod relay_config;
 pub mod send;
 pub mod signing;
+pub mod upload;
 pub mod ws;
 
 pub use agent_policy::{

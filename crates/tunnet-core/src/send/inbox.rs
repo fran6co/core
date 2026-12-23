@@ -11,6 +11,8 @@ use crate::state::StatePaths;
 mod unix;
 #[cfg(windows)]
 mod windows;
+#[cfg(windows)]
+pub(super) use windows::create_private_dir;
 
 /// Whether this process has rights that ordinary accounts lack.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

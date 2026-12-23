@@ -93,6 +93,10 @@ impl StatePaths {
     pub fn inbox_dir(&self) -> PathBuf {
         self.dir.join(tunnet_common::send::INBOX_DIR_NAME)
     }
+    /// Files that local clients are uploading to send them.
+    pub fn uploads_dir(&self) -> PathBuf {
+        self.dir.join("uploads")
+    }
     /// Shared iroh-docs store root (one engine across all networks).
     pub fn docs_root_dir(&self) -> PathBuf {
         self.dir.join("docs")

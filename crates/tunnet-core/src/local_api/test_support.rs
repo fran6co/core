@@ -43,7 +43,7 @@ use crate::direct::{
 use crate::identity::AgentIdentity;
 use crate::node::{CoreNode, CoreNodeConfig};
 use crate::secret_store::{SealPolicy, load_agent, persist_agent};
-use crate::send::{ProcessRights, SendConfig};
+use crate::send::{ProcessRights, SendConfig, UploadArea};
 use crate::state::{DirectState, PersistedState, StatePaths};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -83,6 +83,7 @@ impl ApiFixture {
             serves: node.serves.clone(),
             tunnels: node.tunnels.clone(),
             send: node.send.clone(),
+            uploads: UploadArea::open(&node.paths),
             data_plane: Arc::new(NoDaemon),
             bootstrap: Arc::new(NoDaemon),
             events: tokio::sync::broadcast::channel(16).0,

@@ -13,7 +13,7 @@ use std::net::Ipv4Addr;
 use serde::{Deserialize, Serialize};
 
 /// Local Management API major version (URL prefix `/v1/`).
-pub const API_VERSION: u32 = 2;
+pub const API_VERSION: u32 = 3;
 
 // ---------------------------------------------------------------------------
 // Permissions (capability strings for auth)
@@ -719,15 +719,6 @@ pub struct SshAuthPollRequest {
 // ---------------------------------------------------------------------------
 // File transfer (send)
 // ---------------------------------------------------------------------------
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub struct SendFileRequest {
-    pub path: String,
-    pub target: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub message: Option<String>,
-}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]

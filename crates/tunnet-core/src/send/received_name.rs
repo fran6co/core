@@ -15,7 +15,7 @@ impl NameRules {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
-pub(crate) enum UnsafeName {
+pub enum UnsafeName {
     #[error("it is empty")]
     Empty,
     #[error("it is absolute")]

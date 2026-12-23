@@ -24,6 +24,7 @@ use tunnet_common::send::{
     ConsentDecision, SEND_ALPN, SendBlobFormat, SendConsentMode, SendWireMsg, TransferDecision,
     TransferDone, TransferOffer,
 };
+use tunnet_common::upload::SendFileRequest;
 use tunnet_common::ws::ClientMsg;
 use uuid::Uuid;
 
@@ -32,11 +33,16 @@ use crate::iroh_pool::ConnPool;
 use crate::routing::RoutingTable;
 use crate::transport_auth::TransportAuth;
 
+mod disk;
 mod inbox;
 mod received_name;
+mod upload;
 
 pub use inbox::{InboxError, InboxPolicy, ProcessRights};
-use received_name::{NameRules, UnsafeName, check_received_name};
+pub use received_name::UnsafeName;
+use received_name::{NameRules, check_received_name};
+use upload::StagedUpload;
+pub use upload::{UploadArea, UploadError};
 
 const SENDER_TTL: Duration = Duration::from_secs(60 * 60);
 const PROGRESS_THROTTLE: Duration = Duration::from_secs(1);
@@ -452,6 +458,16 @@ impl SendManager {
     ) -> anyhow::Result<Vec<TransferRecord>> {
         let peers = self.resolve_targets(target)?;
         let imported = self.import_path(path).await?;
+        self.offer(peers, imported, message, transfer_id).await
+    }
+
+    async fn offer(
+        &self,
+        peers: Vec<Arc<crate::routing::PeerInfo>>,
+        imported: ImportedBlob,
+        message: Option<String>,
+        transfer_id: Option<String>,
+    ) -> anyhow::Result<Vec<TransferRecord>> {
         let mut records = Vec::new();
         for (i, peer) in peers.into_iter().enumerate() {
             let transfer_id = if i == 0 {
@@ -1176,47 +1192,97 @@ impl SendManager {
                 content_key.as_deref(),
             )
             .await?;
-            let tag = collection
-                .store(self.inner.store.as_ref())
+            self.import_collection(collection, file_name, total_size)
                 .await
-                .map_err(|e| anyhow::anyhow!("store collection: {e}"))?;
-            Ok(ImportedBlob {
-                hash: tag.hash(),
-                format: SendBlobFormat::HashSeq,
-                file_name,
-                size: total_size,
-                is_directory: true,
-            })
         } else {
-            let tag = if let Some(ref key) = content_key {
-                let plain = tokio::fs::read(path).await?;
-                let enc = crate::direct::grants::encrypt_content(key, &plain)?;
-                let tmp =
-                    std::env::temp_dir().join(format!("tunnet-send-{}", uuid::Uuid::new_v4()));
-                tokio::fs::write(&tmp, &enc).await?;
-                let tag = self
-                    .inner
-                    .store
-                    .add_path(&tmp)
-                    .await
-                    .map_err(|e| anyhow::anyhow!("add_path encrypted: {e}"))?;
-                let _ = tokio::fs::remove_file(&tmp).await;
-                tag
-            } else {
-                self.inner
-                    .store
-                    .add_path(path)
-                    .await
-                    .map_err(|e| anyhow::anyhow!("add_path: {e}"))?
-            };
+            let scratch = std::env::temp_dir();
+            let hash = add_file(&self.inner.store, path, content_key.as_deref(), &scratch).await?;
             Ok(ImportedBlob {
-                hash: tag.hash,
+                hash,
                 format: SendBlobFormat::Blob,
                 file_name,
                 size: meta.len(),
                 is_directory: false,
             })
         }
+    }
+
+    async fn import_collection(
+        &self,
+        collection: Collection,
+        file_name: String,
+        size: u64,
+    ) -> anyhow::Result<ImportedBlob> {
+        let tag = collection
+            .store(self.inner.store.as_ref())
+            .await
+            .map_err(|e| anyhow::anyhow!("store collection: {e}"))?;
+        Ok(ImportedBlob {
+            hash: tag.hash(),
+            format: SendBlobFormat::HashSeq,
+            file_name,
+            size,
+            is_directory: true,
+        })
+    }
+
+    /// Offers a complete upload to its target.
+    async fn send_upload(
+        &self,
+        upload: StagedUpload,
+        request: SendFileRequest,
+    ) -> Result<Vec<TransferRecord>, UploadError> {
+        let imported = self.import_upload(upload, request.name).await?;
+        let peers = self
+            .resolve_targets(&request.target)
+            .map_err(UploadError::Target)?;
+        self.offer(peers, imported, request.message, None)
+            .await
+            .map_err(UploadError::Daemon)
+    }
+
+    async fn import_upload(
+        &self,
+        mut upload: StagedUpload,
+        file_name: String,
+    ) -> Result<ImportedBlob, UploadError> {
+        let content_key = self.content_key();
+        // With a key, an encrypted copy exists besides the one in the store.
+        let copies = if content_key.is_some() { 2 } else { 1 };
+        let files = std::mem::take(&mut upload.files);
+        // Before the first import, because the store does not give anything back.
+        let largest = files.iter().map(|file| file.size).max().unwrap_or(0);
+        upload.check_disk(largest.saturating_mul(copies))?;
+        let mut collection = Collection::default();
+        let mut total_size = 0;
+        for (index, file) in files.into_iter().enumerate() {
+            let path = upload.file_path(index);
+            let hash = add_file(
+                &self.inner.store,
+                &path,
+                content_key.as_deref(),
+                upload.dir(),
+            )
+            .await
+            .map_err(UploadError::Daemon)?;
+            let _ = tokio::fs::remove_file(&path).await;
+            total_size += file.size;
+            match file.name {
+                Some(name) => collection.push(name, hash),
+                None => {
+                    return Ok(ImportedBlob {
+                        hash,
+                        format: SendBlobFormat::Blob,
+                        file_name,
+                        size: total_size,
+                        is_directory: false,
+                    });
+                }
+            }
+        }
+        self.import_collection(collection, file_name, total_size)
+            .await
+            .map_err(UploadError::Daemon)
     }
 
     async fn gc_retained_tags(&self) {
@@ -1296,28 +1362,34 @@ async fn collect_dir(
             let rel = slash_separated(path.strip_prefix(root).unwrap_or(&path));
             let meta = entry.metadata().await?;
             *total_size += meta.len();
-            let tag = if let Some(key) = content_key {
-                let plain = tokio::fs::read(&path).await?;
-                let enc = crate::direct::grants::encrypt_content(key, &plain)?;
-                let tmp =
-                    std::env::temp_dir().join(format!("tunnet-send-{}", uuid::Uuid::new_v4()));
-                tokio::fs::write(&tmp, &enc).await?;
-                let tag = store
-                    .add_path(&tmp)
-                    .await
-                    .map_err(|e| anyhow::anyhow!("add encrypted {}: {e}", path.display()))?;
-                let _ = tokio::fs::remove_file(&tmp).await;
-                tag
-            } else {
-                store
-                    .add_path(&path)
-                    .await
-                    .map_err(|e| anyhow::anyhow!("add {}: {e}", path.display()))?
-            };
-            collection.push(rel, tag.hash);
+            let hash = add_file(store, &path, content_key, &std::env::temp_dir()).await?;
+            collection.push(rel, hash);
         }
     }
     Ok(())
+}
+
+/// Adds a file to the store, encrypted if there is a key. The encrypted copy is
+/// kept in `scratch` meanwhile.
+async fn add_file(
+    store: &FsStore,
+    path: &Path,
+    content_key: Option<&str>,
+    scratch: &Path,
+) -> anyhow::Result<Hash> {
+    let added = if let Some(key) = content_key {
+        let plain = tokio::fs::read(path).await?;
+        let enc = crate::direct::grants::encrypt_content(key, &plain)?;
+        let tmp = scratch.join(format!("tunnet-send-{}", Uuid::new_v4()));
+        tokio::fs::write(&tmp, &enc).await?;
+        let added = store.add_path(&tmp).await;
+        let _ = tokio::fs::remove_file(&tmp).await;
+        added
+    } else {
+        store.add_path(path).await
+    };
+    let tag = added.map_err(|e| anyhow::anyhow!("add {}: {e}", path.display()))?;
+    Ok(tag.hash)
 }
 
 /// Joins the components of a relative path with `/`, whatever separator the
