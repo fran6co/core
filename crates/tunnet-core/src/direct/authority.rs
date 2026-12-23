@@ -1134,7 +1134,7 @@ mod tests {
             ..empty_snap()
         };
 
-        // The invite still holds the address reserved for them.
+        // An address is still reserved for them, and the invite is theirs.
         for _ in 0..2 {
             let again = auth.decide("endpoint-a", "a".into(), secret, &snap).await;
             assert!(matches!(again, JoinDecision::Pending), "{again:?}");

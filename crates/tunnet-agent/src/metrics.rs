@@ -37,7 +37,18 @@ impl AgentMetrics {
         Self::default()
     }
 
-    pub fn new() -> anyhow::Result<Self> {
+    /// The metrics of this process, which can hold one recorder. A mesh that
+    /// starts later goes on with the same ones.
+    pub fn shared() -> anyhow::Result<Self> {
+        static SHARED: parking_lot::Mutex<Option<AgentMetrics>> = parking_lot::Mutex::new(None);
+        let mut shared = SHARED.lock();
+        if let Some(metrics) = &*shared {
+            return Ok(metrics.clone());
+        }
+        Ok(shared.insert(Self::install()?).clone())
+    }
+
+    fn install() -> anyhow::Result<Self> {
         #[cfg(feature = "metrics-serve")]
         {
             let handle = metrics_exporter_prometheus::PrometheusBuilder::new()
@@ -125,19 +136,23 @@ pub fn metrics_port(bind: &str) -> &str {
 
 /// Listen on localhost and the assigned overlay IP so peers can scrape via VPN.
 #[cfg(feature = "metrics-serve")]
-pub fn spawn_listeners(metrics: AgentMetrics, metrics_bind: &str, overlay_ip: std::net::Ipv4Addr) {
+pub fn spawn_listeners(
+    metrics: AgentMetrics,
+    metrics_bind: &str,
+    overlay_ip: std::net::Ipv4Addr,
+    tasks: &tunnet_core::TaskGroup,
+) {
     let port = metrics_port(metrics_bind);
     for bind in [
         format!("127.0.0.1:{}", port),
         format!("{}:{}", overlay_ip, port),
     ] {
-        let m = metrics.clone();
-        tokio::spawn(async move { serve_metrics(m, bind).await });
+        tasks.spawn(serve_metrics(metrics.clone(), bind, tasks.clone()));
     }
 }
 
 #[cfg(feature = "metrics-serve")]
-pub async fn serve_metrics(metrics: AgentMetrics, bind: String) {
+async fn serve_metrics(metrics: AgentMetrics, bind: String, tasks: tunnet_core::TaskGroup) {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     let listener = match tokio::net::TcpListener::bind(&bind).await {
         Ok(l) => l,
@@ -152,7 +167,7 @@ pub async fn serve_metrics(metrics: AgentMetrics, bind: String) {
             continue;
         };
         let m = metrics.clone();
-        tokio::spawn(async move {
+        tasks.spawn(async move {
             let mut buf = [0u8; 1024];
             let _ = sock.read(&mut buf).await; // best-effort: read the request line
             let body = m.render();

@@ -278,7 +278,8 @@ enum LiveUse {
 /// The dialer must read datagrams on that connection (the accept path only
 /// reads accepted sockets). Without this hook, reverse-path IP traffic on a
 /// keep-alive/dialed connection is never delivered to the local TUN.
-pub type TunnelConnHook = Arc<dyn Fn(EndpointId, Connection) + Send + Sync>;
+/// Is given the pool, because one that kept it would keep it alive for good.
+pub type TunnelConnHook = Arc<dyn Fn(&ConnPool, EndpointId, Connection) + Send + Sync>;
 
 fn normalize_relay_url(url: &str) -> String {
     url.trim_end_matches('/').to_string()
@@ -863,7 +864,7 @@ impl ConnPool {
     fn fire_tunnel_hook(&self, peer: EndpointId, conn: Connection) {
         let hook = self.tunnel_hook.lock().clone();
         if let Some(hook) = hook {
-            hook(peer, conn.clone());
+            hook(self, peer, conn.clone());
         }
         self.spawn_cloud_relay_path_watch(peer, conn);
     }
@@ -1001,12 +1002,15 @@ impl ConnPool {
     }
 
     fn spawn_idle_sweeper(&self) {
-        let entries = self.entries.clone();
+        let entries = Arc::downgrade(&self.entries);
         let policy = self.policy.clone();
         tokio::spawn(async move {
             let mut tick = tokio::time::interval(Duration::from_secs(10));
             loop {
                 tick.tick().await;
+                let Some(entries) = entries.upgrade() else {
+                    break;
+                };
                 if policy.keep_alive.load(Ordering::Relaxed) {
                     continue;
                 }

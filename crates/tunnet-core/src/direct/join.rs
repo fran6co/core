@@ -20,7 +20,7 @@ use super::grants::{
     Genesis, NetworkGrant, SignedMemberRecord, validate_member_against_genesis, verify_genesis,
     verify_member_record, verifying_key_from_hex,
 };
-use super::invite::{InviteCode, decode_invite};
+use super::invite::InviteCode;
 use super::membership::MembershipEntry;
 
 pub const JOIN_ALPN: &[u8] = b"tunnet/direct-join/2";
@@ -145,16 +145,6 @@ pub fn preflight_invite(
     )
     .map_err(|e| anyhow::anyhow!("address plan cannot operate locally: {e}"))?;
     Ok(invite.genesis.clone())
-}
-
-pub fn decode_and_preflight(
-    code: &str,
-    existing_plans: &[(Uuid, Ipv4Net)],
-    host_nets: &[Ipv4Net],
-) -> anyhow::Result<InviteCode> {
-    let invite = decode_invite(code)?;
-    preflight_invite(&invite, existing_plans, host_nets)?;
-    Ok(invite)
 }
 
 /// Client: send the join request and wait for a terminal response.

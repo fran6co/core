@@ -538,12 +538,30 @@ impl CoreNode {
         ))
     }
 
+    /// Leaves nothing open if it fails, so that the node can start again on
+    /// another state in the same process.
     #[cfg(feature = "direct")]
     async fn bootstrap_direct(
         identity: AgentIdentity,
         persisted: PersistedState,
         paths: StatePaths,
         cfg: CoreNodeConfig,
+    ) -> anyhow::Result<Self> {
+        let mut opened = OpenedParts::default();
+        let started = Self::start_direct(identity, persisted, paths, cfg, &mut opened).await;
+        if started.is_err() {
+            opened.close().await;
+        }
+        started
+    }
+
+    #[cfg(feature = "direct")]
+    async fn start_direct(
+        identity: AgentIdentity,
+        persisted: PersistedState,
+        paths: StatePaths,
+        cfg: CoreNodeConfig,
+        opened: &mut OpenedParts,
     ) -> anyhow::Result<Self> {
         let networks = persisted.direct_networks().to_vec();
         if networks.is_empty() {
@@ -644,6 +662,7 @@ impl CoreNode {
         .bind()
         .await
         .context("bind iroh endpoint (direct)")?;
+        opened.endpoint = Some(endpoint.clone());
         let direct_relay = crate::direct::DirectRelayRuntime::new(
             cfg.direct_relay.clone(),
             endpoint.clone(),
@@ -684,6 +703,7 @@ impl CoreNode {
         let blobs = iroh_blobs::store::fs::FsStore::load(&blobs_dir)
             .await
             .map_err(|e| anyhow::anyhow!("open shared FsStore: {e}"))?;
+        opened.blobs = Some(blobs.clone());
         #[cfg(feature = "send")]
         let inbox_policy = InboxPolicy::new(cfg.rights, &paths);
         #[cfg(all(unix, feature = "send"))]
@@ -696,6 +716,7 @@ impl CoreNode {
             .spawn(endpoint.clone(), (*blobs).clone(), gossip.clone())
             .await
             .context("spawn unified Docs engine")?;
+        opened.docs = Some(docs_engine.clone());
 
         #[cfg(feature = "send")]
         let send = {
@@ -876,6 +897,11 @@ impl CoreNode {
         {
             return;
         }
+        // They listen on an address that the next start may need.
+        #[cfg(feature = "serve")]
+        self.serves.shutdown().await;
+        #[cfg(feature = "tunnel")]
+        self.tunnels.shutdown().await;
         #[cfg(feature = "direct")]
         for net in self.direct.values() {
             net.docs.stop();
@@ -887,6 +913,30 @@ impl CoreNode {
         #[cfg(feature = "send")]
         iroh::protocol::ProtocolHandler::shutdown(&self.send.blobs_protocol()).await;
         self.endpoint.close().await;
+    }
+}
+
+/// What a Direct node has opened so far.
+#[cfg(feature = "direct")]
+#[derive(Default)]
+struct OpenedParts {
+    endpoint: Option<Endpoint>,
+    blobs: Option<iroh_blobs::store::fs::FsStore>,
+    docs: Option<Docs>,
+}
+
+#[cfg(feature = "direct")]
+impl OpenedParts {
+    async fn close(self) {
+        if let Some(docs) = self.docs {
+            iroh::protocol::ProtocolHandler::shutdown(&docs).await;
+        }
+        if let Some(blobs) = self.blobs {
+            blobs.shutdown().await.ok();
+        }
+        if let Some(endpoint) = self.endpoint {
+            endpoint.close().await;
+        }
     }
 }
 

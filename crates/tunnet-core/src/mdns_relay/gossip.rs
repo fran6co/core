@@ -27,7 +27,7 @@ pub async fn run_gossip(
     let (sender, mut receiver) = gossip.subscribe(topic, bootstrap).await?.split();
     tracing::info!(%topic_hex, "mDNS service-relay gossip subscribed");
 
-    let recv = tokio::spawn(async move {
+    let recv = async move {
         while let Some(ev) = receiver.next().await {
             match ev {
                 Ok(Event::Received(msg)) => {
@@ -59,10 +59,9 @@ pub async fn run_gossip(
                 }
             }
         }
-    });
+    };
 
-    let publish = tokio::spawn(async move {
-        let _gossip = gossip;
+    let publish = async move {
         while let Some(record) = outbound.recv().await {
             let Ok(bytes) = serde_json::to_vec(&record) else {
                 continue;
@@ -72,7 +71,7 @@ pub async fn run_gossip(
                 break;
             }
         }
-    });
+    };
 
     tokio::select! {
         _ = recv => tracing::debug!("mdns-relay gossip receiver exited"),

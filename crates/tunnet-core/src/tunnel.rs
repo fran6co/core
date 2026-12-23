@@ -21,6 +21,7 @@ use tunnet_common::match_redirect;
 use crate::inspect::{InspectorHub, inspect_bidirectional, start_local_inspect_session};
 use crate::iroh_pool::ConnPool;
 use crate::stream::splice_bidirectional;
+use crate::task_group::TaskGroup;
 use tunnet_common::local_api::TunnelInfo;
 
 #[derive(Clone)]
@@ -28,6 +29,7 @@ pub struct TunnelManager {
     pool: ConnPool,
     inspector: InspectorHub,
     inner: Arc<Mutex<Inner>>,
+    tasks: TaskGroup,
 }
 
 struct Inner {
@@ -42,12 +44,14 @@ struct ActiveTunnel {
 
 impl TunnelManager {
     pub fn new(pool: ConnPool) -> Self {
+        let tasks = TaskGroup::default();
         Self {
             pool,
-            inspector: InspectorHub::new(),
+            inspector: InspectorHub::new(tasks.clone()),
             inner: Arc::new(Mutex::new(Inner {
                 tunnels: HashMap::new(),
             })),
+            tasks,
         }
     }
 
@@ -71,6 +75,7 @@ impl TunnelManager {
         inspect_addr: Option<&str>,
         mesh_ip: Ipv4Addr,
     ) -> anyhow::Result<TunnelInfo> {
+        self.tasks.ensure_running()?;
         {
             let guard = self.inner.lock();
             if let Some(active) = guard.tunnels.values().find(|t| t.info.port == local_port) {
@@ -86,6 +91,7 @@ impl TunnelManager {
             mesh_ip,
             local_port,
             inspect_addr,
+            &self.tasks,
         )
         .await?;
 
@@ -99,14 +105,11 @@ impl TunnelManager {
             inspector_url: Some(inspector_url),
         };
 
-        self.inner.lock().tunnels.insert(
-            tunnel_id,
-            ActiveTunnel {
-                info: info.clone(),
-                inspect: true,
-                stop: Some(stop_tx),
-            },
-        );
+        self.add(ActiveTunnel {
+            info: info.clone(),
+            inspect: true,
+            stop: Some(stop_tx),
+        })?;
 
         tracing::info!(url = %info.public_url, local_port, "mesh inspect proxy active");
         Ok(info)
@@ -128,6 +131,7 @@ impl TunnelManager {
         inspect: bool,
         inspect_addr: Option<&str>,
     ) -> anyhow::Result<TunnelInfo> {
+        self.tasks.ensure_running()?;
         {
             let guard = self.inner.lock();
             if let Some(active) = guard.tunnels.get(&tunnel_id) {
@@ -208,7 +212,8 @@ impl TunnelManager {
         let rules = redirect_rules.clone();
         let proto = protocol.to_string();
         let inspect_store = inspect.then(|| self.inspector.store());
-        tokio::spawn(async move {
+        let tasks = self.tasks.clone();
+        self.tasks.spawn(async move {
             if let Err(e) = run_tunnel_session(
                 conn,
                 control_send,
@@ -220,6 +225,7 @@ impl TunnelManager {
                 inspect_store,
                 tid.clone(),
                 stop_rx,
+                tasks,
             )
             .await
             {
@@ -231,17 +237,22 @@ impl TunnelManager {
             mgr.inner.lock().tunnels.remove(&tid);
         });
 
-        self.inner.lock().tunnels.insert(
-            tunnel_id,
-            ActiveTunnel {
-                info: info.clone(),
-                inspect,
-                stop: Some(stop_tx),
-            },
-        );
+        self.add(ActiveTunnel {
+            info: info.clone(),
+            inspect,
+            stop: Some(stop_tx),
+        })?;
 
         tracing::info!(%public_url, local_port, inspect, "tunnel active");
         Ok(info)
+    }
+
+    /// Fails if everything was stopped while the tunnel started.
+    fn add(&self, tunnel: ActiveTunnel) -> anyhow::Result<()> {
+        let mut inner = self.inner.lock();
+        self.tasks.ensure_running()?;
+        inner.tunnels.insert(tunnel.info.id.clone(), tunnel);
+        Ok(())
     }
 
     pub fn stop(&self, id: &str) -> anyhow::Result<TunnelInfo> {
@@ -271,6 +282,15 @@ impl TunnelManager {
         };
         self.stop(&id)
     }
+
+    /// Stops every tunnel and the inspector, and ends their connections. None
+    /// can start any more.
+    pub async fn shutdown(&self) {
+        for tunnel in self.list() {
+            self.stop(&tunnel.id).ok();
+        }
+        self.tasks.stop().await;
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -285,6 +305,7 @@ async fn run_tunnel_session(
     inspect_store: Option<crate::inspect::ExchangeStore>,
     tunnel_id: String,
     mut stop: oneshot::Receiver<()>,
+    tasks: TaskGroup,
 ) -> anyhow::Result<()> {
     let mut ping = tokio::time::interval(Duration::from_secs(20));
 
@@ -325,7 +346,7 @@ async fn run_tunnel_session(
                 let proto = protocol.clone();
                 let store = inspect_store.clone();
                 let tid = tunnel_id.clone();
-                tokio::spawn(async move {
+                tasks.spawn(async move {
                     if let Err(e) = handle_relay_stream(
                         send,
                         recv,
@@ -488,4 +509,72 @@ fn parse_http_path(buf: &[u8]) -> Option<String> {
     let _method = parts.next()?;
     let target = parts.next()?;
     Some(target.split('?').next().unwrap_or(target).to_string())
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use tokio::net::TcpListener;
+
+    use super::*;
+    use crate::stream::TUNNEL_STREAM_ALPN;
+
+    /// macOS has only one loopback address, which the app has already.
+    #[cfg(not(target_os = "macos"))]
+    #[tokio::test]
+    async fn an_inspected_connection_does_not_outlive_the_tunnels_of_a_node() {
+        use tokio::io::AsyncReadExt;
+
+        let endpoint = iroh::Endpoint::builder(iroh::endpoint::presets::Minimal);
+        let pool = ConnPool::new(endpoint.bind().await.unwrap(), TUNNEL_STREAM_ALPN);
+        let tunnels = TunnelManager::new(pool);
+        let mesh_ip = Ipv4Addr::new(127, 0, 0, 3);
+        let app = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let port = app.local_addr().unwrap().port();
+        let inspector = TcpListener::bind((mesh_ip, 0)).await.unwrap();
+        let inspector_addr = inspector.local_addr().unwrap();
+        drop(inspector);
+        tunnels
+            .start_local_inspect(port, Some(&inspector_addr.to_string()), mesh_ip)
+            .await
+            .unwrap();
+        let mut client = TcpStream::connect((mesh_ip, port)).await.unwrap();
+        let _served = app.accept().await.unwrap();
+        let mut viewer = TcpStream::connect(inspector_addr).await.unwrap();
+        viewer
+            .write_all(b"GET /api/requests HTTP/1.1\r\nHost: inspector\r\n\r\n")
+            .await
+            .unwrap();
+        viewer.read_exact(&mut [0; 4]).await.unwrap();
+
+        tunnels.shutdown().await;
+
+        TcpListener::bind((mesh_ip, port)).await.unwrap();
+        TcpListener::bind(inspector_addr).await.unwrap();
+        let mut rest = Vec::new();
+        let ended = async {
+            client.read_to_end(&mut rest).await.ok();
+            viewer.read_to_end(&mut rest).await.ok();
+        };
+        let ended = tokio::time::timeout(Duration::from_secs(10), ended).await;
+        ended.expect("a connection is still served");
+    }
+
+    #[tokio::test]
+    async fn a_node_that_has_stopped_inspects_nothing() {
+        let endpoint = iroh::Endpoint::builder(iroh::endpoint::presets::Minimal);
+        let pool = ConnPool::new(endpoint.bind().await.unwrap(), TUNNEL_STREAM_ALPN);
+        let tunnels = TunnelManager::new(pool);
+        let mesh_ip = Ipv4Addr::LOCALHOST;
+        let free = TcpListener::bind((mesh_ip, 0)).await.unwrap();
+        let port = free.local_addr().unwrap().port();
+        drop(free);
+        tunnels.shutdown().await;
+
+        let any = format!("{mesh_ip}:0");
+        let started = tunnels.start_local_inspect(port, Some(&any), mesh_ip).await;
+
+        assert!(started.is_err(), "{started:?}");
+        assert!(tunnels.list().is_empty());
+        TcpListener::bind((mesh_ip, port)).await.unwrap();
+    }
 }

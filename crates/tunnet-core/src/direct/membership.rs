@@ -58,7 +58,7 @@ use crate::direct::relay_docs::{
     sign_relay_config, verify_relay_config,
 };
 use crate::routing::RoutingTable;
-use crate::state::{DirectState, StatePaths};
+use crate::state::{DirectState, SAVED_STATE, StatePaths};
 
 fn peers_for_sync(
     nodes: Vec<EndpointAddr>,
@@ -222,7 +222,16 @@ impl StoredMember {
     }
 }
 
-fn is_newer_self_record(candidate: &SignedMemberRecord, current: &SignedMemberRecord) -> bool {
+/// The namespace of the document that a ticket is for.
+pub(crate) fn document_of_ticket(ticket: &str) -> anyhow::Result<String> {
+    let ticket = DocTicket::from_str(ticket).context("parse doc_ticket")?;
+    Ok(ticket.capability.id().to_string())
+}
+
+pub(crate) fn is_newer_self_record(
+    candidate: &SignedMemberRecord,
+    current: &SignedMemberRecord,
+) -> bool {
     candidate.grant.network_epoch > current.grant.network_epoch
         || (candidate.grant.network_epoch == current.grant.network_epoch
             && candidate.sequence > current.sequence)
@@ -238,8 +247,6 @@ fn next_sequence(known: u64) -> u64 {
     known.saturating_add(1).max(now)
 }
 
-static STATE_PERSIST_LOCK: Mutex<()> = Mutex::new(());
-
 fn persist_adopted_self_record(
     paths: &StatePaths,
     network_id: Uuid,
@@ -248,7 +255,7 @@ fn persist_adopted_self_record(
     if !paths.state_file().exists() || !paths.secrets_file().exists() {
         return Ok(());
     }
-    let _guard = STATE_PERSIST_LOCK.lock();
+    let _saved_state = SAVED_STATE.lock();
     let policy = crate::secret_store::SealPolicy::from_env_and_flag(false);
     let (identity, mut persisted, _tier) = crate::secret_store::load_agent(paths, policy)?;
     let Some(networks) = persisted.direct_networks_mut() else {
@@ -638,11 +645,15 @@ impl DocsMembership {
             membership.publish_genesis(&direct.genesis).await?;
         }
         membership.rebuild_from_doc().await?;
-        // Publish the admitted self record only if the doc does not already
-        // hold a valid record for this endpoint. This keeps self membership
-        // available before first sync without overwriting a re-issued record
-        // on coordinator restart.
-        if membership.current_record(cfg.self_endpoint_id).is_none() {
+        // Publish the admitted self record unless the doc already holds a
+        // valid record for this endpoint. This keeps self membership available
+        // before first sync without overwriting a re-issued record on
+        // coordinator restart. A member that was let in again may have only
+        // its earlier record there.
+        let filed = membership.current_record(cfg.self_endpoint_id);
+        if filed.is_none_or(|filed| {
+            !direct.coordinator && is_newer_self_record(&direct.self_record, &filed)
+        }) {
             membership
                 .write_member_record(&direct.self_record)
                 .await

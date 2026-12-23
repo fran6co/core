@@ -1,18 +1,24 @@
 use std::collections::HashSet;
 
 use anyhow::Context;
+use parking_lot::RwLock;
 use tunnet_core::direct::{
-    AddressPlan, ConnectivityOptions, DirectRelayInput, DiscoveryOptions, EffectiveRelayPolicy,
-    GENESIS_SCHEMA_VERSION, Genesis, JOIN_ALPN, JoinStatus, KnownRelayConfig,
-    MEMBER_SCHEMA_VERSION, MemberRole, NetworkGrant, RelayConfigCell, allocate_peer_ip,
-    apply_connectivity, combined_network_policy, decode_and_preflight, describe_relay_policy,
-    endpoint_builder, generate_coordinator_keypair, grant_expiry, load_relay_config_cells,
-    network_id_from_topic, persist_relay_config, relay_auth_denied_detail, resolve_startup_relay,
-    run_join_client_notified, sign_genesis, sign_grant, sign_member_record, topic_from_name_secret,
-    validate_peer_cidr, verify_admission,
+    AddressPlan, ConnectivityOptions, DirectRelayInput, DirectRelayRuntime, DiscoveryOptions,
+    EffectiveRelayPolicy, GENESIS_SCHEMA_VERSION, Genesis, InviteCode, JOIN_ALPN, JoinAdmission,
+    JoinStatus, KnownRelayConfig, MEMBER_SCHEMA_VERSION, MemberRole, NetworkGrant, RelayConfigCell,
+    SignedRelayConfig, allocate_peer_ip, apply_connectivity, combined_network_policy,
+    decode_invite, describe_relay_policy, endpoint_builder, generate_coordinator_keypair,
+    grant_expiry, load_relay_config_cells, network_id_from_topic, persist_relay_config,
+    preflight_invite, relay_auth_denied_detail, resolve_startup_relay, run_join_client_notified,
+    sign_genesis, sign_grant, sign_member_record, topic_from_name_secret, validate_peer_cidr,
+    verify_admission, verifying_key_from_hex,
+};
+use tunnet_core::rejoin::{
+    ReplaceError, ReplacedNetwork, check_replaceable, replace_direct_network,
 };
 use tunnet_core::{
-    DirectState, PersistedState, SealPolicy, StatePaths, TunnetConfig, load_agent, persist_agent,
+    AgentIdentity, DirectState, PersistedState, SealPolicy, StatePaths, TunnetConfig, load_agent,
+    persist_agent,
 };
 
 fn log_join_paths(conn: &iroh::endpoint::Connection) {
@@ -52,7 +58,9 @@ pub struct CreateArgs {
 
 pub struct JoinArgs {
     pub invite_code: String,
+    /// The one asked for with this join.
     pub hostname: Option<String>,
+    pub default_hostname: Option<String>,
     pub auto_accept_firewall: bool,
     pub no_encrypt_state: bool,
     pub on_pending: Option<std::sync::Arc<dyn Fn() + Send + Sync>>,
@@ -308,19 +316,26 @@ struct JoinPlan {
 /// Relays for a join: the invite's relay config is the new network's policy,
 /// intersected with the networks this node already belongs to, so a
 /// fail-closed network is never joined through relays it does not allow.
+///
+/// For a network this node already has, the newer of the two configs that its
+/// coordinator signed counts, and the other does not restrict it.
 fn plan_join(
     paths: &StatePaths,
     agent_cfg: &TunnetConfig,
     relay_input: &DirectRelayInput,
-    invite: &tunnet_core::direct::InviteCode,
+    invite: &InviteCode,
     existing_networks: &[DirectState],
 ) -> anyhow::Result<JoinPlan> {
-    let existing = load_relay_config_cells(paths, existing_networks);
-    let invite_cell: RelayConfigCell =
-        std::sync::Arc::new(parking_lot::RwLock::new(match &invite.relay_config {
-            Some(record) => KnownRelayConfig::Signed(record.clone()),
-            None => KnownRelayConfig::Unpublished,
-        }));
+    let mut existing = load_relay_config_cells(paths, existing_networks);
+    let invite_cell = existing
+        .remove(&invite.genesis.network_id)
+        .unwrap_or_else(|| RelayConfigCell::new(RwLock::new(KnownRelayConfig::Unpublished)));
+    if let Some(record) = &invite.relay_config {
+        let mut known = invite_cell.write();
+        if known.is_superseded_by(record) {
+            *known = KnownRelayConfig::Signed(record.clone());
+        }
+    }
     let network = combined_network_policy(existing.values().chain([&invite_cell]));
     if network == Some(EffectiveRelayPolicy::Disabled)
         && invite_cell.read().network_policy() != Some(EffectiveRelayPolicy::Disabled)
@@ -353,64 +368,107 @@ fn plan_join(
     })
 }
 
-pub struct DirectJoinOutcome {
-    pub network_name: String,
-    pub network_id: uuid::Uuid,
-    pub endpoint_id: String,
-    pub ipv4: std::net::Ipv4Addr,
+/// The saved network that an invite is for. `None` if this node does not have
+/// it.
+///
+/// An invite proves nothing about who issued it, so it is for a network that
+/// this node has only if the coordinator's key is the same as well.
+fn saved_network_of<'a>(
+    networks: &'a [DirectState],
+    invite: &InviteCode,
+) -> anyhow::Result<Option<&'a DirectState>> {
+    let genesis = &invite.genesis;
+    let saved = networks.iter().find(|d| d.network_id == genesis.network_id);
+    if let Some(d) = networks
+        .iter()
+        .filter(|d| d.network_id != genesis.network_id)
+        .find(|d| d.network_name.eq_ignore_ascii_case(&genesis.network_name))
+    {
+        anyhow::bail!(
+            "already joined another Direct network named '{}'",
+            d.network_name
+        );
+    }
+    let Some(saved) = saved else {
+        return Ok(None);
+    };
+    let coordinator = |genesis: &Genesis| {
+        verifying_key_from_hex(&genesis.coordinator_verifying_key).context("coordinator key")
+    };
+    anyhow::ensure!(
+        coordinator(&saved.genesis)? == coordinator(genesis)?,
+        "the invite is not from the coordinator of '{}'",
+        saved.network_name
+    );
+    anyhow::ensure!(
+        !saved.coordinator,
+        "this node is the coordinator of '{}' and cannot join it",
+        saved.network_name
+    );
+    Ok(Some(saved))
 }
 
-pub async fn persist_direct_join(
-    args: JoinArgs,
-    state_dir: Option<&str>,
-) -> anyhow::Result<DirectJoinOutcome> {
-    let paths = paths(state_dir);
-    paths.ensure()?;
+/// Drops the address of this node in `network`, which its own interface holds
+/// as a /32.
+fn without_own_address(
+    mut host_nets: Vec<ipnet::Ipv4Net>,
+    network: &DirectState,
+) -> Vec<ipnet::Ipv4Net> {
+    let own = network.genesis.address_plan.peer_cidr;
+    host_nets.retain(|net| net.prefix_len() != 32 || !own.contains(net));
+    host_nets
+}
 
-    let hostname = hostname_arg(args.hostname);
+/// A join that may be asked for: nothing has been sent or saved yet.
+struct PreparedJoin {
+    invite: InviteCode,
+    identity: AgentIdentity,
+    hostname: String,
+    auto_accept_firewall: bool,
+    networks: Vec<DirectState>,
+    /// What this node has of the network already.
+    saved: Option<DirectState>,
+    plan: JoinPlan,
+}
+
+fn prepare_join(args: &JoinArgs, paths: &StatePaths) -> anyhow::Result<PreparedJoin> {
+    paths.ensure()?;
     let policy = SealPolicy::from_env_and_flag(args.no_encrypt_state);
 
-    let loaded = PersistedState::try_load(&paths)?;
-    let (identity, existing_networks) = match loaded {
+    let loaded = PersistedState::try_load(paths)?;
+    let (identity, networks) = match loaded {
         #[cfg(feature = "managed")]
         Some(PersistedState::Managed(m)) => anyhow::bail!(
             "already enrolled in Managed network '{}'; run `tunnet reset --yes` first",
             m.network_name
         ),
-        Some(PersistedState::Direct { networks }) => {
-            let (id, _, _) = load_agent(&paths, policy)?;
-            (id, networks)
+        Some(PersistedState::Direct { .. }) => {
+            let (id, state, _) = load_agent(paths, policy)?;
+            (id, state.direct_networks().to_vec())
         }
         None => {
-            let (secrets, _) = tunnet_core::secret_store::load_or_create_secrets(&paths, policy)?;
+            let (secrets, _) = tunnet_core::secret_store::load_or_create_secrets(paths, policy)?;
             (secrets.identity(), Vec::new())
         }
     };
 
-    let invite = decode_and_preflight(
-        &args.invite_code,
-        &existing_plans(&existing_networks),
-        &collect_host_nets(),
-    )?;
-    let network_id = invite.genesis.network_id;
-    let network_name = invite.genesis.network_name.clone();
-    if existing_networks
-        .iter()
-        .any(|d| d.network_name.eq_ignore_ascii_case(&network_name))
-    {
-        anyhow::bail!("already joined Direct network '{network_name}'");
+    let invite = decode_invite(&args.invite_code)?;
+    let saved = saved_network_of(&networks, &invite)?.cloned();
+    let others: Vec<_> = existing_plans(&networks)
+        .into_iter()
+        .filter(|(id, _)| *id != invite.genesis.network_id)
+        .collect();
+    let mut host_nets = collect_host_nets();
+    if let Some(saved) = &saved {
+        host_nets = without_own_address(host_nets, saved);
     }
-    if existing_networks.iter().any(|d| d.network_id == network_id) {
-        anyhow::bail!("already joined this Direct network id");
-    }
+    preflight_invite(&invite, &others, &host_nets)?;
 
-    let my_id = identity.endpoint_id_hex();
-    let secret = iroh::SecretKey::from_bytes(&identity.secret_bytes);
-    let agent_cfg = TunnetConfig::try_load(&paths)?.unwrap_or_default();
+    let agent_cfg = TunnetConfig::try_load(paths)?.unwrap_or_default();
     if let Err(errs) = agent_cfg.validate() {
         anyhow::bail!("invalid tunnet.toml: {}", errs.join("; "));
     }
-    let credentials = tunnet_core::secret_store::load_relay_auth(&paths).unwrap_or_default();
+    let credentials = tunnet_core::secret_store::load_relay_auth(paths).unwrap_or_default();
     let relay_input = agent_cfg
         .direct_relay_input_with_overrides(
             credentials,
@@ -419,54 +477,38 @@ pub async fn persist_direct_join(
             args.allow_relay_divergence,
         )
         .context("resolve Direct relay policy")?;
-    let JoinPlan {
-        connectivity,
-        dial,
-        relay_bootstrap,
-    } = plan_join(
-        &paths,
-        &agent_cfg,
-        &relay_input,
-        &invite,
-        &existing_networks,
-    )?;
-    // Saved before the join spends the invite: without it the first start
-    // would see no network policy and use n0. Keyed by network id, so a
-    // leftover file from a failed join is harmless.
-    if let Some(relay_config) = &invite.relay_config {
-        persist_relay_config(&paths, relay_config)
-            .context("persist the network relay config from the invite")?;
-    }
-    tracing::info!(
-        relay = %describe_relay_policy(&connectivity.relay),
-        mdns = connectivity.discovery.enable_mdns,
-        dht = connectivity.discovery.enable_dht,
-        "join using Direct relay policy"
-    );
-    let mut builder = apply_connectivity(
-        endpoint_builder(&connectivity)
-            .secret_key(secret)
-            .alpns(vec![JOIN_ALPN.to_vec()]),
-        &connectivity,
-    );
-    if relay_bootstrap {
-        builder = builder.clear_address_lookup().clear_ip_transports();
-    }
-    let endpoint = builder.bind().await.context("bind join endpoint")?;
+    let plan = plan_join(paths, &agent_cfg, &relay_input, &invite, &networks)?;
+    let saved_hostname = saved.as_ref().map(|saved| saved.hostname.clone());
+    Ok(PreparedJoin {
+        hostname: hostname_arg(
+            args.hostname
+                .clone()
+                .or(saved_hostname)
+                .or_else(|| args.default_hostname.clone()),
+        ),
+        auto_accept_firewall: args.auto_accept_firewall
+            || saved
+                .as_ref()
+                .is_some_and(|saved| saved.auto_accept_firewall),
+        invite,
+        identity,
+        networks,
+        saved,
+        plan,
+    })
+}
 
-    let saw_pending = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let join_result = async {
-        match tokio::time::timeout(std::time::Duration::from_secs(10), endpoint.online()).await {
-            Ok(()) => tracing::info!("join endpoint online"),
-            Err(_) => match relay_auth_denied_detail(&endpoint) {
-                Some((url, reason)) => tracing::error!(
-                    %url,
-                    %reason,
-                    "relay denied authentication (check relay auth token); attempting join connect anyway"
-                ),
-                None => tracing::warn!("relay not ready yet; attempting join connect anyway"),
-            },
-        }
+impl PreparedJoin {
+    /// Asks the coordinator, for as long as it takes a person to decide.
+    /// `relays` is that of an endpoint which other networks use as well.
+    async fn ask(
+        &self,
+        args: &JoinArgs,
+        endpoint: &iroh::Endpoint,
+        dial: &iroh::EndpointAddr,
+        relays: Option<&std::sync::Arc<DirectRelayRuntime>>,
+    ) -> anyhow::Result<JoinAdmission> {
+        let saw_pending = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let relay_urls: Vec<String> = dial.relay_urls().map(|u| u.to_string()).collect();
         let ip_v4: Vec<_> = dial.ip_addrs().filter(|a| a.is_ipv4()).copied().collect();
         let ip_v6: Vec<_> = dial.ip_addrs().filter(|a| a.is_ipv6()).copied().collect();
@@ -479,25 +521,33 @@ pub async fn persist_direct_join(
         );
         let mut delay = std::time::Duration::from_millis(400);
         loop {
-            if args
-                .cancel
-                .as_ref()
-                .is_some_and(|c| c.is_cancelled())
-            {
+            if args.cancel.as_ref().is_some_and(|c| c.is_cancelled()) {
                 anyhow::bail!("join cancelled");
             }
             let connect = async {
-                let conn = endpoint
-                    .connect(dial.clone(), JOIN_ALPN)
-                    .await
-                    .map_err(|e| anyhow::anyhow!("connect to coordinator: {e:#}"))?;
+                let connecting = endpoint.connect(dial.clone(), JOIN_ALPN);
+                let conn = match relays {
+                    Some(relays) => {
+                        relays
+                            .with_tokens_of(&self.plan.connectivity.relay, connecting)
+                            .await
+                    }
+                    None => connecting.await,
+                }
+                .map_err(|e| {
+                    let advice = relays.and_then(|relays| self.relay_advice(relays));
+                    anyhow::anyhow!(
+                        "connect to coordinator: {e:#}{}",
+                        advice.unwrap_or_default()
+                    )
+                })?;
                 log_join_paths(&conn);
                 let pending_flag = saw_pending.clone();
                 let on_pending_hook = args.on_pending.clone();
                 let resp = run_join_client_notified(
                     &conn,
-                    &invite.invite_secret,
-                    &hostname,
+                    &self.invite.invite_secret,
+                    &self.hostname,
                     move || {
                         pending_flag.store(true, std::sync::atomic::Ordering::SeqCst);
                         if let Some(cb) = &on_pending_hook {
@@ -522,8 +572,9 @@ pub async fn persist_direct_join(
                 Ok(resp) => match resp.status {
                     JoinStatus::Admitted => {
                         let admission = resp.admission.context("missing admission")?;
-                        verify_admission(&invite, &my_id, &hostname, &admission)?;
-                        break Ok(admission);
+                        let id = self.identity.endpoint_id_hex();
+                        verify_admission(&self.invite, &id, &self.hostname, &admission)?;
+                        return Ok(admission);
                     }
                     JoinStatus::Denied => {
                         anyhow::bail!(
@@ -541,7 +592,10 @@ pub async fn persist_direct_join(
                         saw_pending.store(true, std::sync::atomic::Ordering::SeqCst);
                     }
                 },
-                Err(e) if saw_pending.load(std::sync::atomic::Ordering::SeqCst) => {
+                Err(e)
+                    if saw_pending.load(std::sync::atomic::Ordering::SeqCst)
+                        && !endpoint.is_closed() =>
+                {
                     tracing::warn!(?e, "join session dropped while pending; reconnecting");
                 }
                 Err(e) => return Err(e),
@@ -550,69 +604,228 @@ pub async fn persist_direct_join(
             delay = (delay * 2).min(std::time::Duration::from_secs(5));
         }
     }
-    .await;
 
-    endpoint.close().await;
-    let admission = join_result?;
-    let ipv4 = admission.ipv4;
-    let network_grant = Some(serde_json::to_string(&admission.network_grant)?);
+    /// What to do if the coordinator is only on relays, and the endpoint cannot
+    /// use any. That is settled as the endpoint is built.
+    fn relay_advice(&self, relays: &DirectRelayRuntime) -> Option<String> {
+        let address = self.invite.coordinator_addr.as_ref()?;
+        let urls: Vec<_> = address.relay_urls().map(ToString::to_string).collect();
+        (!relays.has_relay_transport() && !urls.is_empty()).then(|| {
+            format!(
+                ". This node was started without relays, so it cannot reach the coordinator \
+                 through {}. Restart it with relays enabled (`network.relay-mode` in tunnet.toml, \
+                 and `network.allow-relay-divergence` if one of its networks disables relays), \
+                 then join again",
+                urls.join(", ")
+            )
+        })
+    }
 
-    let mut networks = existing_networks;
-    networks.push(DirectState {
-        network_name: network_name.clone(),
-        join_secret: String::new(),
-        topic_hash: admission.topic_hash.clone(),
-        network_id,
-        coordinator: false,
-        open: false,
-        hostname: hostname.clone(),
-        coordinator_endpoint_id: Some(invite.genesis.coordinator_endpoint_id.clone()),
-        coordinator_verifying_key: Some(invite.genesis.coordinator_verifying_key.clone()),
-        network_epoch: admission.network_grant.network_epoch,
-        genesis: admission.genesis,
-        self_record: admission.member_record,
-        doc_ticket: Some(admission.doc_ticket),
-        namespace_id: None,
-        coordinator_signing_key: None,
-        network_grant,
-        content_key: Some(admission.content_key),
-        auto_accept_firewall: args.auto_accept_firewall,
-        created_at: jiff::Timestamp::now(),
-    });
-    let persisted = PersistedState::Direct { networks };
-    let tier = persist_agent(&paths, &identity, persisted, policy)?;
+    /// What this node saves of the network it was let into.
+    fn joined(&self, admission: JoinAdmission) -> anyhow::Result<DirectState> {
+        let genesis = &self.invite.genesis;
+        let network_name = match &self.saved {
+            Some(saved) => &saved.network_name,
+            None => &genesis.network_name,
+        };
+        Ok(DirectState {
+            network_name: network_name.clone(),
+            join_secret: String::new(),
+            topic_hash: admission.topic_hash.clone(),
+            network_id: genesis.network_id,
+            coordinator: false,
+            open: false,
+            hostname: self.hostname.clone(),
+            coordinator_endpoint_id: Some(genesis.coordinator_endpoint_id.clone()),
+            coordinator_verifying_key: Some(genesis.coordinator_verifying_key.clone()),
+            network_epoch: admission.network_grant.network_epoch,
+            network_grant: Some(serde_json::to_string(&admission.network_grant)?),
+            genesis: admission.genesis,
+            self_record: admission.member_record,
+            doc_ticket: Some(admission.doc_ticket),
+            namespace_id: None,
+            coordinator_signing_key: None,
+            content_key: Some(admission.content_key),
+            auto_accept_firewall: self.auto_accept_firewall,
+            created_at: jiff::Timestamp::now(),
+        })
+    }
+}
+
+pub struct DirectJoinOutcome {
+    pub network_name: String,
+    pub network_id: uuid::Uuid,
+    pub endpoint_id: String,
+    pub ipv4: std::net::Ipv4Addr,
+}
+
+impl DirectJoinOutcome {
+    fn of(network: &DirectState) -> Self {
+        let outcome = Self {
+            network_name: network.network_name.clone(),
+            network_id: network.network_id,
+            endpoint_id: network.self_record.endpoint_id.clone(),
+            ipv4: network.self_record.ipv4,
+        };
+        tracing::info!(
+            network = %outcome.network_name,
+            endpoint_id = %outcome.endpoint_id,
+            ipv4 = %outcome.ipv4,
+            "joined Direct network"
+        );
+        outcome
+    }
+}
+
+/// Joins on an endpoint of its own, while no mesh uses this identity.
+pub async fn persist_direct_join(
+    args: JoinArgs,
+    state_dir: Option<&str>,
+) -> anyhow::Result<DirectJoinOutcome> {
+    let paths = paths(state_dir);
+    let join = prepare_join(&args, &paths)?;
+    let JoinPlan {
+        connectivity,
+        dial,
+        relay_bootstrap,
+    } = &join.plan;
+    // Saved before the join spends the invite: without it the first start
+    // would see no network policy and use n0. Keyed by network id, so a
+    // leftover file from a failed join is harmless.
+    if join.saved.is_none()
+        && let Some(relay_config) = &join.invite.relay_config
     {
-        use tunnet_core::TunnetConfig;
-        let mut cfg = TunnetConfig::from_persisted(&paths)?;
-        cfg.upsert_direct(&network_name, &hostname, false, false);
-        cfg.save(&paths)?;
+        persist_relay_config(&paths, relay_config)
+            .context("persist the network relay config from the invite")?;
     }
     tracing::info!(
-        network = %network_name,
-        endpoint_id = %my_id,
-        %ipv4,
-        seal = %tier.as_str(),
-        "joined Direct network"
+        relay = %describe_relay_policy(&connectivity.relay),
+        mdns = connectivity.discovery.enable_mdns,
+        dht = connectivity.discovery.enable_dht,
+        "join using Direct relay policy"
     );
+    let secret = iroh::SecretKey::from_bytes(&join.identity.secret_bytes);
+    let mut builder = apply_connectivity(
+        endpoint_builder(connectivity)
+            .secret_key(secret)
+            .alpns(vec![JOIN_ALPN.to_vec()]),
+        connectivity,
+    );
+    if *relay_bootstrap {
+        builder = builder.clear_address_lookup().clear_ip_transports();
+    }
+    let endpoint = builder.bind().await.context("bind join endpoint")?;
+    match tokio::time::timeout(std::time::Duration::from_secs(10), endpoint.online()).await {
+        Ok(()) => tracing::info!("join endpoint online"),
+        Err(_) => match relay_auth_denied_detail(&endpoint) {
+            Some((url, reason)) => tracing::error!(
+                %url,
+                %reason,
+                "relay denied authentication (check relay auth token); attempting join connect anyway"
+            ),
+            None => tracing::warn!("relay not ready yet; attempting join connect anyway"),
+        },
+    }
+    let admission = join.ask(&args, &endpoint, dial, None).await;
+    endpoint.close().await;
+    let joined = join.joined(admission?)?;
 
-    Ok(DirectJoinOutcome {
-        network_name,
-        network_id,
-        endpoint_id: my_id,
-        ipv4,
+    if join.saved.is_some() {
+        let relay_config = join.invite.relay_config.as_ref();
+        let replaced = replace_direct_network(&paths, joined, relay_config).map_err(|error| {
+            match &error.not_restored {
+                Some(not_restored) => anyhow::anyhow!("{error}; {not_restored}"),
+                None => error.error,
+            }
+        })?;
+        return Ok(DirectJoinOutcome::of(replaced.current()));
+    }
+    let outcome = DirectJoinOutcome::of(&joined);
+    let mut networks = join.networks;
+    networks.push(joined);
+    persist_agent(
+        &paths,
+        &join.identity,
+        PersistedState::Direct { networks },
+        SealPolicy::from_env_and_flag(args.no_encrypt_state),
+    )?;
+    let mut cfg = TunnetConfig::from_persisted(&paths)?;
+    cfg.upsert_direct(&outcome.network_name, &join.hostname, false, false);
+    cfg.save(&paths)?;
+    Ok(outcome)
+}
+
+/// How a running mesh reaches others.
+pub(crate) struct RunningEndpoint {
+    pub endpoint: iroh::Endpoint,
+    pub relays: std::sync::Arc<DirectRelayRuntime>,
+}
+
+/// The mesh is running and the invite is for a network that it does not have.
+#[derive(Debug, thiserror::Error)]
+#[error("already joined to a network")]
+pub(crate) struct AnotherNetwork;
+
+/// An admission to a network this node already has, with nothing saved yet.
+pub(crate) struct JoinedAgain {
+    paths: StatePaths,
+    network: DirectState,
+    relay_config: Option<SignedRelayConfig>,
+}
+
+/// Joins a network that the running mesh already has, through its endpoint.
+/// The mesh does not notice.
+pub(crate) async fn join_again(
+    args: JoinArgs,
+    paths: StatePaths,
+    running: RunningEndpoint,
+) -> anyhow::Result<JoinedAgain> {
+    let invite = decode_invite(&args.invite_code)?;
+    let state = PersistedState::load(&paths)?;
+    if saved_network_of(state.direct_networks(), &invite)?.is_none() {
+        return Err(AnotherNetwork.into());
+    }
+    let join = prepare_join(&args, &paths)?;
+    let RunningEndpoint { endpoint, relays } = running;
+    anyhow::ensure!(
+        endpoint.id().to_string() == join.identity.endpoint_id_hex(),
+        "the identity of this node was changed; restart it before joining"
+    );
+    let dial = if relays.has_relay_transport() {
+        join.plan.dial.clone()
+    } else {
+        tunnet_core::direct::join_dial_addr(&join.invite, &EffectiveRelayPolicy::Disabled)?
+    };
+    let admission = join.ask(&args, &endpoint, &dial, Some(&relays)).await?;
+    Ok(JoinedAgain {
+        network: join.joined(admission)?,
+        relay_config: join.invite.relay_config,
+        paths,
     })
 }
 
+impl JoinedAgain {
+    pub fn network_id(&self) -> uuid::Uuid {
+        self.network.network_id
+    }
+
+    /// Whether [`Self::save`] would work now.
+    pub fn check(&self) -> anyhow::Result<()> {
+        check_replaceable(&self.paths, &self.network)
+    }
+
+    /// The mesh must be stopped.
+    pub fn save(self) -> Result<ReplacedNetwork, ReplaceError> {
+        replace_direct_network(&self.paths, self.network, self.relay_config.as_ref())
+    }
+}
+
+/// Returns the name of the network. The mesh runs on until it restarts.
 #[cfg(feature = "local-api")]
-pub async fn run_leave(args: LeaveArgs, state_dir: Option<&str>) -> anyhow::Result<()> {
-    let paths = paths(state_dir);
+pub(crate) fn persist_leave(args: LeaveArgs, paths: &StatePaths) -> anyhow::Result<String> {
     let policy = SealPolicy::from_env_and_flag(false);
     let name = args.network.or(args.name);
-    let nname = tunnet_core::leave_direct_network(&paths, policy, name.as_deref())?;
-    println!("Left Direct network '{nname}'. Restart the agent to apply.");
-    #[cfg(feature = "local-api")]
-    crate::cmds::finish_after_config(state_dir, true).await?;
-    Ok(())
+    tunnet_core::leave_direct_network(paths, policy, name.as_deref())
 }
 
 #[cfg(test)]
@@ -1064,5 +1277,67 @@ mod join_relays {
         let plan = plan(&paths, DirectRelayInput::default(), &inv, &existing).unwrap();
         assert_eq!(plan.connectivity.relay, EffectiveRelayPolicy::Disabled);
         assert_eq!(plan.dial.relay_urls().count(), 0);
+    }
+
+    async fn created_home() -> (tempfile::TempDir, StatePaths, PersistedState) {
+        let (dir, paths) = tmp();
+        persist_direct_create(
+            CreateArgs {
+                hostname: Some("me".into()),
+                open: false,
+                network_name: Some("home".into()),
+                secret: None,
+                cidr: None,
+                no_encrypt_state: true,
+            },
+            dir.path().to_str(),
+        )
+        .await
+        .unwrap();
+        let (_, state, _) = load_agent(&paths, SealPolicy::from_env_and_flag(true)).unwrap();
+        (dir, paths, state)
+    }
+
+    #[tokio::test]
+    async fn the_address_this_node_has_does_not_conflict_with_the_network() {
+        let (_dir, _paths, state) = created_home().await;
+        let home = &state.direct_networks()[0];
+        let own = home.genesis.address_plan.peer_cidr;
+        let lan: ipnet::Ipv4Net = "192.0.2.0/24".parse().unwrap();
+
+        let interfaces = vec![home.self_record.ipv4.into(), own, lan];
+
+        assert_eq!(without_own_address(interfaces, home), [own, lan]);
+    }
+
+    /// Whoever passes an old invite on, or takes the relays out of a new one,
+    /// must not get a node to use relays that its coordinator has given up.
+    #[tokio::test]
+    async fn the_newer_relay_config_counts_in_a_network_this_node_has() {
+        let (_dir, paths, state) = created_home().await;
+        let home = &state.direct_networks()[0];
+        let sk = signing_key_from_hex(home.coordinator_signing_key.as_deref().unwrap()).unwrap();
+        let signed = |sequence, policy| {
+            Some(sign_relay_config(&sk, home.network_id, sequence, policy).unwrap())
+        };
+        let saved = custom("https://saved.example.com", None);
+        persist_relay_config(&paths, &signed(2, saved.clone()).unwrap()).unwrap();
+        let ours = custom(OURS, None);
+
+        for (relay_config, expected) in [
+            (signed(3, ours.clone()), ours.clone()),
+            (signed(1, ours), saved.clone()),
+            (None, saved),
+        ] {
+            let inv = InviteCode {
+                genesis: home.genesis.clone(),
+                coordinator_addr: None,
+                relay_config,
+                ..invite(None)
+            };
+            let networks = state.direct_networks();
+            let plan = plan(&paths, DirectRelayInput::default(), &inv, networks).unwrap();
+            assert_eq!(plan.connectivity.relay, expected);
+        }
     }
 }

@@ -12,6 +12,8 @@ mod exec;
 mod host_key;
 mod intercept;
 mod listener;
+#[cfg(all(test, unix))]
+pub(crate) mod listener_tests;
 mod server;
 mod session_child;
 mod sftp;
@@ -19,10 +21,13 @@ mod tee;
 
 pub use host_key::host_pubkey_openssh;
 pub use intercept::{SshIntercept, rewrite_inbound, rewrite_inbound_needed, rewrite_outbound};
-pub use listener::{SshBinding, spawn_ssh_listener};
+pub use listener::{SshBinding, SshServer, start_ssh_server};
 pub use server::SshServeDeps;
 pub use session_child::maybe_run;
 
+use std::net::SocketAddrV4;
+
+use intercept::SSH_INTERNAL_PORT;
 use tunnet_core::CoreNode;
 use tunnet_core::agent_config::TunnetConfig;
 
@@ -41,7 +46,7 @@ pub fn bindings_from_runtime(
                     &cfg.ssh_for_network(&runtime.state.network_name),
                 )?;
                 Some(SshBinding {
-                    mesh_ip: runtime.state.self_record.ipv4,
+                    address: SocketAddrV4::new(runtime.state.self_record.ipv4, SSH_INTERNAL_PORT),
                     network_id: *network_id,
                     network_name: runtime.state.network_name.clone(),
                     policy,
@@ -50,7 +55,7 @@ pub fn bindings_from_runtime(
             .collect()
     } else {
         vec![SshBinding {
-            mesh_ip: node.self_ipv4,
+            address: SocketAddrV4::new(node.self_ipv4, SSH_INTERNAL_PORT),
             network_id: managed_network_id,
             network_name: managed_network_name.to_string(),
             policy: authorize::BindingPolicy::Managed,
