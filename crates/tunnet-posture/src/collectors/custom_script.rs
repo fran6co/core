@@ -516,9 +516,17 @@ mod tests {
 mod windows_tests {
     use std::process::Command;
 
-    use tunnet_common::windows_test::{OrdinaryAccount, program_data};
+    use tunnet_common::windows_test::{OrdinaryAccount, describe, program_data};
 
     use super::*;
+
+    /// Makes the scripts directory as an administrator does in `%ProgramData%`,
+    /// from which it inherits that every account can add to it.
+    fn scripts_dir(parent: &Path) -> PathBuf {
+        let dir = program_data(parent).join("posture.d");
+        std::fs::create_dir(&dir).unwrap();
+        dir
+    }
 
     fn write_script(dir: &Path, name: &str) {
         std::fs::write(dir.join(name), "@echo {}\r\n").unwrap();
@@ -542,7 +550,7 @@ mod windows_tests {
             return;
         };
         let dir = tempfile::tempdir().unwrap();
-        let scripts = program_data(dir.path());
+        let scripts = scripts_dir(dir.path());
         user.act(|| write_script(&scripts, "planted.cmd"));
         write_script(&scripts, "trusted.cmd");
         write_script(&scripts, "changeable.cmd");
@@ -550,15 +558,18 @@ mod windows_tests {
         let changeable = scripts.join("changeable.cmd");
         icacls(&changeable, &["/grant", "*S-1-5-32-545:M"]);
 
-        let base = trusted_scripts_dir(&scripts).await.unwrap();
-        let mut accepted = Vec::new();
+        let base = trusted_scripts_dir(&scripts).await;
+        let base = base.unwrap_or_else(|error| panic!("{error}\n{}", describe(&scripts)));
+        let (mut accepted, mut details) = (Vec::new(), String::new());
         for script in discover_scripts(&base).await {
-            if confine_script(&base, &script.path).await.is_ok() {
+            let checked = confine_script(&base, &script.path).await;
+            details += &format!("{checked:?}\n{}\n", describe(&script.path));
+            if checked.is_ok() {
                 accepted.push(script.name);
             }
         }
 
-        assert_eq!(accepted, ["trusted.cmd"]);
+        assert_eq!(accepted, ["trusted.cmd"], "{details}");
     }
 
     #[tokio::test]
@@ -567,13 +578,16 @@ mod windows_tests {
             return;
         };
         let dir = tempfile::tempdir().unwrap();
-        let open = program_data(dir.path());
-        let planted = open.join("planted");
+        let scripts = scripts_dir(dir.path());
+        let planted = scripts.join("planted");
         user.act(|| std::fs::create_dir(&planted)).unwrap();
 
-        assert!(trusted_scripts_dir(&open).await.is_err());
-        assert!(trusted_scripts_dir(&planted).await.is_err());
-        close(&open);
-        assert!(trusted_scripts_dir(&open).await.is_ok());
+        for open in [&scripts, &planted] {
+            let checked = trusted_scripts_dir(open).await;
+            assert!(checked.is_err(), "accepted: {}", describe(open));
+        }
+        close(&scripts);
+        let checked = trusted_scripts_dir(&scripts).await;
+        assert!(checked.is_ok(), "{checked:?}\n{}", describe(&scripts));
     }
 }
