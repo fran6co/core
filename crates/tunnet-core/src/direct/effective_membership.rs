@@ -94,13 +94,15 @@ pub(super) struct MembershipDerivation<'a> {
     genesis: &'a Genesis,
     coordinator: &'a VerifyingKey,
     now: Timestamp,
-    #[expect(dead_code)]
     held: HeldMembership,
     epoch: u64,
     revoked: HashSet<String>,
     /// Highest sequence per endpoint and grant epoch. The network epoch, which
     /// decides which of them count, is known only once every entry is in.
     records: HashMap<String, BTreeMap<u64, SignedMemberRecord>>,
+    /// Held records whose entry is unreadable. They count only for endpoints
+    /// without a readable record that does.
+    kept: HashMap<String, SignedMemberRecord>,
 }
 
 #[derive(Debug)]
@@ -127,6 +129,7 @@ impl<'a> MembershipDerivation<'a> {
             epoch: 0,
             revoked: HashSet::new(),
             records: HashMap::new(),
+            kept: HashMap::new(),
         }
     }
 
@@ -136,13 +139,44 @@ impl<'a> MembershipDerivation<'a> {
         content: Result<&[u8], EntryRejection>,
     ) -> Result<(), EntryRejection> {
         let key = EntryKey::parse(key)?;
-        let content = content?;
+        let content = match content {
+            Ok(content) => content,
+            Err(rejection) => {
+                if matches!(rejection, EntryRejection::Unreadable) {
+                    self.keep_held(key);
+                }
+                return Err(rejection);
+            }
+        };
         match key {
             EntryKey::Epoch => self.add_epoch(content),
             EntryKey::Revocation(endpoint_id) => self.add_revocation(endpoint_id, content),
             EntryKey::Record(endpoint_id) => self.add_record(endpoint_id, content),
             // Endpoint-signed, so it cannot affect who is a member.
             EntryKey::Metadata(_) => Ok(()),
+        }
+    }
+
+    /// An unreadable entry may be genuine, so it must not undo what an earlier
+    /// read of it established. It may also be junk, so it adds nothing else.
+    fn keep_held(&mut self, key: EntryKey) {
+        match key {
+            EntryKey::Epoch => self.epoch = self.epoch.max(self.held.epoch),
+            EntryKey::Revocation(endpoint_id) => {
+                if let Some(revoked) = self.held.revoked.take(endpoint_id) {
+                    self.revoked.insert(revoked);
+                }
+            }
+            EntryKey::Record(endpoint_id) => {
+                if !self.held.revoked.contains(endpoint_id)
+                    && !self.revoked.contains(endpoint_id)
+                    && let Some(record) = self.held.records.remove(endpoint_id)
+                    && self.check_record(&record).is_ok()
+                {
+                    self.kept.insert(record.endpoint_id.clone(), record);
+                }
+            }
+            EntryKey::Metadata(_) => {}
         }
     }
 
@@ -168,13 +202,7 @@ impl<'a> MembershipDerivation<'a> {
         if record.endpoint_id != endpoint_id {
             return Err(EntryRejection::NamesAnotherEndpoint);
         }
-        verify_member_record_at(self.coordinator, &record, 0, self.now)
-            .map_err(EntryRejection::Unverified)?;
-        validate_member_against_genesis(self.genesis, &record)
-            .map_err(EntryRejection::Unverified)?;
-        if record.status == "kicked" {
-            return Err(EntryRejection::NotActive);
-        }
+        self.check_record(&record)?;
         let by_epoch = self.records.entry(record.endpoint_id.clone()).or_default();
         let epoch = record.grant.network_epoch;
         if by_epoch
@@ -182,6 +210,18 @@ impl<'a> MembershipDerivation<'a> {
             .is_none_or(|current| record.sequence > current.sequence)
         {
             by_epoch.insert(epoch, record);
+        }
+        Ok(())
+    }
+
+    /// Every check but the epoch, which waits for [`Self::finish`].
+    fn check_record(&self, record: &SignedMemberRecord) -> Result<(), EntryRejection> {
+        verify_member_record_at(self.coordinator, record, 0, self.now)
+            .map_err(EntryRejection::Unverified)?;
+        validate_member_against_genesis(self.genesis, record)
+            .map_err(EntryRejection::Unverified)?;
+        if record.status == "kicked" {
+            return Err(EntryRejection::NotActive);
         }
         Ok(())
     }
@@ -202,6 +242,11 @@ impl<'a> MembershipDerivation<'a> {
                 .max_by_key(|record| (record.sequence, record.grant.network_epoch));
             if let Some(record) = newest {
                 records.insert(endpoint_id, record);
+            }
+        }
+        for (endpoint_id, record) in self.kept {
+            if !self.revoked.contains(&endpoint_id) && record.grant.network_epoch >= self.epoch {
+                records.entry(endpoint_id).or_insert(record);
             }
         }
         EffectiveMembership {

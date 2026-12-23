@@ -34,8 +34,8 @@ impl DocumentReader {
 
     /// Hands the content of each entry whose key `select` accepts to `visit`,
     /// one at a time, or the reason it was not loaded. Entries that either
-    /// rejects are skipped and logged; an error means the local store could
-    /// not be read.
+    /// rejects are skipped and logged; an error means a store as a whole
+    /// could not be queried.
     pub(super) async fn visit(
         &self,
         query: impl Into<Query>,
@@ -98,12 +98,13 @@ impl DocumentReader {
                 Ok(Some(Err(EntryRejection::Oversized)))
             }
             BlobStatus::Complete { .. } => {
-                let content = self
-                    .blobs
-                    .get_bytes(hash)
-                    .await
-                    .context("read membership entry content")?;
-                Ok(Some(Ok(content)))
+                // Any member can have junk stored here, and a power loss can
+                // damage it, so one bad blob must not stop the others.
+                let content = self.blobs.get_bytes(hash).await.map_err(|error| {
+                    tracing::debug!(%hash, %error, "membership entry content is unreadable");
+                    EntryRejection::Unreadable
+                });
+                Ok(Some(content))
             }
             BlobStatus::NotFound | BlobStatus::Partial { .. } => {
                 tracing::debug!(%hash, "membership entry content has not arrived yet");
