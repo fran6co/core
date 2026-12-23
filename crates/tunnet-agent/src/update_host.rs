@@ -81,3 +81,123 @@ impl UpdateHost {
         result
     }
 }
+
+#[cfg(all(test, not(windows)))]
+pub(crate) mod test_support {
+    use std::path::Path;
+    use std::sync::Arc;
+    use std::time::SystemTime;
+
+    use parking_lot::Mutex;
+
+    use super::*;
+
+    pub(crate) const UNIT: [&str; 2] = ["tunnet", "tunnetd"];
+
+    /// What the service manager was told, and the `tunnetd` it would start.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub(crate) struct ServiceCall {
+        pub(crate) command: String,
+        pub(crate) installed: String,
+    }
+
+    struct RecordingService {
+        manager: ServiceManager,
+        install_dir: PathBuf,
+        calls: Arc<Mutex<Vec<ServiceCall>>>,
+    }
+
+    impl ServiceControl for RecordingService {
+        fn manager(&self) -> Option<ServiceManager> {
+            Some(self.manager)
+        }
+
+        fn run(&self, command: &ServiceCommand) -> Result<()> {
+            self.calls.lock().push(ServiceCall {
+                command: command.to_string(),
+                installed: read(&self.install_dir.join("tunnetd")),
+            });
+            Ok(())
+        }
+    }
+
+    /// A daemon installation inside a temporary directory. Dropping it checks
+    /// that the binaries next to the test executable were left alone.
+    pub(crate) struct TestInstall {
+        manager: ServiceManager,
+        dir: tempfile::TempDir,
+        calls: Arc<Mutex<Vec<ServiceCall>>>,
+        real: Vec<Option<SystemTime>>,
+    }
+
+    impl TestInstall {
+        pub(crate) fn new(manager: ServiceManager, version: &str) -> Self {
+            let install = Self {
+                manager,
+                dir: tempfile::tempdir().unwrap(),
+                calls: Arc::default(),
+                real: real_binaries(),
+            };
+            write_unit(&install.install_dir(), version);
+            install.paths().ensure().unwrap();
+            install
+        }
+
+        pub(crate) fn host(&self) -> UpdateHost {
+            UpdateHost {
+                paths: self.paths(),
+                install_dir: self.install_dir(),
+                service: Box::new(RecordingService {
+                    manager: self.manager,
+                    install_dir: self.install_dir(),
+                    calls: self.calls.clone(),
+                }),
+            }
+        }
+
+        pub(crate) fn paths(&self) -> StatePaths {
+            StatePaths::from_dir(self.dir.path().join("state"))
+        }
+
+        fn install_dir(&self) -> PathBuf {
+            self.dir.path().join("bin")
+        }
+
+        /// The version of every installed binary.
+        pub(crate) fn installed(&self) -> [String; 2] {
+            UNIT.map(|name| read(&self.install_dir().join(name)))
+        }
+
+        pub(crate) fn service_calls(&self) -> Vec<ServiceCall> {
+            self.calls.lock().clone()
+        }
+    }
+
+    impl Drop for TestInstall {
+        fn drop(&mut self) {
+            if !std::thread::panicking() {
+                assert_eq!(real_binaries(), self.real, "installed binaries changed");
+            }
+        }
+    }
+
+    /// Stand-in binaries whose content is their version.
+    pub(crate) fn write_unit(dir: &Path, version: &str) {
+        std::fs::create_dir_all(dir).unwrap();
+        for name in UNIT {
+            std::fs::write(dir.join(name), version).unwrap();
+        }
+    }
+
+    fn read(path: &Path) -> String {
+        std::fs::read_to_string(path).unwrap_or_else(|e| format!("{}: {e}", path.display()))
+    }
+
+    fn real_binaries() -> Vec<Option<SystemTime>> {
+        let paths = StatePaths::from_dir(PathBuf::from("unused"));
+        let dir = UpdateHost::current(paths).unwrap().install_dir;
+        UNIT.iter()
+            .map(|name| std::fs::metadata(dir.join(name)).ok()?.modified().ok())
+            .collect()
+    }
+}

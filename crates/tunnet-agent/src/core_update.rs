@@ -538,3 +538,151 @@ mod tests {
         assert!(ensure_upgrade_allowed(&current, &newer, false).is_ok());
     }
 }
+
+#[cfg(all(test, not(windows)))]
+mod activation_tests {
+    use sha2::{Digest, Sha256};
+    use tunnet_service::ServiceManager;
+
+    use super::*;
+    use crate::update_host::test_support::{TestInstall, write_unit};
+
+    const ARCHIVE: &[u8] = b"release archive";
+
+    fn release(platform: &str, arch: &str, environment: &str, asset: &str) -> CoreManifest {
+        CoreManifest {
+            schema_version: 1,
+            version: "99.0.0".into(),
+            api_version: tunnet_common::local_api::API_VERSION,
+            artifacts: vec![CoreArtifact {
+                platform: platform.into(),
+                arch: arch.into(),
+                environment: (!environment.is_empty()).then(|| environment.into()),
+                url: format!(
+                    "https://github.com/tunnetio/core/releases/download/v99.0.0/tunnet-headless-99.0.0-{asset}"
+                ),
+                sha256: hex::encode(Sha256::digest(ARCHIVE)),
+            }],
+        }
+    }
+
+    fn release_for_this_platform() -> CoreManifest {
+        let arch = std::env::consts::ARCH;
+        if cfg!(target_os = "macos") {
+            release("macos", arch, "", &format!("{arch}-apple-darwin.tar.gz"))
+        } else {
+            let env = if cfg!(target_env = "musl") {
+                "musl"
+            } else {
+                "gnu"
+            };
+            let asset = format!("{arch}-unknown-linux-{env}.tar.gz");
+            release("linux", arch, env, &asset)
+        }
+    }
+
+    /// Leaves the staging directory as `CoreUpdater::stage` does.
+    fn stage_release(paths: &StatePaths, manifest: &CoreManifest, archive: &[u8]) {
+        let stage = paths.update_staging_dir();
+        std::fs::create_dir_all(&stage).unwrap();
+        std::fs::write(
+            stage.join("core-manifest.json"),
+            serde_json::to_vec(manifest).unwrap(),
+        )
+        .unwrap();
+        let extension = manifest.artifacts[0].archive_format().extension();
+        std::fs::write(stage.join(format!("core.{extension}")), archive).unwrap();
+        write_unit(&stage.join("payload"), "new");
+    }
+
+    /// Stands in for the attestation lookup, which needs the network.
+    async fn matches_digest(
+        archive: &Path,
+        _: &CoreManifest,
+        artifact: &CoreArtifact,
+    ) -> anyhow::Result<()> {
+        let bytes = std::fs::read(archive)
+            .with_context(|| format!("open staged archive {}", archive.display()))?;
+        ensure!(hex::encode(Sha256::digest(bytes)) == artifact.sha256);
+        Ok(())
+    }
+
+    async fn loads_staged_archive(manifest: &CoreManifest) -> anyhow::Result<()> {
+        let install = TestInstall::new(ServiceManager::Systemd, "old");
+        stage_release(&install.paths(), manifest, ARCHIVE);
+        verify_staged(
+            &install.paths().update_staging_dir(),
+            manifest,
+            &manifest.artifacts[0],
+            matches_digest,
+        )
+        .await
+    }
+
+    #[tokio::test]
+    async fn a_staged_tarball_is_loaded() {
+        for (platform, arch, env, asset) in [
+            ("linux", "x86_64", "gnu", "x86_64-unknown-linux-gnu.tar.gz"),
+            ("macos", "aarch64", "", "aarch64-apple-darwin.tar.gz"),
+        ] {
+            loads_staged_archive(&release(platform, arch, env, asset))
+                .await
+                .unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn a_staged_zip_is_loaded() {
+        let manifest = release("windows", "x86_64", "msvc", "x86_64-pc-windows-msvc.zip");
+        loads_staged_archive(&manifest).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_staged_update_is_activated() {
+        let install = TestInstall::new(ServiceManager::Systemd, "old");
+        stage_release(&install.paths(), &release_for_this_platform(), ARCHIVE);
+
+        activate_staged(&install.host(), matches_digest)
+            .await
+            .unwrap();
+
+        assert_eq!(install.installed(), ["new", "new"]);
+        assert!(install.paths().update_pending_file().exists());
+    }
+
+    fn assert_not_activated(install: &TestInstall) {
+        assert_eq!(install.installed(), ["old", "old"]);
+        assert_eq!(install.service_calls(), []);
+        assert!(!install.paths().update_pending_file().exists());
+    }
+
+    #[tokio::test]
+    async fn an_archive_with_the_wrong_digest_is_not_activated() {
+        let install = TestInstall::new(ServiceManager::Systemd, "old");
+        stage_release(&install.paths(), &release_for_this_platform(), b"tampered");
+
+        // The digest is compared before the attestation lookup, so this never
+        // reaches the network.
+        let error = activate_staged(&install.host(), verify_release)
+            .await
+            .unwrap_err();
+
+        assert!(error.to_string().contains("SHA-256 mismatch"), "{error:#}");
+        assert_not_activated(&install);
+    }
+
+    #[tokio::test]
+    async fn an_archive_without_a_valid_attestation_is_not_activated() {
+        let install = TestInstall::new(ServiceManager::Systemd, "old");
+        stage_release(&install.paths(), &release_for_this_platform(), ARCHIVE);
+
+        let error = activate_staged(&install.host(), async |_: &Path, _: &_, _: &_| {
+            anyhow::bail!("no valid attestation")
+        })
+        .await
+        .unwrap_err();
+
+        assert_eq!(error.to_string(), "no valid attestation");
+        assert_not_activated(&install);
+    }
+}
