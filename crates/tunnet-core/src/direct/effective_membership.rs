@@ -53,6 +53,8 @@ impl<'a> EntryKey<'a> {
 /// Why one document entry was ignored. Never carries text from the entry.
 #[derive(Debug, thiserror::Error)]
 pub(super) enum EntryRejection {
+    #[error("stored content cannot be read")]
+    Unreadable,
     #[error("unrecognized key")]
     UnrecognizedKey,
     #[error("content is above the size limit")]
@@ -75,6 +77,15 @@ pub(super) fn parse_content<T: DeserializeOwned>(content: &[u8]) -> Result<T, En
     serde_json::from_slice(content).map_err(|_| EntryRejection::Malformed)
 }
 
+/// What the node knew before this derivation. The records are signed, so they
+/// face the same checks as one that was just read.
+#[derive(Debug, Default)]
+pub(super) struct HeldMembership {
+    pub epoch: u64,
+    pub revoked: HashSet<String>,
+    pub records: HashMap<String, SignedMemberRecord>,
+}
+
 /// Folds document entries, in any order, into an [`EffectiveMembership`].
 ///
 /// Holds only what the coordinator signed, so junk in the document does not
@@ -83,6 +94,8 @@ pub(super) struct MembershipDerivation<'a> {
     genesis: &'a Genesis,
     coordinator: &'a VerifyingKey,
     now: Timestamp,
+    #[expect(dead_code)]
+    held: HeldMembership,
     epoch: u64,
     revoked: HashSet<String>,
     /// Highest sequence per endpoint and grant epoch. The network epoch, which
@@ -100,19 +113,31 @@ pub(super) struct EffectiveMembership {
 }
 
 impl<'a> MembershipDerivation<'a> {
-    pub(super) fn new(genesis: &'a Genesis, coordinator: &'a VerifyingKey, now: Timestamp) -> Self {
+    pub(super) fn new(
+        genesis: &'a Genesis,
+        coordinator: &'a VerifyingKey,
+        now: Timestamp,
+        held: HeldMembership,
+    ) -> Self {
         Self {
             genesis,
             coordinator,
             now,
+            held,
             epoch: 0,
             revoked: HashSet::new(),
             records: HashMap::new(),
         }
     }
 
-    pub(super) fn add(&mut self, key: &[u8], content: &[u8]) -> Result<(), EntryRejection> {
-        match EntryKey::parse(key)? {
+    pub(super) fn add(
+        &mut self,
+        key: &[u8],
+        content: Result<&[u8], EntryRejection>,
+    ) -> Result<(), EntryRejection> {
+        let key = EntryKey::parse(key)?;
+        let content = content?;
+        match key {
             EntryKey::Epoch => self.add_epoch(content),
             EntryKey::Revocation(endpoint_id) => self.add_revocation(endpoint_id, content),
             EntryKey::Record(endpoint_id) => self.add_record(endpoint_id, content),
@@ -372,10 +397,15 @@ mod tests {
             &self,
             entries: impl IntoIterator<Item = &'e Entry>,
         ) -> (EffectiveMembership, usize) {
-            let mut derivation = MembershipDerivation::new(&self.genesis, &self.vk, self.now);
+            let mut derivation = MembershipDerivation::new(
+                &self.genesis,
+                &self.vk,
+                self.now,
+                HeldMembership::default(),
+            );
             let rejected = entries
                 .into_iter()
-                .filter(|(key, content)| derivation.add(key, content).is_err())
+                .filter(|(key, content)| derivation.add(key, Ok(content)).is_err())
                 .count();
             (derivation.finish(), rejected)
         }

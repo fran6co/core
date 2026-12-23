@@ -17,11 +17,6 @@ use super::effective_membership::EntryRejection;
 /// Largest content of one entry that a node publishes or reads.
 pub(super) const MAX_CONTENT_LEN: u64 = 256 * 1024;
 
-enum Content {
-    Loaded(Bytes),
-    Oversized,
-}
-
 pub(super) struct DocumentReader {
     doc: Doc,
     blobs: FsStore,
@@ -38,13 +33,14 @@ impl DocumentReader {
     }
 
     /// Hands the content of each entry whose key `select` accepts to `visit`,
-    /// one at a time. Entries that either rejects are skipped and logged; an
-    /// error means the local store could not be read.
+    /// one at a time, or the reason it was not loaded. Entries that either
+    /// rejects are skipped and logged; an error means the local store could
+    /// not be read.
     pub(super) async fn visit(
         &self,
         query: impl Into<Query>,
         select: impl Fn(&[u8]) -> Result<bool, EntryRejection>,
-        mut visit: impl FnMut(&[u8], &[u8]) -> Result<(), EntryRejection>,
+        mut visit: impl FnMut(&[u8], Result<&[u8], EntryRejection>) -> Result<(), EntryRejection>,
     ) -> anyhow::Result<()> {
         let entries = self
             .doc
@@ -56,8 +52,8 @@ impl DocumentReader {
             let entry = entry.context("read membership document entry")?;
             let outcome = match select(entry.key()) {
                 Ok(true) => match self.content(&entry).await? {
-                    Some(Content::Loaded(content)) => visit(entry.key(), &content),
-                    Some(Content::Oversized) => Err(EntryRejection::Oversized),
+                    Some(Ok(content)) => visit(entry.key(), Ok(&content)),
+                    Some(Err(rejection)) => visit(entry.key(), Err(rejection)),
                     None => continue,
                 },
                 Ok(false) => continue,
@@ -79,7 +75,7 @@ impl DocumentReader {
         self.visit(
             Query::all().key_exact(key),
             |_| Ok(true),
-            |_, content| visit(content),
+            |_, content| visit(content?),
         )
         .await
     }
@@ -87,7 +83,10 @@ impl DocumentReader {
     /// `None` while the content has not fully arrived; the docs event for its
     /// arrival triggers another read. The length claimed by the entry is its
     /// writer's choice, so only the size known to the blob store counts.
-    async fn content(&self, entry: &Entry) -> anyhow::Result<Option<Content>> {
+    async fn content(
+        &self,
+        entry: &Entry,
+    ) -> anyhow::Result<Option<Result<Bytes, EntryRejection>>> {
         let hash = entry.content_hash();
         let status = self
             .blobs
@@ -95,14 +94,16 @@ impl DocumentReader {
             .await
             .context("query membership entry content")?;
         match status {
-            BlobStatus::Complete { size } if size > MAX_CONTENT_LEN => Ok(Some(Content::Oversized)),
+            BlobStatus::Complete { size } if size > MAX_CONTENT_LEN => {
+                Ok(Some(Err(EntryRejection::Oversized)))
+            }
             BlobStatus::Complete { .. } => {
                 let content = self
                     .blobs
                     .get_bytes(hash)
                     .await
                     .context("read membership entry content")?;
-                Ok(Some(Content::Loaded(content)))
+                Ok(Some(Ok(content)))
             }
             BlobStatus::NotFound | BlobStatus::Partial { .. } => {
                 tracing::debug!(%hash, "membership entry content has not arrived yet");

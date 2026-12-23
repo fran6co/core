@@ -41,8 +41,8 @@ use crate::acl::AclEngine;
 use crate::direct::auth::AuthCache;
 use crate::direct::document_reader::{DocumentReader, MAX_CONTENT_LEN};
 use crate::direct::effective_membership::{
-    EPOCH_KEY, EffectiveMembership, EntryKey, EntryRejection, MembershipDerivation, PEERS_PREFIX,
-    REVOCATIONS_PREFIX, parse_content, verify_metadata_entry,
+    EPOCH_KEY, EffectiveMembership, EntryKey, EntryRejection, HeldMembership, MembershipDerivation,
+    PEERS_PREFIX, REVOCATIONS_PREFIX, parse_content, verify_metadata_entry,
 };
 use crate::direct::grants::{
     EpochRecord, Genesis, MEMBER_METADATA_SCHEMA_VERSION, MEMBER_SCHEMA_VERSION, MemberRole,
@@ -177,8 +177,23 @@ fn revocation_key(endpoint_id: &str) -> Bytes {
 
 #[derive(Debug, Clone)]
 struct StoredMember {
-    sequence: u64,
-    entry: MembershipEntry,
+    record: SignedMemberRecord,
+    ssh_host_key: Option<String>,
+}
+
+impl StoredMember {
+    fn entry(&self) -> MembershipEntry {
+        MembershipEntry {
+            endpoint_id: self.record.endpoint_id.clone(),
+            hostname: self.record.hostname.clone(),
+            ipv4: self.record.ipv4,
+            tags: self.record.tags.clone(),
+            joined_at: self.record.joined_at,
+            coordinator: self.record.coordinator,
+            status: self.record.status.clone(),
+            ssh_host_key: self.ssh_host_key.clone(),
+        }
+    }
 }
 
 fn is_newer_self_record(candidate: &SignedMemberRecord, current: &SignedMemberRecord) -> bool {
@@ -379,7 +394,7 @@ impl DocsMembership {
             .members
             .lock()
             .values()
-            .map(|m| m.entry.clone())
+            .map(StoredMember::entry)
             .collect();
         v.sort_by(|a, b| a.endpoint_id.cmp(&b.endpoint_id));
         v
@@ -693,14 +708,14 @@ impl DocsMembership {
             .members
             .lock()
             .get(&entry.endpoint_id)
-            .map_or(1, |m| m.sequence.saturating_add(1));
+            .map_or(1, |m| m.record.sequence.saturating_add(1));
         let record = self.build_record(entry, grant.clone(), sequence)?;
         self.write_member_record(&record).await?;
         self.inner.members.lock().insert(
             entry.endpoint_id.clone(),
             StoredMember {
-                sequence,
-                entry: entry.clone(),
+                record: record.clone(),
+                ssh_host_key: entry.ssh_host_key.clone(),
             },
         );
         Ok((grant, self.inner.content_key.clone(), record))
@@ -803,7 +818,6 @@ impl DocsMembership {
             .lock()
             .get_mut(&record.endpoint_id)
             .unwrap()
-            .entry
             .ssh_host_key = Some(key.to_string());
         Ok(())
     }
@@ -889,31 +903,27 @@ impl DocsMembership {
             .lock()
             .values()
             .filter(|m| {
-                m.entry.status != "kicked"
-                    && !existing_revoked.contains(&m.entry.endpoint_id)
-                    && !kicked_set.contains(m.entry.endpoint_id.as_str())
+                m.record.status != "kicked"
+                    && !existing_revoked.contains(&m.record.endpoint_id)
+                    && !kicked_set.contains(m.record.endpoint_id.as_str())
             })
             .cloned()
             .collect();
 
         // Publish re-issued survivor records before bumping meta/epoch so
         // peers that sync records first already hold valid new-epoch grants.
-        let mut reissued_sequences = Vec::with_capacity(survivors.len());
-        let mut new_self_record = None;
+        let mut reissued = Vec::with_capacity(survivors.len());
         for survivor in &survivors {
-            let role = if survivor.entry.coordinator {
+            let role = if survivor.record.coordinator {
                 MemberRole::Coordinator
             } else {
                 MemberRole::Member
             };
-            let grant = self.issue_grant_at_epoch(&survivor.entry.endpoint_id, role, new_epoch)?;
-            let next_sequence = survivor.sequence.saturating_add(1);
-            let record = self.build_record(&survivor.entry, grant, next_sequence)?;
+            let grant = self.issue_grant_at_epoch(&survivor.record.endpoint_id, role, new_epoch)?;
+            let next_sequence = survivor.record.sequence.saturating_add(1);
+            let record = self.build_record(&survivor.entry(), grant, next_sequence)?;
             self.write_member_record(&record).await?;
-            if survivor.entry.endpoint_id == self.inner.self_endpoint_id {
-                new_self_record = Some(record);
-            }
-            reissued_sequences.push((survivor.entry.endpoint_id.clone(), next_sequence));
+            reissued.push(record);
         }
 
         let epoch = sign_epoch(
@@ -932,14 +942,18 @@ impl DocsMembership {
                 revoked.insert((*endpoint_id).to_string());
             }
         }
+        let new_self_record = reissued
+            .iter()
+            .find(|record| record.endpoint_id == self.inner.self_endpoint_id)
+            .cloned();
         {
             let mut members = self.inner.members.lock();
             for endpoint_id in &targets {
                 members.remove(*endpoint_id);
             }
-            for (endpoint_id, sequence) in reissued_sequences {
-                if let Some(member) = members.get_mut(&endpoint_id) {
-                    member.sequence = sequence;
+            for record in reissued {
+                if let Some(member) = members.get_mut(&record.endpoint_id) {
+                    member.record = record;
                 }
             }
         }
@@ -981,7 +995,18 @@ impl DocsMembership {
 
         self.refresh_relay_config(&coord_vk).await?;
 
-        let mut derivation = MembershipDerivation::new(&genesis, &coord_vk, Timestamp::now());
+        let held = HeldMembership {
+            epoch: self.inner.network_epoch.load(Ordering::Relaxed),
+            revoked: self.inner.revoked.lock().clone(),
+            records: self
+                .inner
+                .members
+                .lock()
+                .iter()
+                .map(|(endpoint_id, member)| (endpoint_id.clone(), member.record.clone()))
+                .collect(),
+        };
+        let mut derivation = MembershipDerivation::new(&genesis, &coord_vk, Timestamp::now(), held);
         for query in [
             Query::all().key_exact(epoch_key()),
             Query::all().key_prefix(REVOCATIONS_PREFIX),
@@ -1020,7 +1045,7 @@ impl DocsMembership {
                     let EntryKey::Metadata(endpoint_id) = EntryKey::parse(key)? else {
                         return Err(EntryRejection::UnrecognizedKey);
                     };
-                    let candidate = verify_metadata_entry(network_id, endpoint_id, content)?;
+                    let candidate = verify_metadata_entry(network_id, endpoint_id, content?)?;
                     if metadata
                         .get(endpoint_id)
                         .is_none_or(|current| candidate.sequence > current.sequence)
@@ -1038,17 +1063,8 @@ impl DocsMembership {
             .map(|(endpoint_id, record)| {
                 let ssh_host_key = metadata.remove(&endpoint_id).map(|m| m.ssh_host_key);
                 let member = StoredMember {
-                    sequence: record.sequence,
-                    entry: MembershipEntry {
-                        endpoint_id: record.endpoint_id,
-                        hostname: record.hostname,
-                        ipv4: record.ipv4,
-                        tags: record.tags,
-                        joined_at: record.joined_at,
-                        coordinator: record.coordinator,
-                        status: "active".into(),
-                        ssh_host_key,
-                    },
+                    record,
+                    ssh_host_key,
                 };
                 (endpoint_id, member)
             })
@@ -1056,13 +1072,13 @@ impl DocsMembership {
         let mut addresses = HashMap::new();
         for member in map.values() {
             if let Some(other) =
-                addresses.insert(member.entry.ipv4, member.entry.endpoint_id.clone())
+                addresses.insert(member.record.ipv4, member.record.endpoint_id.clone())
             {
                 anyhow::bail!(
                     "duplicate signed member address {} for endpoints {} and {}",
-                    member.entry.ipv4,
+                    member.record.ipv4,
                     other,
-                    member.entry.endpoint_id
+                    member.record.endpoint_id
                 );
             }
         }
