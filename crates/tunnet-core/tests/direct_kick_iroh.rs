@@ -1168,3 +1168,24 @@ async fn damaged_junk_does_not_stop_a_node_from_starting() {
     assert_eq!(member_ids(&restarted), before);
     restarted.shutdown().await;
 }
+
+#[tokio::test]
+async fn members_survive_a_saved_epoch_ahead_of_the_document() {
+    let net = SharedDocument::new().await;
+    net.coord
+        .docs
+        .kick_peer(&net.bob.endpoint_id)
+        .await
+        .unwrap();
+    net.coord.docs.rebuild_from_doc().await.unwrap();
+    let before = member_ids(&net.coord);
+    assert_eq!(before.len(), 2);
+
+    // A node saves the epoch of its own re-issued record, which a removal
+    // writes before the epoch itself.
+    let restarted = net.restart(|state| state.network_epoch = 2).await;
+
+    assert_eq!(member_ids(&restarted), before);
+    assert_eq!(restarted.docs.network_epoch(), 1);
+    restarted.shutdown().await;
+}
