@@ -16,7 +16,7 @@ use kameo::error::{ActorStopReason, Infallible};
 use kameo::message::{Context, Message};
 use tunnet_common::ws::{ClientMsg, ServerMsg};
 use tunnet_core::ws_client::{ControlPlaneLink, ControlTransport};
-use tunnet_core::{CoreNode, StatePaths};
+use tunnet_core::{CoreNode, StatePaths, TransferTasks};
 use uuid::Uuid;
 
 use super::dataplane::{BringDown, DataPlaneActor};
@@ -64,6 +64,7 @@ pub struct ControlPlaneActor {
     forwarder: Option<super::OwnedTask>,
     heartbeat: Option<super::OwnedTask>,
     poller: Option<super::OwnedTask>,
+    transfers: TransferTasks,
     revisions: Arc<tunnet_core::sync::ManagedRevisions>,
 }
 
@@ -197,6 +198,7 @@ impl Actor for ControlPlaneActor {
         );
 
         let revisions = args.node.revisions.clone();
+        let transfers = TransferTasks::new(args.node.send.clone());
         // Route serve/send reports through this transport (overwrites the dead
         // bootstrap senders; bootstrap spawns no transport task).
         #[cfg(feature = "local-api")]
@@ -221,6 +223,7 @@ impl Actor for ControlPlaneActor {
             forwarder: Some(forwarder),
             heartbeat: Some(heartbeat),
             poller: Some(poller),
+            transfers,
             revisions,
         })
     }
@@ -246,6 +249,7 @@ impl Actor for ControlPlaneActor {
         if let Some(task) = self.poller.take() {
             task.shutdown().await;
         }
+        self.transfers.stop().await;
         // The transport task may have been aborted (failure path) without
         // marking the link: never leave a stale connected=true behind for
         // the next incarnation or the status read model.
@@ -264,7 +268,7 @@ impl ControlPlaneActor {
         }
     }
 
-    async fn handle_server(&self, msg: ServerMsg) {
+    async fn handle_server(&mut self, msg: ServerMsg) {
         let node = self.cfg.node.clone();
         match msg {
             ServerMsg::Snapshot(snap) => {
@@ -300,7 +304,6 @@ impl ControlPlaneActor {
                         tracing::warn!(%error, "snapshot cache write failed");
                     }
                     let network_version = m.version;
-                    let client_tx = self.client_tx.clone();
                     let policy = m.agent_policy.clone();
                     let paths = self.cfg.paths.clone();
                     let store = node.effective_config.clone();
@@ -345,12 +348,10 @@ impl ControlPlaneActor {
                             .flatten()
                             .unwrap_or_default();
                         let effective = store.apply_remote(&local, policy);
-                        let _ = client_tx
-                            .send(ClientMsg::EffectiveConfigReport {
-                                config: effective,
-                                reported_at: jiff::Timestamp::now(),
-                            })
-                            .await;
+                        self.send_client(ClientMsg::EffectiveConfigReport {
+                            config: effective,
+                            reported_at: jiff::Timestamp::now(),
+                        });
                     }
                     if let Some(dataplane_actor) = &self.cfg.dataplane_actor {
                         let _ = dataplane_actor.ask(super::dataplane::BringUp).await;
@@ -651,7 +652,6 @@ impl ControlPlaneActor {
                 message,
             } => {
                 let mgr = node.send.clone();
-                let tx = self.client_tx.clone();
                 tokio::spawn(async move {
                     if let Err(e) = mgr
                         .send_file_with_id(
@@ -663,35 +663,15 @@ impl ControlPlaneActor {
                         .await
                     {
                         tracing::warn!(?e, %transfer_id, "SendFile failed");
-                        let _ = tx
-                            .send(ClientMsg::TransferFailed {
-                                transfer_id,
-                                error: e.to_string(),
-                                rejected: false,
-                            })
-                            .await;
+                        mgr.report_unsent(transfer_id, e.to_string());
                     }
                 });
             }
-            ServerMsg::AcceptTransfer { transfer_id } => {
-                let mgr = node.send.clone();
-                tokio::spawn(async move {
-                    if let Err(e) = mgr.accept_pending(&transfer_id).await {
-                        tracing::warn!(?e, %transfer_id, "AcceptTransfer failed");
-                    }
-                });
-            }
+            ServerMsg::AcceptTransfer { transfer_id } => self.transfers.accept(&transfer_id),
             ServerMsg::RejectTransfer {
                 transfer_id,
                 reason,
-            } => {
-                let mgr = node.send.clone();
-                tokio::spawn(async move {
-                    if let Err(e) = mgr.reject_pending(&transfer_id, reason).await {
-                        tracing::warn!(?e, %transfer_id, "RejectTransfer failed");
-                    }
-                });
-            }
+            } => self.transfers.reject(&transfer_id, reason),
             ServerMsg::SetSendConsent {
                 mode,
                 inbox_path,
@@ -812,9 +792,12 @@ impl Message<SendHeartbeat> for ControlPlaneActor {
             bytes_tx,
             bytes_rx,
         });
-        let bytes = self.cfg.node.tunnel_pool.cloud_relay_meter().take();
-        if bytes > 0 {
-            self.send_client(ClientMsg::CloudRelayUsage { bytes });
+        // Usage that cannot be reported now stays in the meter.
+        if let Ok(room) = self.client_tx.try_reserve() {
+            let bytes = self.cfg.node.tunnel_pool.cloud_relay_meter().take();
+            if bytes > 0 {
+                room.send(ClientMsg::CloudRelayUsage { bytes });
+            }
         }
     }
 }
@@ -1076,6 +1059,250 @@ mod tests {
             .expect("the command is handled");
 
         assert_eq!((send.config(), send.inbox_path()), before);
+        control.stop_gracefully().await.unwrap();
+        control.wait_for_shutdown().await;
+    }
+
+    /// A member that offers files and never serves them.
+    struct SilentSender {
+        endpoint: iroh::Endpoint,
+        offers: Vec<(iroh::endpoint::SendStream, iroh::endpoint::RecvStream)>,
+        receiver: iroh::protocol::Router,
+        _silence: tokio_util::task::AbortOnDropHandle<()>,
+    }
+
+    impl SilentSender {
+        async fn join(node: &CoreNode) -> Self {
+            let endpoint = iroh::Endpoint::builder(iroh::endpoint::presets::Minimal)
+                .alpns(vec![iroh_blobs::ALPN.to_vec()])
+                .bind()
+                .await
+                .unwrap();
+            let listening = endpoint.clone();
+            let silence = tokio::spawn(async move {
+                let mut held = Vec::new();
+                while let Some(incoming) = listening.accept().await {
+                    held.push(incoming.await);
+                }
+            });
+            let known = iroh::address_lookup::memory::MemoryLookup::new();
+            known.add_endpoint_info(endpoint.addr());
+            node.endpoint.address_lookup().unwrap().add(known);
+            node.routes.replace_network(
+                Uuid::nil(),
+                &[tunnet_common::PeerEntry {
+                    ip: "10.9.0.2".parse().unwrap(),
+                    endpoint_id: endpoint.id().to_string(),
+                    hostname: "sender".into(),
+                    tags: vec![],
+                    ssh_host_key: None,
+                }],
+                &tunnet_common::DnsConfig::default(),
+                "test",
+                &node.endpoint_id_hex(),
+                1,
+            );
+            let offers = crate::accept::SendOfferHandler {
+                send: node.send.clone(),
+            };
+            Self {
+                endpoint,
+                offers: Vec::new(),
+                receiver: iroh::protocol::Router::builder(node.endpoint.clone())
+                    .accept(tunnet_common::SEND_ALPN, offers)
+                    .spawn(),
+                _silence: tokio_util::task::AbortOnDropHandle::new(silence),
+            }
+        }
+
+        async fn offer(&mut self, transfer_id: &str) {
+            use tunnet_common::send::{SendBlobFormat, SendWireMsg, TransferOffer};
+
+            let receiver = self.receiver.endpoint();
+            let sockets = receiver.bound_sockets();
+            let port = sockets.iter().find(|s| s.is_ipv4()).unwrap().port();
+            let address = iroh::EndpointAddr::new(receiver.id())
+                .with_ip_addr((std::net::Ipv4Addr::LOCALHOST, port).into());
+            let conn = self
+                .endpoint
+                .connect(address, tunnet_common::SEND_ALPN)
+                .await
+                .unwrap();
+            let (mut send, recv) = conn.open_bi().await.unwrap();
+            let offer = SendWireMsg::Offer(TransferOffer {
+                transfer_id: transfer_id.into(),
+                hash: "5a".repeat(32),
+                format: SendBlobFormat::Blob,
+                file_name: "photo.jpg".into(),
+                size: 6,
+                sender_endpoint_id: self.endpoint.id().to_string(),
+                message: None,
+                is_directory: false,
+            });
+            let offer = offer.encode().unwrap();
+            let len = u32::try_from(offer.len()).unwrap();
+            send.write_all(&len.to_be_bytes()).await.unwrap();
+            send.write_all(&offer).await.unwrap();
+            self.offers.push((send, recv));
+        }
+    }
+
+    /// This node is alone in its network.
+    fn empty_snapshot() -> tunnet_common::EndpointSnapshot {
+        let membership = tunnet_common::NetworkMembershipSnapshot {
+            network_id: Uuid::nil(),
+            network_name: "test".into(),
+            assigned_ipv4: "10.9.0.1".parse().unwrap(),
+            prefix: 24,
+            mtu: 1280,
+            ipv4_peers: vec![],
+            subnet_routes: vec![],
+            hostname_routes: vec![],
+            dns: Default::default(),
+            exit_nodes: vec![],
+            device_profile: Default::default(),
+            active_serves: vec![],
+            tunnel_config: vec![],
+            self_tags: vec![],
+            self_hostname: "test-host".into(),
+            policy: Default::default(),
+            gossip_bootstrap: vec![],
+            gossip_topic_hex: String::new(),
+            agent_policy: Default::default(),
+            version: 2,
+        };
+        tunnet_common::EndpointSnapshot {
+            ipv6_enabled: false,
+            tenant_ipv6: None,
+            memberships: vec![membership],
+            network_revisions: Default::default(),
+            ipv6_peers: vec![],
+            org_policy: Default::default(),
+            policy_verifying_key: None,
+            agent_policy: Default::default(),
+            connectivity_relays: vec![],
+            connectivity_relay_fallback: Default::default(),
+            org_ca_pem: None,
+            labels: Default::default(),
+            expires_at: None,
+            version: 2,
+        }
+    }
+
+    async fn wait_for_offers(node: &CoreNode, count: usize) {
+        tokio::time::timeout(Duration::from_secs(20), async {
+            while node.send.list_pending().len() < count {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the offers arrive");
+    }
+
+    #[tokio::test]
+    async fn relay_usage_that_cannot_be_reported_stays_in_the_meter() {
+        let (node, _tmp) = test_node().await;
+        let control = ControlPlaneActor::spawn_with_mailbox(
+            test_args(node.clone()).await,
+            kameo::mailbox::bounded(super::super::CONTROL_MAILBOX),
+        );
+        for nonce in 0..200 {
+            let report = ForwardClientMsg(ClientMsg::Pong { nonce });
+            control.ask(report).await.unwrap();
+        }
+        let meter = node.tunnel_pool.cloud_relay_meter();
+        meter.record(1234);
+
+        control.ask(SendHeartbeat).await.unwrap();
+
+        assert_eq!(meter.take(), 1234);
+        control.stop_gracefully().await.unwrap();
+        control.wait_for_shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn the_actor_does_not_wait_for_room_to_report() {
+        let (node, _tmp) = test_node().await;
+        let _sender = SilentSender::join(&node).await;
+        let control = ControlPlaneActor::spawn_with_mailbox(
+            test_args(node.clone()).await,
+            kameo::mailbox::bounded(super::super::CONTROL_MAILBOX),
+        );
+        for nonce in 0..200 {
+            let report = ForwardClientMsg(ClientMsg::Pong { nonce });
+            control.ask(report).await.unwrap();
+        }
+
+        let snapshot = ServerMsg::Snapshot(Box::new(empty_snapshot()));
+        let applied = control.ask(InboundServerMsg(snapshot));
+        tokio::time::timeout(Duration::from_secs(20), async { applied.await })
+            .await
+            .expect("the actor applies the snapshot")
+            .unwrap();
+
+        assert!(node.routes.lookup_hostname("sender").is_none());
+        control.stop_gracefully().await.unwrap();
+        control.wait_for_shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn accepted_transfers_end_with_the_actor() {
+        let (node, _tmp) = test_node().await;
+        let mut sender = SilentSender::join(&node).await;
+        sender.offer("photo").await;
+        wait_for_offers(&node, 1).await;
+        let control = ControlPlaneActor::spawn_with_mailbox(
+            test_args(node.clone()).await,
+            kameo::mailbox::bounded(super::super::CONTROL_MAILBOX),
+        );
+        let accept = ServerMsg::AcceptTransfer {
+            transfer_id: "photo".into(),
+        };
+        control.ask(InboundServerMsg(accept)).await.unwrap();
+
+        control.stop_gracefully().await.unwrap();
+        control.wait_for_shutdown().await;
+
+        let ended = node.send.list_history().pop().expect("it has ended");
+        assert_eq!(ended.status, tunnet_core::TransferStatus::Failed);
+        assert_eq!(ended.error.as_deref(), Some("the transfer was interrupted"));
+    }
+
+    #[tokio::test]
+    async fn the_actor_takes_a_limited_number_of_transfers_at_once() {
+        const LIMIT: usize = 64;
+        let (node, _tmp) = test_node().await;
+        let mut sender = SilentSender::join(&node).await;
+        let ids: Vec<_> = (0..LIMIT + 3).map(|index| index.to_string()).collect();
+        for id in &ids {
+            sender.offer(id).await;
+        }
+        wait_for_offers(&node, ids.len()).await;
+        let control = ControlPlaneActor::spawn_with_mailbox(
+            test_args(node.clone()).await,
+            kameo::mailbox::bounded(super::super::CONTROL_MAILBOX),
+        );
+
+        for transfer_id in ids.clone() {
+            let accept = ServerMsg::AcceptTransfer { transfer_id };
+            control.ask(InboundServerMsg(accept)).await.unwrap();
+        }
+        assert_eq!(node.send.list_pending().len(), 3);
+
+        // Refusing still works, and ends them at once.
+        for transfer_id in ids {
+            let reason = None;
+            let reject = ServerMsg::RejectTransfer {
+                transfer_id,
+                reason,
+            };
+            control.ask(InboundServerMsg(reject)).await.unwrap();
+        }
+        let ended = node.send.list_history();
+        assert_eq!(ended.len(), 3);
+        for transfer in ended {
+            assert_eq!(transfer.status, tunnet_core::TransferStatus::Rejected);
+        }
         control.stop_gracefully().await.unwrap();
         control.wait_for_shutdown().await;
     }

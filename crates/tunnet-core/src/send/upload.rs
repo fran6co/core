@@ -22,7 +22,7 @@ use uuid::Uuid;
 
 use super::disk::{DiskClaim, DiskLedger, DiskSpace, NoRoom, disk_space};
 use super::inbox::{DaemonDir, InboxError, ProcessRights, Readers, prepare_private};
-use super::received_name::{NameRules, UnsafeName, check_received_name};
+use super::received_name::{NameRules, UnsafeName, check_received_name, shortened};
 use super::{SendManager, TransferRecord};
 use crate::state::StatePaths;
 
@@ -220,7 +220,7 @@ impl UploadArea {
 
 fn check_name(name: &str) -> Result<(), UploadError> {
     check_received_name(name, NameRules::LOCAL).map_err(|reason| UploadError::UnsafeName {
-        name: name.into(),
+        name: shortened(name),
         reason,
     })
 }
@@ -344,7 +344,7 @@ impl StagedUpload {
         if before.is_some_and(|(before, _)| before.contains(&name))
             || after.is_some_and(|(after, _)| name.contains(after))
         {
-            return Err(UploadError::ConflictingName(name.0));
+            return Err(UploadError::ConflictingName(shortened(&name.0)));
         }
         let index = self.file_count;
         self.names.insert(name, StagedFile { index, size });

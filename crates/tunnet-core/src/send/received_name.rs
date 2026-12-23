@@ -36,6 +36,17 @@ pub enum UnsafeName {
     TrailingDotOrSpace,
 }
 
+/// How much of a name a reason quotes. A peer can send one of any length.
+const MAX_QUOTED_CHARS: usize = 100;
+
+/// The start of `name`, for a reason or a log.
+pub(crate) fn shortened(name: &str) -> String {
+    match name.char_indices().nth(MAX_QUOTED_CHARS) {
+        Some((end, _)) => format!("{}…", &name[..end]),
+        None => name.into(),
+    }
+}
+
 /// Checks a `/`-separated name received from a peer, relative to the directory
 /// it will be created in.
 pub(crate) fn check_received_name(name: &str, rules: NameRules) -> Result<(), UnsafeName> {
@@ -101,6 +112,15 @@ mod tests {
     use rstest::rstest;
 
     use super::*;
+
+    #[rstest]
+    #[case::ordinary("été.jpg".into(), "été.jpg".into())]
+    #[case::just_short_enough("é".repeat(100), "é".repeat(100))]
+    #[case::one_too_many("é".repeat(101), format!("{}…", "é".repeat(100)))]
+    #[case::uneven(format!("x{}", "🗻".repeat(500)), format!("x{}…", "🗻".repeat(99)))]
+    fn a_long_name_is_cut_between_two_characters(#[case] name: String, #[case] quoted: String) {
+        assert_eq!(shortened(&name), quoted);
+    }
 
     #[rstest]
     #[case::plain("photo.jpg", true, true)]
