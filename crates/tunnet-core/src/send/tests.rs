@@ -11,6 +11,7 @@ use super::*;
 use crate::acl::SelfIdentity;
 use crate::state::StatePaths;
 
+mod interrupted;
 mod names;
 mod refusals;
 mod reports;
