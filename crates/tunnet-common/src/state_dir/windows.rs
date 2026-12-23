@@ -1,9 +1,10 @@
 //! Closes the state directory to ordinary accounts.
 
+use std::ffi::OsString;
 use std::fs::{File, OpenOptions};
 use std::io;
 use std::os::windows::fs::OpenOptionsExt;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf, Prefix};
 
 use uuid::Uuid;
 use windows::Win32::Storage::FileSystem::{
@@ -84,7 +85,7 @@ pub fn protect_programs(dir: &Path) -> Result<Vec<SetAside>, ProtectError> {
 /// free. For use where [`protect`] may have failed.
 pub fn may_use(dir: &Path, name: &str) -> bool {
     let nobody = Administrators::default();
-    let look = |path: &Path| look_at(&open_itself(path, Default::default())?);
+    let look = |path: &Path| look_at(&open_itself(&exact(path), Default::default())?);
     let Ok(state_dir) = look(dir) else {
         return false;
     };
@@ -112,6 +113,10 @@ pub fn may_use(dir: &Path, name: &str) -> bool {
 ///
 /// The owner of an entry could at most move it out of the state directory.
 struct StateDir {
+    /// Its path as people know it.
+    shown: PathBuf,
+    /// Its path with a prefix that makes Windows take every name below as it is.
+    /// Otherwise it opens the device for `nul`, and `name` for `name.`.
     root: PathBuf,
     /// Nobody can rename the directory while this is open.
     file: File,
@@ -121,15 +126,16 @@ struct StateDir {
     /// Why the members of Administrators are not known, if so.
     unknown_members: Option<io::Error>,
     set_aside: Vec<SetAside>,
-    /// Where this run moves things.
+    /// Where this run moves things, relative to the state directory.
     area: Option<PathBuf>,
     _rights: BackupRights,
 }
 
 impl StateDir {
     fn close(dir: &Path) -> Result<Self, ProtectError> {
-        let root = std::path::absolute(dir).map_err(ProtectError::io(dir))?;
-        let error = || ProtectError::io(&root);
+        let shown = std::path::absolute(dir).map_err(ProtectError::io(dir))?;
+        let root = exact(&shown);
+        let error = || ProtectError::io(&shown);
         let rights = BackupRights::acquire().map_err(error())?;
         if let Some(parent) = root.parent() {
             std::fs::create_dir_all(parent).map_err(error())?;
@@ -152,12 +158,12 @@ impl StateDir {
         };
         if let Some(why) = entry.distrust_as_state_dir(&administrators) {
             if let Some(unknown) = unknown_members.take() {
-                return Err(ProtectError::io(&root)(unknown));
+                return Err(ProtectError::io(&shown)(unknown));
             }
-            return Err(ProtectError::Distrusted { dir: root, why });
+            return Err(ProtectError::Distrusted { dir: shown, why });
         }
         if entry.kind != Kind::Directory {
-            return Err(ProtectError::NotADirectory(root));
+            return Err(ProtectError::NotADirectory(shown));
         }
         let protection = entry.protection(&administrators);
         if !close_dir(
@@ -170,9 +176,10 @@ impl StateDir {
         .map_err(error())?
         {
             let why = Distrust::Link;
-            return Err(ProtectError::Distrusted { dir: root, why });
+            return Err(ProtectError::Distrusted { dir: shown, why });
         }
         Ok(Self {
+            shown,
             root,
             file,
             protection,
@@ -186,16 +193,16 @@ impl StateDir {
 
     fn examine_everything(&mut self) -> Result<(), ProtectError> {
         let names = names_in(&self.root, Path::new(""));
-        self.examine(names.map_err(ProtectError::io(&self.root))?)?;
+        self.examine(names.map_err(ProtectError::io(&self.shown))?)?;
         for name in CLIENT_DIRS {
             let dir = self.root.join(name);
             descriptor(&access(Readers::Everyone, Kind::Directory))
                 .and_then(|descriptor| descriptor.create_dir(&dir))
-                .map_err(ProtectError::io(&dir))?;
+                .map_err(ProtectError::io(&self.shown.join(name)))?;
         }
         descriptor(&state_dir_access(Protection::Complete))
             .and_then(|descriptor| descriptor.replace_all(&self.file))
-            .map_err(ProtectError::io(&self.root))
+            .map_err(ProtectError::io(&self.shown))
     }
 
     /// Closes the entries with these names, relative to the state directory, and
@@ -206,19 +213,25 @@ impl StateDir {
         waiting.push(SET_ASIDE_DIR.into());
         while let Some(relative) = waiting.pop() {
             let path = self.root.join(&relative);
-            let file = match open_itself(&path, WRITE_DAC | WRITE_OWNER) {
+            let shown = self.shown.join(&relative);
+            let opened = open_itself(&path, WRITE_DAC | WRITE_OWNER)
+                .and_then(|file| Ok((look_at(&file)?, file)));
+            let (entry, file) = match opened {
+                Ok(opened) => opened,
                 // A running daemon deletes files.
                 Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
-                file => file.map_err(ProtectError::io(&path))?,
+                Err(error) => {
+                    self.move_away(relative, Distrust::Unreadable(error.to_string()))?;
+                    continue;
+                }
             };
-            let entry = look_at(&file).map_err(ProtectError::io(&path))?;
             if let Some(why) = entry.distrust(&relative, self.protection, &self.administrators) {
                 drop(file);
                 // Its owner may well be an administrator.
                 if matches!(why, Distrust::BelongsTo(_))
                     && let Some(unknown) = self.unknown_members.take()
                 {
-                    return Err(ProtectError::io(&path)(unknown));
+                    return Err(ProtectError::io(&shown)(unknown));
                 }
                 self.move_away(relative, why)?;
                 continue;
@@ -230,7 +243,7 @@ impl StateDir {
             } else {
                 close(&file, &entry, &wanted).map(|()| true)
             };
-            if !closed.map_err(ProtectError::io(&path))? {
+            if !closed.map_err(ProtectError::io(&shown))? {
                 drop(file);
                 self.move_away(relative, Distrust::Link)?;
                 continue;
@@ -238,7 +251,7 @@ impl StateDir {
             if entry.kind == Kind::Directory && is_examined_inside(&relative) {
                 match names_in(&self.root, &relative) {
                     Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-                    names => waiting.extend(names.map_err(ProtectError::io(&path))?),
+                    names => waiting.extend(names.map_err(ProtectError::io(&shown))?),
                 }
             }
         }
@@ -248,17 +261,16 @@ impl StateDir {
     /// Moves an entry to where nothing uses it. It stays on the same disk, so
     /// this takes no space.
     fn move_away(&mut self, relative: PathBuf, why: Distrust) -> Result<(), ProtectError> {
-        let path = self.root.join(&relative);
-        match self.try_move_away(&path, &relative) {
+        match self.try_move_away(&relative) {
             Ok(Some(to)) => self.set_aside.push(SetAside {
                 entry: relative,
-                to,
+                to: self.shown.join(to),
                 why,
             }),
             Ok(None) => {}
             Err(error) => {
                 return Err(ProtectError::Stuck {
-                    entry: path,
+                    entry: self.shown.join(relative),
                     why,
                     error,
                 });
@@ -267,34 +279,55 @@ impl StateDir {
         Ok(())
     }
 
-    /// `None` if it is gone, because its owner moved it elsewhere.
-    fn try_move_away(&mut self, path: &Path, relative: &Path) -> io::Result<Option<PathBuf>> {
+    /// Returns where it is now, relative to the state directory. `None` if it is
+    /// gone, because its owner moved it elsewhere.
+    fn try_move_away(&mut self, relative: &Path) -> io::Result<Option<PathBuf>> {
         // Its name may be the one of the directory that it has to be moved to.
         let unused = self.root.join(Uuid::new_v4().to_string());
-        match std::fs::rename(path, &unused) {
+        match std::fs::rename(self.root.join(relative), &unused) {
             Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
             renamed => renamed?,
         }
         let to = self.area()?.join(relative);
-        if let Some(parent) = to.parent() {
+        let path = self.root.join(&to);
+        if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)?;
         }
-        std::fs::rename(&unused, &to)?;
+        std::fs::rename(&unused, &path)?;
         Ok(Some(to))
     }
 
     fn area(&mut self) -> io::Result<&Path> {
         if self.area.is_none() {
-            let all = self.root.join(SET_ASIDE_DIR);
             let closed = access(Readers::Administrators, Kind::Directory);
             // One that existed was examined before anything else.
-            descriptor(&closed)?.create_dir(&all)?;
-            let area = all.join(Uuid::new_v4().to_string());
-            std::fs::create_dir(&area)?;
+            descriptor(&closed)?.create_dir(&self.root.join(SET_ASIDE_DIR))?;
+            let area = Path::new(SET_ASIDE_DIR).join(Uuid::new_v4().to_string());
+            std::fs::create_dir(self.root.join(&area))?;
             self.area = Some(area);
         }
         Ok(self.area.as_deref().expect("was just set"))
     }
+}
+
+/// An absolute path in the form that Windows does not interpret.
+fn exact(path: &Path) -> PathBuf {
+    let Some(Component::Prefix(prefix)) = path.components().next() else {
+        return path.into();
+    };
+    let mut exact = OsString::from(r"\\?\");
+    match prefix.kind() {
+        Prefix::Disk(_) => exact.push(path),
+        Prefix::UNC(server, share) => {
+            for part in [r"UNC\".as_ref(), server, r"\".as_ref(), share] {
+                exact.push(part);
+            }
+            let rest = path.components().skip(1).collect::<PathBuf>();
+            exact.push(rest);
+        }
+        _ => return path.into(),
+    }
+    exact.into()
 }
 
 /// The names in the directory `relative`, with that before them.

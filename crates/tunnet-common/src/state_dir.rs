@@ -25,6 +25,7 @@ pub const SYSTEM: &str = "S-1-5-18";
 /// The SID of the Administrators group.
 pub const ADMINISTRATORS: &str = "S-1-5-32-544";
 const USERS: &str = "S-1-5-32-545";
+const EVERYONE: &str = "S-1-1-0";
 /// These two stand for the owner of the file, whoever that is.
 const OWNER_RIGHTS: &str = "S-1-3-4";
 const CREATOR_OWNER: &str = "S-1-3-0";
@@ -341,7 +342,8 @@ pub fn access(readers: Readers, kind: Kind) -> Vec<Grant> {
 }
 
 /// Reads an entry of an access list: `None` if it allows nothing. `kind` and
-/// `flags` come from its header.
+/// `flags` come from its header. An owner can put any type of entry on a file.
+/// One that is not known counts as allowing everyone everything.
 pub fn read_grant(
     kind: u8,
     flags: u8,
@@ -355,9 +357,7 @@ pub fn read_grant(
         return Ok(None);
     }
     if !ALLOW.contains(&kind) {
-        return Err(std::io::Error::other(format!(
-            "unknown type {kind} in an access list"
-        )));
+        return Ok(Some(grant(EVERYONE, EVERYTHING, 0)));
     }
     let (rights, to) = rights_and_sid()?;
     Ok(Some(Grant { to, rights, flags }))
