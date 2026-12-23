@@ -96,11 +96,18 @@ pub struct InboxPolicy {
 }
 
 impl InboxPolicy {
-    pub fn new(rights: ProcessRights, _paths: &StatePaths) -> Self {
+    pub fn new(rights: ProcessRights, paths: &StatePaths) -> Self {
+        let default = match rights {
+            ProcessRights::Privileged => {
+                let inbox = paths.inbox_dir();
+                std::path::absolute(&inbox).unwrap_or(inbox)
+            }
+            ProcessRights::Ordinary => home_inbox(),
+        };
         Self {
             rights,
             rules: InboxRules::LOCAL,
-            default: home_inbox(),
+            default,
             #[cfg(unix)]
             look: unix::look,
         }
@@ -135,13 +142,13 @@ impl InboxPolicy {
         if self.rules == InboxRules::Windows && inbox.is_some() {
             return Err(InboxError::NotTheDefault(self.default.clone()));
         }
-        let inbox = inbox.unwrap_or(&self.default);
         #[cfg(unix)]
-        return unix::prepare(inbox, self.look);
+        return match inbox {
+            Some(inbox) => unix::prepare(inbox, self.look),
+            None => unix::prepare_default(&self.default, self.look),
+        };
         #[cfg(windows)]
-        std::fs::create_dir_all(inbox)
-            .map(|()| inbox.to_path_buf())
-            .map_err(InboxError::io(inbox))
+        windows::prepare_default(&self.default)
     }
 
     /// Reads owners and modes through `look`, so that a test can pass for root.

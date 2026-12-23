@@ -143,6 +143,14 @@ pub(super) fn prepare(inbox: &Path, look: Look) -> Result<PathBuf, InboxError> {
     }
 }
 
+/// Like [`prepare`], but the daemon owns its default inbox and never made it a link.
+pub(super) fn prepare_default(inbox: &Path, look: Look) -> Result<PathBuf, InboxError> {
+    if std::fs::symlink_metadata(inbox).is_ok_and(|meta| meta.is_symlink()) {
+        return Err(InboxError::Link(inbox.to_path_buf()));
+    }
+    prepare(inbox, look)
+}
+
 /// Succeeds if something else took the name first; the caller looks at it again.
 fn create_directory(dir: &Path) -> io::Result<()> {
     match std::fs::DirBuilder::new().mode(INBOX_MODE).create(dir) {
