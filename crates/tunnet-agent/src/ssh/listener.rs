@@ -22,12 +22,24 @@ pub struct SshBinding {
     pub policy: BindingPolicy,
 }
 
-pub async fn spawn_ssh_listener(
+/// The running embedded SSH server.
+pub struct SshServer {
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl SshServer {
+    pub async fn stop(self) {
+        self.task.abort();
+        self.task.await.ok();
+    }
+}
+
+pub async fn start_ssh_server(
     bindings: Vec<SshBinding>,
     intercept: SshIntercept,
     paths: &StatePaths,
     deps: SshServeDeps,
-) -> anyhow::Result<tokio::task::JoinHandle<()>> {
+) -> anyhow::Result<SshServer> {
     anyhow::ensure!(!bindings.is_empty(), "no SSH bindings");
     let host_key = load_or_create_host_key(paths)?;
     intercept.set(bindings.iter().map(|b| b.mesh_ip).collect());
@@ -45,7 +57,7 @@ pub async fn spawn_ssh_listener(
         listeners.push((listener, binding));
     }
 
-    let handle = tokio::spawn(async move {
+    let task = tokio::spawn(async move {
         for (listener, binding) in listeners {
             let deps = deps.clone();
             let host_key = host_key.clone();
@@ -92,5 +104,5 @@ pub async fn spawn_ssh_listener(
             });
         }
     });
-    Ok(handle)
+    Ok(SshServer { task })
 }

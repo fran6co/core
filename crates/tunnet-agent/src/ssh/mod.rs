@@ -19,7 +19,7 @@ mod tee;
 
 pub use host_key::host_pubkey_openssh;
 pub use intercept::{SshIntercept, rewrite_inbound, rewrite_inbound_needed, rewrite_outbound};
-pub use listener::{SshBinding, spawn_ssh_listener};
+pub use listener::{SshBinding, SshServer, start_ssh_server};
 pub use server::SshServeDeps;
 pub use session_child::maybe_run;
 

@@ -44,6 +44,8 @@ use crate::ssh::bindings_from_runtime;
 /// Live mesh: actor tree, node, and the pieces a host needs to observe or drain.
 pub(crate) struct MeshSession {
     supervisor: kameo::actor::ActorRef<AgentSupervisor>,
+    #[cfg(feature = "ssh")]
+    ssh: Option<crate::ssh::SshServer>,
     /// They hold sockets that the next mesh needs, or never end by themselves.
     background: Vec<JoinHandle<()>>,
     dns_controller: Option<Arc<DnsController>>,
@@ -65,6 +67,10 @@ impl MeshSession {
     }
 
     pub(crate) async fn drain(self) {
+        #[cfg(feature = "ssh")]
+        if let Some(ssh) = self.ssh {
+            ssh.stop().await;
+        }
         drain(
             self.supervisor,
             self.background,
@@ -641,7 +647,7 @@ async fn compose_mesh(
         .to_string();
 
     #[cfg(feature = "ssh")]
-    background.extend({
+    let ssh = {
         let recording_store =
             match crate::recorder::RecordingStore::open(node.paths.recordings_dir()) {
                 Ok(s) => Some(Arc::new(s)),
@@ -666,11 +672,11 @@ async fn compose_mesh(
         };
         let bindings =
             bindings_from_runtime(&node, is_direct, network_id, &network_name, &agent_cfg);
-        let ssh_handle = if bindings.is_empty() {
+        let ssh = if bindings.is_empty() {
             tracing::info!("embedded SSH disabled (no enabled network bindings)");
             None
         } else {
-            match crate::ssh::spawn_ssh_listener(
+            match crate::ssh::start_ssh_server(
                 bindings,
                 ssh_intercept.clone(),
                 &node.paths,
@@ -678,7 +684,7 @@ async fn compose_mesh(
             )
             .await
             {
-                Ok(handle) => Some(handle),
+                Ok(ssh) => Some(ssh),
                 Err(e) => {
                     tracing::error!(?e, "failed to start SSH listener");
                     None
@@ -696,8 +702,8 @@ async fn compose_mesh(
             }
         }
         let _ = recording_store;
-        ssh_handle
-    });
+        ssh
+    };
 
     let router = crate::accept::spawn(AcceptDeps {
         endpoint: node.endpoint.clone(),
@@ -783,6 +789,8 @@ async fn compose_mesh(
 
     Ok(MeshSession {
         supervisor,
+        #[cfg(feature = "ssh")]
+        ssh,
         background,
         dns_controller,
         _multicast: multicast,
