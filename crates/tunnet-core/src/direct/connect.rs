@@ -16,6 +16,8 @@ use crate::direct::contact::{contact_id_from_endpoint, parse_contact_id};
 #[cfg(feature = "local_api")]
 use crate::direct::grants::NetworkGrant;
 #[cfg(feature = "local_api")]
+use crate::direct::membership::DocsMembership;
+#[cfg(feature = "local_api")]
 use crate::identity::AgentIdentity;
 #[cfg(feature = "local_api")]
 use tunnet_common::local_api::DirectConnectPendingInfo;
@@ -24,9 +26,9 @@ use tunnet_common::local_api::DirectConnectPendingInfo;
 use crate::local_api::LocalApiState;
 #[cfg(feature = "local_api")]
 use crate::routing::PeerInfo;
-#[cfg(feature = "local_api")]
-use crate::state::PersistedState;
 use crate::state::StatePaths;
+#[cfg(feature = "local_api")]
+use crate::state::{DirectState, PersistedState};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ConnectPending {
@@ -134,7 +136,7 @@ fn peer_hostname(peer: &crate::routing::PeerInfo) -> &str {
 }
 
 #[cfg(feature = "local_api")]
-fn require_grant(direct: &crate::state::DirectState) -> anyhow::Result<NetworkGrant> {
+fn require_grant(direct: &DirectState) -> anyhow::Result<NetworkGrant> {
     let raw = direct
         .network_grant
         .as_ref()
@@ -142,19 +144,33 @@ fn require_grant(direct: &crate::state::DirectState) -> anyhow::Result<NetworkGr
     serde_json::from_str(raw).context("invalid network grant")
 }
 
-/// Initiate a connect dial to a remote contact id.
+#[cfg(feature = "local_api")]
+fn require_member(
+    docs: &DocsMembership,
+    network: &DirectState,
+    peer: &EndpointId,
+) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        docs.is_member(peer),
+        "contact not found among the members of '{}'",
+        network.network_name
+    );
+    Ok(())
+}
+
+/// Asks a member of the network to connect. The request carries this node's
+/// network grant, which holds the network's content key, so nobody else is
+/// dialled.
 #[cfg(feature = "local_api")]
 pub async fn request_connect(state: &LocalApiState, contact_id: &str) -> anyhow::Result<String> {
     let direct = state.node.persisted.require_direct_network(None)?;
     let peer = parse_contact_id(contact_id).context("parse contact id")?;
-    let grant = match state
+    let docs = state
         .node
         .docs_for(direct.network_id)
-        .and_then(|docs| docs.current_grant())
-    {
-        Some(grant) => grant,
-        None => require_grant(direct)?,
-    };
+        .context("the network is not running")?;
+    require_member(docs, direct, &peer)?;
+    let grant = docs.current_grant().context("missing network grant")?;
     let hostname = direct.hostname.clone();
     let self_hex = state.node.endpoint_id_hex();
 
@@ -193,8 +209,8 @@ pub async fn request_connect(state: &LocalApiState, contact_id: &str) -> anyhow:
             let verified = state
                 .node
                 .routes
-                .lookup_endpoint(&peer_hex)
-                .context("peer not in verified membership; join the network first")?;
+                .lookup_endpoint_in(direct.network_id, &peer_hex)
+                .context("the contact accepted, but there is no route to it")?;
             let peer_ip = verified.ip;
             let peer_host = resp
                 .get("hostname")
