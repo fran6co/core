@@ -34,6 +34,15 @@ uuid.workspace = true
 etherparse.workspace = true
 bytes.workspace = true
 
+[target.'cfg(windows)'.dependencies]
+windows = { version = "0.62.2", features = [
+  "Win32_Foundation",
+  "Win32_Security",
+  "Win32_Security_Authorization",
+  "Win32_Storage_FileSystem",
+  "Win32_System_Threading",
+] }
+
 [dev-dependencies]
 tempfile = "3"
 rand.workspace = true

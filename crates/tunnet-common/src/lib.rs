@@ -12,6 +12,8 @@ pub mod relay_config;
 pub mod send;
 pub mod signing;
 pub mod upload;
+#[cfg(windows)]
+pub mod windows_security;
 pub mod ws;
 
 pub use agent_policy::{

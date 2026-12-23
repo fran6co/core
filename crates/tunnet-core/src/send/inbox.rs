@@ -26,10 +26,12 @@ impl ProcessRights {
         // SAFETY: geteuid has no preconditions and cannot fail.
         let privileged = unsafe { libc::geteuid() } == 0;
         #[cfg(windows)]
-        let privileged = windows::process_is_elevated().unwrap_or_else(|error| {
-            tracing::warn!(%error, "cannot tell whether this process is elevated; assuming it is");
-            true
-        });
+        let privileged = tunnet_common::windows_security::process_is_elevated().unwrap_or_else(
+            |error| {
+                tracing::warn!(%error, "cannot tell whether this process is elevated; assuming it is");
+                true
+            },
+        );
         if privileged {
             Self::Privileged
         } else {
