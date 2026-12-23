@@ -200,6 +200,7 @@ fn agent_config(args: RunArgs, paths: &StatePaths) -> crate::runtime::AgentConfi
         keep_alive: args.keep_alive,
         no_encrypt_state: args.no_encrypt_state,
         data_plane: crate::runtime::DataPlaneMode::Enabled,
+        send: tunnet_core::SendConfig::default(),
     }
 }
 

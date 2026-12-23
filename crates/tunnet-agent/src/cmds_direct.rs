@@ -763,7 +763,7 @@ mod join_identity {
 mod network_relay_config {
     use super::*;
     use tunnet_core::direct::{DirectRelayInput, DirectRelayMode, EffectiveRelayPolicy};
-    use tunnet_core::{CoreNode, CoreNodeConfig};
+    use tunnet_core::{CoreNode, CoreNodeConfig, SendConfig};
 
     fn custom(url: &str, token: Option<&str>) -> EffectiveRelayPolicy {
         EffectiveRelayPolicy::Custom(vec![tunnet_common::ConnectivityRelayConfig {
@@ -781,6 +781,10 @@ mod network_relay_config {
             discovery: DiscoveryOptions::managed_default(),
             enable_gossip: true,
             direct_relay,
+            send: SendConfig {
+                inbox_path: paths.root().join("inbox"),
+                ..Default::default()
+            },
             ..Default::default()
         };
         let node = CoreNode::bootstrap(identity, persisted, paths.clone(), cfg).await?;

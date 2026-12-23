@@ -1,19 +1,23 @@
 //! P2P file transfer via iroh-blobs + Tunnet offer ALPN.
 
 use std::collections::HashMap;
+use std::fs::File;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, bail};
+use futures_util::StreamExt;
 use iroh::EndpointId;
 use iroh::endpoint::{Connection, RecvStream, SendStream};
 use iroh::protocol::ProtocolHandler;
+use iroh_blobs::api::blobs::EncodedItem;
 use iroh_blobs::format::collection::Collection;
+use iroh_blobs::protocol::ChunkRanges;
 use iroh_blobs::store::fs::FsStore;
 use iroh_blobs::{BlobFormat, BlobsProtocol, Hash, HashAndFormat};
 use parking_lot::Mutex;
-use std::str::FromStr;
+use tokio::io::AsyncWriteExt;
 use tokio::sync::mpsc;
 use tunnet_common::local_api::LocalEvent;
 use tunnet_common::send::{
@@ -28,8 +32,35 @@ use crate::iroh_pool::ConnPool;
 use crate::routing::RoutingTable;
 use crate::transport_auth::TransportAuth;
 
+mod received_name;
+
+use received_name::{NameRules, UnsafeName, check_received_name};
+
 const SENDER_TTL: Duration = Duration::from_secs(60 * 60);
 const PROGRESS_THROTTLE: Duration = Duration::from_secs(1);
+const WRITE_BUFFER_BYTES: usize = 1024 * 1024;
+/// How long a download may go without new data.
+const DOWNLOAD_STALL_LIMIT: Duration = Duration::from_secs(60);
+/// How long the receiver waits for the sender to take one of its answers.
+const ANSWER_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Why an accepted transfer failed. The message is sent to the peer, so local
+/// details such as paths belong in the source.
+#[derive(Debug, thiserror::Error)]
+enum ReceiveError {
+    #[error("could not answer the offer")]
+    Answer(#[source] anyhow::Error),
+    #[error("the offer has an invalid hash")]
+    InvalidHash,
+    #[error("could not download the transfer")]
+    Download(#[source] anyhow::Error),
+    #[error("the download stalled: no new data arrived for too long")]
+    Stalled,
+    #[error("unsafe file name {name:?}: {reason}")]
+    UnsafeName { name: String, reason: UnsafeName },
+    #[error("could not save the transfer")]
+    Save(#[source] anyhow::Error),
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TransferStatus {
@@ -121,6 +152,8 @@ struct SendInner {
     self_endpoint_id: String,
     content_key: Mutex<Option<String>>,
     config: Mutex<SendConfig>,
+    /// [`DOWNLOAD_STALL_LIMIT`], except in tests.
+    download_stall_limit: Mutex<Duration>,
     transfers: Mutex<HashMap<String, TransferRecord>>,
     /// Outbound sender tags kept until TTL after completion.
     retained_tags: Mutex<Vec<(String, Instant)>>,
@@ -144,13 +177,14 @@ impl SendManager {
         routes: RoutingTable,
         acl: AclEngine,
         self_endpoint_id: String,
+        config: SendConfig,
     ) -> anyhow::Result<Self> {
         std::fs::create_dir_all(&blobs_dir)
             .with_context(|| format!("mkdir blobs {}", blobs_dir.display()))?;
         let store = FsStore::load(&blobs_dir)
             .await
             .map_err(|e| anyhow::anyhow!("open FsStore: {e}"))?;
-        Self::from_store(store, pool, routes, acl, self_endpoint_id).await
+        Self::from_store(store, pool, routes, acl, self_endpoint_id, config).await
     }
 
     pub async fn from_store(
@@ -159,7 +193,9 @@ impl SendManager {
         routes: RoutingTable,
         acl: AclEngine,
         self_endpoint_id: String,
+        config: SendConfig,
     ) -> anyhow::Result<Self> {
+        std::fs::create_dir_all(&config.inbox_path).ok();
         let blobs = BlobsProtocol::new(store.as_ref(), None);
         let transport = TransportAuth::managed(&routes);
         let mgr = Self {
@@ -172,7 +208,8 @@ impl SendManager {
                 transport: Mutex::new(transport),
                 self_endpoint_id,
                 content_key: Mutex::new(None),
-                config: Mutex::new(SendConfig::default()),
+                config: Mutex::new(config),
+                download_stall_limit: Mutex::new(DOWNLOAD_STALL_LIMIT),
                 transfers: Mutex::new(HashMap::new()),
                 retained_tags: Mutex::new(Vec::new()),
                 pending: Mutex::new(HashMap::new()),
@@ -180,8 +217,6 @@ impl SendManager {
                 events_tx: Mutex::new(None),
             }),
         };
-        let cfg = mgr.config();
-        std::fs::create_dir_all(&cfg.inbox_path).ok();
         let weak = mgr.clone();
         tokio::spawn(async move {
             loop {
@@ -707,8 +742,14 @@ impl SendManager {
             .lock()
             .remove(transfer_id)
             .with_context(|| format!("no pending transfer `{transfer_id}`"))?;
-        self.accept_offer_inner(pending.offer, pending.peer, pending.send, pending.recv)
-            .await?;
+        // On its own task: a Local API client that disconnects drops this future.
+        let mgr = self.clone();
+        tokio::spawn(async move {
+            mgr.accept_offer_inner(pending.offer, pending.peer, pending.send, pending.recv)
+                .await
+        })
+        .await
+        .context("transfer task")??;
         self.inner
             .transfers
             .lock()
@@ -758,110 +799,121 @@ impl SendManager {
         offer: TransferOffer,
         peer: EndpointId,
         mut send: SendStream,
-        mut recv: RecvStream,
+        _recv: RecvStream,
     ) -> anyhow::Result<()> {
         let transfer_id = offer.transfer_id.clone();
-        write_wire(
-            &mut send,
-            &SendWireMsg::Decision(TransferDecision {
-                transfer_id: transfer_id.clone(),
-                accepted: true,
-                reason: None,
-            }),
-        )
-        .await?;
-
-        self.update_status(&transfer_id, TransferStatus::Transferring, None, None);
-        let hash = Hash::from_str(&offer.hash).map_err(|e| anyhow::anyhow!("invalid hash: {e}"))?;
-        let format = match offer.format {
-            SendBlobFormat::Blob => BlobFormat::Raw,
-            SendBlobFormat::HashSeq => BlobFormat::HashSeq,
-        };
-
         let started = Instant::now();
-        let result = self
-            .download_from_peer(peer, hash, format, offer.size, &transfer_id)
-            .await;
-
-        match result {
-            Ok(()) => {
-                let pin = self.inner.config.lock().pin_blobs;
-                if pin {
-                    let haf = HashAndFormat { hash, format };
-                    let tag = format!("pin-{transfer_id}");
-                    let _ = self.inner.store.tags().set(tag.as_bytes(), haf).await;
-                }
-                let inbox = self
-                    .export_to_inbox(&offer, hash)
-                    .await
-                    .context("export to inbox")?;
+        match self.receive_transfer(&offer, peer, &mut send).await {
+            Ok(inbox) => {
                 let inbox_str = inbox.display().to_string();
-                // When not pinning, drop any named tags so FsStore GC can reclaim
-                // after TempTags from the download are released.
-                if !pin {
-                    let _ = self
-                        .inner
-                        .store
-                        .tags()
-                        .delete(format!("recv-{transfer_id}").as_bytes())
-                        .await;
-                    let _ = self.inner.store.tags().delete(transfer_id.as_bytes()).await;
-                }
                 self.update_status(
                     &transfer_id,
                     TransferStatus::Completed,
                     None,
                     Some(inbox_str.clone()),
                 );
-                let _ = write_wire(
-                    &mut send,
-                    &SendWireMsg::Done(TransferDone {
+                self.emit_local(LocalEvent::TransferCompleted {
+                    id: transfer_id.clone(),
+                });
+                let duration_ms = started.elapsed().as_millis() as u64;
+                deliver_done(
+                    send,
+                    TransferDone {
                         transfer_id: transfer_id.clone(),
                         status: "completed".into(),
                         error: None,
                         inbox_path: Some(inbox_str.clone()),
-                    }),
+                    },
                 )
                 .await;
-                // Keep recv half alive briefly
-                let _ = &mut recv;
-                self.emit_local(LocalEvent::TransferCompleted {
-                    id: transfer_id.clone(),
-                });
                 self.emit(ClientMsg::TransferComplete {
                     transfer_id,
                     inbox_path: Some(inbox_str),
-                    duration_ms: Some(started.elapsed().as_millis() as u64),
+                    duration_ms: Some(duration_ms),
                 })
                 .await;
+                Ok(())
             }
             Err(e) => {
+                // The sender took no answer, or only part of one: nothing more can follow.
+                let sender_listens = !matches!(e, ReceiveError::Answer(_));
+                let peer_reason = e.to_string();
+                let e = anyhow::Error::from(e);
                 self.update_status(
                     &transfer_id,
                     TransferStatus::Failed,
-                    Some(e.to_string()),
+                    Some(format!("{e:#}")),
                     None,
                 );
-                let _ = write_wire(
-                    &mut send,
-                    &SendWireMsg::Done(TransferDone {
-                        transfer_id: transfer_id.clone(),
-                        status: "failed".into(),
-                        error: Some(e.to_string()),
-                        inbox_path: None,
-                    }),
-                )
-                .await;
+                if sender_listens {
+                    deliver_done(
+                        send,
+                        TransferDone {
+                            transfer_id: transfer_id.clone(),
+                            status: "failed".into(),
+                            error: Some(peer_reason.clone()),
+                            inbox_path: None,
+                        },
+                    )
+                    .await;
+                }
                 self.emit(ClientMsg::TransferFailed {
                     transfer_id,
-                    error: e.to_string(),
+                    error: peer_reason,
                     rejected: false,
                 })
                 .await;
-                return Err(e);
+                Err(e)
             }
         }
-        Ok(())
+    }
+
+    /// Accepts the offer, then downloads it and saves it to the inbox.
+    async fn receive_transfer(
+        &self,
+        offer: &TransferOffer,
+        peer: EndpointId,
+        send: &mut SendStream,
+    ) -> Result<PathBuf, ReceiveError> {
+        let transfer_id = &offer.transfer_id;
+        self.update_status(transfer_id, TransferStatus::Transferring, None, None);
+        let accepted = SendWireMsg::Decision(TransferDecision {
+            transfer_id: transfer_id.clone(),
+            accepted: true,
+            reason: None,
+        });
+        tokio::time::timeout(ANSWER_TIMEOUT, write_wire(send, &accepted))
+            .await
+            .unwrap_or_else(|e| Err(e.into()))
+            .map_err(ReceiveError::Answer)?;
+
+        let hash = parse_hash(&offer.hash).ok_or(ReceiveError::InvalidHash)?;
+        let format = match offer.format {
+            SendBlobFormat::Blob => BlobFormat::Raw,
+            SendBlobFormat::HashSeq => BlobFormat::HashSeq,
+        };
+        self.download_from_peer(peer, hash, format, offer.size, transfer_id)
+            .await?;
+
+        let pin = self.inner.config.lock().pin_blobs;
+        if pin {
+            let haf = HashAndFormat { hash, format };
+            let tag = format!("pin-{transfer_id}");
+            let _ = self.inner.store.tags().set(tag.as_bytes(), haf).await;
+        }
+        let inbox = self.export_to_inbox(offer, hash).await?;
+        // When not pinning, drop any named tags so FsStore GC can reclaim
+        // after TempTags from the download are released.
+        if !pin {
+            let _ = self
+                .inner
+                .store
+                .tags()
+                .delete(format!("recv-{transfer_id}").as_bytes())
+                .await;
+            let _ = self.inner.store.tags().delete(transfer_id.as_bytes()).await;
+        }
+        Ok(inbox)
     }
 
     async fn download_from_peer(
@@ -871,13 +923,18 @@ impl SendManager {
         format: BlobFormat,
         total: u64,
         transfer_id: &str,
-    ) -> anyhow::Result<()> {
-        let conn = self
-            .inner
-            .pool
-            .get_alpn(peer, iroh_blobs::ALPN)
+    ) -> Result<(), ReceiveError> {
+        let stall_limit = *self.inner.download_stall_limit.lock();
+        let mut deadline = tokio::time::Instant::now() + stall_limit;
+        // On its own task: a dial dropped half-way blocks the pool's later dials to this peer.
+        let pool = self.inner.pool.clone();
+        let dial = tokio::spawn(async move { pool.get_alpn(peer, iroh_blobs::ALPN).await });
+        let conn = tokio::time::timeout_at(deadline, dial)
             .await
-            .context("connect blobs ALPN")?;
+            .map_err(|_| ReceiveError::Stalled)?
+            .unwrap_or_else(|e| Err(e.into()))
+            .context("connect blobs ALPN")
+            .map_err(ReceiveError::Download)?;
         let progress = self
             .inner
             .store
@@ -885,10 +942,13 @@ impl SendManager {
             .fetch(conn, HashAndFormat { hash, format });
 
         let mut stream = progress.stream();
-        use futures_util::StreamExt;
+        let mut received = 0;
         let mut last_emit = Instant::now() - PROGRESS_THROTTLE;
         let mut last_pct = -1.0f32;
-        while let Some(item) = stream.next().await {
+        while let Some(item) = tokio::time::timeout_at(deadline, stream.next())
+            .await
+            .map_err(|_| ReceiveError::Stalled)?
+        {
             match item {
                 iroh_blobs::api::remote::GetProgressItem::Progress(bytes) => {
                     self.update_progress(transfer_id, bytes, total);
@@ -912,70 +972,134 @@ impl SendManager {
                         })
                         .await;
                     }
+                    if bytes > received {
+                        received = bytes;
+                        deadline = tokio::time::Instant::now() + stall_limit;
+                    }
                 }
                 iroh_blobs::api::remote::GetProgressItem::Done(_) => return Ok(()),
                 iroh_blobs::api::remote::GetProgressItem::Error(e) => {
-                    bail!("download failed: {e}");
+                    return Err(ReceiveError::Download(anyhow::anyhow!("{e}")));
                 }
             }
         }
-        bail!("download stream ended without result");
+        Err(ReceiveError::Download(anyhow::anyhow!(
+            "download stream ended without result"
+        )))
     }
 
-    async fn export_to_inbox(&self, offer: &TransferOffer, hash: Hash) -> anyhow::Result<PathBuf> {
+    async fn export_to_inbox(
+        &self,
+        offer: &TransferOffer,
+        hash: Hash,
+    ) -> Result<PathBuf, ReceiveError> {
         let inbox = self.inner.config.lock().inbox_path.clone();
-        std::fs::create_dir_all(&inbox)?;
         let safe_name = sanitize_file_name(&offer.file_name);
-        let content_key = self.content_key();
+        ensure_safe_name(&safe_name)?;
         if offer.is_directory || offer.format == SendBlobFormat::HashSeq {
-            let dest_dir = unique_path(inbox.join(&safe_name));
-            std::fs::create_dir_all(&dest_dir)?;
             let collection = Collection::load(hash, self.inner.store.as_ref())
                 .await
-                .map_err(|e| anyhow::anyhow!("load collection: {e}"))?;
-            for (name, file_hash) in collection.iter() {
-                let target = dest_dir.join(name);
-                if let Some(parent) = target.parent() {
-                    std::fs::create_dir_all(parent)?;
-                }
-                if let Some(ref key) = content_key {
-                    let enc = self
-                        .inner
-                        .store
-                        .get_bytes(*file_hash)
-                        .await
-                        .map_err(|e| anyhow::anyhow!("get encrypted blob {name}: {e}"))?;
-                    let plain = crate::direct::grants::decrypt_content(key, &enc)?;
-                    tokio::fs::write(&target, &plain).await?;
-                } else {
-                    self.inner
-                        .store
-                        .export(*file_hash, &target)
-                        .await
-                        .map_err(|e| anyhow::anyhow!("export {name}: {e}"))?;
-                }
+                .map_err(|e| ReceiveError::Save(anyhow::anyhow!("load collection: {e}")))?;
+            for (name, _) in collection.iter() {
+                ensure_safe_name(name)?;
             }
-            Ok(dest_dir)
+            self.save_collection(&collection, &inbox, &safe_name)
+                .await
+                .map_err(ReceiveError::Save)
         } else {
-            let target = unique_path(inbox.join(&safe_name));
-            if let Some(ref key) = content_key {
-                let enc = self
-                    .inner
-                    .store
-                    .get_bytes(hash)
-                    .await
-                    .map_err(|e| anyhow::anyhow!("get encrypted blob: {e}"))?;
-                let plain = crate::direct::grants::decrypt_content(key, &enc)?;
-                tokio::fs::write(&target, &plain).await?;
-            } else {
-                self.inner
-                    .store
-                    .export(hash, &target)
-                    .await
-                    .map_err(|e| anyhow::anyhow!("export: {e}"))?;
-            }
-            Ok(target)
+            self.save_blob(hash, &inbox, &safe_name)
+                .await
+                .map_err(ReceiveError::Save)
         }
+    }
+
+    async fn save_collection(
+        &self,
+        collection: &Collection,
+        inbox: &Path,
+        safe_name: &str,
+    ) -> anyhow::Result<PathBuf> {
+        create_inbox(inbox)?;
+        let (dest_dir, ()) = create_unique(&inbox.join(safe_name), |dir| std::fs::create_dir(dir))
+            .with_context(|| format!("create {safe_name:?} in {}", inbox.display()))?;
+        if let Err(e) = self.write_collection(collection, &dest_dir).await {
+            if let Err(e) = std::fs::remove_dir_all(&dest_dir) {
+                tracing::warn!(?e, dir = %dest_dir.display(), "remove partial transfer");
+            }
+            return Err(e);
+        }
+        Ok(dest_dir)
+    }
+
+    async fn save_blob(
+        &self,
+        hash: Hash,
+        inbox: &Path,
+        safe_name: &str,
+    ) -> anyhow::Result<PathBuf> {
+        create_inbox(inbox)?;
+        let (target, file) = create_unique(&inbox.join(safe_name), |f| File::create_new(f))
+            .with_context(|| format!("create {safe_name:?} in {}", inbox.display()))?;
+        if let Err(e) = self.write_blob(hash, file).await {
+            if let Err(e) = std::fs::remove_file(&target) {
+                tracing::warn!(?e, file = %target.display(), "remove partial transfer");
+            }
+            return Err(e);
+        }
+        Ok(target)
+    }
+
+    async fn write_collection(
+        &self,
+        collection: &Collection,
+        dest_dir: &Path,
+    ) -> anyhow::Result<()> {
+        for (name, hash) in collection.iter() {
+            let target = dest_dir.join(name);
+            if let Some(parent) = target.parent() {
+                std::fs::create_dir_all(parent)
+                    .with_context(|| format!("create {}", parent.display()))?;
+            }
+            let file = File::create_new(&target).with_context(|| format!("create {name:?}"))?;
+            self.write_blob(*hash, file)
+                .await
+                .with_context(|| format!("write {name:?}"))?;
+        }
+        Ok(())
+    }
+
+    /// Writes through the open file: the store's own export opens its target by
+    /// path and truncates whatever it finds there.
+    async fn write_blob(&self, hash: Hash, file: File) -> anyhow::Result<()> {
+        let file = tokio::fs::File::from_std(file);
+        let mut file = tokio::io::BufWriter::with_capacity(WRITE_BUFFER_BYTES, file);
+        if let Some(key) = self.content_key() {
+            let enc = self
+                .inner
+                .store
+                .get_bytes(hash)
+                .await
+                .map_err(|e| anyhow::anyhow!("get encrypted blob: {e}"))?;
+            let plain = crate::direct::grants::decrypt_content(&key, &enc)?;
+            file.write_all(&plain).await?;
+        } else {
+            let mut items = self
+                .inner
+                .store
+                .export_bao(hash, ChunkRanges::all())
+                .stream();
+            loop {
+                match items.next().await {
+                    Some(EncodedItem::Leaf(leaf)) => file.write_all(&leaf.data).await?,
+                    Some(EncodedItem::Size(_) | EncodedItem::Parent(_)) => {}
+                    Some(EncodedItem::Done) => break,
+                    Some(EncodedItem::Error(e)) => bail!("read blob: {e}"),
+                    None => bail!("the store does not have the whole blob"),
+                }
+            }
+        }
+        file.flush().await?;
+        Ok(())
     }
 
     async fn import_path(&self, path: &Path) -> anyhow::Result<ImportedBlob> {
@@ -1115,11 +1239,7 @@ async fn collect_dir(
             ))
             .await?;
         } else if ft.is_file() {
-            let rel = path
-                .strip_prefix(root)
-                .unwrap_or(&path)
-                .to_string_lossy()
-                .replace('\\', "/");
+            let rel = slash_separated(path.strip_prefix(root).unwrap_or(&path));
             let meta = entry.metadata().await?;
             *total_size += meta.len();
             let tag = if let Some(key) = content_key {
@@ -1146,6 +1266,15 @@ async fn collect_dir(
     Ok(())
 }
 
+/// Joins the components of a relative path with `/`, whatever separator the
+/// platform uses. A backslash is a separator on Windows only.
+fn slash_separated(path: &Path) -> String {
+    path.components()
+        .map(|c| c.as_os_str().to_string_lossy())
+        .collect::<Vec<_>>()
+        .join("/")
+}
+
 fn sanitize_file_name(name: &str) -> String {
     let name = name.trim().trim_start_matches(['/', '\\']);
     if name.is_empty() || name == "." || name == ".." {
@@ -1154,10 +1283,43 @@ fn sanitize_file_name(name: &str) -> String {
     name.replace(['/', '\\', '\0'], "_")
 }
 
-fn unique_path(path: PathBuf) -> PathBuf {
-    if !path.exists() {
-        return path;
+fn ensure_safe_name(name: &str) -> Result<(), ReceiveError> {
+    check_received_name(name, NameRules::LOCAL).map_err(|reason| ReceiveError::UnsafeName {
+        name: name.to_string(),
+        reason,
+    })
+}
+
+/// `Hash::from_str` also accepts base32, and panics on input of another length.
+fn parse_hash(hex_hash: &str) -> Option<Hash> {
+    let mut bytes = [0u8; 32];
+    hex::decode_to_slice(hex_hash, &mut bytes).ok()?;
+    Some(Hash::from_bytes(bytes))
+}
+
+fn create_inbox(inbox: &Path) -> anyhow::Result<()> {
+    std::fs::create_dir_all(inbox).with_context(|| format!("create inbox {}", inbox.display()))
+}
+
+/// Creates `path`, or the first variant of it that is free. `create` must fail
+/// with `AlreadyExists` if anything has the name, even a dangling link, so that
+/// nothing can take the name between looking and creating.
+fn create_unique<T>(
+    path: &Path,
+    create: impl Fn(&Path) -> std::io::Result<T>,
+) -> std::io::Result<(PathBuf, T)> {
+    for candidate in candidate_paths(path) {
+        match create(&candidate) {
+            Ok(created) => return Ok((candidate, created)),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(e) => return Err(e),
+        }
     }
+    Err(std::io::ErrorKind::AlreadyExists.into())
+}
+
+/// `photo.jpg`, `photo-1.jpg`, `photo-2.jpg`, and finally a random variant.
+fn candidate_paths(path: &Path) -> impl Iterator<Item = PathBuf> {
     let stem = path
         .file_stem()
         .map(|s| s.to_string_lossy().into_owned())
@@ -1166,14 +1328,11 @@ fn unique_path(path: PathBuf) -> PathBuf {
         .extension()
         .map(|s| format!(".{}", s.to_string_lossy()))
         .unwrap_or_default();
-    let parent = path.parent().map(Path::to_path_buf).unwrap_or_default();
-    for i in 1..10_000 {
-        let candidate = parent.join(format!("{stem}-{i}{ext}"));
-        if !candidate.exists() {
-            return candidate;
-        }
-    }
-    parent.join(format!("{stem}-{}{ext}", Uuid::new_v4()))
+    let suffixes = (1..10_000)
+        .map(|i| i.to_string())
+        .chain(std::iter::once_with(|| Uuid::new_v4().to_string()));
+    std::iter::once(path.to_path_buf())
+        .chain(suffixes.map(move |suffix| path.with_file_name(format!("{stem}-{suffix}{ext}"))))
 }
 
 async fn write_wire(send: &mut SendStream, msg: &SendWireMsg) -> anyhow::Result<()> {
@@ -1182,6 +1341,22 @@ async fn write_wire(send: &mut SendStream, msg: &SendWireMsg) -> anyhow::Result<
     send.write_all(&len.to_be_bytes()).await?;
     send.write_all(&bytes).await?;
     Ok(())
+}
+
+/// Sends the final answer and waits until the peer has it: dropping the last
+/// handle to a connection closes it at once and discards unacknowledged data.
+async fn deliver_done(mut send: SendStream, done: TransferDone) {
+    let delivery = async {
+        write_wire(&mut send, &SendWireMsg::Done(done)).await?;
+        send.finish()?;
+        send.stopped().await?;
+        anyhow::Ok(())
+    };
+    match tokio::time::timeout(ANSWER_TIMEOUT, delivery).await {
+        Ok(Ok(())) => {}
+        Ok(Err(e)) => tracing::debug!(?e, "deliver final answer"),
+        Err(_) => tracing::debug!("the sender did not take the final answer in time"),
+    }
 }
 
 async fn read_wire(recv: &mut RecvStream) -> anyhow::Result<SendWireMsg> {
@@ -1201,3 +1376,6 @@ async fn read_wire(recv: &mut RecvStream) -> anyhow::Result<SendWireMsg> {
     }
     SendWireMsg::decode(&buf)
 }
+
+#[cfg(test)]
+mod tests;

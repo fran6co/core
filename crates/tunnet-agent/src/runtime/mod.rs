@@ -60,6 +60,7 @@ pub struct AgentConfig {
     pub keep_alive: bool,
     pub no_encrypt_state: bool,
     pub data_plane: DataPlaneMode,
+    pub send: tunnet_core::SendConfig,
 }
 
 impl AgentConfig {
@@ -80,6 +81,7 @@ impl AgentConfig {
             keep_alive: false,
             no_encrypt_state: false,
             data_plane: DataPlaneMode::Enabled,
+            send: tunnet_core::SendConfig::default(),
         }
     }
 
@@ -577,11 +579,18 @@ mod tests {
 
     #[tokio::test]
     async fn mesh_only_mode_runs_without_dataplane_and_rejects_bring_up() {
+        let real_inbox = crate::actors::test_support::real_inbox_modified();
         let dir = tempfile::tempdir().expect("tempdir");
         let runtime = AgentRuntime::start(
-            AgentConfig::new(dir.path())
-                .with_hostname("mesh-only")
-                .with_data_plane(DataPlaneMode::Disabled),
+            AgentConfig {
+                send: tunnet_core::SendConfig {
+                    inbox_path: dir.path().join("inbox"),
+                    ..Default::default()
+                },
+                ..AgentConfig::new(dir.path())
+                    .with_hostname("mesh-only")
+                    .with_data_plane(DataPlaneMode::Disabled)
+            },
             None,
         )
         .await
@@ -625,6 +634,10 @@ mod tests {
         assert_eq!(err.kind, AgentErrorKind::InvalidRequest);
         let err = handle.ping_peer("   ").await.expect_err("empty peer");
         assert_eq!(err.kind, AgentErrorKind::InvalidRequest);
+        assert_eq!(
+            crate::actors::test_support::real_inbox_modified(),
+            real_inbox
+        );
 
         runtime.shutdown().await;
     }

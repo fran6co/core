@@ -180,6 +180,7 @@ pub(crate) async fn start_mesh(
             } || args.keep_alive,
             effective_config: Some(config_store.clone()),
             direct_relay,
+            send: args.send.clone(),
         },
     )
     .await?;

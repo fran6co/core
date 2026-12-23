@@ -1,0 +1,844 @@
+use iroh::Endpoint;
+use iroh::address_lookup::memory::MemoryLookup;
+use iroh::endpoint::{ConnectOptions, QuicTransportConfig};
+use iroh::protocol::{AcceptError, Router};
+use iroh_blobs::provider::events::{EventMask, EventSender, ProviderMessage, ThrottleMode};
+use rstest::rstest;
+use tunnet_common::policy::PolicyBundle;
+use tunnet_common::{DnsConfig, PeerEntry};
+
+use super::*;
+use crate::acl::SelfIdentity;
+
+#[derive(Debug, Clone, Copy)]
+enum SendProtocol {
+    Offers,
+    Blobs(Serving),
+}
+
+/// How a node serves the files it offers.
+#[derive(Debug, Clone, Copy)]
+enum Serving {
+    Normally,
+    Never,
+    /// Waits this long before each block of 16 KiB.
+    Slowly(Duration),
+}
+
+#[derive(Clone)]
+struct SendHandler {
+    mgr: SendManager,
+    protocol: SendProtocol,
+}
+
+impl std::fmt::Debug for SendHandler {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.protocol.fmt(f)
+    }
+}
+
+impl ProtocolHandler for SendHandler {
+    async fn accept(&self, conn: Connection) -> Result<(), AcceptError> {
+        match self.protocol {
+            SendProtocol::Offers => self.mgr.handle_offer_connection(conn).await,
+            SendProtocol::Blobs(Serving::Normally) => self.mgr.handle_blobs_connection(conn).await,
+            SendProtocol::Blobs(Serving::Never) => {
+                conn.closed().await;
+            }
+            SendProtocol::Blobs(Serving::Slowly(delay)) => {
+                let mask = EventMask {
+                    throttle: ThrottleMode::Intercept,
+                    ..EventMask::DEFAULT
+                };
+                let (events, mut requests) = EventSender::channel(1, mask);
+                let blobs = BlobsProtocol::new(self.mgr.inner.store.as_ref(), Some(events));
+                let throttle = async {
+                    while let Some(request) = requests.recv().await {
+                        if let ProviderMessage::Throttle(block) = request {
+                            tokio::time::sleep(delay).await;
+                            block.tx.send(Ok(())).await.ok();
+                        }
+                    }
+                };
+                tokio::select! {
+                    served = blobs.accept(conn) => served?,
+                    () = throttle => {}
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+/// A transfer manager on a real endpoint. Its inbox is `area/inbox`, so
+/// `area` shows anything that lands next to the inbox instead of in it.
+struct Node {
+    tmp: tempfile::TempDir,
+    mgr: SendManager,
+    routes: RoutingTable,
+    router: Router,
+}
+
+impl Node {
+    async fn spawn(lookup: &MemoryLookup) -> Self {
+        Self::spawn_serving(lookup, Serving::Normally).await
+    }
+
+    async fn spawn_serving(lookup: &MemoryLookup, serving: Serving) -> Self {
+        let tmp = tempfile::tempdir().unwrap();
+        let endpoint = Endpoint::builder(iroh::endpoint::presets::Minimal)
+            .address_lookup(lookup.clone())
+            .bind()
+            .await
+            .unwrap();
+        lookup.add_endpoint_info(endpoint.addr());
+        let endpoint_hex = endpoint.id().to_string();
+        let routes = RoutingTable::new();
+        let acl = AclEngine::new(
+            SelfIdentity {
+                endpoint_hex: endpoint_hex.clone(),
+                ip: "10.0.0.1".parse().unwrap(),
+                tags: vec![],
+                network: "test".into(),
+            },
+            routes.clone(),
+            PolicyBundle::default(),
+        );
+        let mgr = SendManager::open(
+            tmp.path().join("blobs"),
+            ConnPool::new(endpoint.clone(), SEND_ALPN),
+            routes.clone(),
+            acl,
+            endpoint_hex,
+            SendConfig {
+                consent: SendConsentMode::AutoAccept,
+                inbox_path: tmp.path().join("area/inbox"),
+                pin_blobs: false,
+            },
+        )
+        .await
+        .unwrap();
+        let handler = |protocol| SendHandler {
+            mgr: mgr.clone(),
+            protocol,
+        };
+        let router = Router::builder(endpoint)
+            .accept(SEND_ALPN, handler(SendProtocol::Offers))
+            .accept(iroh_blobs::ALPN, handler(SendProtocol::Blobs(serving)))
+            .spawn();
+        Self {
+            tmp,
+            mgr,
+            routes,
+            router,
+        }
+    }
+
+    /// Two nodes that are members of the same network.
+    async fn spawn_pair() -> (Self, Self) {
+        Self::spawn_pair_with_sender(Serving::Normally).await
+    }
+
+    async fn spawn_pair_with_sender(serving: Serving) -> (Self, Self) {
+        let lookup = MemoryLookup::new();
+        let sender = Self::spawn_serving(&lookup, serving).await;
+        let receiver = Self::spawn(&lookup).await;
+        sender.add_peer(&receiver, "receiver");
+        receiver.add_peer(&sender, "sender");
+        (sender, receiver)
+    }
+
+    fn add_peer(&self, peer: &Self, hostname: &str) {
+        self.routes.replace_network(
+            Uuid::nil(),
+            &[PeerEntry {
+                ip: "10.0.0.2".parse().unwrap(),
+                endpoint_id: peer.mgr.inner.self_endpoint_id.clone(),
+                hostname: hostname.into(),
+                tags: vec![],
+                ssh_host_key: None,
+            }],
+            &DnsConfig::default(),
+            "test",
+            &self.mgr.inner.self_endpoint_id,
+            1,
+        );
+    }
+
+    /// Waits until this node's only transfer has ended.
+    async fn finished_transfer(&self) -> TransferRecord {
+        let finished = tokio::time::timeout(Duration::from_secs(20), async {
+            loop {
+                if let Some(record) = self.mgr.list_history().pop() {
+                    return record;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        });
+        match finished.await {
+            Ok(record) => record,
+            Err(_) => panic!("still in progress: {:?}", self.mgr.list_active()),
+        }
+    }
+
+    /// Makes an offer as a peer that skips this crate's sending side would, and
+    /// returns the final answer to it.
+    async fn offer(&self, peer: &Self, offer: TransferOffer) -> TransferDone {
+        let peer = peer.mgr.inner.self_endpoint_id.parse().unwrap();
+        let conn = self.mgr.inner.pool.get_alpn(peer, SEND_ALPN).await.unwrap();
+        let (mut send, mut recv) = conn.open_bi().await.unwrap();
+        write_wire(&mut send, &SendWireMsg::Offer(offer))
+            .await
+            .unwrap();
+        match read_wire(&mut recv).await.unwrap() {
+            SendWireMsg::Decision(decision) => assert!(decision.accepted),
+            other => panic!("expected a decision, got {other:?}"),
+        }
+        match read_wire(&mut recv).await.expect("a final answer") {
+            SendWireMsg::Done(done) => done,
+            other => panic!("expected the final answer, got {other:?}"),
+        }
+    }
+
+    /// Makes an offer as a peer that never reads the answers, and lets at most
+    /// `window` bytes of them be sent. Hold the result to keep it connected.
+    async fn offer_without_reading(
+        &self,
+        peer: &Self,
+        offer: TransferOffer,
+        window: usize,
+    ) -> (Connection, SendStream, RecvStream) {
+        let peer: EndpointId = peer.mgr.inner.self_endpoint_id.parse().unwrap();
+        let transport = QuicTransportConfig::builder()
+            .stream_receive_window(u32::try_from(window).unwrap().into())
+            .build();
+        let options = ConnectOptions::new().with_transport_config(transport);
+        let conn = self
+            .router
+            .endpoint()
+            .connect_with_opts(peer, SEND_ALPN, options)
+            .await
+            .unwrap()
+            .await
+            .unwrap();
+        let (mut send, recv) = conn.open_bi().await.unwrap();
+        write_wire(&mut send, &SendWireMsg::Offer(offer))
+            .await
+            .unwrap();
+        (conn, send, recv)
+    }
+
+    fn limit_stalls_to(&self, limit: Duration) {
+        *self.mgr.inner.download_stall_limit.lock() = limit;
+    }
+
+    fn ask_before_receiving(&self) {
+        self.mgr.set_config(SendConfig {
+            consent: SendConsentMode::Prompt,
+            ..self.mgr.config()
+        });
+    }
+
+    async fn wait_for_question(&self, transfer_id: &str) {
+        tokio::time::timeout(Duration::from_secs(20), async {
+            while !self.mgr.inner.pending.lock().contains_key(transfer_id) {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the offer arrives");
+    }
+
+    /// Everything under `area`, with file contents, except `area/inbox` itself.
+    fn received(&self) -> Vec<(String, Option<String>)> {
+        fn walk(root: &Path, dir: &Path, found: &mut Vec<(String, Option<String>)>) {
+            for entry in std::fs::read_dir(dir).unwrap() {
+                let path = entry.unwrap().path();
+                let name = path
+                    .strip_prefix(root)
+                    .unwrap()
+                    .components()
+                    .map(|c| c.as_os_str().to_str().unwrap())
+                    .collect::<Vec<_>>()
+                    .join("/");
+                if path.is_dir() {
+                    if name != "inbox" {
+                        found.push((name, None));
+                    }
+                    walk(root, &path, found);
+                } else {
+                    let text = std::fs::read_to_string(&path).unwrap();
+                    found.push((name, Some(text)));
+                }
+            }
+        }
+        let area = self.tmp.path().join("area");
+        let mut found = Vec::new();
+        walk(&area, &area, &mut found);
+        found.sort();
+        found
+    }
+
+    /// Offers this node a directory whose names a hostile sender chose freely.
+    async fn directory_offer(&self, entries: &[(&str, &str)]) -> (TransferOffer, Hash) {
+        let store = &self.mgr.inner.store;
+        let mut collection = Collection::default();
+        for (name, text) in entries {
+            let tag = store.add_bytes(text.to_string()).await.unwrap();
+            collection.push(name.to_string(), tag.hash);
+        }
+        let hash = collection.store(store.as_ref()).await.unwrap().hash();
+        let offer = TransferOffer {
+            transfer_id: Uuid::new_v4().to_string(),
+            hash: hash.to_hex(),
+            format: SendBlobFormat::HashSeq,
+            file_name: "photos".into(),
+            size: 0,
+            sender_endpoint_id: self.mgr.inner.self_endpoint_id.clone(),
+            message: None,
+            is_directory: true,
+        };
+        (offer, hash)
+    }
+
+    /// Offers this node a single file, encrypted if the node has a content key.
+    async fn file_offer(&self, name: &str, text: &str) -> (TransferOffer, Hash) {
+        let content = match self.mgr.content_key() {
+            Some(key) => crate::direct::grants::encrypt_content(&key, text.as_bytes()).unwrap(),
+            None => text.as_bytes().to_vec(),
+        };
+        let tag = self.mgr.inner.store.add_bytes(content).await.unwrap();
+        let offer = TransferOffer {
+            transfer_id: Uuid::new_v4().to_string(),
+            hash: tag.hash.to_hex(),
+            format: SendBlobFormat::Blob,
+            file_name: name.into(),
+            size: text.len() as u64,
+            sender_endpoint_id: self.mgr.inner.self_endpoint_id.clone(),
+            message: None,
+            is_directory: false,
+        };
+        (offer, tag.hash)
+    }
+}
+
+fn file(name: &str, text: &str) -> (String, Option<String>) {
+    (name.into(), Some(text.into()))
+}
+
+fn directory(name: &str) -> (String, Option<String>) {
+    (name.into(), None)
+}
+
+#[tokio::test]
+async fn opening_a_manager_uses_the_given_inbox_and_leaves_the_real_one_alone() {
+    let real_inbox = SendConfig::default().inbox_path;
+    let modified = || {
+        std::fs::metadata(&real_inbox)
+            .and_then(|m| m.modified())
+            .ok()
+    };
+    let before = modified();
+
+    let node = Node::spawn(&MemoryLookup::new()).await;
+
+    assert!(node.tmp.path().join("area/inbox").is_dir());
+    assert_eq!(modified(), before, "touched {}", real_inbox.display());
+}
+
+#[tokio::test]
+async fn a_directory_with_a_parent_name_is_refused_before_anything_is_written() {
+    let node = Node::spawn(&MemoryLookup::new()).await;
+    let (offer, hash) = node
+        .directory_offer(&[("good.txt", "good"), ("../../x", "bad")])
+        .await;
+
+    let result = node.mgr.export_to_inbox(&offer, hash).await;
+
+    assert_eq!(node.received(), []);
+    result.expect_err("an unsafe name refuses the transfer");
+}
+
+#[tokio::test]
+async fn a_directory_with_an_absolute_name_is_refused_before_anything_is_written() {
+    let node = Node::spawn(&MemoryLookup::new()).await;
+    let absolute = node.tmp.path().join("area/cron.d/x");
+    let (offer, hash) = node
+        .directory_offer(&[("good.txt", "good"), (absolute.to_str().unwrap(), "bad")])
+        .await;
+
+    let result = node.mgr.export_to_inbox(&offer, hash).await;
+
+    assert_eq!(node.received(), []);
+    result.expect_err("an unsafe name refuses the transfer");
+}
+
+#[tokio::test]
+async fn a_directory_that_cannot_be_written_completely_is_removed() {
+    let node = Node::spawn(&MemoryLookup::new()).await;
+    let (offer, hash) = node
+        .directory_offer(&[("a", "written"), ("a/b", "impossible")])
+        .await;
+
+    let result = node.mgr.export_to_inbox(&offer, hash).await;
+
+    assert_eq!(node.received(), []);
+    result.expect_err("`a` cannot be both a file and a directory");
+}
+
+#[tokio::test]
+async fn a_directory_never_lands_in_one_that_exists() {
+    let node = Node::spawn(&MemoryLookup::new()).await;
+    let existing = node.tmp.path().join("area/inbox/photos");
+    std::fs::create_dir(&existing).unwrap();
+    std::fs::write(existing.join("mine.txt"), "mine").unwrap();
+    let (offer, hash) = node.directory_offer(&[("mine.txt", "theirs")]).await;
+
+    node.mgr.export_to_inbox(&offer, hash).await.unwrap();
+
+    assert_eq!(
+        node.received(),
+        [
+            directory("inbox/photos"),
+            directory("inbox/photos-1"),
+            file("inbox/photos-1/mine.txt", "theirs"),
+            file("inbox/photos/mine.txt", "mine"),
+        ]
+    );
+}
+
+/// Sends a directory holding `files` and returns what the receiver ends up with.
+#[cfg(unix)]
+async fn send_directory(files: &[(&str, &str)]) -> Vec<(String, Option<String>)> {
+    let (sender, receiver) = Node::spawn_pair().await;
+    let source = sender.tmp.path().join("photos");
+    for (name, text) in files {
+        let path = source.join(name);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, text).unwrap();
+    }
+
+    sender
+        .mgr
+        .send_file(&source, "receiver", None)
+        .await
+        .unwrap();
+
+    let received = receiver.finished_transfer().await;
+    assert_eq!(received.status, TransferStatus::Completed, "{received:?}");
+    receiver.received()
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_backslash_in_a_sent_name_is_an_ordinary_character_on_unix() {
+    let received = send_directory(&[(r"a\b.txt", "text")]).await;
+
+    assert_eq!(
+        received,
+        [
+            directory("inbox/photos"),
+            file(r"inbox/photos/a\b.txt", "text")
+        ]
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn an_ordinary_directory_arrives_intact() {
+    let received = send_directory(&[
+        ("top.txt", "top"),
+        ("2024/12:30 lunch.txt", "colon and space"),
+        ("2024/été/日本 🗻.txt", "non-ASCII"),
+        ("2024/été/...dots ", "dots and trailing space"),
+        ("NUL", "a device on Windows only"),
+    ])
+    .await;
+
+    assert_eq!(
+        received,
+        [
+            directory("inbox/photos"),
+            directory("inbox/photos/2024"),
+            file("inbox/photos/2024/12:30 lunch.txt", "colon and space"),
+            directory("inbox/photos/2024/été"),
+            file("inbox/photos/2024/été/...dots ", "dots and trailing space"),
+            file("inbox/photos/2024/été/日本 🗻.txt", "non-ASCII"),
+            file("inbox/photos/NUL", "a device on Windows only"),
+            file("inbox/photos/top.txt", "top"),
+        ]
+    );
+}
+
+#[tokio::test]
+async fn a_saved_transfer_is_completed_on_both_sides() {
+    let (sender, receiver) = Node::spawn_pair().await;
+    let source = sender.tmp.path().join("photo.jpg");
+    std::fs::write(&source, "pixels").unwrap();
+
+    sender
+        .mgr
+        .send_file(&source, "receiver", None)
+        .await
+        .unwrap();
+
+    let received = receiver.finished_transfer().await;
+    assert_eq!(received.status, TransferStatus::Completed, "{received:?}");
+    let sent = sender.finished_transfer().await;
+    assert_eq!(sent.status, TransferStatus::Completed, "{sent:?}");
+    assert_eq!(receiver.received(), [file("inbox/photo.jpg", "pixels")]);
+}
+
+#[tokio::test]
+async fn a_transfer_that_cannot_be_saved_is_failed_on_both_sides() {
+    let (sender, receiver) = Node::spawn_pair().await;
+    let inbox = receiver.tmp.path().join("area/inbox");
+    std::fs::remove_dir(&inbox).unwrap();
+    std::fs::write(&inbox, "in the way").unwrap();
+    let source = sender.tmp.path().join("photo.jpg");
+    std::fs::write(&source, "pixels").unwrap();
+
+    sender
+        .mgr
+        .send_file(&source, "receiver", None)
+        .await
+        .unwrap();
+
+    let received = receiver.finished_transfer().await;
+    assert_eq!(received.status, TransferStatus::Failed);
+    let reason = received.error.expect("a reason");
+    assert!(
+        reason.starts_with("could not save the transfer: "),
+        "{reason}"
+    );
+    let sent = sender.finished_transfer().await;
+    assert_eq!(sent.status, TransferStatus::Failed);
+    assert_eq!(sent.error.as_deref(), Some("could not save the transfer"));
+}
+
+#[tokio::test]
+async fn an_unsafe_name_fails_the_transfer_on_both_sides() {
+    let (sender, receiver) = Node::spawn_pair().await;
+    let (offer, _) = sender
+        .directory_offer(&[("good.txt", "good"), ("../../x", "bad")])
+        .await;
+
+    let done = sender.offer(&receiver, offer).await;
+
+    let reason = r#"unsafe file name "../../x": it has a `.` or `..` component"#;
+    assert_eq!(done.status, "failed");
+    assert_eq!(done.error.as_deref(), Some(reason));
+    let received = receiver.finished_transfer().await;
+    assert_eq!(received.status, TransferStatus::Failed);
+    assert_eq!(received.error.as_deref(), Some(reason));
+    assert_eq!(receiver.received(), []);
+}
+
+#[tokio::test]
+async fn an_accepted_offer_with_an_invalid_hash_is_failed_on_both_sides() {
+    let (sender, receiver) = Node::spawn_pair().await;
+    let (mut offer, _) = sender.directory_offer(&[]).await;
+    offer.hash = "not a hash".into();
+
+    let done = sender.offer(&receiver, offer).await;
+
+    assert_eq!(done.status, "failed");
+    assert_eq!(done.error.as_deref(), Some("the offer has an invalid hash"));
+    let received = receiver.finished_transfer().await;
+    assert_eq!(received.status, TransferStatus::Failed);
+    assert_eq!(
+        received.error.as_deref(),
+        Some("the offer has an invalid hash")
+    );
+}
+
+/// Offers a file to a receiver that asks first, and waits for the question.
+async fn pending_offer(sender: &Node, receiver: &Node) -> String {
+    receiver.ask_before_receiving();
+    let source = sender.tmp.path().join("photo.jpg");
+    std::fs::write(&source, "pixels").unwrap();
+    let sent = sender
+        .mgr
+        .send_file(&source, "receiver", None)
+        .await
+        .unwrap();
+    let id = sent[0].transfer_id.clone();
+    receiver.wait_for_question(&id).await;
+    id
+}
+
+#[tokio::test]
+async fn a_transfer_ends_even_if_the_caller_who_accepted_it_goes_away() {
+    let (sender, receiver) = Node::spawn_pair().await;
+    let id = pending_offer(&sender, &receiver).await;
+
+    tokio::time::timeout(Duration::ZERO, receiver.mgr.accept_pending(&id))
+        .await
+        .expect_err("the caller goes away before the download ends");
+
+    let received = receiver.finished_transfer().await;
+    assert_eq!(received.status, TransferStatus::Completed, "{received:?}");
+    let sent = sender.finished_transfer().await;
+    assert_eq!(sent.status, TransferStatus::Completed, "{sent:?}");
+}
+
+#[tokio::test]
+async fn accepting_an_offer_whose_sender_left_fails_the_transfer() {
+    let (sender, receiver) = Node::spawn_pair().await;
+    let id = pending_offer(&sender, &receiver).await;
+    sender.router.shutdown().await.unwrap();
+
+    receiver
+        .mgr
+        .accept_pending(&id)
+        .await
+        .expect_err("nobody is left to send the file");
+
+    let received = receiver.finished_transfer().await;
+    assert_eq!(received.status, TransferStatus::Failed);
+    assert!(received.error.is_some());
+}
+
+/// Both saves start before either has written: each picks its name on its first
+/// poll and then waits for the store.
+#[rstest]
+#[case::plain(None)]
+#[case::encrypted(Some("5a".repeat(32)))]
+#[tokio::test]
+async fn files_saved_at_once_under_one_name_do_not_overwrite_each_other(
+    #[case] content_key: Option<String>,
+) {
+    let node = Node::spawn(&MemoryLookup::new()).await;
+    node.mgr.set_content_key(content_key);
+    let (first, first_hash) = node.file_offer("photo.jpg", "first").await;
+    let (second, second_hash) = node.file_offer("photo.jpg", "second").await;
+
+    let (first, second) = tokio::join!(
+        node.mgr.export_to_inbox(&first, first_hash),
+        node.mgr.export_to_inbox(&second, second_hash),
+    );
+
+    let inbox = node.tmp.path().join("area/inbox");
+    assert_eq!(
+        node.received(),
+        [
+            file("inbox/photo-1.jpg", "second"),
+            file("inbox/photo.jpg", "first"),
+        ]
+    );
+    assert_eq!(first.unwrap(), inbox.join("photo.jpg"));
+    assert_eq!(second.unwrap(), inbox.join("photo-1.jpg"));
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_dangling_link_in_the_inbox_is_not_followed() {
+    let node = Node::spawn(&MemoryLookup::new()).await;
+    let elsewhere = node.tmp.path().join("area/elsewhere");
+    let link = node.tmp.path().join("area/inbox/photo.jpg");
+    std::os::unix::fs::symlink(&elsewhere, &link).unwrap();
+    let (offer, hash) = node.file_offer("photo.jpg", "pixels").await;
+
+    let saved = node.mgr.export_to_inbox(&offer, hash).await.unwrap();
+
+    assert!(!elsewhere.exists(), "written through the link");
+    assert_eq!(std::fs::read_link(&link).unwrap(), elsewhere);
+    assert_eq!(saved, link.with_file_name("photo-1.jpg"));
+    assert_eq!(std::fs::read_to_string(saved).unwrap(), "pixels");
+}
+
+#[tokio::test]
+async fn two_equal_names_in_a_directory_fail_the_transfer() {
+    let node = Node::spawn(&MemoryLookup::new()).await;
+    let (offer, hash) = node
+        .directory_offer(&[("a.txt", "first"), ("a.txt", "second")])
+        .await;
+
+    let result = node.mgr.export_to_inbox(&offer, hash).await;
+
+    assert_eq!(node.received(), []);
+    result.expect_err("one file would replace the other");
+}
+
+#[rstest]
+#[case::plain(None)]
+#[case::encrypted(Some("5a".repeat(32)))]
+#[tokio::test]
+async fn a_file_that_cannot_be_written_is_removed_and_nothing_else(
+    #[case] content_key: Option<String>,
+) {
+    let node = Node::spawn(&MemoryLookup::new()).await;
+    node.mgr.set_content_key(content_key);
+    std::fs::write(node.tmp.path().join("area/inbox/photo.jpg"), "mine").unwrap();
+    let (offer, _) = node.file_offer("photo.jpg", "theirs").await;
+
+    let result = node
+        .mgr
+        .export_to_inbox(&offer, Hash::new("not in the store"))
+        .await;
+
+    assert_eq!(node.received(), [file("inbox/photo.jpg", "mine")]);
+    result.expect_err("there is nothing to write");
+}
+
+#[tokio::test]
+async fn an_empty_file_and_a_large_one_arrive_intact() {
+    let node = Node::spawn(&MemoryLookup::new()).await;
+    let large = "0123456789abcde\n".repeat(200_000);
+    let (offer, hash) = node
+        .directory_offer(&[("empty", ""), ("large", &large)])
+        .await;
+
+    node.mgr.export_to_inbox(&offer, hash).await.unwrap();
+
+    let photos = node.tmp.path().join("area/inbox/photos");
+    assert_eq!(std::fs::read(photos.join("empty")).unwrap(), b"");
+    let saved = std::fs::read_to_string(photos.join("large")).unwrap();
+    assert!(saved == large, "{} bytes of {}", saved.len(), large.len());
+}
+
+#[tokio::test]
+async fn a_peer_that_never_reads_does_not_hang_the_acceptance() {
+    let (sender, receiver) = Node::spawn_pair().await;
+    receiver.ask_before_receiving();
+    let (offer, _) = sender.file_offer("photo.jpg", "pixels").await;
+    let id = offer.transfer_id.clone();
+    let _peer = sender.offer_without_reading(&receiver, offer, 0).await;
+    receiver.wait_for_question(&id).await;
+
+    tokio::time::timeout(Duration::from_secs(20), receiver.mgr.accept_pending(&id))
+        .await
+        .expect("accepting returns")
+        .expect_err("the peer never learns that it may send");
+
+    let received = receiver.finished_transfer().await;
+    assert_eq!(received.status, TransferStatus::Failed);
+}
+
+#[tokio::test]
+async fn a_peer_that_stops_reading_does_not_hang_the_final_answer() {
+    let (sender, receiver) = Node::spawn_pair().await;
+    receiver.ask_before_receiving();
+    let (client_tx, mut client_rx) = mpsc::channel(16);
+    receiver.mgr.set_client_tx(client_tx);
+    let (offer, _) = sender.file_offer("photo.jpg", "pixels").await;
+    let id = offer.transfer_id.clone();
+    let decision = SendWireMsg::Decision(TransferDecision {
+        transfer_id: id.clone(),
+        accepted: true,
+        reason: None,
+    });
+    let decision_only = size_of::<u32>() + decision.encode().unwrap().len();
+    let _peer = sender
+        .offer_without_reading(&receiver, offer, decision_only)
+        .await;
+    receiver.wait_for_question(&id).await;
+
+    let received = tokio::time::timeout(Duration::from_secs(20), receiver.mgr.accept_pending(&id))
+        .await
+        .expect("accepting returns")
+        .unwrap();
+
+    assert_eq!(received.status, TransferStatus::Completed);
+    let mut reports = Vec::new();
+    while let Ok(report) = client_rx.try_recv() {
+        reports.push(report);
+    }
+    assert!(
+        matches!(reports.last(), Some(ClientMsg::TransferComplete { .. })),
+        "{reports:?}"
+    );
+}
+
+const STALLED: &str = "the download stalled: no new data arrived for too long";
+
+#[tokio::test]
+async fn a_sender_that_never_serves_its_file_fails_the_transfer_on_both_sides() {
+    let (sender, receiver) = Node::spawn_pair_with_sender(Serving::Never).await;
+    receiver.limit_stalls_to(Duration::from_secs(1));
+    let source = sender.tmp.path().join("photo.jpg");
+    std::fs::write(&source, "pixels").unwrap();
+
+    sender
+        .mgr
+        .send_file(&source, "receiver", None)
+        .await
+        .unwrap();
+
+    let received = receiver.finished_transfer().await;
+    assert_eq!(received.status, TransferStatus::Failed);
+    assert_eq!(received.error.as_deref(), Some(STALLED));
+    let sent = sender.finished_transfer().await;
+    assert_eq!(sent.status, TransferStatus::Failed);
+    assert_eq!(sent.error.as_deref(), Some(STALLED));
+    assert_eq!(receiver.received(), []);
+}
+
+#[tokio::test]
+async fn the_stall_limit_covers_opening_the_blob_connection() {
+    let lookup = MemoryLookup::new();
+    let receiver = Node::spawn(&lookup).await;
+    receiver.limit_stalls_to(Duration::from_millis(300));
+    let silent = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    let peer = iroh::SecretKey::generate().public();
+    lookup.add_endpoint_info(
+        iroh::EndpointAddr::new(peer).with_ip_addr(silent.local_addr().unwrap()),
+    );
+
+    let result = receiver
+        .mgr
+        .download_from_peer(peer, Hash::new("pixels"), BlobFormat::Raw, 6, "t")
+        .await;
+
+    assert_eq!(result.unwrap_err().to_string(), STALLED);
+}
+
+#[tokio::test]
+async fn a_slow_download_that_keeps_moving_completes() {
+    const BLOCKS: u32 = 25;
+    let delay = Duration::from_millis(100);
+    let limit = Duration::from_secs(1);
+    let (sender, receiver) = Node::spawn_pair_with_sender(Serving::Slowly(delay)).await;
+    receiver.limit_stalls_to(limit);
+    let source = sender.tmp.path().join("photo.jpg");
+    let content = "0123456789abcdef".repeat(1024 * BLOCKS as usize);
+    std::fs::write(&source, &content).unwrap();
+
+    let started = Instant::now();
+    sender
+        .mgr
+        .send_file(&source, "receiver", None)
+        .await
+        .unwrap();
+
+    let received = receiver.finished_transfer().await;
+    assert_eq!(received.status, TransferStatus::Completed, "{received:?}");
+    assert!(started.elapsed() > 2 * limit, "{:?}", started.elapsed());
+    let sent = sender.finished_transfer().await;
+    assert_eq!(sent.status, TransferStatus::Completed, "{sent:?}");
+    assert!(receiver.received() == [file("inbox/photo.jpg", &content)]);
+}
+
+#[tokio::test]
+async fn giving_up_on_a_dial_does_not_block_later_ones() {
+    let lookup = MemoryLookup::new();
+    let receiver = Node::spawn(&lookup).await;
+    receiver.limit_stalls_to(Duration::from_millis(300));
+    let silent = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    let peer = iroh::SecretKey::generate().public();
+    lookup.add_endpoint_info(
+        iroh::EndpointAddr::new(peer).with_ip_addr(silent.local_addr().unwrap()),
+    );
+    receiver
+        .mgr
+        .download_from_peer(peer, Hash::new("pixels"), BlobFormat::Raw, 6, "t")
+        .await
+        .unwrap_err();
+
+    let dial = receiver.mgr.inner.pool.get_alpn(peer, iroh_blobs::ALPN);
+
+    tokio::time::timeout(Duration::from_secs(20), dial)
+        .await
+        .expect("a later dial ends")
+        .expect_err("nobody answers there");
+}
