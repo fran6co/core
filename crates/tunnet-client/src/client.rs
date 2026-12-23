@@ -3,7 +3,7 @@
 use std::path::Path;
 use std::pin::pin;
 
-use anyhow::{Context, bail};
+use anyhow::{Context, bail, ensure};
 use bytes::Bytes;
 use http_body_util::channel::Channel;
 use http_body_util::{BodyExt, Full};
@@ -28,7 +28,7 @@ use tunnet_common::local_api::{
     TunnelStartRequest, TunnelsResponse, UpdateRequest, ValidateConfigRequest, format_api_error,
 };
 
-use tunnet_common::upload::UPLOAD_CONTENT_TYPE;
+use tunnet_common::upload::{UPLOAD_API_VERSION, UPLOAD_CONTENT_TYPE};
 
 use crate::transport::{self, default_api_path};
 use crate::upload::{Interrupted, Upload};
@@ -313,6 +313,12 @@ impl TunnetClient {
         let upload = tokio::task::spawn_blocking(move || Upload::open(&path))
             .await
             .context("open the files to send")??;
+        let daemon = self.meta().await?;
+        ensure!(
+            daemon.api_version >= UPLOAD_API_VERSION,
+            "tunnetd {} is too old to take files from this client: update tunnetd",
+            daemon.daemon_version
+        );
         let (mut body, received_body) = Channel::new(UPLOAD_CHUNKS_IN_FLIGHT);
         let uri = "/v1/transfers/send";
         let request = Request::builder()

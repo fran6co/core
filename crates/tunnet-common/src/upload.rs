@@ -18,6 +18,9 @@ use serde::{Deserialize, Serialize};
 
 pub const UPLOAD_CONTENT_TYPE: &str = "application/vnd.tunnet.upload";
 
+/// The first Local API version that takes uploads.
+pub const UPLOAD_API_VERSION: u32 = 3;
+
 pub const MAX_UPLOAD_HEADER_BYTES: usize = 64 * 1024;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
