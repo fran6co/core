@@ -24,7 +24,7 @@ use windows::Win32::Security::{
     OBJECT_SECURITY_INFORMATION, OWNER_SECURITY_INFORMATION, PROTECTED_DACL_SECURITY_INFORMATION,
     PSECURITY_DESCRIPTOR, PSID, SE_BACKUP_NAME, SE_PRIVILEGE_ENABLED, SE_RESTORE_NAME,
     SECURITY_ATTRIBUTES, SID_NAME_USE, SetKernelObjectSecurity, TOKEN_ADJUST_PRIVILEGES,
-    TOKEN_ELEVATION, TOKEN_QUERY, TokenElevation,
+    TOKEN_ELEVATION, TOKEN_QUERY, TOKEN_USER, TokenElevation, TokenUser,
 };
 use windows::Win32::Storage::FileSystem::{
     BY_HANDLE_FILE_INFORMATION, CreateDirectoryW, FILE_ACCESS_RIGHTS, FILE_FLAG_BACKUP_SEMANTICS,
@@ -201,6 +201,40 @@ pub fn administrators() -> io::Result<Administrators> {
             .collect();
         NetApiBufferFree(Some(buffer.cast_const().cast()));
         Ok(Administrators { members: members? })
+    }
+}
+
+/// Whose programs this process may run: those of administrators, and its own if
+/// it has no special rights.
+pub fn program_owners() -> io::Result<Administrators> {
+    let mut owners = administrators()?;
+    if !process_is_elevated()? {
+        // SAFETY: `token` receives a handle that `Owned` closes.
+        let token = unsafe {
+            let mut token = Owned::new(HANDLE::default());
+            OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut *token)?;
+            token
+        };
+        owners.members.push(account_of(&token)?);
+    }
+    Ok(owners)
+}
+
+/// The SID of the account that an open token is for.
+pub(crate) fn account_of(token: &Owned<HANDLE>) -> io::Result<String> {
+    let mut user = [0u64; 32];
+    let mut returned = 0;
+    // SAFETY: `user` is aligned for a TOKEN_USER, and larger than one with the
+    // longest SID.
+    unsafe {
+        GetTokenInformation(
+            **token,
+            TokenUser,
+            Some(user.as_mut_ptr().cast()),
+            size_of_val(&user) as u32,
+            &mut returned,
+        )?;
+        sid_to_string((*user.as_ptr().cast::<TOKEN_USER>()).User.Sid)
     }
 }
 

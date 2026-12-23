@@ -138,8 +138,10 @@ fn rejected(message: impl Into<String>) -> PostureError {
 }
 
 /// Validates the scripts directory and returns its canonical path. The
-/// directory itself must not be a symlink and, on Unix, must be owned by root
-/// or the daemon user and not writable by group or others.
+/// directory itself must not be a symlink. On Unix it must be owned by root or
+/// the daemon user and not writable by group or others. On Windows only
+/// administrators, or the account of a daemon without special rights, may own
+/// it or add to it.
 async fn trusted_scripts_dir(dir: &Path) -> Result<PathBuf, PostureError> {
     let meta = fs::symlink_metadata(dir)
         .await
@@ -159,8 +161,8 @@ async fn trusted_scripts_dir(dir: &Path) -> Result<PathBuf, PostureError> {
 
 /// Resolves `path` against the canonical scripts directory `base` and returns
 /// the canonical script path to execute. Rejects `..` components, symlinks,
-/// non-regular files, paths outside `base`, and (on Unix) files not owned by
-/// root or the daemon user or writable by group or others.
+/// non-regular files, paths outside `base`, and files that someone else owns or
+/// can change. The same accounts are trusted as for the directory.
 async fn confine_script(base: &Path, path: &Path) -> Result<PathBuf, PostureError> {
     if path.components().any(|c| matches!(c, Component::ParentDir)) {
         return Err(rejected("path contains '..'"));
@@ -211,10 +213,25 @@ fn check_owner_and_mode(path: &Path, meta: &std::fs::Metadata) -> Result<(), Pos
     Ok(())
 }
 
-/// Windows ownership is ACL-based; operators must restrict the directory ACL.
-#[cfg(not(unix))]
-fn check_owner_and_mode(_path: &Path, _meta: &std::fs::Metadata) -> Result<(), PostureError> {
-    Ok(())
+#[cfg(windows)]
+fn check_owner_and_mode(path: &Path, _meta: &std::fs::Metadata) -> Result<(), PostureError> {
+    use tunnet_common::windows_security::{look_at, open_itself, program_owners};
+
+    let distrust = open_itself(path, Default::default())
+        .and_then(|file| Ok(look_at(&file)?.distrust_as_program(&program_owners()?)))
+        .map_err(|e| rejected(format!("{}: {e}", path.display())))?;
+    match distrust {
+        Some(why) => Err(rejected(format!("{}: {why}", path.display()))),
+        None => Ok(()),
+    }
+}
+
+#[cfg(not(any(unix, windows)))]
+fn check_owner_and_mode(path: &Path, _meta: &std::fs::Metadata) -> Result<(), PostureError> {
+    Err(rejected(format!(
+        "cannot tell who may change {}",
+        path.display()
+    )))
 }
 
 async fn run_script(path: &Path) -> Result<HashMap<String, PostureValue>, PostureError> {

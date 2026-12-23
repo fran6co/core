@@ -10,8 +10,8 @@ use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::{HANDLE, WAIT_OBJECT_0};
 use windows::Win32::Security::{
-    GetTokenInformation, ImpersonateLoggedOnUser, LOGON32_LOGON_INTERACTIVE,
-    LOGON32_PROVIDER_DEFAULT, LogonUserW, RevertToSelf, TOKEN_USER, TokenUser,
+    ImpersonateLoggedOnUser, LOGON32_LOGON_INTERACTIVE, LOGON32_PROVIDER_DEFAULT, LogonUserW,
+    RevertToSelf,
 };
 use windows::Win32::System::Threading::{
     CREATE_NO_WINDOW, CREATE_PROCESS_LOGON_FLAGS, CREATE_UNICODE_ENVIRONMENT,
@@ -21,9 +21,7 @@ use windows::Win32::System::Threading::{
 use windows::core::{Owned, PCWSTR, PWSTR, w};
 
 use crate::state_dir::ADMINISTRATORS;
-use crate::windows_security::{
-    SecurityDescriptor, name_of_group, process_is_elevated, sid_to_string,
-};
+use crate::windows_security::{SecurityDescriptor, account_of, name_of_group, process_is_elevated};
 
 /// The access list of `%ProgramData%`: Users may read everything, add files and
 /// directories, and have full access to what they add.
@@ -137,21 +135,7 @@ impl OrdinaryAccount {
     }
 
     pub fn sid(&self) -> String {
-        let mut user = [0u64; 32];
-        let mut returned = 0;
-        // SAFETY: `user` is aligned for a TOKEN_USER, and larger than one with
-        // the longest SID.
-        unsafe {
-            GetTokenInformation(
-                *self.token,
-                TokenUser,
-                Some(user.as_mut_ptr().cast()),
-                size_of_val(&user) as u32,
-                &mut returned,
-            )
-            .unwrap();
-            sid_to_string((*user.as_ptr().cast::<TOKEN_USER>()).User.Sid).unwrap()
-        }
+        account_of(&self.token).unwrap()
     }
 
     /// Makes it an administrator. What it runs before it logs on again keeps its
