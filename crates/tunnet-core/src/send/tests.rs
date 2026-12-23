@@ -1100,3 +1100,42 @@ async fn a_privileged_daemon_keeps_the_checked_path_of_the_inbox_it_starts_with(
 
     assert_eq!(node.mgr.inbox_path(), root.join("album"));
 }
+
+#[cfg(unix)]
+#[rstest]
+#[case::chosen("album", "album")]
+#[case::default("state", "state/inbox")]
+#[tokio::test]
+async fn an_inbox_that_leads_elsewhere_than_when_it_was_checked_is_refused(
+    #[case] replaced: &str,
+    #[case] inbox: &str,
+) {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    for dir in ["state", "album", "elsewhere"] {
+        std::fs::create_dir(root.join(dir)).unwrap();
+        set_mode(&root.join(dir), 0o755);
+    }
+    let policy = posing_as_root(&StatePaths::from_dir(root.join("state")));
+    assert_eq!(policy.default_inbox(), root.join("state/inbox"));
+    let lookup = MemoryLookup::new();
+    let chosen = Some(root.join(inbox)).filter(|inbox| inbox != policy.default_inbox());
+    let node = Node::open(&lookup, Serving::Normally, policy, tmp, chosen).await;
+    let (offer, hash) = node.file_offer("photo.jpg", "pixels").await;
+    node.mgr.export_to_inbox(&offer, hash).await.unwrap();
+
+    std::fs::rename(root.join(replaced), root.join("moved")).unwrap();
+    std::os::unix::fs::symlink("elsewhere", root.join(replaced)).unwrap();
+    let refused = node.mgr.export_to_inbox(&offer, hash).await;
+
+    let refused = anyhow::Error::from(refused.expect_err("it leads elsewhere"));
+    let now = root.join(inbox.replacen(replaced, "elsewhere", 1));
+    let reason = format!(
+        "could not save the transfer: cannot use the inbox: {} now leads to {}",
+        root.join(inbox).display(),
+        now.display()
+    );
+    assert_eq!(format!("{refused:#}"), reason);
+    let elsewhere = std::fs::read_dir(root.join("elsewhere")).unwrap();
+    assert_eq!(elsewhere.count(), 0);
+}
