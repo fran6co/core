@@ -1,5 +1,6 @@
 //! Regression tests for Direct-mode peer kicks: grant re-issuance,
-//! surviving-member sync and persistence, batch pending kicks, and AUTH.
+//! surviving-member sync and persistence, batch pending kicks, AUTH, and
+//! membership derived from a document that any member can write to.
 
 use std::collections::HashMap;
 use std::net::Ipv4Addr;
@@ -14,6 +15,8 @@ use iroh::protocol::{AcceptError, ProtocolHandler, Router};
 use iroh_blobs::BlobsProtocol;
 use iroh_blobs::store::fs::FsStore;
 use iroh_docs::protocol::Docs;
+use iroh_docs::store::Query;
+use iroh_docs::{AuthorId, api::Doc};
 use iroh_gossip::net::Gossip;
 use jiff::Timestamp;
 use parking_lot::Mutex;
@@ -64,6 +67,7 @@ struct NodeFixture {
     _tmp: tempfile::TempDir,
     paths: StatePaths,
     endpoint: Endpoint,
+    blobs: FsStore,
     docs: DocsMembership,
     router: Router,
     self_id: String,
@@ -255,6 +259,7 @@ async fn spawn_node(
         _tmp: tmp,
         paths,
         endpoint,
+        blobs,
         docs,
         router,
         self_id,
@@ -655,4 +660,99 @@ async fn apply_pending_kicks_batches_into_single_epoch_bump() {
     assert!(coord.docs.revoked_snapshot().contains(&charlie.endpoint_id));
 
     coord.shutdown().await;
+}
+
+/// Coordinator node with two admitted members, plus a second author on its
+/// replica: what any member can write with the ticket it was given.
+struct SharedDocument {
+    coord: NodeFixture,
+    coord_sk: SigningKey,
+    genesis: Genesis,
+    alice: MembershipEntry,
+    bob: MembershipEntry,
+    doc: Doc,
+    member_author: AuthorId,
+}
+
+impl SharedDocument {
+    async fn new() -> Self {
+        let disco = MemoryLookup::new();
+        let coord_id = AgentIdentity::generate();
+        let (coord_sk, coord_vk) = generate_coordinator_keypair();
+        let (genesis, coord_state) = coord_direct_state(
+            &coord_id,
+            &coord_sk,
+            &hex::encode(coord_vk.to_bytes()),
+            &hex::encode([0x5Au8; 32]),
+        );
+        let coord = spawn_node(coord_id, &disco, coord_state, Some(coord_sk.clone()), false).await;
+        let alice = member_at(&genesis, "alice", 1);
+        let bob = member_at(&genesis, "bob", 2);
+        coord.docs.admit_peer(&alice).await.unwrap();
+        coord.docs.admit_peer(&bob).await.unwrap();
+        coord.docs.rebuild_from_doc().await.unwrap();
+        let (doc, member_author) = open_as_member(&coord).await;
+        Self {
+            coord,
+            coord_sk,
+            genesis,
+            alice,
+            bob,
+            doc,
+            member_author,
+        }
+    }
+}
+
+fn member_at(genesis: &Genesis, hostname: &str, offset: u32) -> MembershipEntry {
+    let coordinator_ip = u32::from(genesis.address_plan.peer_cidr.network()) + 1;
+    make_member_entry(
+        AgentIdentity::generate().endpoint_id_hex(),
+        hostname,
+        Ipv4Addr::from(coordinator_ip + offset),
+        false,
+    )
+}
+
+async fn open_as_member(node: &NodeFixture) -> (Doc, AuthorId) {
+    let docs = node.docs.docs_protocol();
+    let doc = docs.open(node.docs.namespace_id()).await.unwrap().unwrap();
+    let author = docs.author_create().await.unwrap();
+    (doc, author)
+}
+
+async fn copy_entry(doc: &Doc, author: AuthorId, from: &str, to: &str) {
+    let entry = doc
+        .get_one(Query::all().key_exact(from))
+        .await
+        .unwrap()
+        .expect("entry to copy");
+    doc.set_hash(
+        author,
+        to.to_string(),
+        entry.content_hash(),
+        entry.content_len(),
+    )
+    .await
+    .unwrap();
+}
+
+fn member_ids(node: &NodeFixture) -> Vec<String> {
+    node.docs
+        .snapshot_members()
+        .into_iter()
+        .map(|m| m.endpoint_id)
+        .collect()
+}
+
+#[tokio::test]
+async fn unreadable_document_store_keeps_the_previous_membership() {
+    let net = SharedDocument::new().await;
+    let before = member_ids(&net.coord);
+    assert_eq!(before.len(), 3);
+
+    ProtocolHandler::shutdown(&net.coord.docs.docs_protocol()).await;
+
+    assert!(net.coord.docs.rebuild_from_doc().await.is_err());
+    assert_eq!(member_ids(&net.coord), before);
 }
