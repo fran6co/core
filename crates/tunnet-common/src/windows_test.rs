@@ -60,6 +60,17 @@ pub fn program_data(parent: &Path) -> PathBuf {
     dir
 }
 
+/// Creates a directory with the access list of `%ProgramFiles%` in `parent`:
+/// Users may only read and run what is in it.
+pub fn program_files(parent: &Path) -> PathBuf {
+    let dir = parent.join("Program Files");
+    create_dir(
+        &dir,
+        "O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;0x1200a9;;;BU)",
+    );
+    dir
+}
+
 /// Creates a directory with the given owner and access list, in SDDL.
 pub fn create_dir(dir: &Path, sddl: &str) {
     let created = SecurityDescriptor::parse(sddl).unwrap().create_dir(dir);

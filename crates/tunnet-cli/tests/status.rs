@@ -104,80 +104,136 @@ mod unix {
 #[cfg(windows)]
 mod windows {
     use std::ffi::OsStr;
+    use std::path::{Path, PathBuf};
     use std::time::Duration;
 
     use tokio::net::windows::named_pipe::ServerOptions;
-    use tunnet_common::windows_test::{OrdinaryAccount, create_dir, one_daemon_at_a_time};
+    use tunnet_common::windows_test::{
+        OrdinaryAccount, create_dir, one_daemon_at_a_time, program_data, program_files,
+    };
 
     use super::*;
 
     const ADMINISTRATORS: &str = "O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)";
 
-    /// The state directory is as the service leaves it: Users may pass through
-    /// it, and read the name of the pipe but not the state.
-    #[test]
-    fn an_ordinary_account_sees_the_status_of_the_service() {
-        let Some(user) = OrdinaryAccount::create() else {
-            return;
-        };
-        // While the pipe below is busy, the client also tries the usual name.
-        let _turn = one_daemon_at_a_time();
-        let dir = tempfile::tempdir().unwrap();
-        let state_dir = dir.path().join("tunnet");
-        create_dir(&state_dir, &format!("{ADMINISTRATORS}(A;;0x1200a0;;;BU)"));
-        std::fs::write(state_dir.join("state.json"), "{}").unwrap();
-        for readable in ["ipc", "bin"] {
-            create_dir(
-                &state_dir.join(readable),
-                &format!("{ADMINISTRATORS}(A;OICI;FRFX;;;BU)"),
-            );
-        }
-        let program = state_dir.join("bin").join("tunnet.exe");
-        std::fs::copy(TUNNET, &program).unwrap();
-        let pipe = format!(r"\\.\pipe\tunnet-test-{}", uuid::Uuid::new_v4());
-        std::fs::write(state_dir.join("ipc").join("tunnetd.pipe"), &pipe).unwrap();
-        let home = dir.path().join("home");
-        create_dir(&home, &format!("{ADMINISTRATORS}(A;OICI;FA;;;BU)"));
-        let hidden = user.act(|| std::fs::read(state_dir.join("state.json")));
-        assert!(hidden.is_err(), "the state is readable");
+    /// A daemon on a pipe of its own, and a person who asks for the status.
+    struct Machine {
+        user: OrdinaryAccount,
+        pipe: String,
+        /// Where the account may write.
+        home: PathBuf,
+        dir: tempfile::TempDir,
+        /// The client also tries the usual name.
+        _turn: std::fs::File,
+    }
 
-        // Only the account that creates a pipe may write to it.
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .unwrap();
-        let mut daemon = {
-            let _runtime = runtime.enter();
-            user.act(|| ServerOptions::new().create(&pipe)).unwrap()
-        };
-        let client = user.start(
-            &program,
-            &[OsStr::new("status"), OsStr::new("--json")],
-            &[("PROGRAMDATA", dir.path().as_os_str())],
-            &home,
-        );
-        let serve = async {
-            loop {
-                let connected =
-                    tokio::time::timeout(Duration::from_millis(100), daemon.connect()).await;
-                if let Ok(connected) = connected {
-                    let next = ServerOptions::new().create(&pipe).unwrap();
-                    let connection = std::mem::replace(&mut daemon, next);
-                    // An error means that the client has already left. It
-                    // first looks whether someone listens.
-                    if connected.is_ok() {
-                        answer(connection).await;
+    impl Machine {
+        fn new() -> Option<Self> {
+            let user = OrdinaryAccount::create()?;
+            let turn = one_daemon_at_a_time();
+            let dir = tempfile::tempdir().unwrap();
+            let home = dir.path().join("home");
+            create_dir(&home, &format!("{ADMINISTRATORS}(A;OICI;FA;;;BU)"));
+            std::fs::copy(TUNNET, home.join("tunnet.exe")).unwrap();
+            Some(Self {
+                user,
+                pipe: format!(r"\\.\pipe\tunnet-test-{}", uuid::Uuid::new_v4()),
+                home,
+                dir,
+                _turn: turn,
+            })
+        }
+
+        /// What `tunnet status` says while the daemon answers on the pipe.
+        fn status(&self, env: &[(&str, &OsStr)]) -> String {
+            // Only the account that creates a pipe may write to it.
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            let mut daemon = {
+                let _runtime = runtime.enter();
+                self.user
+                    .act(|| ServerOptions::new().create(&self.pipe))
+                    .unwrap()
+            };
+            let client = self.user.start(
+                &self.home.join("tunnet.exe"),
+                &[OsStr::new("status"), OsStr::new("--json")],
+                env,
+                &self.home,
+            );
+            let serve = async {
+                loop {
+                    let connected =
+                        tokio::time::timeout(Duration::from_millis(100), daemon.connect()).await;
+                    if let Ok(connected) = connected {
+                        let next = ServerOptions::new().create(&self.pipe).unwrap();
+                        let connection = std::mem::replace(&mut daemon, next);
+                        // An error means that the client has already left. It
+                        // first looks whether someone listens.
+                        if connected.is_ok() {
+                            answer(connection).await;
+                        }
+                    }
+                    if let Some(code) = client.exit_code(Duration::ZERO) {
+                        return code;
                     }
                 }
-                if let Some(code) = client.exit_code(Duration::ZERO) {
-                    return code;
-                }
-            }
-        };
-        let code = user.act(|| runtime.block_on(serve));
-        let output = client.output();
+            };
+            let code = self.user.act(|| runtime.block_on(serve));
+            let output = client.output();
+            assert_eq!(code, 0, "{output}");
+            output
+        }
+    }
 
-        assert_eq!(code, 0, "{output}");
+    /// The state directory is as the service leaves it: Users may pass through
+    /// it, but not read the state.
+    #[test]
+    fn an_ordinary_account_sees_the_status_of_the_service() {
+        let Some(machine) = Machine::new() else {
+            return;
+        };
+        let state_dir = machine.dir.path().join("state");
+        create_dir(&state_dir, &format!("{ADMINISTRATORS}(A;;0x1200a0;;;BU)"));
+        std::fs::write(state_dir.join("state.json"), "{}").unwrap();
+        let hidden = machine
+            .user
+            .act(|| std::fs::read(state_dir.join("state.json")));
+        assert!(hidden.is_err(), "the state is readable");
+        let name = machine.home.join("name-of-the-pipe");
+        std::fs::write(&name, &machine.pipe).unwrap();
+
+        let output = machine.status(&[
+            ("TUNNET_STATE_DIR", state_dir.as_os_str()),
+            ("TUNNET_API_PATH", name.as_os_str()),
+        ]);
+
         assert_connected(&output);
+    }
+
+    /// Every account can write the name of its own pipe where an earlier version
+    /// kept that of the daemon.
+    #[test]
+    fn a_planted_name_does_not_lead_to_another_pipe() {
+        let Some(machine) = Machine::new() else {
+            return;
+        };
+        let program_data = program_data(machine.dir.path());
+        let program_files: &Path = &program_files(machine.dir.path());
+        let ipc = program_data.join("tunnet").join("ipc");
+        machine.user.act(|| {
+            std::fs::create_dir_all(&ipc).unwrap();
+            std::fs::write(ipc.join("tunnetd.pipe"), &machine.pipe).unwrap();
+        });
+
+        let output = machine.status(&[
+            ("PROGRAMDATA", program_data.as_os_str()),
+            ("PROGRAMFILES", program_files.as_os_str()),
+        ]);
+
+        let status: serde_json::Value = serde_json::from_str(&output).unwrap();
+        assert_eq!(status["daemon_running"], false, "{output}");
     }
 }

@@ -14,6 +14,14 @@ required-features = ["daemon-base"]
 name = "update_worker"
 required-features = ["daemon-base"]
 
+[[test]]
+name = "windows_service"
+required-features = ["daemon-base"]
+
+[[test]]
+name = "windows_state_dir"
+required-features = ["daemon-base"]
+
 [dependencies]
 tunnet-common.workspace = true
 whoami.workspace = true
