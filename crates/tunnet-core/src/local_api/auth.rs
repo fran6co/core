@@ -100,7 +100,7 @@ impl PeerIdentity {
         self.require_cap(STATUS_READ)
     }
 
-    /// Require `lifecycle` (enroll / reset / create).
+    /// Require `lifecycle` (enroll / reset / create / replace the identity).
     pub fn require_elevated(&self) -> Result<(), ApiError> {
         self.require_cap(LIFECYCLE)
     }

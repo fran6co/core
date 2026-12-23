@@ -1265,6 +1265,7 @@ mod tests {
     use axum::http::Method;
     use rstest::rstest;
     use serde_json::json;
+    use tunnet_common::local_api::permissions::LIFECYCLE;
 
     use super::super::test_support::{
         ApiFixture, ApiRouter, body_text, expect_denied, json_request,
@@ -1289,7 +1290,7 @@ mod tests {
         let request = json_request(Method::POST, "/v1/direct/connect/rotate", json!({}));
         let response = api.call(ApiRouter::Mesh, caller, request).await;
 
-        expect_denied(response).await;
+        expect_denied(response, LIFECYCLE).await;
         assert_eq!(api.stored_endpoint_id(), before);
     }
 
@@ -1337,7 +1338,7 @@ mod tests {
         ] {
             let request = json_request(Method::POST, &path, body);
             let response = api.call(ApiRouter::Mesh, caller, request).await;
-            refusals.push(expect_denied(response).await.message);
+            refusals.push(expect_denied(response, NETWORK_ADMIT).await.message);
         }
 
         assert_eq!(refusals[2], refusals[0]);

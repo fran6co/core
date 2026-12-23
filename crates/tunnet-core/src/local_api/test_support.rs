@@ -64,6 +64,8 @@ impl ApiFixture {
     pub(super) async fn new() -> Self {
         let dir = tempfile::tempdir().unwrap();
         let node = coordinator_node(&dir).await;
+        assert!(node.paths.root().starts_with(dir.path()));
+        assert!(node.send.config().inbox_path.starts_with(dir.path()));
         let state = Arc::new(LocalApiState {
             hostname: "laptop".into(),
             agent_version: "test".into(),
@@ -130,13 +132,16 @@ pub(super) async fn body_text(response: Response) -> String {
     String::from_utf8(body.to_vec()).unwrap()
 }
 
-/// Asserts that the API refused the caller, and returns the error it gave.
-pub(super) async fn expect_denied(response: Response) -> ApiError {
+/// Asserts that the API refused the caller for lacking `permission`, and returns
+/// the error it gave. The code alone also covers an operating system's refusal.
+pub(super) async fn expect_denied(response: Response, permission: &str) -> ApiError {
     let status = response.status();
     let body = body_text(response).await;
     assert_eq!(status, StatusCode::FORBIDDEN, "not refused: {body}");
     let error: ApiError = serde_json::from_str(&body).unwrap();
     assert_eq!(error.code, ApiErrorCode::Denied);
+    let reason = format!("required for {permission} ");
+    assert!(error.message.contains(&reason), "{}", error.message);
     error
 }
 
