@@ -1290,7 +1290,10 @@ async fn damaged_genuine_entries_keep_what_the_node_knew() {
     ];
     // Only carol is current: the other records are from epoch 0 or revoked.
     let assert_known = || {
-        assert_eq!(member_ids(&net.coord), [carol.endpoint_id.clone()]);
+        assert_eq!(
+            member_ids(&net.coord),
+            std::slice::from_ref(&carol.endpoint_id)
+        );
         assert_eq!(
             net.coord.docs.revoked_snapshot(),
             HashSet::from([dave.endpoint_id.clone()])

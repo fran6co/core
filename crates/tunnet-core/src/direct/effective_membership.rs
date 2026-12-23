@@ -296,6 +296,7 @@ mod tests {
     const EPOCH: u64 = 1;
 
     type Entry = (Vec<u8>, Vec<u8>);
+    type ReadEntry<'a> = (&'a Vec<u8>, Result<&'a [u8], EntryRejection>);
 
     struct Network {
         sk: SigningKey,
@@ -482,7 +483,7 @@ mod tests {
                     .map(|key| (key, Err(EntryRejection::Unreadable)))
             };
             let readable = || entries.iter().map(|(key, content)| (key, Ok(&content[..])));
-            let fold = |entries: Vec<(&Vec<u8>, Result<&[u8], EntryRejection>)>| {
+            let fold = |entries: Vec<ReadEntry<'_>>| {
                 let mut derivation =
                     MembershipDerivation::new(&self.genesis, &self.vk, self.now, held());
                 for (key, content) in entries {
