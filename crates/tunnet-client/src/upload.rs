@@ -213,7 +213,55 @@ async fn send(bytes: Bytes, body: &mut Sender<Bytes, io::Error>) -> Result<(), I
 
 #[cfg(test)]
 mod tests {
+    use http_body_util::BodyExt;
+    use http_body_util::channel::Channel;
+
     use super::*;
+
+    /// What the daemon receives of `upload`, and how it ended on this side.
+    async fn stream(upload: Upload) -> (Bytes, Result<(), Interrupted>) {
+        let (mut sender, body) = Channel::new(1);
+        let sending = async move { upload.stream("db", None, &mut sender).await };
+        let (received, sent) = tokio::join!(body.collect(), sending);
+        (received.unwrap().to_bytes(), sent)
+    }
+
+    #[tokio::test]
+    async fn a_file_that_changes_after_it_was_listed_fails_the_upload() {
+        type Change = fn(&Path);
+        let changes: [(&str, Change); 5] = [
+            ("grown", |path| std::fs::write(path, "more pixels").unwrap()),
+            ("shrunk", |path| std::fs::write(path, "pix").unwrap()),
+            ("touched", |path| {
+                let file = std::fs::File::options().write(true).open(path).unwrap();
+                file.set_modified(SystemTime::UNIX_EPOCH).unwrap();
+            }),
+            ("vanished", |path| std::fs::remove_file(path).unwrap()),
+            ("replaced by a directory", |path| {
+                std::fs::remove_file(path).unwrap();
+                std::fs::create_dir(path).unwrap();
+            }),
+        ];
+        for (change, apply) in changes {
+            let dir = tempfile::tempdir().unwrap();
+            let photo = dir.path().join("photo.jpg");
+            for source in [&photo, dir.path()] {
+                std::fs::remove_dir(&photo).ok();
+                std::fs::write(&photo, "pixels").unwrap();
+                let upload = Upload::open(source).unwrap();
+                apply(&photo);
+
+                let (received, sent) = stream(upload).await;
+
+                let Err(Interrupted::BySource(error)) = sent else {
+                    panic!("{change}: not noticed");
+                };
+                assert!(format!("{error:#}").contains("photo.jpg"), "{error:#}");
+                let end = encode_upload_header(&UploadEntry::End).unwrap();
+                assert!(!received.ends_with(&end), "{change}: sent as complete");
+            }
+        }
+    }
 
     #[test]
     fn a_path_without_a_name_is_sent_under_the_name_it_leads_to() {
