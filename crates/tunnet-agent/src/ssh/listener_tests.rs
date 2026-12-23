@@ -8,7 +8,7 @@ use std::time::Duration;
 use kameo::actor::{ActorRef, Spawn};
 use rstest::rstest;
 use russh::client::{AuthResult, Handle, Msg};
-use russh::{Channel, ChannelMsg};
+use russh::{Channel, ChannelMsg, ChannelWriteHalf};
 use tokio::io::AsyncReadExt;
 use tokio::sync::mpsc;
 use tunnet_common::policy::PolicyBundle;
@@ -404,6 +404,76 @@ async fn a_shell_takes_any_number_of_keys() {
 
     assert_eq!(ssh.next_end(&session).await, "ended");
     echo.await.unwrap();
+    ssh.server.stop().await;
+}
+
+const MIB: usize = 1 << 20;
+
+/// Sends `size` bytes, in lines, because a terminal drops what is too long for
+/// one. Stops early once the channel is closed.
+async fn send_lines(input: ChannelWriteHalf<Msg>, size: usize) {
+    let lines = [[b'x'; 63].as_slice(), b"\n"].concat().repeat(512);
+    for _ in 0..size / lines.len() {
+        if input.data(&lines[..]).await.is_err() {
+            return;
+        }
+    }
+    input.eof().await.ok();
+}
+
+/// As with `yes | ssh host sleep 600`.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_session_ends_when_too_much_input_waits_for_its_shell() {
+    let mesh = Mesh::new().await;
+    let mut ssh = mesh.start(true, USER).await.unwrap();
+    let (client, _) = mesh.log_in().await;
+    let (channel, shell) = Shell::run(&client, &mesh.stubborn(&Mesh::pause())).await;
+    let session = ssh.next_session().await;
+    let (mut output, input) = channel.split();
+    let sending = tokio::spawn(send_lines(input, 64 * MIB));
+    let reading = tokio::spawn(async move {
+        let mut reason = Vec::new();
+        while let Some(message) = output.wait().await {
+            if let ChannelMsg::ExtendedData { data, ext: 1 } = message {
+                reason.extend_from_slice(&data);
+            }
+        }
+        String::from_utf8(reason).unwrap()
+    });
+
+    assert_eq!(ssh.next_end(&session).await, "ended");
+
+    shell.ends().await;
+    let reason = reading.await.unwrap();
+    assert!(reason.contains("does not take its input"), "{reason:?}");
+    sending.abort();
+    let (_channel, other) = Shell::run(&client, &mesh.idle()).await;
+    assert!(other.is_there(), "the connection goes on");
+    ssh.server.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_command_that_reads_gets_a_file_of_some_megabytes() {
+    let mesh = Mesh::new().await;
+    let mut ssh = mesh.start(true, USER).await.unwrap();
+    let (client, _) = mesh.log_in().await;
+    let command = format!("echo $$; {} -c", program("wc"));
+    let (channel, _shell) = Shell::run(&client, &command).await;
+    let session = ssh.next_session().await;
+    let (mut output, input) = channel.split();
+    let sending = tokio::spawn(send_lines(input, 8 * MIB));
+
+    let mut printed = Vec::new();
+    while let Some(message) = output.wait().await {
+        if let ChannelMsg::Data { data } = message {
+            printed.extend_from_slice(&data);
+        }
+    }
+
+    let end = String::from_utf8_lossy(&printed[printed.len().saturating_sub(64)..]);
+    assert!(end.contains(&(8 * MIB).to_string()), "{end:?}");
+    assert_eq!(ssh.next_end(&session).await, "ended");
+    sending.await.unwrap();
     ssh.server.stop().await;
 }
 
