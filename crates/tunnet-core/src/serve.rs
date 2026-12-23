@@ -862,4 +862,37 @@ mod tests {
 
         assert!(is_ended(client).await, "the connection is still served");
     }
+
+    /// The next node on this address could not have the port.
+    #[rstest]
+    #[case::asked_before_the_stop(true)]
+    #[case::asked_after_the_stop(false)]
+    #[tokio::test]
+    async fn a_node_that_has_stopped_starts_no_serve(#[case] is_asked_before: bool) {
+        let mesh = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let address = mesh.local_addr().unwrap();
+        drop(mesh);
+        let manager = ServeManager::new(Ipv4Addr::LOCALHOST, RoutingTable::new());
+        let mut start = std::pin::pin!(manager.start(
+            "app".into(),
+            address.port(),
+            "tcp",
+            "host",
+            None,
+            None,
+            ServeAcl::default(),
+            None,
+            false,
+        ));
+        if is_asked_before {
+            assert!(futures_util::poll!(&mut start).is_pending());
+        }
+
+        manager.shutdown().await;
+
+        let started = start.await;
+        assert!(started.is_err(), "{started:?}");
+        assert!(manager.list().is_empty());
+        TcpListener::bind(address).await.unwrap();
+    }
 }

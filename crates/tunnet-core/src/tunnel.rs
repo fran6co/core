@@ -550,4 +550,23 @@ mod tests {
         let ended = tokio::time::timeout(Duration::from_secs(10), ended).await;
         ended.expect("a connection is still served");
     }
+
+    #[tokio::test]
+    async fn a_node_that_has_stopped_inspects_nothing() {
+        let endpoint = iroh::Endpoint::builder(iroh::endpoint::presets::Minimal);
+        let pool = ConnPool::new(endpoint.bind().await.unwrap(), TUNNEL_STREAM_ALPN);
+        let tunnels = TunnelManager::new(pool);
+        let mesh_ip = Ipv4Addr::new(127, 0, 0, 7);
+        let free = TcpListener::bind((mesh_ip, 0)).await.unwrap();
+        let port = free.local_addr().unwrap().port();
+        drop(free);
+        tunnels.shutdown().await;
+
+        let any = format!("{mesh_ip}:0");
+        let started = tunnels.start_local_inspect(port, Some(&any), mesh_ip).await;
+
+        assert!(started.is_err(), "{started:?}");
+        assert!(tunnels.list().is_empty());
+        TcpListener::bind((mesh_ip, port)).await.unwrap();
+    }
 }

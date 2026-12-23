@@ -87,4 +87,15 @@ mod tests {
         assert!(third.await.is_err());
         assert!(group.tasks.is_empty());
     }
+
+    #[tokio::test]
+    async fn nothing_starts_in_a_group_that_has_stopped() {
+        let group = TaskGroup::default();
+        group.stop().await;
+        let (started, start) = oneshot::channel();
+
+        group.spawn(async move { started.send(()).unwrap() });
+
+        assert!(start.await.is_err(), "the task ran");
+    }
 }

@@ -280,33 +280,66 @@ mod tests {
 
 #[cfg(all(test, unix))]
 mod switching_tests {
+    use std::path::PathBuf;
+
+    use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+    use tokio::net::UnixStream;
     use tunnet_client::TunnetClient;
+    use tunnet_common::local_api::{MetaInfo, NetworkJoinRequest};
 
     use super::*;
     use crate::local_api::test_support::ApiFixture;
 
+    type Mesh = Option<Arc<LocalApiState>>;
+
+    /// A daemon whose mesh, which is of version "test", can start and stop.
+    struct Daemon {
+        dir: tempfile::TempDir,
+        idle: BootstrapApiState,
+        running: Mesh,
+        _api: ApiFixture,
+    }
+
+    impl Daemon {
+        async fn new() -> Self {
+            let api = ApiFixture::new().await;
+            Self {
+                dir: tempfile::tempdir().unwrap(),
+                idle: BootstrapApiState {
+                    bootstrap: api.state.bootstrap.clone(),
+                    daemon_version: "idle".into(),
+                    events: tokio::sync::broadcast::channel(16).0,
+                },
+                running: Some(api.state.clone()),
+                _api: api,
+            }
+        }
+
+        fn socket(&self) -> PathBuf {
+            self.dir.path().join("api.sock")
+        }
+
+        fn serve(&self, mesh: Mesh) -> (LocalApiServer, tokio::sync::watch::Sender<Mesh>) {
+            let (mesh, meshes) = tokio::sync::watch::channel(mesh);
+            let admins = AdminUsers::from_config_file(self.dir.path().join("tunnet.toml"));
+            let (listener, path) = ApiListener::bind_test(self.socket()).unwrap();
+            let app = switching_app(self.idle.clone(), meshes);
+            (spawn_bound_listener(listener, path, admins, app), mesh)
+        }
+    }
+
     /// The client would wait for events that only the other API gets.
     #[tokio::test]
     async fn an_event_stream_ends_when_another_api_takes_over() {
-        let api = ApiFixture::new().await;
-        let dir = tempfile::tempdir().unwrap();
-        let idle = BootstrapApiState {
-            bootstrap: api.state.bootstrap.clone(),
-            daemon_version: "test".into(),
-            events: tokio::sync::broadcast::channel(16).0,
-        };
-        let running = Some(api.state.clone());
+        let daemon = Daemon::new().await;
+        let running = daemon.running.clone();
         for (before, after) in [(None, running.clone()), (running, None)] {
             let events = match &before {
                 Some(state) => state.events.clone(),
-                None => idle.events.clone(),
+                None => daemon.idle.events.clone(),
             };
-            let (mesh, meshes) = tokio::sync::watch::channel(before);
-            let socket = dir.path().join("api.sock");
-            let admins = AdminUsers::from_config_file(dir.path().join("tunnet.toml"));
-            let (listener, path) = ApiListener::bind_test(socket.clone()).unwrap();
-            let app = switching_app(idle.clone(), meshes);
-            let server = spawn_bound_listener(listener, path, admins, app);
+            let (server, mesh) = daemon.serve(before);
+            let socket = daemon.socket();
             let (seen, mut seen_events) = tokio::sync::mpsc::unbounded_channel();
             let stream = tokio::spawn(async move {
                 let client = TunnetClient::with_path(&socket);
@@ -321,6 +354,89 @@ mod switching_tests {
 
             let ended = tokio::time::timeout(Duration::from_secs(10), stream).await;
             ended.expect("the stream goes on").unwrap().unwrap();
+            server.shutdown().await;
+        }
+    }
+
+    /// One HTTP connection.
+    struct Connection(BufReader<UnixStream>);
+
+    impl Connection {
+        async fn send(&mut self, text: &str) {
+            self.0.write_all(text.as_bytes()).await.unwrap();
+        }
+
+        /// The status line and the body of the next answer.
+        async fn answer(&mut self) -> (String, String) {
+            let mut lines = Vec::new();
+            loop {
+                let mut line = String::new();
+                let read = self.0.read_line(&mut line).await.unwrap();
+                assert_ne!(read, 0, "the connection was closed: {lines:?}");
+                if line == "\r\n" {
+                    break;
+                }
+                lines.push(line.trim_end().to_lowercase());
+            }
+            let length = lines
+                .iter()
+                .find_map(|line| line.strip_prefix("content-length: "))
+                .map_or(0, |length| length.parse().unwrap());
+            let mut body = vec![0; length];
+            self.0.read_exact(&mut body).await.unwrap();
+            (lines.swap_remove(0), String::from_utf8(body).unwrap())
+        }
+
+        async fn version(&mut self) -> String {
+            self.send("GET /v1/meta HTTP/1.1\r\nHost: tunnet\r\n\r\n")
+                .await;
+            let (_, meta) = self.answer().await;
+            let meta: MetaInfo = serde_json::from_str(&meta).unwrap();
+            meta.daemon_version
+        }
+    }
+
+    /// A request that is under way is still answered, as is the one that makes
+    /// another API take over.
+    #[tokio::test]
+    async fn a_connection_that_is_kept_open_reaches_the_api_that_took_over() {
+        let daemon = Daemon::new().await;
+        let running = daemon.running.clone();
+        for (before, after, versions) in [
+            (None, running.clone(), ["idle", "test"]),
+            (running, None, ["test", "idle"]),
+        ] {
+            let (server, mesh) = daemon.serve(before);
+            let stream = UnixStream::connect(daemon.socket()).await.unwrap();
+            let mut client = Connection(BufReader::new(stream));
+            assert_eq!(client.version().await, versions[0]);
+            let join = serde_json::to_string(&NetworkJoinRequest {
+                invite_code: "invite".into(),
+                hostname: None,
+                auto_accept_firewall: false,
+                no_encrypt_state: false,
+            });
+            let join = join.unwrap();
+            let length = join.len();
+            let head = format!(
+                "POST /v1/networks/join HTTP/1.1\r\nHost: tunnet\r\n\
+                 Content-Type: application/json\r\nContent-Length: {length}\r\n\
+                 Expect: 100-continue\r\n\r\n"
+            );
+            client.send(&head).await;
+            let (go_on, _) = client.answer().await;
+            assert_eq!(go_on, "http/1.1 100 continue");
+
+            mesh.send_replace(after);
+
+            client.send(&join).await;
+            let (status, answer) = client.answer().await;
+            assert!(
+                answer.contains("no daemon in this test"),
+                "{status} {answer}"
+            );
+            assert_eq!(client.version().await, versions[1]);
+            drop(client);
             server.shutdown().await;
         }
     }
