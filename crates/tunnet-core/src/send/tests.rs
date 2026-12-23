@@ -41,7 +41,7 @@ struct Node {
     tmp: tempfile::TempDir,
     mgr: SendManager,
     routes: RoutingTable,
-    _router: Router,
+    router: Router,
 }
 
 impl Node {
@@ -83,7 +83,7 @@ impl Node {
             mgr: mgr.clone(),
             protocol,
         };
-        let _router = Router::builder(endpoint)
+        let router = Router::builder(endpoint)
             .accept(SEND_ALPN, handler(SendProtocol::Offers))
             .accept(iroh_blobs::ALPN, handler(SendProtocol::Blobs))
             .spawn();
@@ -91,7 +91,7 @@ impl Node {
             tmp,
             mgr,
             routes,
-            _router,
+            router,
         }
     }
 
@@ -439,9 +439,8 @@ async fn an_accepted_offer_with_an_invalid_hash_is_failed_on_both_sides() {
     );
 }
 
-#[tokio::test]
-async fn a_transfer_ends_even_if_the_caller_who_accepted_it_goes_away() {
-    let (sender, receiver) = Node::spawn_pair().await;
+/// Offers a file to a receiver that asks first, and waits for the question.
+async fn pending_offer(sender: &Node, receiver: &Node) -> String {
     receiver.mgr.set_config(SendConfig {
         consent: SendConsentMode::Prompt,
         ..receiver.mgr.config()
@@ -453,16 +452,23 @@ async fn a_transfer_ends_even_if_the_caller_who_accepted_it_goes_away() {
         .send_file(&source, "receiver", None)
         .await
         .unwrap();
-    let id = &sent[0].transfer_id;
+    let id = sent[0].transfer_id.clone();
     tokio::time::timeout(Duration::from_secs(20), async {
-        while !receiver.mgr.inner.pending.lock().contains_key(id) {
+        while !receiver.mgr.inner.pending.lock().contains_key(&id) {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
     })
     .await
     .expect("the offer arrives");
+    id
+}
 
-    tokio::time::timeout(Duration::ZERO, receiver.mgr.accept_pending(id))
+#[tokio::test]
+async fn a_transfer_ends_even_if_the_caller_who_accepted_it_goes_away() {
+    let (sender, receiver) = Node::spawn_pair().await;
+    let id = pending_offer(&sender, &receiver).await;
+
+    tokio::time::timeout(Duration::ZERO, receiver.mgr.accept_pending(&id))
         .await
         .expect_err("the caller goes away before the download ends");
 
@@ -470,4 +476,21 @@ async fn a_transfer_ends_even_if_the_caller_who_accepted_it_goes_away() {
     assert_eq!(received.status, TransferStatus::Completed, "{received:?}");
     let sent = sender.finished_transfer().await;
     assert_eq!(sent.status, TransferStatus::Completed, "{sent:?}");
+}
+
+#[tokio::test]
+async fn accepting_an_offer_whose_sender_left_fails_the_transfer() {
+    let (sender, receiver) = Node::spawn_pair().await;
+    let id = pending_offer(&sender, &receiver).await;
+    sender.router.shutdown().await.unwrap();
+
+    receiver
+        .mgr
+        .accept_pending(&id)
+        .await
+        .expect_err("nobody is left to send the file");
+
+    let received = receiver.finished_transfer().await;
+    assert_eq!(received.status, TransferStatus::Failed);
+    assert!(received.error.is_some());
 }
