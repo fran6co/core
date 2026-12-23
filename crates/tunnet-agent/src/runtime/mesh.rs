@@ -76,12 +76,33 @@ impl MeshSession {
     }
 }
 
+/// Leaves nothing running if it fails, so that the mesh can start again on
+/// another state.
 pub(crate) async fn start_mesh(
     identity: tunnet_core::AgentIdentity,
     persisted: tunnet_core::PersistedState,
     paths: tunnet_core::StatePaths,
     args: &AgentConfig,
     handle: AgentHandle,
+) -> anyhow::Result<MeshSession> {
+    let mut started = None;
+    let mesh = compose_mesh(identity, persisted, paths, args, handle, &mut started).await;
+    if mesh.is_err()
+        && let Some(node) = started
+    {
+        node.shutdown().await;
+    }
+    mesh
+}
+
+/// Puts the node in `started` as soon as it runs.
+async fn compose_mesh(
+    identity: tunnet_core::AgentIdentity,
+    persisted: tunnet_core::PersistedState,
+    paths: tunnet_core::StatePaths,
+    args: &AgentConfig,
+    handle: AgentHandle,
+    started: &mut Option<CoreNode>,
 ) -> anyhow::Result<MeshSession> {
     let metrics = AgentMetrics::shared().context("metrics")?;
     #[cfg(feature = "local-api")]
@@ -196,6 +217,7 @@ pub(crate) async fn start_mesh(
     };
     #[cfg(not(feature = "managed"))]
     let node = bootstrapped;
+    *started = Some(node.clone());
 
     let config_store = node.effective_config.clone();
 

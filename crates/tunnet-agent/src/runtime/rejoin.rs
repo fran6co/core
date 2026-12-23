@@ -2,7 +2,9 @@
 
 use super::handle::{
     AgentError, AgentErrorKind, AgentHandle, AgentLifecycle, JoinOutcome, Phase, activate_locked,
+    install_mesh, start_on_saved_state,
 };
+use super::mesh::MeshSession;
 use crate::cmds_direct::{AnotherNetwork, JoinArgs, JoinedAgain, RunningEndpoint};
 
 impl AgentHandle {
@@ -45,6 +47,7 @@ impl AgentHandle {
     }
 
     /// Restarts the mesh on what is saved now, with this one network replaced.
+    /// If that fails, on what is saved without the change.
     async fn switch_to(&self, joined: JoinedAgain) -> Result<JoinOutcome, AgentError> {
         let mut phase = self.inner.phase.write().await;
         match &*phase {
@@ -66,28 +69,62 @@ impl AgentHandle {
         if let Phase::Mesh(mesh) = std::mem::replace(&mut *phase, Phase::Activating) {
             mesh.drain().await;
         }
-        let failure = match self.start_on(joined, &mut phase).await {
-            Ok(outcome) => return Ok(outcome),
+        let failure = match self.start_on(joined).await {
+            Ok((mesh, outcome)) => {
+                install_mesh(self, &mut phase, mesh);
+                return Ok(outcome);
+            }
             Err(error) => error,
         };
-        self.fail_locked(&mut phase, failure.clone());
-        Err(failure)
+        tracing::error!(%failure, "joined a network again, but cannot run on it");
+        if let Err(error) = activate_locked(self, &mut phase).await {
+            let error = AgentError::new(
+                AgentErrorKind::ActivateFailed,
+                format!("{failure}; the mesh does not start on what it had either: {error}"),
+            );
+            self.fail_locked(&mut phase, error.clone());
+            return Err(error);
+        }
+        Err(AgentError::new(
+            AgentErrorKind::JoinFailed,
+            format!("{failure}; the mesh is running on what it had before"),
+        ))
     }
 
+    /// Saves nothing if it fails.
     async fn start_on(
         &self,
         joined: JoinedAgain,
-        phase: &mut Phase,
-    ) -> Result<JoinOutcome, AgentError> {
+    ) -> Result<(MeshSession, JoinOutcome), AgentError> {
         let replaced = joined.save().map_err(|error| join_failed(&error))?;
-        activate_locked(self, phase).await?;
         let network = replaced.current();
-        Ok(JoinOutcome {
-            network_id: network.network_id.to_string(),
-            network_name: network.network_name.clone(),
-            ipv4: network.self_record.ipv4.to_string(),
-            endpoint_id: network.self_record.endpoint_id.clone(),
-        })
+        let failure = match start_on_saved_state(self).await {
+            // A mesh with other networks starts without one that fails.
+            Ok(mesh) if !mesh.node.direct.contains_key(&network.network_id) => {
+                mesh.drain().await;
+                AgentError::new(
+                    AgentErrorKind::ActivateFailed,
+                    format!("'{}' does not start", network.network_name),
+                )
+            }
+            Ok(mesh) => {
+                let outcome = JoinOutcome {
+                    network_id: network.network_id.to_string(),
+                    network_name: network.network_name.clone(),
+                    ipv4: network.self_record.ipv4.to_string(),
+                    endpoint_id: network.self_record.endpoint_id.clone(),
+                };
+                return Ok((mesh, outcome));
+            }
+            Err(error) => error,
+        };
+        replaced.restore().map_err(|error| {
+            AgentError::new(
+                AgentErrorKind::Internal,
+                format!("{failure}; what was saved before cannot be restored: {error:#}"),
+            )
+        })?;
+        Err(failure)
     }
 }
 

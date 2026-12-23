@@ -626,6 +626,12 @@ pub(super) async fn activate_locked(
     handle: &AgentHandle,
     phase: &mut Phase,
 ) -> Result<(), AgentError> {
+    let mesh = start_on_saved_state(handle).await?;
+    install_mesh(handle, phase, mesh);
+    Ok(())
+}
+
+pub(super) async fn start_on_saved_state(handle: &AgentHandle) -> Result<MeshSession, AgentError> {
     let inner = &*handle.inner;
     if !super::has_network_state(&inner.paths) {
         return Err(AgentError::new(
@@ -638,7 +644,7 @@ pub(super) async fn activate_locked(
         .map_err(|e| AgentError::new(AgentErrorKind::ActivateFailed, format!("{e:#}")))?;
     #[cfg(test)]
     let persisted = damaged_if_due(&inner.damaged_starts, persisted);
-    let mesh = start_mesh(
+    start_mesh(
         identity,
         persisted,
         inner.paths.clone(),
@@ -646,15 +652,18 @@ pub(super) async fn activate_locked(
         handle.clone(),
     )
     .await
-    .map_err(|e| AgentError::new(AgentErrorKind::ActivateFailed, format!("{e:#}")))?;
+    .map_err(|e| AgentError::new(AgentErrorKind::ActivateFailed, format!("{e:#}")))
+}
+
+pub(super) fn install_mesh(handle: &AgentHandle, phase: &mut Phase, mesh: MeshSession) {
     #[cfg(feature = "local-api")]
-    {
-        inner.api_watch.send_replace(Some(mesh.api_state.clone()));
-    }
-    let snap = snapshot_from_mesh(&mesh, inner.started_at);
+    handle
+        .inner
+        .api_watch
+        .send_replace(Some(mesh.api_state.clone()));
+    let snap = snapshot_from_mesh(&mesh, handle.inner.started_at);
     *phase = Phase::Mesh(Box::new(mesh));
     handle.publish(snap);
-    Ok(())
 }
 
 #[cfg(test)]
