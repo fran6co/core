@@ -1,6 +1,7 @@
 //! The installation an update changes: its state, its binaries and its service.
 
 use std::path::PathBuf;
+use std::time::Duration;
 
 #[cfg(not(windows))]
 use anyhow::Context;
@@ -14,6 +15,8 @@ pub(crate) struct UpdateHost {
     pub(crate) version: String,
     pub(crate) paths: StatePaths,
     pub(crate) install_dir: PathBuf,
+    /// How long a new program may take to print its version.
+    pub(crate) program_wait: Duration,
     #[cfg(not(windows))]
     service: Box<dyn ServiceControl>,
 }
@@ -57,6 +60,7 @@ impl UpdateHost {
             version: env!("CARGO_PKG_VERSION").into(),
             paths,
             install_dir,
+            program_wait: Duration::from_secs(10),
             #[cfg(not(windows))]
             service: Box::new(InstalledService),
         })
@@ -149,6 +153,7 @@ pub(crate) mod test_support {
                 version: version.into(),
                 paths: self.paths(),
                 install_dir: self.install_dir(),
+                program_wait: Duration::from_secs(3),
                 service: Box::new(RecordingService {
                     manager: self.manager,
                     install_dir: self.install_dir(),

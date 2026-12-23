@@ -1,5 +1,6 @@
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
+use std::time::Duration;
 
 use anyhow::{Context, ensure};
 use futures_util::StreamExt;
@@ -195,10 +196,11 @@ impl CoreUpdater {
     fn activation(&self) -> impl Future<Output = anyhow::Result<()>> + Send + use<> {
         let paths = self.paths.clone();
         async move {
-            let stage = paths.update_staging_dir();
-            let root = payload_root(&stage.join("payload"))?;
-            let worker = stage.join("tunnet-update-worker.exe");
-            std::fs::copy(root.join("tunnetd.exe"), &worker)?;
+            // Here and not in the worker, which is itself the new program.
+            let host = UpdateHost::current(paths.clone())?;
+            check_programs(&host, &staged_manifest(&paths)?).await?;
+            let worker = paths.update_staging_dir().join("tunnet-update-worker.exe");
+            std::fs::copy(staged_payload(&paths)?.join("tunnetd.exe"), &worker)?;
             std::process::Command::new(worker)
                 .arg("--activate-core-update")
                 .arg(paths.root())
@@ -214,7 +216,7 @@ impl CoreUpdater {
         let paths = self.paths.clone();
         async move {
             // Lets the reply to the request out before the restart.
-            tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+            tokio::time::sleep(Duration::from_millis(500)).await;
             activate_staged(&UpdateHost::current(paths)?, verify_release).await
         }
     }
@@ -310,7 +312,49 @@ async fn activate_staged(
     verify: impl AsyncFnOnce(&Path, &CoreManifest, &CoreArtifact) -> anyhow::Result<()>,
 ) -> anyhow::Result<()> {
     let manifest = load_staged_and_verify(&host.paths, verify).await?;
+    check_programs(host, &manifest).await?;
     activate_verified(host, &manifest)
+}
+
+/// Proves that the staged programs run on this machine. A program that does not
+/// could never start to roll itself back.
+async fn check_programs(host: &UpdateHost, manifest: &CoreManifest) -> anyhow::Result<()> {
+    let payload = staged_payload(&host.paths)?;
+    for program in PROGRAMS {
+        check_program(
+            &payload.join(program),
+            target_version(manifest),
+            host.program_wait,
+        )
+        .await
+        .with_context(|| format!("the new {program} does not run here"))?;
+    }
+    Ok(())
+}
+
+async fn check_program(program: &Path, version: &str, wait: Duration) -> anyhow::Result<()> {
+    let output = tokio::process::Command::new(program)
+        .arg("--version")
+        .stdin(std::process::Stdio::null())
+        .kill_on_drop(true)
+        .output();
+    let output = tokio::time::timeout(wait, output)
+        .await
+        .with_context(|| format!("`--version` did not finish within {}s", wait.as_secs()))??;
+    ensure!(
+        output.status.success(),
+        "`--version` failed ({}): {}",
+        output.status,
+        String::from_utf8_lossy(&output.stderr).trim()
+    );
+    // Only the version itself is required of the output of a later release.
+    let printed = String::from_utf8_lossy(&output.stdout);
+    ensure!(
+        printed.split_whitespace().any(|word| word == version),
+        "expected version {version}, but it reports `{}`",
+        printed.trim()
+    );
+    Ok(())
 }
 
 async fn verify_release(
@@ -321,13 +365,17 @@ async fn verify_release(
     tunnet_update::verify_artifact(archive, manifest, artifact, "tunnetd-worker").await
 }
 
+fn staged_manifest(paths: &StatePaths) -> anyhow::Result<CoreManifest> {
+    let raw = std::fs::read(paths.update_staging_dir().join("core-manifest.json"))?;
+    tunnet_update::parse_manifest(&raw)
+}
+
 async fn load_staged_and_verify(
     paths: &StatePaths,
     verify: impl AsyncFnOnce(&Path, &CoreManifest, &CoreArtifact) -> anyhow::Result<()>,
 ) -> anyhow::Result<CoreManifest> {
     let stage = paths.update_staging_dir();
-    let raw = std::fs::read(stage.join("core-manifest.json"))?;
-    let manifest = tunnet_update::parse_manifest(&raw)?;
+    let manifest = staged_manifest(paths)?;
     let artifact = tunnet_update::current_artifact(&manifest)?;
     verify_staged(&stage, &manifest, artifact, verify).await?;
     Ok(manifest)
@@ -343,10 +391,21 @@ async fn verify_staged(
 }
 
 fn activate_verified(host: &UpdateHost, manifest: &CoreManifest) -> anyhow::Result<()> {
-    let payload = payload_root(&host.paths.update_staging_dir().join("payload"))?;
-    let target = manifest.version.trim_start_matches('v');
-    let pending = PendingUpdate::new(&host.version, target, manifest.api_version);
+    let payload = staged_payload(&host.paths)?;
+    let pending = PendingUpdate::new(
+        &host.version,
+        target_version(manifest),
+        manifest.api_version,
+    );
     unit_swap::activate(host, &payload, pending)
+}
+
+fn target_version(manifest: &CoreManifest) -> &str {
+    manifest.version.trim_start_matches('v')
+}
+
+fn staged_payload(paths: &StatePaths) -> anyhow::Result<PathBuf> {
+    payload_root(&paths.update_staging_dir().join("payload"))
 }
 
 /// Unpacks `archive` into `dest`. A single top-level directory is kept for
@@ -397,7 +456,7 @@ fn stop_service_and_wait_for_parent(parent: u32) {
         if !process_is_running(parent) {
             break;
         }
-        std::thread::sleep(std::time::Duration::from_millis(100));
+        std::thread::sleep(Duration::from_millis(100));
     }
 }
 
