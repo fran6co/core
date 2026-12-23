@@ -13,8 +13,9 @@ use windows::Win32::Storage::FileSystem::{
 };
 
 use super::{
-    Administrators, Before, CLIENT_DIRS, Distrust, Entry, GUARD_PREFIX, Grant, Kind, Protection,
-    Readers, SET_ASIDE_DIR, SetAside, access, is_examined_inside, readers, sddl, state_dir_access,
+    ADMINISTRATORS, Administrators, Before, CLIENT_DIRS, Distrust, Entry, GUARD_PREFIX, Grant,
+    Kind, Protection, Readers, SET_ASIDE_DIR, SetAside, access, is_examined_inside, readers, sddl,
+    state_dir_access,
 };
 use crate::windows_security::{
     BackupRights, SecurityDescriptor, administrators, look_at, open_itself, real_path,
@@ -23,11 +24,7 @@ use crate::windows_security::{
 /// Why the state directory cannot be used.
 #[derive(Debug, thiserror::Error)]
 pub enum ProtectError {
-    #[error(
-        "the state directory {} is not used: {why}. An administrator has to move it away or \
-         delete it",
-        dir.display()
-    )]
+    #[error("the state directory {} is not used: {why}. {}", dir.display(), advice(dir, why))]
     Distrusted { dir: PathBuf, why: Distrust },
     #[error("the state directory {} is not a directory", .0.display())]
     NotADirectory(PathBuf),
@@ -42,6 +39,20 @@ pub enum ProtectError {
     },
     #[error("{}: {error}", path.display())]
     Io { path: PathBuf, error: io::Error },
+}
+
+/// What an administrator can do about a state directory that is not used. An
+/// earlier version let any account make it, so it may hold their networks.
+fn advice(dir: &Path, why: &Distrust) -> String {
+    match why {
+        Distrust::BelongsTo(_) => format!(
+            "If you trust that account with this machine, keep the networks in it by making it \
+             yours, as an administrator: `icacls \"{}\" /setowner *{ADMINISTRATORS} /t`. \
+             Otherwise move it away",
+            dir.display()
+        ),
+        _ => "An administrator has to move it away".into(),
+    }
 }
 
 impl ProtectError {
@@ -401,7 +412,7 @@ mod tests {
     use windows::Win32::System::SystemServices::IO_REPARSE_TAG_MOUNT_POINT;
     use windows::core::{Owned, PWSTR};
 
-    use super::super::{ADMINISTRATORS, Entry, Kind, Readers, SET_ASIDE_DIR, SYSTEM, access};
+    use super::super::{Entry, Kind, Readers, SET_ASIDE_DIR, SYSTEM, access};
     use super::*;
     use crate::windows_security::{SecurityDescriptor, look_at, open_itself};
     use crate::windows_test::{OrdinaryAccount, describe, program_data};
