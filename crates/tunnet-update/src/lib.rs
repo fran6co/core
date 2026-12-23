@@ -10,6 +10,7 @@ const MANIFEST_SCHEMA_VERSION: u32 = 1;
 const REPOSITORY_OWNER: &str = "tunnetio";
 const RELEASE_WORKFLOW: &str = ".github/workflows/release-binaries.yml";
 
+const CONNECT_WAIT: Duration = Duration::from_secs(30);
 /// How long a small request may take in all.
 const REQUEST_WAIT: Duration = Duration::from_secs(60);
 /// How long a download may go on without receiving anything.
@@ -320,9 +321,14 @@ fn request_client(user_agent: &str) -> anyhow::Result<reqwest::Client> {
 }
 
 fn client(user_agent: &str, patience: Patience) -> anyhow::Result<reqwest::Client> {
-    // Not applied yet.
-    let (Patience::Whole(_limit) | Patience::Progress(_limit)) = patience;
-    Ok(reqwest::Client::builder().user_agent(user_agent).build()?)
+    let client = reqwest::Client::builder()
+        .user_agent(user_agent)
+        .connect_timeout(CONNECT_WAIT);
+    let client = match patience {
+        Patience::Whole(limit) => client.timeout(limit),
+        Patience::Progress(limit) => client.read_timeout(limit),
+    };
+    Ok(client.build()?)
 }
 
 #[cfg(test)]
