@@ -1021,3 +1021,16 @@ async fn oversized_entries_are_skipped_without_being_read() {
     net.coord.docs.rebuild_from_doc().await.unwrap();
     assert_eq!(member_ids(&net.coord), before);
 }
+
+#[tokio::test]
+async fn unreadable_blob_store_keeps_the_previous_membership() {
+    let net = SharedDocument::new().await;
+    let before = member_ids(&net.coord);
+    assert_eq!(before.len(), 3);
+
+    net.coord.blobs.shutdown().await.unwrap();
+
+    let rebuilt = net.coord.docs.rebuild_from_doc().await;
+    assert_eq!(member_ids(&net.coord), before);
+    assert!(rebuilt.is_err());
+}
