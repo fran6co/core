@@ -130,6 +130,8 @@ pub(super) struct UnfinishedRemoval {
     pub epoch_is_published: bool,
     /// The newest record of everyone genuinely admitted who has none at `epoch`.
     pub left_behind: Vec<SignedMemberRecord>,
+    /// Those who would be among them, but whose id starts with a revoked one.
+    pub doubtful: Vec<String>,
 }
 
 /// Genuinely admitted, but on an address that another member keeps.
@@ -273,18 +275,28 @@ impl<'a> MembershipDerivation<'a> {
     /// expects no record at the new one.
     pub(super) fn unfinished_removal(&self) -> UnfinishedRemoval {
         let epoch = self.epoch.max(self.highest_signed_epoch);
-        let left_behind = self
-            .records
-            .iter()
-            .filter(|(endpoint_id, _)| !self.revoked.contains(*endpoint_id))
-            .filter_map(|(_, by_epoch)| by_epoch.last_key_value())
-            .filter(|(newest, _)| **newest < epoch)
-            .map(|(_, record)| record.clone())
-            .collect();
+        let mut left_behind = Vec::new();
+        let mut doubtful = Vec::new();
+        for (endpoint_id, by_epoch) in &self.records {
+            let Some((&newest, record)) = by_epoch.last_key_value() else {
+                continue;
+            };
+            if newest >= epoch || self.revoked.contains(endpoint_id) {
+                continue;
+            }
+            // Up to v0.10.5 a removal by part of an id was signed as it was
+            // typed, and filing it deleted the revocations that it starts.
+            if self.revoked.iter().any(|id| endpoint_id.starts_with(id)) {
+                doubtful.push(endpoint_id.clone());
+            } else {
+                left_behind.push(record.clone());
+            }
+        }
         UnfinishedRemoval {
             epoch,
             epoch_is_published: self.published_epoch == epoch,
             left_behind,
+            doubtful,
         }
     }
 

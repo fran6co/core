@@ -39,6 +39,7 @@ use tunnet_common::DnsConfig;
 use uuid::Uuid;
 
 use crate::acl::AclEngine;
+use crate::direct::admin::canonical_endpoint_id;
 use crate::direct::auth::AuthCache;
 use crate::direct::document_reader::{DocumentReader, MAX_CONTENT_LEN};
 use crate::direct::effective_membership::{
@@ -961,16 +962,16 @@ impl DocsMembership {
     /// revocations, re-issues grants and member records at the new epoch for
     /// everyone else who is admitted (including the coordinator and members
     /// left out by an address clash), then publishes the new epoch record.
+    /// Writes nothing unless every id is a full endpoint id.
     pub async fn kick_peers(&self, endpoint_ids: &[String]) -> anyhow::Result<()> {
         self.sign_exclusively(self.remove(endpoint_ids)).await
     }
 
     async fn remove(&self, endpoint_ids: &[String]) -> anyhow::Result<()> {
-        let mut targets: Vec<&str> = endpoint_ids
+        let mut targets = endpoint_ids
             .iter()
-            .map(String::as_str)
-            .filter(|id| !id.is_empty())
-            .collect();
+            .map(|id| canonical_endpoint_id(id))
+            .collect::<anyhow::Result<Vec<String>>>()?;
         targets.sort_unstable();
         targets.dedup();
         if targets.is_empty() {
@@ -986,13 +987,13 @@ impl DocsMembership {
             .network_epoch
             .load(Ordering::Relaxed)
             .saturating_add(1);
-        let kicked_set: HashSet<&str> = targets.iter().copied().collect();
+        let kicked_set: HashSet<&str> = targets.iter().map(String::as_str).collect();
 
         for endpoint_id in &targets {
             let revocation = sign_revocation(
                 sk,
                 Revocation {
-                    endpoint_id: (*endpoint_id).to_string(),
+                    endpoint_id: endpoint_id.clone(),
                     network_epoch: new_epoch,
                     reason: "kicked".into(),
                     sig: String::new(),
@@ -1038,9 +1039,9 @@ impl DocsMembership {
                 .fetch_max(new_epoch, Ordering::Relaxed);
             let mut revoked = self.inner.revoked.lock();
             for endpoint_id in &targets {
-                revoked.insert((*endpoint_id).to_string());
-                members.remove(*endpoint_id);
-                left_out.remove(*endpoint_id);
+                revoked.insert(endpoint_id.clone());
+                members.remove(endpoint_id);
+                left_out.remove(endpoint_id);
             }
             for record in reissued {
                 if let Some(member) = members.get_mut(&record.endpoint_id) {
@@ -1116,6 +1117,14 @@ impl DocsMembership {
                 .derive_membership(&genesis, &coordinator)
                 .await?
                 .unfinished_removal();
+            for peer in &unfinished.doubtful {
+                tracing::warn!(
+                    network = %self.inner.network_name,
+                    %peer,
+                    "a member may have been removed: a removal by part of an id may have \
+                     deleted theirs; they stay out until they are admitted again"
+                );
+            }
             if unfinished.left_behind.is_empty() && unfinished.epoch_is_published {
                 return Ok(());
             }
@@ -1551,6 +1560,12 @@ impl DocsMembership {
             return Ok(());
         }
         let kicks: Vec<String> = serde_json::from_slice(&std::fs::read(&kick_path)?)?;
+        let (kicks, invalid): (Vec<String>, Vec<String>) = kicks
+            .into_iter()
+            .partition(|id| canonical_endpoint_id(id).is_ok());
+        for peer in invalid {
+            tracing::warn!(%peer, "dropping a queued removal that names no full endpoint id");
+        }
         self.kick_peers(&kicks).await?;
         let _ = std::fs::remove_file(&kick_path);
         // Gives an address that a removal freed to the member left out of it.
@@ -1956,10 +1971,11 @@ mod tests {
     async fn waiting_for_another_change_ends_when_the_node_stops() {
         let coordinator = OpenedCoordinator::new().await;
         let docs = &coordinator.docs;
+        let alice = endpoint(7).to_string();
         let never_ends = docs.sign_exclusively(std::future::pending::<anyhow::Result<()>>());
         let mut never_ends = std::pin::pin!(never_ends);
         assert!(futures_util::poll!(&mut never_ends).is_pending());
-        let mut removal = std::pin::pin!(docs.kick_peer("alice"));
+        let mut removal = std::pin::pin!(docs.kick_peer(&alice));
         assert!(futures_util::poll!(&mut removal).is_pending());
 
         docs.stop();
