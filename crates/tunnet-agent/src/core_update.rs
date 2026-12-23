@@ -77,10 +77,17 @@ impl CoreUpdater {
     }
 
     pub async fn check(&self) -> anyhow::Result<CoreUpdateStatus> {
+        self.check_channel(self.fetch_manifest()).await
+    }
+
+    async fn check_channel(
+        &self,
+        channel: impl Future<Output = anyhow::Result<(Vec<u8>, CoreManifest)>>,
+    ) -> anyhow::Result<CoreUpdateStatus> {
         let _guard = self.operation.lock().await;
         self.set(CoreUpdatePhase::Checking, |s| s.error = None)
             .await;
-        match self.fetch_manifest().await {
+        match channel.await {
             Ok((_, manifest)) => {
                 let current = semver::Version::parse(env!("CARGO_PKG_VERSION"))?;
                 let target = semver::Version::parse(manifest.version.trim_start_matches('v'))?;
@@ -929,5 +936,19 @@ mod activation_tests {
         allow(0o755).unwrap();
         assert_not_activated(&install);
         assert!(!install.paths().update_previous_dir().exists());
+    }
+
+    #[tokio::test]
+    async fn checking_the_channel_keeps_the_error_of_a_pending_update() {
+        let install = TestInstall::new(ServiceManager::Systemd, "old");
+        record_pending_update(&install.paths());
+        let updater = updater(install.paths());
+        updater.fail(&anyhow::anyhow!("cannot be undone")).await;
+
+        let channel = async { Ok((Vec::new(), release_for_this_platform())) };
+        let status = updater.check_channel(channel).await.unwrap();
+
+        assert_eq!(status.phase, CoreUpdatePhase::Error);
+        assert_eq!(status.error.as_deref(), Some("cannot be undone"));
     }
 }

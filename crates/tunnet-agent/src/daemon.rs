@@ -420,7 +420,7 @@ mod update_tests {
 
     use super::*;
     use crate::runtime::DataPlaneMode;
-    use crate::update_host::test_support::{TestInstall, write_unit};
+    use crate::update_host::test_support::{ReadOnly, TestInstall, write_unit};
 
     /// Longer than any start below should take to end by itself.
     const PATIENCE: Duration = Duration::from_secs(10);
@@ -643,5 +643,30 @@ mod update_tests {
         let window = Duration::from_secs(1);
         let (install, _guard) = updated_install(window).await;
         is_kept_after_its_first_health_window(&install, window, PATIENCE).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_update_that_cannot_be_undone_is_an_error_in_the_status() {
+        use tunnet_common::local_api::CoreUpdatePhase;
+
+        let (install, _guard) = updated_install(Duration::from_secs(1)).await;
+        let (Some(_state), Some(_programs)) = (
+            ReadOnly::new(install.paths().update_dir()),
+            ReadOnly::new(install.install_dir()),
+        ) else {
+            return;
+        };
+
+        let mut daemon = Daemon::start(&install);
+        tokio::time::timeout(PATIENCE, &mut daemon.ready)
+            .await
+            .expect("the daemon starts")
+            .unwrap();
+
+        let (events, _) = tokio::sync::broadcast::channel(1);
+        let updater = crate::core_update::CoreUpdater::shared(install.paths(), events);
+        assert_eq!(updater.status().await.phase, CoreUpdatePhase::Error);
+        assert_undecided(&install);
+        daemon.stop().await;
     }
 }

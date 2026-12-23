@@ -271,7 +271,7 @@ mod start_tests {
     use tunnet_service::ServiceManager;
 
     use super::*;
-    use crate::update_host::test_support::{TestInstall, write_program, write_unit};
+    use crate::update_host::test_support::{ReadOnly, TestInstall, write_program, write_unit};
 
     const OLD: &str = "1.0.0";
     const TRIAL: &str = "2.0.0";
@@ -379,5 +379,40 @@ mod start_tests {
 
         assert_eq!(start(&install), Outcome::RolledBack);
         assert_eq!(install.installed(), [OLD, OLD]);
+    }
+
+    #[test]
+    fn a_start_that_cannot_be_counted_is_rolled_back_once() {
+        let install = updated_install(TRIAL, Record::Valid);
+        let Some(_state) = ReadOnly::new(install.paths().update_dir()) else {
+            return;
+        };
+
+        assert_eq!(start(&install), Outcome::RolledBack);
+        assert_eq!(install.installed(), [OLD, OLD]);
+
+        // The record cannot be deleted either, and must not lead to more.
+        for _ in 0..3 {
+            assert_eq!(start(&install), Outcome::Stuck);
+        }
+        assert_eq!(install.installed(), [OLD, OLD]);
+        install.assert_restarted_once_into(OLD);
+    }
+
+    #[test]
+    fn a_start_that_can_be_neither_counted_nor_rolled_back_goes_on() {
+        let install = updated_install(TRIAL, Record::Valid);
+        let (Some(_state), Some(_programs)) = (
+            ReadOnly::new(install.paths().update_dir()),
+            ReadOnly::new(install.install_dir()),
+        ) else {
+            return;
+        };
+
+        for _ in 0..3 {
+            assert_eq!(start(&install), Outcome::Stuck);
+        }
+        assert_eq!(install.installed(), [TRIAL, TRIAL]);
+        assert_eq!(install.service_calls(), []);
     }
 }
