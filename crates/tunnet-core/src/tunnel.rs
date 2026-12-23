@@ -513,14 +513,17 @@ fn parse_http_path(buf: &[u8]) -> Option<String> {
 
 #[cfg(all(test, target_os = "linux"))]
 mod tests {
-    use tokio::io::AsyncReadExt;
     use tokio::net::TcpListener;
 
     use super::*;
     use crate::stream::TUNNEL_STREAM_ALPN;
 
+    /// macOS has only one loopback address, which the app has already.
+    #[cfg(not(target_os = "macos"))]
     #[tokio::test]
     async fn an_inspected_connection_does_not_outlive_the_tunnels_of_a_node() {
+        use tokio::io::AsyncReadExt;
+
         let endpoint = iroh::Endpoint::builder(iroh::endpoint::presets::Minimal);
         let pool = ConnPool::new(endpoint.bind().await.unwrap(), TUNNEL_STREAM_ALPN);
         let tunnels = TunnelManager::new(pool);
@@ -561,7 +564,7 @@ mod tests {
         let endpoint = iroh::Endpoint::builder(iroh::endpoint::presets::Minimal);
         let pool = ConnPool::new(endpoint.bind().await.unwrap(), TUNNEL_STREAM_ALPN);
         let tunnels = TunnelManager::new(pool);
-        let mesh_ip = Ipv4Addr::new(127, 0, 0, 7);
+        let mesh_ip = Ipv4Addr::LOCALHOST;
         let free = TcpListener::bind((mesh_ip, 0)).await.unwrap();
         let port = free.local_addr().unwrap().port();
         drop(free);

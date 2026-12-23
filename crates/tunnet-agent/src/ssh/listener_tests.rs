@@ -1,6 +1,6 @@
 //! Stopping the embedded SSH server, and starting it again on one address.
 
-use std::net::Ipv4Addr;
+use std::net::{Ipv4Addr, SocketAddrV4};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -16,7 +16,6 @@ use tunnet_core::{AclEngine, ConnPool, RoutingTable, SelfIdentity, StatePaths};
 use uuid::Uuid;
 
 use super::authorize::BindingPolicy;
-use super::intercept::SSH_INTERNAL_PORT;
 use super::{SshBinding, SshIntercept, SshServeDeps, SshServer, start_ssh_server};
 use crate::actors::ssh_registry::SshRegistryActor;
 
@@ -25,24 +24,27 @@ const PATIENCE: Duration = Duration::from_secs(30);
 const NETWORK: Uuid = Uuid::from_u128(1);
 /// Every system has it. Nothing runs as this user in a test.
 pub(crate) const USER: &str = "root";
+/// Waits for input that never comes.
+const IDLE: &str = "echo $$; read line";
 
 pub(crate) struct Mesh {
-    _dir: tempfile::TempDir,
+    dir: tempfile::TempDir,
     paths: StatePaths,
     endpoint: iroh::Endpoint,
-    /// The port is always the same, so tests that run at once need their own.
-    address: Ipv4Addr,
+    address: SocketAddrV4,
 }
 
 impl Mesh {
-    pub(crate) async fn on(address: Ipv4Addr) -> Self {
+    pub(crate) async fn new() -> Self {
+        let free = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let port = free.local_addr().unwrap().port();
         let dir = tempfile::tempdir().unwrap();
         let endpoint = iroh::Endpoint::builder(iroh::endpoint::presets::Minimal);
         Self {
             paths: StatePaths::from_dir(dir.path().to_path_buf()),
             endpoint: endpoint.bind().await.unwrap(),
-            address,
-            _dir: dir,
+            address: SocketAddrV4::new(Ipv4Addr::LOCALHOST, port),
+            dir,
         }
     }
 
@@ -65,12 +67,12 @@ impl Mesh {
         routes.replace_network(NETWORK, &peers, &DnsConfig::default(), "home", &own_id, 1);
         let own = SelfIdentity {
             endpoint_hex: own_id,
-            ip: self.address,
+            ip: *self.address.ip(),
             tags: vec![],
             network: "home".into(),
         };
         let binding = SshBinding {
-            mesh_ip: self.address,
+            address: self.address,
             network_id: NETWORK,
             network_name: "home".into(),
             policy: BindingPolicy::Direct {
@@ -91,10 +93,16 @@ impl Mesh {
         start_ssh_server(vec![binding], SshIntercept::new(), &self.paths, deps).await
     }
 
+    /// A command that ignores that its terminal is gone, and does `what` again
+    /// and again until this test ends.
+    fn stubborn(&self, what: &str) -> String {
+        let dir = self.dir.path().display();
+        format!("trap '' HUP; echo $$; while [ -d '{dir}' ]; do {what}; done")
+    }
+
     /// Also whether the server let the client in.
     pub(crate) async fn log_in(&self) -> (Handle<Client>, bool) {
-        let server = (self.address, SSH_INTERNAL_PORT);
-        let mut client = russh::client::connect(Arc::default(), server, Client)
+        let mut client = russh::client::connect(Arc::default(), self.address, Client)
             .await
             .unwrap();
         let answer = client.authenticate_none(USER).await.unwrap();
@@ -115,14 +123,9 @@ impl russh::client::Handler for Client {
     }
 }
 
-/// A process that has ended but was not waited for counts as well.
-fn is_there(pid: &str) -> bool {
-    std::path::Path::new("/proc").join(pid).exists()
-}
-
 #[tokio::test(flavor = "multi_thread")]
 async fn a_server_started_after_another_on_its_address_serves_by_its_own_rules() {
-    let mesh = Mesh::on(Ipv4Addr::LOCALHOST).await;
+    let mesh = Mesh::new().await;
     for (is_member, allowed_user, let_in) in [
         (true, USER, true),
         (false, USER, false),
@@ -138,21 +141,58 @@ async fn a_server_started_after_another_on_its_address_serves_by_its_own_rules()
     }
 }
 
-/// Runs `command`, which prints its process id first. Returns that id.
-async fn run(client: &Handle<Client>, command: &str) -> (Channel<Msg>, String) {
-    let mut shell = client.channel_open_session().await.unwrap();
-    shell.exec(true, command).await.unwrap();
-    let mut output = Vec::new();
-    while !output.contains(&b'\n') {
-        match shell.wait().await.expect("the shell runs") {
-            ChannelMsg::Data { data } => output.extend_from_slice(&data),
-            _ => continue,
+/// A shell that this test runs through the server. It is killed with the test.
+struct Shell {
+    pid: libc::pid_t,
+}
+
+impl Shell {
+    /// `command` prints its process id first.
+    async fn run(client: &Handle<Client>, command: &str) -> (Channel<Msg>, Self) {
+        let mut channel = client.channel_open_session().await.unwrap();
+        channel.exec(true, command).await.unwrap();
+        let mut output = Vec::new();
+        while !output.contains(&b'\n') {
+            match channel.wait().await.expect("the shell runs") {
+                ChannelMsg::Data { data } => output.extend_from_slice(&data),
+                _ => continue,
+            }
+        }
+        let output = String::from_utf8(output).unwrap();
+        let pid = output.lines().next().unwrap().trim().parse().unwrap();
+        let shell = Self { pid };
+        assert!(shell.is_there());
+        (channel, shell)
+    }
+
+    /// Also if it has ended, but nobody waited for it.
+    fn is_there(&self) -> bool {
+        let options = libc::WEXITED | libc::WNOHANG | libc::WNOWAIT;
+        // SAFETY: `info` is valid for writes, and the shell keeps its state.
+        unsafe {
+            let mut info = std::mem::zeroed();
+            libc::waitid(libc::P_PID, self.pid as libc::id_t, &mut info, options) == 0
         }
     }
-    let output = String::from_utf8(output).unwrap();
-    let pid = output.lines().next().unwrap().trim().to_string();
-    assert!(is_there(&pid), "{pid:?}");
-    (shell, pid)
+
+    async fn ends(&self) {
+        let ended = async {
+            while self.is_there() {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        };
+        let ended = tokio::time::timeout(PATIENCE, ended).await;
+        ended.expect("the shell goes on");
+    }
+}
+
+impl Drop for Shell {
+    fn drop(&mut self) {
+        if self.is_there() {
+            // SAFETY: it is still a child of this process, so the id is its own.
+            unsafe { libc::kill(self.pid, libc::SIGKILL) };
+        }
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -162,55 +202,40 @@ enum End {
 }
 
 /// Nobody reads what it prints, so that its output waits for the client when
-/// the connection ends. It ignores that its terminal is gone, but ends with
-/// this test in case the server leaves it behind.
+/// the connection ends. It ignores that its terminal is gone.
 #[rstest]
-#[case::the_client_leaves(Ipv4Addr::new(127, 0, 0, 4), End::ClientLeaves)]
-#[case::the_server_stops(Ipv4Addr::new(127, 0, 0, 5), End::ServerStops)]
+#[case::the_client_leaves(End::ClientLeaves)]
+#[case::the_server_stops(End::ServerStops)]
 #[tokio::test(flavor = "multi_thread")]
-async fn a_shell_that_is_printing_ends_with_its_connection(
-    #[case] address: Ipv4Addr,
-    #[case] end: End,
-) {
-    let mesh = Mesh::on(address).await;
+async fn a_shell_that_is_printing_ends_with_its_connection(#[case] end: End) {
+    let mesh = Mesh::new().await;
     let server = mesh.start(true, USER).await.unwrap();
     let (client, _) = mesh.log_in().await;
-    let command = "trap '' HUP; echo $$; while kill -0 $PPID; do echo more; done";
-    let (_unread, pid) = run(&client, command).await;
+    let (unread, shell) = Shell::run(&client, &mesh.stubborn("echo more")).await;
 
-    if end == End::ClientLeaves {
-        drop((client, _unread));
-        let ended = async {
-            while is_there(&pid) {
-                tokio::time::sleep(Duration::from_millis(20)).await;
-            }
-        };
-        let ended = tokio::time::timeout(PATIENCE, ended).await;
-        ended.expect("the shell outlived its connection");
-        server.stop().await;
-    } else {
-        server.stop().await;
-        assert!(!is_there(&pid), "the shell outlived the server");
+    match end {
+        End::ClientLeaves => drop((client, unread)),
+        End::ServerStops => server.stop().await,
     }
+
+    shell.ends().await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn nobody_is_connected_to_a_server_that_has_stopped() {
-    let mesh = Mesh::on(Ipv4Addr::new(127, 0, 0, 2)).await;
+    let mesh = Mesh::new().await;
     let server = mesh.start(true, USER).await.unwrap();
-    let mut silent = tokio::net::TcpStream::connect((mesh.address, SSH_INTERNAL_PORT))
-        .await
-        .unwrap();
+    let mut silent = tokio::net::TcpStream::connect(mesh.address).await.unwrap();
     let mut greeting = [0; 4];
     silent.read_exact(&mut greeting).await.unwrap();
     let (client, _) = mesh.log_in().await;
-    let (mut shell, pid) = run(&client, "echo $$; read line").await;
+    let (mut channel, shell) = Shell::run(&client, IDLE).await;
 
     server.stop().await;
 
-    assert!(!is_there(&pid), "the shell outlived the server");
+    shell.ends().await;
     let rest = async {
-        while shell.wait().await.is_some() {}
+        while channel.wait().await.is_some() {}
         let mut rest = Vec::new();
         silent.read_to_end(&mut rest).await.ok();
     };

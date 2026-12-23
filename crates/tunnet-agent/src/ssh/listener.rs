@@ -1,6 +1,6 @@
 //! One SSH listener per active mesh address/network.
 
-use std::net::{Ipv4Addr, Shutdown};
+use std::net::{Shutdown, SocketAddrV4};
 use std::pin::pin;
 use std::sync::Arc;
 use std::time::Duration;
@@ -13,13 +13,13 @@ use tokio_util::sync::CancellationToken;
 
 use super::authorize::BindingPolicy;
 use super::host_key::load_or_create_host_key;
-use super::intercept::{SSH_INTERNAL_PORT, SshIntercept};
+use super::intercept::SshIntercept;
 use super::server::{SshHandler, SshServeDeps};
 use tunnet_core::{StatePaths, TaskGroup};
 
 #[derive(Clone)]
 pub struct SshBinding {
-    pub mesh_ip: Ipv4Addr,
+    pub address: SocketAddrV4,
     pub network_id: uuid::Uuid,
     pub network_name: String,
     pub policy: BindingPolicy,
@@ -46,16 +46,15 @@ pub async fn start_ssh_server(
 ) -> anyhow::Result<SshServer> {
     anyhow::ensure!(!bindings.is_empty(), "no SSH bindings");
     let host_key = load_or_create_host_key(paths)?;
-    intercept.set(bindings.iter().map(|b| b.mesh_ip).collect());
+    intercept.set(bindings.iter().map(|b| *b.address.ip()).collect());
 
     let mut listeners = Vec::with_capacity(bindings.len());
     for binding in bindings {
-        let listener = TcpListener::bind((binding.mesh_ip, SSH_INTERNAL_PORT)).await?;
+        let listener = TcpListener::bind(binding.address).await?;
         tracing::info!(
-            mesh_ip = %binding.mesh_ip,
+            address = %binding.address,
             network_id = %binding.network_id,
             network = %binding.network_name,
-            port = SSH_INTERNAL_PORT,
             "embedded SSH listening"
         );
         listeners.push((listener, binding));
@@ -89,9 +88,7 @@ async fn accept_connections(
                 continue;
             }
         };
-        let local = socket
-            .local_addr()
-            .unwrap_or_else(|_| (Ipv4Addr::UNSPECIFIED, SSH_INTERNAL_PORT).into());
+        let local = socket.local_addr().unwrap_or(binding.address.into());
         let mut methods = MethodSet::empty();
         methods.push(MethodKind::None);
         if matches!(binding.policy, BindingPolicy::Managed) {

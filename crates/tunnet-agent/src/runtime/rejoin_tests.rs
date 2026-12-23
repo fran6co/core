@@ -911,13 +911,13 @@ async fn nothing_holds_the_routes_and_the_policy_of_the_mesh_before() {
 
 /// The next mesh would not get the address, and whoever is connected would stay
 /// by the rules of before.
-#[cfg(all(feature = "ssh", target_os = "linux"))]
+#[cfg(all(feature = "ssh", unix))]
 #[tokio::test(flavor = "multi_thread")]
 async fn the_ssh_server_of_the_mesh_before_is_stopped() {
     use crate::ssh::listener_tests::{Mesh, USER};
 
     let (coordinator, member) = network_of_two().await;
-    let ssh = Mesh::on(Ipv4Addr::new(127, 0, 0, 6)).await;
+    let ssh = Mesh::new().await;
     let server = ssh.start(true, USER).await.unwrap();
     // It has none of its own: this machine has no address in a test network.
     match &mut *member.runtime.handle().inner.phase.write().await {
