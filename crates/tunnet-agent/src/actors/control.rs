@@ -1197,6 +1197,27 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn relay_usage_that_cannot_be_reported_stays_in_the_meter() {
+        let (node, _tmp) = test_node().await;
+        let control = ControlPlaneActor::spawn_with_mailbox(
+            test_args(node.clone()).await,
+            kameo::mailbox::bounded(super::super::CONTROL_MAILBOX),
+        );
+        for nonce in 0..200 {
+            let report = ForwardClientMsg(ClientMsg::Pong { nonce });
+            control.ask(report).await.unwrap();
+        }
+        let meter = node.tunnel_pool.cloud_relay_meter();
+        meter.record(1234);
+
+        control.ask(SendHeartbeat).await.unwrap();
+
+        assert_eq!(meter.take(), 1234);
+        control.stop_gracefully().await.unwrap();
+        control.wait_for_shutdown().await;
+    }
+
+    #[tokio::test]
     async fn the_actor_does_not_wait_for_room_to_report() {
         let (node, _tmp) = test_node().await;
         let _sender = SilentSender::join(&node).await;
