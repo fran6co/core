@@ -10,6 +10,10 @@ name = "tunnetd"
 path = "src/main.rs"
 required-features = ["daemon-base"]
 
+[[test]]
+name = "update_worker"
+required-features = ["daemon-base"]
+
 [dependencies]
 tunnet-common.workspace = true
 whoami.workspace = true
