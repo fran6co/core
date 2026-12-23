@@ -501,7 +501,7 @@ mod activation_tests {
     use tunnet_service::ServiceManager;
 
     use super::*;
-    use crate::update_host::test_support::{TestInstall, write_unit};
+    use crate::update_host::test_support::{TestInstall, write_program, write_unit};
 
     const ARCHIVE: &[u8] = b"release archive";
     const NEW: &str = "99.0.0";
@@ -662,5 +662,52 @@ mod activation_tests {
 
         assert_eq!(error.to_string(), "no valid attestation");
         assert_not_activated(&install);
+    }
+
+    /// Activates a release in which one program runs `script` instead.
+    async fn activation_with_a_program_that(script: &str, reason: &str) {
+        for program in PROGRAMS {
+            let install = TestInstall::new(ServiceManager::Systemd, "old");
+            let paths = install.paths();
+            stage_release(&paths, &release_for_this_platform(), ARCHIVE);
+            write_program(&paths.update_staging_dir().join("payload"), program, script);
+
+            let error = activate_staged(&install.host(), matches_digest)
+                .await
+                .expect_err("the update is refused");
+
+            let error = format!("{error:#}");
+            assert!(error.contains(program) && error.contains(reason), "{error}");
+            assert_not_activated(&install);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_program_that_cannot_run_is_not_installed() {
+        let install = TestInstall::new(ServiceManager::Systemd, "old");
+        let paths = install.paths();
+        stage_release(&paths, &release_for_this_platform(), ARCHIVE);
+        let daemon = paths.update_staging_dir().join("payload/tunnetd");
+        std::fs::write(daemon, "#!/no/such/loader\n").unwrap();
+
+        let result = activate_staged(&install.host(), matches_digest).await;
+
+        assert!(result.is_err(), "the update is refused");
+        assert_not_activated(&install);
+    }
+
+    #[tokio::test]
+    async fn a_program_that_fails_is_not_installed() {
+        activation_with_a_program_that("echo no libc >&2; exit 1", "no libc").await;
+    }
+
+    #[tokio::test]
+    async fn a_program_that_hangs_is_not_installed() {
+        activation_with_a_program_that("exec sleep 60", "did not finish").await;
+    }
+
+    #[tokio::test]
+    async fn a_program_of_another_version_is_not_installed() {
+        activation_with_a_program_that("echo program 98.0.0", "98.0.0").await;
     }
 }
