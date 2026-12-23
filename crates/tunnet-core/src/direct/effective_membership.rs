@@ -409,6 +409,60 @@ mod tests {
                 .count();
             (derivation.finish(), rejected)
         }
+
+        fn held(&self, epoch: u64, revoked: &[&str], records: Vec<RecordSpec>) -> HeldMembership {
+            HeldMembership {
+                epoch,
+                revoked: revoked.iter().map(ToString::to_string).collect(),
+                records: records
+                    .into_iter()
+                    .map(|spec| {
+                        let record = serde_json::from_slice(&self.record(&self.sk, spec)).unwrap();
+                        let record: SignedMemberRecord = record;
+                        (record.endpoint_id.clone(), record)
+                    })
+                    .collect(),
+            }
+        }
+
+        /// Derives with `unreadable` keys met before and after the readable
+        /// entries, which must give the same result.
+        fn derive_holding(
+            &self,
+            held: impl Fn() -> HeldMembership,
+            entries: &[Entry],
+            unreadable: &[Vec<u8>],
+        ) -> EffectiveMembership {
+            let damaged = || {
+                unreadable
+                    .iter()
+                    .map(|key| (key, Err(EntryRejection::Unreadable)))
+            };
+            let readable = || entries.iter().map(|(key, content)| (key, Ok(&content[..])));
+            let fold = |entries: Vec<(&Vec<u8>, Result<&[u8], EntryRejection>)>| {
+                let mut derivation =
+                    MembershipDerivation::new(&self.genesis, &self.vk, self.now, held());
+                for (key, content) in entries {
+                    let unreadable = content.is_err();
+                    assert_eq!(derivation.add(key, content).is_err(), unreadable);
+                }
+                derivation.finish()
+            };
+            let last = fold(readable().chain(damaged()).collect());
+            let first = fold(damaged().chain(readable()).collect());
+            assert_same(&first, &last, "unreadable entries first or last");
+            last
+        }
+    }
+
+    fn members(membership: &EffectiveMembership) -> Vec<&str> {
+        let mut members: Vec<&str> = membership.records.keys().map(String::as_str).collect();
+        members.sort_unstable();
+        members
+    }
+
+    fn without(entries: Vec<Entry>, key: &[u8]) -> Vec<Entry> {
+        entries.into_iter().filter(|(k, _)| k != key).collect()
     }
 
     fn record_of(endpoint_id: &str) -> Vec<u8> {
@@ -635,5 +689,149 @@ mod tests {
         assert!(verify_metadata_entry(network_id, ALICE, &content).is_err());
         assert!(verify_metadata_entry(Uuid::new_v4(), &endpoint_id, &content).is_err());
         assert!(verify_metadata_entry(network_id, &endpoint_id, &[]).is_err());
+    }
+
+    #[test]
+    fn an_unreadable_revocation_keeps_a_held_one_over_a_readable_record() {
+        let net = Network::new();
+        let membership = net.derive_holding(
+            || net.held(EPOCH, &[BOB, REMOVED], vec![net.spec(BOB, 3)]),
+            &net.valid_entries(),
+            &[revocation_of(BOB)],
+        );
+        assert_eq!(members(&membership), [ALICE, COORDINATOR]);
+        assert!(membership.revoked.contains(BOB));
+    }
+
+    #[test]
+    fn an_unreadable_record_keeps_a_held_member() {
+        let net = Network::new();
+        let held = || net.held(EPOCH, &[], vec![net.spec(ALICE, 2)]);
+        let gone = without(net.valid_entries(), &record_of(ALICE));
+        let membership = net.derive_holding(held, &gone, &[record_of(ALICE)]);
+        assert_eq!(members(&membership), [ALICE, BOB, COORDINATOR]);
+
+        // Anyone can post her old record again; it does not count as readable.
+        let mut replayed = gone.clone();
+        let mut old = net.spec(ALICE, 7);
+        old.epoch = 0;
+        replayed.push((record_of(ALICE), net.record(&net.sk, old)));
+        let membership = net.derive_holding(held, &replayed, &[record_of(ALICE)]);
+        assert_eq!(membership.records[ALICE].ipv4, Ipv4Addr::new(10, 31, 0, 2));
+
+        // Being held is not enough without an entry that may have said so.
+        let membership = net.derive_holding(held, &gone, &[]);
+        assert_eq!(members(&membership), [BOB, COORDINATOR]);
+    }
+
+    #[test]
+    fn an_unreadable_record_keeps_no_one_the_coordinator_dropped() {
+        let net = Network::new();
+        let valid = without(net.valid_entries(), &record_of(ALICE));
+        let mut revoked = valid.clone();
+        revoked.push((revocation_of(ALICE), net.revocation(&net.sk, ALICE)));
+        let mut outdated = net.spec(ALICE, 2);
+        outdated.epoch = 0;
+        let outdated = net.record(&net.sk, outdated);
+        let held_outdated = || {
+            let mut held = net.held(EPOCH, &[], vec![]);
+            let record = serde_json::from_slice(&outdated).unwrap();
+            held.records.insert(ALICE.into(), record);
+            held
+        };
+        let held_expired = || {
+            let mut expired = net.spec(ALICE, 2);
+            expired.expires_at = net.now;
+            net.held(EPOCH, &[], vec![expired])
+        };
+        let held = || net.held(EPOCH, &[], vec![net.spec(ALICE, 2)]);
+        let held_revoked = || net.held(EPOCH, &[ALICE], vec![net.spec(ALICE, 2)]);
+        let record = [record_of(ALICE)];
+        let both = [record_of(ALICE), revocation_of(ALICE)];
+
+        for (case, membership) in [
+            (
+                "readable revocation",
+                net.derive_holding(held, &revoked, &record),
+            ),
+            (
+                "held record below the epoch",
+                net.derive_holding(held_outdated, &valid, &record),
+            ),
+            (
+                "held record that expired",
+                net.derive_holding(held_expired, &valid, &record),
+            ),
+            (
+                "held revocation",
+                net.derive_holding(held_revoked, &valid, &record),
+            ),
+            (
+                "held revocation, both unreadable",
+                net.derive_holding(held_revoked, &valid, &both),
+            ),
+        ] {
+            assert_eq!(members(&membership), [BOB, COORDINATOR], "{case}");
+        }
+    }
+
+    #[test]
+    fn an_unreadable_entry_never_overrides_a_readable_one_or_adds_anyone() {
+        let net = Network::new();
+        let valid = net.valid_entries();
+        let (expected, _) = net.derive(&valid);
+        let held = || {
+            let mut other_address = net.spec(ALICE, 7);
+            other_address.sequence = 99;
+            net.held(EPOCH, &[REMOVED], vec![other_address, net.spec(BOB, 3)])
+        };
+        for key in [
+            record_of(ALICE),
+            record_of(OUTSIDER),
+            record_of(REMOVED),
+            revocation_of(ALICE),
+            revocation_of(OUTSIDER),
+            EPOCH_KEY.into(),
+            b"revocations/\xff".to_vec(),
+        ] {
+            let case = key.escape_ascii().to_string();
+            let membership = net.derive_holding(held, &valid, &[key]);
+            assert_same(&membership, &expected, &case);
+        }
+    }
+
+    #[test]
+    fn oversized_content_is_never_genuine_so_nothing_is_kept_for_it() {
+        let net = Network::new();
+        let held = net.held(EPOCH, &[], vec![net.spec(ALICE, 2)]);
+        let mut derivation = MembershipDerivation::new(&net.genesis, &net.vk, net.now, held);
+        let key = record_of(ALICE);
+        assert!(
+            derivation
+                .add(&key, Err(EntryRejection::Oversized))
+                .is_err()
+        );
+        assert!(derivation.finish().records.is_empty());
+    }
+
+    #[test]
+    fn the_known_epoch_is_a_floor_only_while_an_epoch_entry_is_unreadable() {
+        let net = Network::new();
+        let valid = net.valid_entries();
+        let held = || net.held(EPOCH + 1, &[], vec![net.spec(ALICE, 2)]);
+
+        let damaged = net.derive_holding(held, &valid, &[EPOCH_KEY.into()]);
+        assert_eq!(damaged.epoch, EPOCH + 1);
+        assert_eq!(members(&damaged), Vec::<&str>::new());
+
+        // A removal interrupted before it published its epoch leaves this.
+        let interrupted = net.derive_holding(held, &valid, &[]);
+        assert_eq!(interrupted.epoch, EPOCH);
+        assert_eq!(members(&interrupted), [ALICE, BOB, COORDINATOR]);
+
+        let mut newer = valid.clone();
+        newer.push((EPOCH_KEY.into(), net.epoch(&net.sk, EPOCH + 2)));
+        let newer = net.derive_holding(held, &newer, &[EPOCH_KEY.into()]);
+        assert_eq!(newer.epoch, EPOCH + 2);
     }
 }
