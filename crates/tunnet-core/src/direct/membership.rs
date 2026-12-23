@@ -19,7 +19,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use anyhow::Context;
 use arc_swap::ArcSwap;
 use bytes::Bytes;
-use ed25519_dalek::SigningKey;
+use ed25519_dalek::{SigningKey, VerifyingKey};
 use futures_util::StreamExt;
 use iroh::protocol::ProtocolHandler;
 use iroh::{EndpointAddr, EndpointId};
@@ -48,7 +48,7 @@ use crate::direct::grants::{
     EpochRecord, Genesis, MEMBER_METADATA_SCHEMA_VERSION, MEMBER_SCHEMA_VERSION, MemberRole,
     NetworkGrant, Revocation, SignedMemberMetadata, SignedMemberRecord, grant_expiry, sign_epoch,
     sign_grant, sign_member_metadata, sign_member_record, sign_revocation, verify_genesis,
-    verifying_key_from_hex,
+    verify_revocation, verifying_key_from_hex,
 };
 use crate::direct::relay_docs::{
     KnownRelayConfig, RELAY_CONFIG_KEY, RelayConfigCell, SignedRelayConfig, persist_relay_config,
@@ -552,6 +552,11 @@ impl DocsMembership {
                 .context("publish admitted self record")?;
             membership.rebuild_from_doc().await?;
         }
+        if direct.coordinator
+            && let Err(error) = membership.repair().await
+        {
+            tracing::warn!(?error, "repair membership");
+        }
         Ok((membership, replica))
     }
 
@@ -655,18 +660,7 @@ impl DocsMembership {
         }
         set_json(&self.inner.doc, self.inner.author, genesis_key(), genesis).await?;
 
-        let epoch = if let Some(sk) = &self.inner.coordinator_signing_key {
-            sign_epoch(
-                sk,
-                EpochRecord {
-                    network_epoch: 0,
-                    sig: String::new(),
-                },
-            )?
-        } else {
-            anyhow::bail!("coordinator signing key required to publish genesis");
-        };
-        set_json(&self.inner.doc, self.inner.author, epoch_key(), &epoch).await?;
+        self.publish_epoch(0).await?;
         self.inner.network_epoch.store(0, Ordering::Relaxed);
 
         set_str(
@@ -753,7 +747,7 @@ impl DocsMembership {
         .await
     }
 
-    /// Runs `change` while no other admission or removal is under way, so that
+    /// Runs `change` while no other admission, removal or repair is under way, so that
     /// nothing is signed at an epoch that another change is ending.
     ///
     /// Ends with the node: iroh-docs never answers a request that is still
@@ -1010,28 +1004,11 @@ impl DocsMembership {
         // peers that sync records first already hold valid new-epoch grants.
         let mut reissued = Vec::with_capacity(survivors.len());
         for survivor in survivors {
-            let grant =
-                self.issue_grant_at_epoch(&survivor.endpoint_id, survivor.grant.role, new_epoch)?;
-            let record = sign_member_record(
-                sk,
-                SignedMemberRecord {
-                    sequence: survivor.sequence.saturating_add(1),
-                    grant,
-                    ..survivor
-                },
-            )?;
-            self.write_member_record(&record).await?;
+            let record = self.reissue_record(survivor, new_epoch).await?;
             reissued.push(record);
         }
 
-        let epoch = sign_epoch(
-            sk,
-            EpochRecord {
-                network_epoch: new_epoch,
-                sig: String::new(),
-            },
-        )?;
-        set_json(&self.inner.doc, self.inner.author, epoch_key(), &epoch).await?;
+        self.publish_epoch(new_epoch).await?;
 
         let new_self_record = reissued
             .iter()
@@ -1061,6 +1038,110 @@ impl DocsMembership {
         Ok(())
     }
 
+    /// Signs and publishes the successor of `record`, at `epoch`.
+    async fn reissue_record(
+        &self,
+        record: SignedMemberRecord,
+        epoch: u64,
+    ) -> anyhow::Result<SignedMemberRecord> {
+        let Some(sk) = &self.inner.coordinator_signing_key else {
+            anyhow::bail!("coordinator signing key not configured");
+        };
+        let grant = self.issue_grant_at_epoch(&record.endpoint_id, record.grant.role, epoch)?;
+        let record = sign_member_record(
+            sk,
+            SignedMemberRecord {
+                sequence: record.sequence.saturating_add(1),
+                grant,
+                ..record
+            },
+        )?;
+        self.write_member_record(&record).await?;
+        Ok(record)
+    }
+
+    async fn publish_epoch(&self, network_epoch: u64) -> anyhow::Result<()> {
+        let Some(sk) = &self.inner.coordinator_signing_key else {
+            anyhow::bail!("coordinator signing key not configured");
+        };
+        let epoch = EpochRecord {
+            network_epoch,
+            sig: String::new(),
+        };
+        let epoch = sign_epoch(sk, epoch)?;
+        set_json(&self.inner.doc, self.inner.author, epoch_key(), &epoch).await
+    }
+
+    /// Completes what past removals left undone: signs a new record for
+    /// everyone genuinely admitted whose newest one is below the epoch, and
+    /// publishes the epoch of a removal that stopped half-way.
+    ///
+    /// Only on what the local store held before syncing. A store restored from
+    /// an old backup receives an epoch and the revocations that go with it in
+    /// any order, and would bring back the people they removed.
+    async fn repair(&self) -> anyhow::Result<()> {
+        self.sign_exclusively(async {
+            let unread = self.unread_revocations().await?;
+            if unread > 0 {
+                tracing::warn!(
+                    network = %self.inner.network_name,
+                    unread,
+                    "own revocations cannot be read; members left behind by a removal stay out"
+                );
+                return Ok(());
+            }
+            let coordinator = verifying_key_from_hex(&self.inner.coordinator_verifying_key)
+                .context("coordinator verifying key")?;
+            let genesis = self.genesis().context("missing genesis")?;
+            let unfinished = self
+                .derive_membership(&genesis, &coordinator)
+                .await?
+                .unfinished_removal();
+            if unfinished.left_behind.is_empty() && unfinished.epoch_is_published {
+                return Ok(());
+            }
+            for record in unfinished.left_behind {
+                let record = self.reissue_record(record, unfinished.epoch).await?;
+                tracing::info!(
+                    network = %self.inner.network_name,
+                    peer = %record.endpoint_id,
+                    epoch = unfinished.epoch,
+                    "signed a new record for a member left behind by a removal"
+                );
+            }
+            if !unfinished.epoch_is_published {
+                self.publish_epoch(unfinished.epoch).await?;
+            }
+            self.rebuild_from_doc().await
+        })
+        .await
+    }
+
+    /// How many entries that this node filed as a revocation do not prove one.
+    /// Those of other authors do not count: any member can file one.
+    async fn unread_revocations(&self) -> anyhow::Result<usize> {
+        let coordinator = verifying_key_from_hex(&self.inner.coordinator_verifying_key)
+            .context("coordinator verifying key")?;
+        let mut unread = 0;
+        self.inner
+            .reader
+            .visit(
+                Query::author(self.inner.author).key_prefix(REVOCATIONS_PREFIX),
+                |_| Ok(true),
+                |_, content| {
+                    let read = content.and_then(|content| {
+                        let revocation: Revocation = parse_content(content)?;
+                        verify_revocation(&coordinator, &revocation)
+                            .map_err(EntryRejection::Unverified)
+                    });
+                    unread += usize::from(read.is_err());
+                    read
+                },
+            )
+            .await?;
+        Ok(unread)
+    }
+
     /// Derives membership from the document and applies it.
     pub async fn rebuild_from_doc(&self) -> anyhow::Result<()> {
         let started_before = self.inner.rebuild_order.lock().last_started;
@@ -1076,6 +1157,35 @@ impl DocsMembership {
     async fn try_rebuild(&self, started_before: u64) -> anyhow::Result<bool> {
         let read = self.read_membership().await?;
         Ok(self.apply_membership(read, started_before))
+    }
+
+    async fn derive_membership<'a>(
+        &self,
+        genesis: &'a Genesis,
+        coordinator: &'a VerifyingKey,
+    ) -> anyhow::Result<MembershipDerivation<'a>> {
+        let held = HeldMembership {
+            epoch: self.inner.network_epoch.load(Ordering::Relaxed),
+            revoked: self.inner.revoked.lock().clone(),
+            records: self.current_records(),
+        };
+        let mut derivation =
+            MembershipDerivation::new(genesis, coordinator, Timestamp::now(), held);
+        for query in [
+            Query::all().key_exact(epoch_key()),
+            Query::all().key_prefix(REVOCATIONS_PREFIX),
+            Query::all().key_prefix(PEERS_PREFIX),
+        ] {
+            self.inner
+                .reader
+                .visit(
+                    query,
+                    |key| EntryKey::parse(key).map(|key| !matches!(key, EntryKey::Metadata(_))),
+                    |key, content| derivation.add(key, content),
+                )
+                .await?;
+        }
+        Ok(derivation)
     }
 
     async fn read_membership(&self) -> anyhow::Result<ReadMembership> {
@@ -1115,25 +1225,7 @@ impl DocsMembership {
 
         self.refresh_relay_config(&coord_vk).await?;
 
-        let held = HeldMembership {
-            epoch: self.inner.network_epoch.load(Ordering::Relaxed),
-            revoked: self.inner.revoked.lock().clone(),
-            records: self.current_records(),
-        };
-        let mut derivation = MembershipDerivation::new(&genesis, &coord_vk, Timestamp::now(), held);
-        for query in [
-            Query::all().key_exact(epoch_key()),
-            Query::all().key_prefix(REVOCATIONS_PREFIX),
-            Query::all().key_prefix(PEERS_PREFIX),
-        ] {
-            reader
-                .visit(
-                    query,
-                    |key| EntryKey::parse(key).map(|key| !matches!(key, EntryKey::Metadata(_))),
-                    |key, content| derivation.add(key, content),
-                )
-                .await?;
-        }
+        let derivation = self.derive_membership(&genesis, &coord_vk).await?;
         let EffectiveMembership {
             epoch,
             revoked,
@@ -1252,7 +1344,7 @@ impl DocsMembership {
         self.inner.relay_config.read().signed().cloned()
     }
 
-    async fn refresh_relay_config(&self, vk: &ed25519_dalek::VerifyingKey) -> anyhow::Result<()> {
+    async fn refresh_relay_config(&self, vk: &VerifyingKey) -> anyhow::Result<()> {
         let mut known = self.inner.relay_config.read().clone();
         let mut newer = None;
         self.inner
@@ -1759,6 +1851,23 @@ mod tests {
         fn is_member(&self, endpoint_id: &str) -> bool {
             self.docs.inner.members.lock().contains_key(endpoint_id)
         }
+    }
+
+    #[tokio::test]
+    async fn an_older_rebuild_does_not_undo_a_repair() {
+        let coordinator = OpenedCoordinator::new().await;
+        let docs = &coordinator.docs;
+        let alice = coordinator.admit("alice", 2).await;
+        docs.publish_epoch(1).await.unwrap();
+        docs.rebuild_from_doc().await.unwrap();
+        assert!(!coordinator.is_member(&alice));
+        let older = docs.read_membership().await.unwrap();
+
+        docs.repair().await.unwrap();
+        docs.apply_membership(older, 0);
+
+        assert!(coordinator.is_member(&alice));
+        assert_eq!(docs.network_epoch(), 1);
     }
 
     fn address(genesis: &Genesis, host: u32) -> Ipv4Addr {
