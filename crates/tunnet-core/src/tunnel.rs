@@ -511,7 +511,7 @@ fn parse_http_path(buf: &[u8]) -> Option<String> {
     Some(target.split('?').next().unwrap_or(target).to_string())
 }
 
-#[cfg(all(test, target_os = "linux"))]
+#[cfg(all(test, unix))]
 mod tests {
     use tokio::net::TcpListener;
 
