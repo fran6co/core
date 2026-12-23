@@ -28,6 +28,10 @@ use crate::iroh_pool::ConnPool;
 use crate::routing::RoutingTable;
 use crate::transport_auth::TransportAuth;
 
+mod received_name;
+
+use received_name::{NameRules, check_received_name};
+
 const SENDER_TTL: Duration = Duration::from_secs(60 * 60);
 const PROGRESS_THROTTLE: Duration = Duration::from_secs(1);
 
@@ -927,6 +931,7 @@ impl SendManager {
         let inbox = self.inner.config.lock().inbox_path.clone();
         std::fs::create_dir_all(&inbox)?;
         let safe_name = sanitize_file_name(&offer.file_name);
+        check_received_name(&safe_name, NameRules::LOCAL)?;
         let content_key = self.content_key();
         if offer.is_directory || offer.format == SendBlobFormat::HashSeq {
             let dest_dir = unique_path(inbox.join(&safe_name));
@@ -935,6 +940,7 @@ impl SendManager {
                 .await
                 .map_err(|e| anyhow::anyhow!("load collection: {e}"))?;
             for (name, file_hash) in collection.iter() {
+                check_received_name(name, NameRules::LOCAL)?;
                 let target = dest_dir.join(name);
                 if let Some(parent) = target.parent() {
                     std::fs::create_dir_all(parent)?;
