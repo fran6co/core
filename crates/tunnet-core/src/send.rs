@@ -1129,11 +1129,7 @@ async fn collect_dir(
             ))
             .await?;
         } else if ft.is_file() {
-            let rel = path
-                .strip_prefix(root)
-                .unwrap_or(&path)
-                .to_string_lossy()
-                .replace('\\', "/");
+            let rel = slash_separated(path.strip_prefix(root).unwrap_or(&path));
             let meta = entry.metadata().await?;
             *total_size += meta.len();
             let tag = if let Some(key) = content_key {
@@ -1158,6 +1154,15 @@ async fn collect_dir(
         }
     }
     Ok(())
+}
+
+/// Joins the components of a relative path with `/`, whatever separator the
+/// platform uses. A backslash is a separator on Windows only.
+fn slash_separated(path: &Path) -> String {
+    path.components()
+        .map(|c| c.as_os_str().to_string_lossy())
+        .collect::<Vec<_>>()
+        .join("/")
 }
 
 fn sanitize_file_name(name: &str) -> String {
