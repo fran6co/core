@@ -26,8 +26,7 @@ use windows::Win32::System::Threading::{
 };
 use windows::core::{Owned, PCWSTR, PWSTR, w};
 
-use crate::state_dir::ADMINISTRATORS;
-use crate::windows_security::{SecurityDescriptor, account_of, name_of_group, process_is_elevated};
+use crate::windows_security::{SecurityDescriptor, account_of, process_is_elevated};
 
 /// The access list of `%ProgramData%`: Users may read everything, add files and
 /// directories, and have full access to what they add.
@@ -291,19 +290,6 @@ impl OrdinaryAccount {
 
     pub fn sid(&self) -> String {
         account_of(&self.token).unwrap()
-    }
-
-    /// Makes it an administrator. What it runs before it logs on again keeps its
-    /// rights.
-    pub fn join_administrators(&self) {
-        let group = name_of_group(ADMINISTRATORS).unwrap();
-        let group = String::from_utf16(&group).unwrap();
-        net(&[
-            "localgroup",
-            group.trim_end_matches('\0'),
-            &self.name,
-            "/add",
-        ]);
     }
 
     /// Runs `action` on this thread with the rights of the account.

@@ -342,7 +342,7 @@ pub(crate) fn account_of(token: &Owned<HANDLE>) -> io::Result<String> {
 
 /// The name of a group, which depends on the language of Windows,
 /// NUL-terminated.
-pub(crate) fn name_of_group(sid: &str) -> io::Result<Vec<u16>> {
+fn name_of_group(sid: &str) -> io::Result<Vec<u16>> {
     let sid = wide(OsStr::new(sid));
     let (mut name, mut domain) = ([0; 257], [0; 257]);
     let (mut name_len, mut domain_len) = (name.len() as u32, domain.len() as u32);
