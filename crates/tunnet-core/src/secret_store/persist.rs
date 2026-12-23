@@ -13,6 +13,16 @@ pub fn persist_agent(
     state: PersistedState,
     policy: SealPolicy,
 ) -> anyhow::Result<SealTier> {
+    let secrets = secrets_of(paths, identity, &state);
+    state.save_public(paths)?;
+    secret_store::save_secrets(paths, &secrets, policy)
+}
+
+fn secrets_of(
+    paths: &StatePaths,
+    identity: &AgentIdentity,
+    state: &PersistedState,
+) -> AgentSecrets {
     let mut networks = BTreeMap::new();
     for d in state.direct_networks() {
         networks.insert(
@@ -29,18 +39,19 @@ pub fn persist_agent(
     let auth = secret_store::load_auth(paths).ok().flatten();
     let relay_auth = secret_store::load_relay_auth(paths).unwrap_or_default();
 
-    let secrets = AgentSecrets {
+    AgentSecrets {
         identity_seed: identity.secret_bytes,
         networks,
         auth,
         relay_auth,
-    };
-
-    state.save_public(paths)?;
-    secret_store::save_secrets(paths, &secrets, policy)
+    }
 }
 
-/// [`persist_agent`] with a network that was joined again.
+/// [`persist_agent`] with a network that was joined again: secrets first.
+///
+/// If nothing more gets written, the old record goes with the new ticket. The
+/// node starts on that and finds its new record in the document. The new record
+/// with the old ticket could name a document that nobody else uses any more.
 #[cfg(feature = "direct")]
 pub(crate) fn persist_joined_again(
     paths: &StatePaths,
@@ -48,7 +59,8 @@ pub(crate) fn persist_joined_again(
     state: PersistedState,
     policy: SealPolicy,
 ) -> anyhow::Result<()> {
-    persist_agent(paths, identity, state, policy).map(|_| ())
+    secret_store::save_secrets(paths, &secrets_of(paths, identity, &state), policy)?;
+    state.save_public(paths)
 }
 
 /// Load identity + persisted state with secrets merged from `state.enc`.
@@ -67,8 +79,6 @@ pub fn load_agent(
 mod tests {
     use super::*;
 
-    /// The new record with the old ticket could name a document that nobody
-    /// else uses any more. The old record with the new ticket is found out.
     #[test]
     fn a_join_that_is_half_saved_has_the_new_secrets() {
         let dir = tempfile::tempdir().unwrap();
