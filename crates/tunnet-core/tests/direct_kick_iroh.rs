@@ -878,22 +878,45 @@ impl SharedDocument {
     ) -> NodeFixture {
         let identity = AgentIdentity::generate();
         entry.endpoint_id = identity.endpoint_id_hex();
-        let hostname = entry.hostname.clone();
         let admission = self.coord.docs.publish_admission(entry).await.unwrap();
+        self.start_admitted(transport, identity, admission).await
+    }
+
+    async fn start_admitted(
+        &self,
+        transport: Transport,
+        identity: AgentIdentity,
+        admission: JoinAdmission,
+    ) -> NodeFixture {
         self.coord.docs.rebuild_from_doc().await.unwrap();
         let state = joined_state(
             &self.coord.self_id,
             &self.genesis.coordinator_verifying_key,
-            &hostname,
+            &admission.member_record.hostname,
             &admission,
         );
         spawn_node(identity, &self.disco, state, None, transport).await
     }
 
-    /// Starts a node admitted on bob's address after him, up to the point
+    /// Starts a node that was given bob's address after him, up to the point
     /// where it knows that it was left out.
     async fn start_node_on_bobs_address(&self) -> NodeFixture {
-        let node = self.start_member(self.member_on_bobs_address()).await;
+        let identity = AgentIdentity::generate();
+        let mut entry = self.member_on_bobs_address();
+        entry.endpoint_id = identity.endpoint_id_hex();
+        let record = file_record(&self.coord, &self.coord_sk, &entry).await;
+        let admission = JoinAdmission {
+            genesis: self.genesis.clone(),
+            ipv4: record.ipv4,
+            doc_ticket: self.coord.docs.share_write_ticket().await.unwrap(),
+            network_grant: record.grant.clone(),
+            content_key: record.grant.content_key.clone(),
+            member_record: record,
+            topic_hash: "22".repeat(32),
+        };
+        let node = self
+            .start_admitted(self.transport, identity, admission)
+            .await;
         let mut members = vec![
             self.coord.self_id.clone(),
             self.alice.endpoint_id.clone(),
@@ -921,6 +944,37 @@ fn member_at(genesis: &Genesis, hostname: &str, offset: u32) -> MembershipEntry 
         Ipv4Addr::from(coordinator_ip + offset),
         false,
     )
+}
+
+/// Files a member record as v0.10.5 did, which could give one address to
+/// several members. The coordinator learns of it as it reads the document.
+async fn file_record(
+    coord: &NodeFixture,
+    coord_sk: &SigningKey,
+    entry: &MembershipEntry,
+) -> SignedMemberRecord {
+    let grant = coord.docs.current_grant().unwrap();
+    let (_, mut record) = sign_self_record(
+        coord_sk,
+        grant.network_id,
+        &entry.endpoint_id,
+        &entry.hostname,
+        entry.ipv4,
+        false,
+        &grant.content_key,
+    );
+    record.joined_at = entry.joined_at;
+    let record = sign_member_record(coord_sk, record).unwrap();
+    let docs = coord.docs.docs_protocol();
+    let doc = docs.open(coord.docs.namespace_id()).await.unwrap().unwrap();
+    doc.set_bytes(
+        docs.author_default().await.unwrap(),
+        format!("peers/{}/record", entry.endpoint_id),
+        serde_json::to_vec(&record).unwrap(),
+    )
+    .await
+    .unwrap();
+    record
 }
 
 async fn open_as_member(node: &NodeFixture) -> (Doc, AuthorId) {
@@ -2406,7 +2460,7 @@ async fn someone_removed_is_not_kept_while_a_record_is_on_its_way() {
 
 async fn admit_on_bobs_address(net: &SharedDocument) -> String {
     let second = net.member_on_bobs_address();
-    net.coord.docs.admit_peer(&second).await.unwrap();
+    file_record(&net.coord, &net.coord_sk, &second).await;
     second.endpoint_id
 }
 
@@ -2470,7 +2524,7 @@ async fn a_removal_after_an_address_clash_reaches_the_other_nodes() {
         coord_id,
         &disco,
         coord_state,
-        Some(coord_sk),
+        Some(coord_sk.clone()),
         Transport::Authenticated,
     )
     .await;
@@ -2496,7 +2550,7 @@ async fn a_removal_after_an_address_clash_reaches_the_other_nodes() {
     // Joined before the second node, whose address it was given too.
     let mut bob = member_at(&genesis, "bob", 3);
     bob.joined_at = second.docs.self_record().joined_at - SignedDuration::from_secs(1);
-    coord.docs.admit_peer(&bob).await.unwrap();
+    file_record(&coord, &coord_sk, &bob).await;
     // One that began before the admission could still drop bob from the
     // members that a removal re-signs. The result is for other tests.
     let _ = coord.docs.rebuild_from_doc().await;
