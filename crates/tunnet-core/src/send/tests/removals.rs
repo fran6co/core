@@ -16,9 +16,15 @@ pub(super) struct Trickle {
 impl Trickle {
     /// Leaves the offer pending.
     pub(super) async fn offer() -> Self {
+        Self::offer_after(async |_, _| {}).await
+    }
+
+    /// Like [`Self::offer`], once `prepare` has run on the sender and the receiver.
+    pub(super) async fn offer_after(prepare: impl AsyncFnOnce(&Node, &Node)) -> Self {
         let blocks = Arc::new(Semaphore::new(0));
         let serving = Serving::WhenAllowed(blocks.clone());
         let (sender, receiver) = Node::spawn_pair_with_sender(serving).await;
+        prepare(&sender, &receiver).await;
         receiver.ask_before_receiving();
         let source = sender.tmp.path().join("photo.jpg");
         std::fs::write(&source, "0123456789abcdef".repeat(64 * 1024)).unwrap();

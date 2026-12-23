@@ -231,7 +231,6 @@ impl Node {
     }
 
     /// Waits until the transfer `id` has ended on this node.
-    #[cfg(all(unix, feature = "local_api"))]
     async fn finished(&self, id: &str) -> TransferRecord {
         let finished = tokio::time::timeout(Duration::from_secs(20), async {
             loop {
