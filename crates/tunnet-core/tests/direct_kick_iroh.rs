@@ -25,14 +25,14 @@ use tunnet_common::policy::PolicyBundle;
 use tunnet_core::acl::{AclEngine, SelfIdentity};
 use tunnet_core::direct::addrplan::select_peer_cidr;
 use tunnet_core::direct::grants::{
-    GENESIS_SCHEMA_VERSION, generate_coordinator_keypair, sign_genesis, sign_grant,
-    sign_member_record, verify_grant,
+    GENESIS_SCHEMA_VERSION, generate_coordinator_keypair, sign_epoch, sign_genesis, sign_grant,
+    sign_member_record, sign_revocation, verify_grant,
 };
 use tunnet_core::direct::{
-    AUTH_ALPN, AuthCache, DOCS_ALPN, DocsBootstrap, DocsMembership, GOSSIP_ALPN, Genesis,
-    JoinAdmission, KnownRelayConfig, MEMBER_SCHEMA_VERSION, MemberRole, MembershipEntry,
-    NetworkGrant, SharedAuthServerContext, SignedMemberRecord, build_auth_server_context,
-    grant_expiry, run_auth_client, run_auth_server,
+    AUTH_ALPN, AuthCache, DOCS_ALPN, DocsBootstrap, DocsMembership, EpochRecord, GOSSIP_ALPN,
+    Genesis, JoinAdmission, KnownRelayConfig, MEMBER_SCHEMA_VERSION, MemberRole, MembershipEntry,
+    NetworkGrant, Revocation, SharedAuthServerContext, SignedMemberRecord,
+    build_auth_server_context, grant_expiry, run_auth_client, run_auth_server,
 };
 use tunnet_core::identity::AgentIdentity;
 use tunnet_core::routing::RoutingTable;
@@ -1223,4 +1223,92 @@ async fn members_survive_a_saved_epoch_ahead_of_the_document() {
     assert_eq!(member_ids(&restarted), before);
     assert_eq!(restarted.docs.network_epoch(), 1);
     restarted.shutdown().await;
+}
+
+#[tokio::test]
+async fn damaged_genuine_entries_keep_what_the_node_knew() {
+    let net = SharedDocument::new().await;
+    // Spaces after the JSON push genuine content into a data file.
+    let padded = |mut json: Vec<u8>| {
+        json.resize(json.len() + 20 * 1024, b' ');
+        json
+    };
+    let at_epoch_1 = |entry: &MembershipEntry| {
+        let (mut grant, mut record) = sign_self_record(
+            &net.coord_sk,
+            net.genesis.network_id,
+            &entry.endpoint_id,
+            &entry.hostname,
+            entry.ipv4,
+            false,
+            &hex::encode([0x5Au8; 32]),
+        );
+        grant.network_epoch = 1;
+        record.grant = sign_grant(&net.coord_sk, grant).unwrap();
+        let record = sign_member_record(&net.coord_sk, record).unwrap();
+        serde_json::to_vec(&record).unwrap()
+    };
+    let carol = member_at(&net.genesis, "carol", 3);
+    let dave = member_at(&net.genesis, "dave", 4);
+    let epoch = EpochRecord {
+        network_epoch: 1,
+        sig: String::new(),
+    };
+    let epoch = sign_epoch(&net.coord_sk, epoch).unwrap();
+    let removal = Revocation {
+        endpoint_id: dave.endpoint_id.clone(),
+        network_epoch: 1,
+        reason: "kicked".into(),
+        sig: String::new(),
+    };
+    let removal = sign_revocation(&net.coord_sk, removal).unwrap();
+    let write = async |key: String, content: Vec<u8>| {
+        net.doc
+            .set_bytes(net.member_author, key, content)
+            .await
+            .unwrap()
+    };
+    let dave_record = format!("peers/{}/record", dave.endpoint_id);
+    write(dave_record, at_epoch_1(&dave)).await;
+    let large = [
+        write(
+            "meta/epoch".into(),
+            padded(serde_json::to_vec(&epoch).unwrap()),
+        )
+        .await,
+        write(
+            format!("revocations/{}", dave.endpoint_id),
+            padded(serde_json::to_vec(&removal).unwrap()),
+        )
+        .await,
+        write(
+            format!("peers/{}/record", carol.endpoint_id),
+            padded(at_epoch_1(&carol)),
+        )
+        .await,
+    ];
+    // Only carol is current: the other records are from epoch 0 or revoked.
+    let assert_known = || {
+        assert_eq!(member_ids(&net.coord), [carol.endpoint_id.clone()]);
+        assert_eq!(
+            net.coord.docs.revoked_snapshot(),
+            HashSet::from([dave.endpoint_id.clone()])
+        );
+        assert_eq!(net.coord.docs.network_epoch(), 1);
+    };
+    net.coord.docs.rebuild_from_doc().await.unwrap();
+    assert_known();
+
+    for hash in large {
+        damage_blob(&net.coord, hash);
+        assert!(net.coord.blobs.get_bytes(hash).await.is_err());
+    }
+    for _ in 0..2 {
+        net.coord
+            .docs
+            .rebuild_from_doc()
+            .await
+            .expect("a damaged entry must not stop the rebuild");
+        assert_known();
+    }
 }
