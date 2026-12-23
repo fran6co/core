@@ -851,12 +851,9 @@ impl DocsMembership {
             &record,
         )
         .await?;
-        self.inner
-            .members
-            .lock()
-            .get_mut(&record.endpoint_id)
-            .unwrap()
-            .ssh_host_key = Some(key.to_string());
+        if let Some(member) = self.inner.members.lock().get_mut(&record.endpoint_id) {
+            member.ssh_host_key = Some(key.to_string());
+        }
         Ok(())
     }
 
