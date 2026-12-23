@@ -54,13 +54,20 @@ pub async fn spawn_switching(
     admin_users: AdminUsers,
 ) -> anyhow::Result<LocalApiServer> {
     let events = idle.events.clone();
-    let handle = spawn_listener(admin_users, move |peer| match mesh.borrow().clone() {
-        Some(state) => router::app(state).layer(Extension(peer)),
-        None => bootstrap_router::bootstrap_app(idle.clone()).layer(Extension(peer)),
-    })
-    .await?;
+    let handle = spawn_listener(admin_users, switching_app(idle, mesh)).await?;
     let _ = events.send(LocalEvent::DaemonReady);
     Ok(handle)
+}
+
+/// Decides for each connection as it is made.
+fn switching_app(
+    idle: BootstrapApiState,
+    mesh: tokio::sync::watch::Receiver<Option<Arc<LocalApiState>>>,
+) -> impl Fn(PeerIdentity) -> Router + Send + Sync + 'static {
+    move |peer| match mesh.borrow().clone() {
+        Some(state) => router::app(state).layer(Extension(peer)),
+        None => bootstrap_router::bootstrap_app(idle.clone()).layer(Extension(peer)),
+    }
 }
 
 pub struct LocalApiServer {
@@ -243,5 +250,53 @@ mod tests {
         let (listener, path) = ApiListener::bind_test(marker, &pipe).unwrap();
         let second = spawn_bound_listener(listener, path, admins, |_| Router::new());
         second.shutdown().await;
+    }
+}
+
+#[cfg(all(test, unix))]
+mod switching_tests {
+    use tunnet_client::TunnetClient;
+
+    use super::*;
+    use crate::local_api::test_support::ApiFixture;
+
+    /// The client would wait for events that only the other API gets.
+    #[tokio::test]
+    async fn an_event_stream_ends_when_another_api_takes_over() {
+        let api = ApiFixture::new().await;
+        let dir = tempfile::tempdir().unwrap();
+        let idle = BootstrapApiState {
+            bootstrap: api.state.bootstrap.clone(),
+            daemon_version: "test".into(),
+            events: tokio::sync::broadcast::channel(16).0,
+        };
+        let running = Some(api.state.clone());
+        for (before, after) in [(None, running.clone()), (running, None)] {
+            let events = match &before {
+                Some(state) => state.events.clone(),
+                None => idle.events.clone(),
+            };
+            let (mesh, meshes) = tokio::sync::watch::channel(before);
+            let socket = dir.path().join("api.sock");
+            let admins = AdminUsers::from_config_file(dir.path().join("tunnet.toml"));
+            let (listener, path) = ApiListener::bind_test(socket.clone()).unwrap();
+            let app = switching_app(idle.clone(), meshes);
+            let server = spawn_bound_listener(listener, path, admins, app);
+            let (seen, mut seen_events) = tokio::sync::mpsc::unbounded_channel();
+            let stream = tokio::spawn(async move {
+                let client = TunnetClient::with_path(&socket);
+                client.events(|event| Ok(seen.send(event)?)).await
+            });
+            while seen_events.try_recv().is_err() {
+                events.send(LocalEvent::DaemonReady).ok();
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+
+            mesh.send_replace(after);
+
+            let ended = tokio::time::timeout(Duration::from_secs(10), stream).await;
+            ended.expect("the stream goes on").unwrap().unwrap();
+            server.shutdown().await;
+        }
     }
 }
