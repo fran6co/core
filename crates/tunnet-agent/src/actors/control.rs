@@ -792,9 +792,12 @@ impl Message<SendHeartbeat> for ControlPlaneActor {
             bytes_tx,
             bytes_rx,
         });
-        let bytes = self.cfg.node.tunnel_pool.cloud_relay_meter().take();
-        if bytes > 0 {
-            self.send_client(ClientMsg::CloudRelayUsage { bytes });
+        // Usage that cannot be reported now stays in the meter.
+        if let Ok(room) = self.client_tx.try_reserve() {
+            let bytes = self.cfg.node.tunnel_pool.cloud_relay_meter().take();
+            if bytes > 0 {
+                room.send(ClientMsg::CloudRelayUsage { bytes });
+            }
         }
     }
 }
