@@ -2,7 +2,7 @@
 //! surviving-member sync and persistence, batch pending kicks, AUTH, and
 //! membership derived from a document that any member can write to.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::net::Ipv4Addr;
 use std::sync::Arc;
 use std::time::Duration;
@@ -755,4 +755,40 @@ async fn unreadable_document_store_keeps_the_previous_membership() {
 
     assert!(net.coord.docs.rebuild_from_doc().await.is_err());
     assert_eq!(member_ids(&net.coord), before);
+}
+
+#[tokio::test]
+async fn copied_revocation_removes_only_the_endpoint_it_names() {
+    let net = SharedDocument::new().await;
+    net.coord
+        .docs
+        .kick_peer(&net.bob.endpoint_id)
+        .await
+        .unwrap();
+    let genuine = format!("revocations/{}", net.bob.endpoint_id);
+    for victim in [&net.alice.endpoint_id, &net.coord.self_id] {
+        copy_entry(
+            &net.doc,
+            net.member_author,
+            &genuine,
+            &format!("revocations/{victim}"),
+        )
+        .await;
+    }
+
+    net.coord.docs.rebuild_from_doc().await.unwrap();
+
+    let members = member_ids(&net.coord);
+    assert!(
+        members.contains(&net.alice.endpoint_id),
+        "alice was removed"
+    );
+    assert!(
+        members.contains(&net.coord.self_id),
+        "coordinator was removed"
+    );
+    assert_eq!(
+        net.coord.docs.revoked_snapshot(),
+        HashSet::from([net.bob.endpoint_id.clone()])
+    );
 }
