@@ -6,6 +6,10 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 use zeroize::{Zeroize, ZeroizeOnDrop};
 
+/// Held from reading the saved state until it is written back with a change, so
+/// that no change made meanwhile is lost.
+pub(crate) static SAVED_STATE: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
+
 /// Filesystem layout for all agent state. Single boundary between the agent
 /// and disk: every state path is derived here, never constructed ad hoc.
 #[derive(Clone)]
@@ -533,7 +537,7 @@ pub fn load_snapshot_cache(paths: &StatePaths) -> Option<tunnet_common::Endpoint
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::direct::{GENESIS_SCHEMA_VERSION, MEMBER_SCHEMA_VERSION, MemberRole, NetworkGrant};
 
@@ -579,7 +583,7 @@ mod tests {
         }
     }
 
-    fn test_direct(name: &str, id: Uuid, cidr: &str, ip: &str) -> DirectState {
+    pub(crate) fn test_direct(name: &str, id: Uuid, cidr: &str, ip: &str) -> DirectState {
         DirectState {
             network_name: name.into(),
             join_secret: String::new(),

@@ -14,6 +14,7 @@ use tokio::sync::oneshot;
 use super::InspectorHub;
 use super::http_tee::inspect_bidirectional;
 use super::store::ExchangeStore;
+use crate::task_group::TaskGroup;
 
 /// Accept connections on `listener`, tee HTTP through the inspector, forward to `upstream`.
 pub async fn run_local_proxy(
@@ -22,6 +23,7 @@ pub async fn run_local_proxy(
     store: ExchangeStore,
     tunnel_id: String,
     mut stop: oneshot::Receiver<()>,
+    tasks: TaskGroup,
 ) -> anyhow::Result<()> {
     loop {
         tokio::select! {
@@ -34,7 +36,7 @@ pub async fn run_local_proxy(
                 let _ = client.set_nodelay(true);
                 let store = store.clone();
                 let tid = tunnel_id.clone();
-                tokio::spawn(async move {
+                tasks.spawn(async move {
                     if let Err(e) = proxy_one(client, upstream, store, tid).await {
                         tracing::debug!(?e, %peer, "inspect connection ended");
                     }
@@ -80,6 +82,7 @@ pub async fn start_local_inspect_session(
     mesh_ip: Ipv4Addr,
     port: u16,
     inspect_addr: Option<&str>,
+    tasks: &TaskGroup,
 ) -> anyhow::Result<(String, String, oneshot::Sender<()>)> {
     if mesh_ip.is_unspecified() {
         bail!("mesh IP not assigned; bring the data plane up (`tunnet up`) and retry");
@@ -106,8 +109,9 @@ pub async fn start_local_inspect_session(
     let hub = Arc::new(hub.clone());
     let tid_cleanup = tid.clone();
 
-    tokio::spawn(async move {
-        let _ = run_local_proxy(listener, upstream, store, tid, stop_rx).await;
+    let connections = tasks.clone();
+    tasks.spawn(async move {
+        let _ = run_local_proxy(listener, upstream, store, tid, stop_rx, connections).await;
         hub.unregister_tunnel(&tid_cleanup);
     });
 

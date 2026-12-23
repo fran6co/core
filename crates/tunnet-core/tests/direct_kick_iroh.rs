@@ -2421,6 +2421,37 @@ async fn a_coordinator_reaches_a_member_left_out_by_a_clash_and_again_after_a_re
     coord.shutdown().await;
 }
 
+/// It was let in again while its copy of the document had only its old record,
+/// and the coordinator went away before the new one spread.
+#[tokio::test]
+async fn a_member_let_in_again_does_not_need_the_coordinator_to_have_its_new_address() {
+    let net = SharedDocument::new().await;
+    let second = net.start_node_on_bobs_address().await;
+    let id = second.self_id.clone();
+    let second = second.stop().await;
+    let mut entry = member_at(&net.genesis, "second", 3);
+    entry.endpoint_id = id.clone();
+    let admission = net.coord.docs.publish_admission(entry).await.unwrap();
+    let state = joined_state(
+        &net.coord.self_id,
+        &net.genesis.coordinator_verifying_key,
+        "second",
+        &admission,
+    );
+    net.coord.shutdown().await;
+
+    let second = second
+        .start_on(&MemoryLookup::new(), Transport::Open, None, |saved| {
+            *saved = state;
+        })
+        .await;
+
+    let members = second.docs.snapshot_members();
+    let own = members.iter().find(|member| member.endpoint_id == id);
+    assert_eq!(own.map(|member| member.ipv4), Some(admission.ipv4));
+    second.shutdown().await;
+}
+
 /// What a node holds between learning of an entry and downloading its content.
 async fn announce_without_content(doc: &Doc, author: AuthorId, key: String) {
     let hash = iroh_blobs::Hash::new(format!("not arrived: {key}"));

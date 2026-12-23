@@ -18,6 +18,7 @@ use tokio::sync::oneshot;
 use super::http_tee::replay_exchange;
 use super::store::{ExchangeStore, ExchangeSummary};
 use super::ui::INDEX_HTML;
+use crate::task_group::TaskGroup;
 
 const DEFAULT_ADDR: &str = "127.0.0.1:4040";
 
@@ -25,6 +26,7 @@ const DEFAULT_ADDR: &str = "127.0.0.1:4040";
 pub struct InspectorHub {
     inner: Arc<Mutex<HubInner>>,
     store: ExchangeStore,
+    tasks: TaskGroup,
 }
 
 struct HubInner {
@@ -35,14 +37,8 @@ struct HubInner {
     stop: Option<oneshot::Sender<()>>,
 }
 
-impl Default for InspectorHub {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
 impl InspectorHub {
-    pub fn new() -> Self {
+    pub fn new(tasks: TaskGroup) -> Self {
         Self {
             inner: Arc::new(Mutex::new(HubInner {
                 tunnels: HashMap::new(),
@@ -51,6 +47,7 @@ impl InspectorHub {
                 stop: None,
             })),
             store: ExchangeStore::new(),
+            tasks,
         }
     }
 
@@ -146,7 +143,7 @@ impl InspectorHub {
 
         tracing::info!(%addr, "tunnel inspector listening");
 
-        tokio::spawn(async move {
+        self.tasks.spawn(async move {
             let server = axum::serve(listener, app).with_graceful_shutdown(async move {
                 let _ = stop_rx.await;
             });

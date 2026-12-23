@@ -1,48 +1,108 @@
 //! Unix incubator: drop privileges in a child of `tunnetd`, then exec.
 
 use std::fs::File;
+use std::io::{Read, Write};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::process::CommandExt;
 use std::process::{Command, Stdio};
 
 use anyhow::{Context, bail};
+use tokio::io::Interest;
+use tokio::io::unix::AsyncFd;
 
 use super::{LaunchRequest, SessionProcess, child_argv, sanitized_path};
-use crate::actors::ssh_registry::SessionKill;
 use crate::ssh::account::LocalAccount;
 
-struct ChildKiller {
-    child: std::sync::Arc<std::sync::Mutex<std::process::Child>>,
-}
+/// Ctrl-D, which a terminal turns into the end of its input. Twice, because the
+/// first only hands over a last line that has no end.
+pub const END_OF_INPUT: [u8; 2] = [4, 4];
 
-impl SessionKill for ChildKiller {
-    fn kill(&mut self) {
-        if let Ok(mut child) = self.child.lock() {
-            let _ = child.kill();
+/// tokio kills it when it is dropped, and waits for it in the background.
+pub type Shell = tokio::process::Child;
+
+/// The daemon's only descriptor for its side of a terminal. The terminal hangs
+/// up when this is dropped.
+pub struct Terminal(AsyncFd<File>);
+
+impl Terminal {
+    fn new(master: File) -> anyhow::Result<Self> {
+        let fd = master.as_raw_fd();
+        // SAFETY: `fd` is open for as long as `master` is.
+        let is_set = unsafe {
+            let flags = libc::fcntl(fd, libc::F_GETFL);
+            flags >= 0 && libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) == 0
+        };
+        if !is_set {
+            bail!("pty flags: {}", std::io::Error::last_os_error());
+        }
+        // SAFETY: a file keeps its descriptor until it is dropped, which only
+        // `AsyncFd` can do.
+        let master = unsafe { AsyncFd::register(master) };
+        Ok(Self(master.context("watch pty")?))
+    }
+
+    /// `None` once the other side is closed.
+    pub async fn read(&self) -> Option<Vec<u8>> {
+        let mut buf = vec![0; 16 * 1024];
+        let read = |mut master: &File| master.read(&mut buf);
+        match self.0.async_io(Interest::READABLE, read).await {
+            Ok(read) if read > 0 => Some(buf[..read].to_vec()),
+            _ => None,
         }
     }
+
+    /// Waits for as long as nobody takes what was written before.
+    pub async fn write(&self, data: Vec<u8>) {
+        let mut left = &data[..];
+        while !left.is_empty() {
+            let write = |mut master: &File| master.write(left);
+            match self.0.async_io(Interest::WRITABLE, write).await {
+                Ok(written) => left = &left[written..],
+                Err(_) => break,
+            }
+        }
+    }
+
+    pub fn resize(&self, cols: u16, rows: u16) {
+        set_winsize(&self.0, cols, rows);
+    }
+}
+
+/// This program again, which becomes the user before it runs the shell.
+#[cfg(not(test))]
+fn session_command(_: &LaunchRequest) -> anyhow::Result<Command> {
+    let exe = std::env::current_exe().context("resolve tunnetd for SSH session")?;
+    let mut cmd = Command::new(exe);
+    cmd.arg(child_argv());
+    Ok(cmd)
+}
+
+/// The shell alone: the test program is not `tunnetd`.
+#[cfg(test)]
+fn session_command(req: &LaunchRequest) -> anyhow::Result<Command> {
+    let mut cmd = Command::new("/bin/sh");
+    cmd.arg("-c")
+        .arg(req.command.as_deref().unwrap_or("read line"));
+    Ok(cmd)
 }
 
 pub fn spawn_shell(req: &LaunchRequest) -> anyhow::Result<SessionProcess> {
     let (master, slave) = open_pty(req.width, req.height)?;
-    let exe = std::env::current_exe().context("resolve tunnetd for SSH session")?;
-    let mut cmd = Command::new(exe);
-    cmd.arg(child_argv());
+    let terminal = Terminal::new(master)?;
+    let mut cmd = session_command(req)?;
     apply_shell_env(&mut cmd, req);
     let slave_in = slave.try_clone().context("clone pty slave")?;
     let slave_err = slave.try_clone().context("clone pty slave")?;
     cmd.stdin(Stdio::from(slave_in));
     cmd.stdout(Stdio::from(slave));
     cmd.stderr(Stdio::from(slave_err));
-    let child = cmd.spawn().context("spawn SSH session child")?;
-    let child = std::sync::Arc::new(std::sync::Mutex::new(child));
-    let reader = master.try_clone().context("clone pty master")?;
-    let resizer = master.try_clone().context("clone pty master")?;
+    let shell = tokio::process::Command::from(cmd)
+        .kill_on_drop(true)
+        .spawn()
+        .context("spawn SSH session child")?;
     Ok(SessionProcess {
-        reader: Box::new(reader),
-        writer: Box::new(master),
-        killer: Box::new(ChildKiller { child }),
-        resize: Some(spawn_resizer(resizer)),
+        terminal,
+        _shell: shell,
     })
 }
 
@@ -78,18 +138,6 @@ fn apply_shell_env(cmd: &mut Command, req: &LaunchRequest) {
     } else {
         cmd.env("TUNNET_SSH_LOGIN", "1");
     }
-}
-
-/// The thread owns its own master descriptor, so the ioctl target stays valid
-/// for as long as resize events can arrive, independent of the writer.
-fn spawn_resizer(master: File) -> std::sync::mpsc::Sender<(u16, u16)> {
-    let (tx, rx) = std::sync::mpsc::channel::<(u16, u16)>();
-    std::thread::spawn(move || {
-        while let Ok((cols, rows)) = rx.recv() {
-            set_winsize(&master, cols, rows);
-        }
-    });
-    tx
 }
 
 fn set_winsize(master: &impl AsRawFd, cols: u16, rows: u16) {
@@ -132,11 +180,12 @@ pub fn spawn_sftp(account: &LocalAccount) -> anyhow::Result<tokio::process::Chil
     cmd.stdin(Stdio::piped());
     cmd.stdout(Stdio::piped());
     cmd.stderr(Stdio::null());
+    cmd.kill_on_drop(true);
     cmd.spawn().context("spawn SFTP session child")
 }
 
 fn open_pty(cols: u16, rows: u16) -> anyhow::Result<(File, File)> {
-    let master_fd = unsafe { libc::posix_openpt(libc::O_RDWR | libc::O_NOCTTY) };
+    let master_fd = unsafe { libc::posix_openpt(libc::O_RDWR | libc::O_NOCTTY | libc::O_CLOEXEC) };
     if master_fd < 0 {
         bail!("posix_openpt failed: {}", std::io::Error::last_os_error());
     }
@@ -169,7 +218,12 @@ fn open_pty(cols: u16, rows: u16) -> anyhow::Result<(File, File)> {
     }
     let end = name.iter().position(|b| *b == 0).unwrap_or(name.len());
     let path = std::ffi::CString::new(&name[..end]).context("pty name")?;
-    let slave_fd = unsafe { libc::open(path.as_ptr(), libc::O_RDWR | libc::O_NOCTTY) };
+    let slave_fd = unsafe {
+        libc::open(
+            path.as_ptr(),
+            libc::O_RDWR | libc::O_NOCTTY | libc::O_CLOEXEC,
+        )
+    };
     if slave_fd < 0 {
         bail!("open pty slave failed: {}", std::io::Error::last_os_error());
     }
@@ -243,15 +297,13 @@ pub fn exec_shell(
 
 #[cfg(test)]
 mod tests {
+    use super::{Terminal, apply_shell_env, drop_privileges, open_pty};
+    use crate::ssh::account::LocalAccount;
+    use crate::ssh::exec::LaunchRequest;
     use std::collections::HashMap;
     use std::ffi::OsStr;
     use std::os::fd::AsRawFd;
     use std::process::Command;
-    use std::time::{Duration, Instant};
-
-    use super::{apply_shell_env, drop_privileges, open_pty, spawn_resizer};
-    use crate::ssh::account::LocalAccount;
-    use crate::ssh::exec::LaunchRequest;
 
     fn request(env_vars: Vec<(String, String)>, command: Option<String>) -> LaunchRequest {
         LaunchRequest {
@@ -350,17 +402,25 @@ mod tests {
         (size.ws_col, size.ws_row)
     }
 
+    /// It would keep its own terminal from hanging up, and could read others'.
     #[test]
-    fn resize_survives_dropping_the_writer_master() {
+    fn a_child_gets_no_open_terminal_but_its_stdio() {
+        let (master, slave) = open_pty(80, 24).unwrap();
+        for end in [master.as_raw_fd(), slave.as_raw_fd()] {
+            let is_open = format!("test -e /dev/fd/{end}");
+            let child = Command::new("/bin/sh").arg("-c").arg(is_open).status();
+            assert!(!child.unwrap().success(), "the child has {end}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_resize_reaches_the_shell() {
         let (master, slave) = open_pty(80, 24).unwrap();
         assert_eq!(winsize(&slave), (80, 24));
-        let resize = spawn_resizer(master.try_clone().unwrap());
-        drop(master);
-        resize.send((132, 43)).unwrap();
-        let deadline = Instant::now() + Duration::from_secs(5);
-        while winsize(&slave) != (132, 43) {
-            assert!(Instant::now() < deadline, "resize was not applied");
-            std::thread::sleep(Duration::from_millis(10));
-        }
+
+        let terminal = Terminal::new(master).unwrap();
+        terminal.resize(132, 43);
+
+        assert_eq!(winsize(&slave), (132, 43));
     }
 }

@@ -103,6 +103,13 @@ pub fn real_inbox_modified() -> Option<std::time::SystemTime> {
         .ok()
 }
 
+/// When the state directory of the installed daemon last changed. `None` if absent.
+pub fn real_state_dir_modified() -> Option<std::time::SystemTime> {
+    std::fs::metadata(tunnet_core::StatePaths::system_dir())
+        .and_then(|m| m.modified())
+        .ok()
+}
+
 #[tokio::test]
 async fn test_node_leaves_the_real_inbox_alone() {
     let before = real_inbox_modified();

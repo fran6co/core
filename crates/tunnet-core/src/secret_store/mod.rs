@@ -26,6 +26,8 @@ mod persist;
 mod platform;
 mod sealer;
 
+#[cfg(feature = "direct")]
+pub(crate) use persist::persist_joined_again;
 pub use persist::{load_agent, persist_agent};
 pub use sealer::{
     PlatformSealer, SealError, SealErrorKind, clear_platform_sealer, set_platform_sealer,

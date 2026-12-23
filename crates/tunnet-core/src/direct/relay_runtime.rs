@@ -170,6 +170,58 @@ impl DirectRelayRuntime {
         &self.relay_filter
     }
 
+    /// Whether the endpoint can use relays at all, which is settled when it is
+    /// built.
+    pub fn has_relay_transport(&self) -> bool {
+        self.built_kind != BuiltRelayKind::Disabled
+    }
+
+    /// Runs `connect` while the endpoint knows the tokens in `policy`, which
+    /// need not be that of its networks.
+    ///
+    /// The endpoint reaches any relay it is given an address on, but takes the
+    /// token from its own relays, and only as it connects to the relay. So they
+    /// are among its relays no longer than that takes.
+    pub async fn with_tokens_of<T>(
+        self: &Arc<Self>,
+        policy: &EffectiveRelayPolicy,
+        connect: impl Future<Output = T>,
+    ) -> T {
+        let own = self.status().policy;
+        let lent: Vec<_> = policy
+            .custom_relays()
+            .iter()
+            .filter(|relay| relay.auth_token.is_some() && !own.custom_relays().contains(relay))
+            .cloned()
+            .collect();
+        let relays = target_relay_map(&EffectiveRelayPolicy::Custom(lent));
+        let lent = LentRelays {
+            runtime: self.clone(),
+            urls: relays.urls(),
+        };
+        for url in relays.urls::<Vec<_>>() {
+            if let Some(config) = relays.get(&url) {
+                self.endpoint.insert_relay(url, config).await;
+            }
+        }
+        let connected = connect.await;
+        lent.take_back().await;
+        connected
+    }
+
+    /// Makes `urls` be again what the current policy says they are.
+    async fn restore_relays(&self, urls: &[RelayUrl]) {
+        // The policy may change until the lock is held.
+        let _apply = self.apply.lock().await;
+        let own = target_relay_map(&self.status().policy);
+        for url in urls {
+            match own.get(url) {
+                Some(config) => self.endpoint.insert_relay(url.clone(), config).await,
+                None => self.endpoint.remove_relay(url).await,
+            };
+        }
+    }
+
     /// Re-resolve against the current network relay configs and update the
     /// endpoint's relay map in place.
     pub async fn reapply(&self) {
@@ -198,6 +250,32 @@ impl DirectRelayRuntime {
             );
         }
         *self.status.lock() = next;
+    }
+}
+
+/// Relays that the endpoint has for a while. Taken back as well if whoever
+/// lent them goes away.
+struct LentRelays {
+    runtime: Arc<DirectRelayRuntime>,
+    urls: Vec<RelayUrl>,
+}
+
+impl LentRelays {
+    async fn take_back(mut self) {
+        self.runtime.restore_relays(&self.urls).await;
+        self.urls.clear();
+    }
+}
+
+impl Drop for LentRelays {
+    fn drop(&mut self) {
+        let urls = std::mem::take(&mut self.urls);
+        if !urls.is_empty()
+            && let Ok(tokio) = tokio::runtime::Handle::try_current()
+        {
+            let runtime = self.runtime.clone();
+            tokio.spawn(async move { runtime.restore_relays(&urls).await });
+        }
     }
 }
 
@@ -460,6 +538,62 @@ mod tests {
             crate::direct::relay_docs::sign_relay_config(&sk, Uuid::nil(), sequence, policy)
                 .unwrap(),
         )
+    }
+
+    fn with_token(url: &str, token: &str) -> ConnectivityRelayConfig {
+        ConnectivityRelayConfig {
+            url: url.into(),
+            region: None,
+            auth_token: Some(token.into()),
+            metering: false,
+        }
+    }
+
+    #[tokio::test]
+    async fn the_endpoint_knows_other_tokens_only_while_it_connects() {
+        const A: &str = "https://a.example.com";
+        const B: &str = "https://b.example.com";
+        let own = EffectiveRelayPolicy::Custom(vec![with_token(A, "old")]);
+        let (rt, _cell, endpoint) = runtime_with(own.clone()).await;
+        let other = EffectiveRelayPolicy::Custom(vec![with_token(A, "new"), with_token(B, "b")]);
+        let take = async |url: &str| {
+            let config = endpoint.remove_relay(&url.parse().unwrap()).await;
+            config.and_then(|config| config.auth_token.clone())
+        };
+
+        let during = rt
+            .with_tokens_of(&other, async { (take(A).await, take(B).await) })
+            .await;
+
+        assert_eq!(during, (Some("new".into()), Some("b".into())));
+        assert_eq!(rt.status().policy, own);
+        assert_eq!((take(A).await, take(B).await), (Some("old".into()), None));
+        endpoint.close().await;
+    }
+
+    #[tokio::test]
+    async fn an_abandoned_connection_does_not_leave_its_relays_behind() {
+        let (rt, _cell, endpoint) = runtime_with(custom("https://a.example.com")).await;
+        let lent = with_token("https://b.example.com", "b");
+        let url: RelayUrl = lent.url.parse().unwrap();
+        let (connecting, started) = tokio::sync::oneshot::channel();
+        let connect = async {
+            connecting.send(()).unwrap();
+            std::future::pending::<()>().await;
+        };
+
+        let policy = EffectiveRelayPolicy::Custom(vec![lent]);
+        tokio::select! {
+            () = rt.with_tokens_of(&policy, connect) => {}
+            started = started => started.unwrap(),
+        }
+
+        // Looking takes it away, so it is put back.
+        while let Some(config) = endpoint.remove_relay(&url).await {
+            endpoint.insert_relay(url.clone(), config).await;
+            tokio::task::yield_now().await;
+        }
+        endpoint.close().await;
     }
 
     #[tokio::test]
