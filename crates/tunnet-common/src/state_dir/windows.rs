@@ -12,8 +12,8 @@ use windows::Win32::Storage::FileSystem::{
 };
 
 use super::{
-    Administrators, CLIENT_DIRS, Distrust, Entry, Grant, Kind, Protection, Readers, SET_ASIDE_DIR,
-    SetAside, access, is_examined_inside, readers, sddl, state_dir_access,
+    Administrators, Before, CLIENT_DIRS, Distrust, Entry, Grant, Kind, Protection, Readers,
+    SET_ASIDE_DIR, SetAside, access, is_examined_inside, readers, sddl, state_dir_access,
 };
 use crate::windows_security::{
     BackupRights, SecurityDescriptor, administrators, look_at, open_itself,
@@ -65,7 +65,7 @@ pub fn protect(dir: &Path) -> Result<Vec<SetAside>, ProtectError> {
 pub fn protect_new(dir: &Path) -> Result<Vec<SetAside>, ProtectError> {
     let mut state_dir = StateDir::close(dir)?;
     if state_dir.protection == Protection::Complete {
-        state_dir.protection = Protection::Begun;
+        state_dir.protection = Protection::Begun(Before::OthersCouldChange);
     }
     state_dir.examine_everything()?;
     Ok(state_dir.set_aside)
@@ -89,7 +89,7 @@ pub fn may_use(dir: &Path, name: &str) -> bool {
         return false;
     };
     let protection = state_dir.protection(&nobody);
-    let is_closed = matches!(protection, Protection::Complete | Protection::Begun);
+    let is_closed = matches!(protection, Protection::Complete | Protection::Begun(_));
     is_closed
         && match look(&dir.join(name)) {
             Ok(entry) => entry
@@ -570,8 +570,8 @@ mod tests {
         assert_eq!(
             machine.protect(),
             [
-                "update\\pending.json: UpdateBeforeProtection",
-                "update\\previous: UpdateBeforeProtection"
+                "update\\pending.json: BeforeProtection",
+                "update\\previous: BeforeProtection"
             ]
         );
 

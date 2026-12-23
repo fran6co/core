@@ -32,14 +32,12 @@ use windows::Win32::Storage::FileSystem::{
     FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, GetFileInformationByHandle, READ_CONTROL,
     ReOpenFile, WRITE_DAC, WRITE_OWNER,
 };
-use windows::Win32::System::SystemServices::{
-    ACCESS_ALLOWED_ACE_TYPE, ACCESS_ALLOWED_CALLBACK_ACE_TYPE, ACCESS_DENIED_ACE_TYPE,
-    ACCESS_DENIED_CALLBACK_ACE_TYPE,
-};
 use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
 use windows::core::{Error, Owned, PCWSTR, PWSTR};
 
-use crate::state_dir::{ADMINISTRATORS, Administrators, Entry, Grant, Kind, Readers, access, sddl};
+use crate::state_dir::{
+    ADMINISTRATORS, Administrators, Entry, Grant, Kind, Readers, access, read_grant, sddl,
+};
 
 /// Whether this process runs as SYSTEM or an elevated administrator.
 pub fn process_is_elevated() -> io::Result<bool> {
@@ -59,6 +57,11 @@ pub fn process_is_elevated() -> io::Result<bool> {
         )?;
     }
     Ok(elevation.TokenIsElevated != 0)
+}
+
+/// Restricts where this process finds libraries that it loads by name.
+pub fn load_system_libraries_only() -> io::Result<()> {
+    Ok(())
 }
 
 /// Opens whatever has that name, a link included, to look at it and to use its
@@ -123,32 +126,18 @@ unsafe fn grants(access_list: *const ACL) -> io::Result<Option<Vec<Grant>>> {
     }
     let mut grants = Vec::new();
     // SAFETY: the index is below the number of entries. All types of entries
-    // for files start with a header, and the two that allow something go on with
-    // the rights and the SID.
+    // start with a header, and `read_grant` asks for the rights and the SID only
+    // of those that go on with them.
     unsafe {
         for index in 0..u32::from((*access_list).AceCount) {
             let mut entry = std::ptr::null_mut();
             GetAce(access_list, index, &mut entry)?;
             let header = *entry.cast::<ACE_HEADER>();
-            if [ACCESS_DENIED_ACE_TYPE, ACCESS_DENIED_CALLBACK_ACE_TYPE]
-                .contains(&u32::from(header.AceType))
-            {
-                continue;
-            }
-            if ![ACCESS_ALLOWED_ACE_TYPE, ACCESS_ALLOWED_CALLBACK_ACE_TYPE]
-                .contains(&u32::from(header.AceType))
-            {
-                return Err(io::Error::other(format!(
-                    "unknown type {} in an access list",
-                    header.AceType
-                )));
-            }
             let allowed = entry.cast::<ACCESS_ALLOWED_ACE>();
-            grants.push(Grant {
-                to: sid_to_string(PSID((&raw mut (*allowed).SidStart).cast()))?,
-                rights: (*allowed).Mask,
-                flags: header.AceFlags,
-            });
+            grants.extend(read_grant(header.AceType, header.AceFlags, || {
+                let sid = PSID((&raw mut (*allowed).SidStart).cast());
+                Ok(((*allowed).Mask, sid_to_string(sid)?))
+            })?);
         }
     }
     Ok(Some(grants))

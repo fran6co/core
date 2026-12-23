@@ -3,12 +3,14 @@
 #![cfg(windows)]
 
 use std::ffi::OsString;
+use std::path::Path;
 use std::sync::mpsc;
 use std::time::Duration;
 
 use anyhow::Context;
 use clap::Parser;
 use tokio_util::sync::CancellationToken;
+use tunnet_core::StatePaths;
 use windows_service::define_windows_service;
 use windows_service::service::{
     ServiceControl, ServiceControlAccept, ServiceExitCode, ServiceState, ServiceStatus, ServiceType,
@@ -133,7 +135,7 @@ fn run_service() -> anyhow::Result<()> {
     });
 
     if let Err(ref e) = exit {
-        append_service_log(&format!("FATAL: {e:#}"));
+        append_service_log(&StatePaths::system_dir(), &format!("FATAL: {e:#}"));
     }
 
     let win32_exit = if exit.is_ok() { 0 } else { 1 };
@@ -178,19 +180,18 @@ async fn run_agent_service(
     .await;
     if let Err(ref e) = result {
         tracing::error!(error = %e, "agent service exiting with error");
-        append_service_log(&format!("FATAL: {e:#}"));
+        append_service_log(&StatePaths::system_dir(), &format!("FATAL: {e:#}"));
     }
     result
 }
 
 /// Writes to the log if it is safe to: the start may have failed because it is
 /// not. `tunnet service start` then tells the person who runs it why.
-pub(crate) fn append_service_log(line: &str) {
+pub(crate) fn append_service_log(dir: &Path, line: &str) {
     use std::io::Write;
 
     const LOG: &str = "service.log";
-    let dir = tunnet_core::StatePaths::system_dir();
-    if !tunnet_common::state_dir::may_use(&dir, LOG) {
+    if !tunnet_common::state_dir::may_use(dir, LOG) {
         return;
     }
     if let Ok(mut f) = std::fs::OpenOptions::new()

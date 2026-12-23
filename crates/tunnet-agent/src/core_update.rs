@@ -288,13 +288,11 @@ use std::os::windows::process::CommandExt;
 #[cfg(windows)]
 pub fn maybe_run_activation_worker() -> anyhow::Result<bool> {
     let args: Vec<_> = std::env::args_os().collect();
-    let mode = args.get(1).and_then(|v| v.to_str());
-    if !matches!(
-        mode,
-        Some("--activate-core-update" | "--rollback-core-update")
-    ) {
-        return Ok(false);
-    }
+    let task = match args.get(1).and_then(|v| v.to_str()) {
+        Some("--activate-core-update") => WorkerTask::Activate,
+        Some("--rollback-core-update") => WorkerTask::RollBack,
+        _ => return Ok(false),
+    };
     let state = args
         .get(2)
         .context("activation worker missing state directory")?;
@@ -304,38 +302,57 @@ pub fn maybe_run_activation_worker() -> anyhow::Result<bool> {
         .context("activation worker missing parent PID")?
         .parse()?;
     let host = UpdateHost::current(StatePaths::resolve(Some(&state.to_string_lossy())))?;
-    let dirs = [StatePaths::system_dir(), host.paths.root().to_path_buf()];
-    if mode == Some("--rollback-core-update") {
-        stop_service_and_wait_for_parent(parent);
-        protect_or_restart(&host, &dirs)?;
-        crate::auto_update::revert_to_previous(&host)?;
-    } else {
-        // The daemon that started this may be older than the protection of its
-        // directory. While it runs, only the programs can be dealt with.
-        for dir in &dirs {
-            log_moved(&tunnet_common::state_dir::protect_programs(dir)?);
-        }
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()?;
-        let manifest = runtime.block_on(load_staged_and_verify(&host.paths, verify_release))?;
-        stop_service_and_wait_for_parent(parent);
-        protect_or_restart(&host, &dirs)?;
-        activate_verified(&host, &manifest)?;
-    }
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?
+        .block_on(run_worker(&host, task, parent, verify_release))?;
     Ok(true)
+}
+
+#[cfg(windows)]
+enum WorkerTask {
+    Activate,
+    RollBack,
+}
+
+/// Replaces the programs of the service that the process `daemon` runs.
+#[cfg(windows)]
+async fn run_worker(
+    host: &UpdateHost,
+    task: WorkerTask,
+    daemon: u32,
+    verify: impl AsyncFnOnce(&Path, &CoreManifest, &CoreArtifact) -> anyhow::Result<()>,
+) -> anyhow::Result<()> {
+    match task {
+        WorkerTask::RollBack => {
+            host.service.stop(daemon);
+            protect_or_restart(host)?;
+            crate::auto_update::revert_to_previous(host)
+        }
+        WorkerTask::Activate => {
+            // The daemon that started this may be older than the protection of
+            // its directory. While it runs, only the programs can be dealt with.
+            for dir in host.dirs() {
+                log_moved(host, &tunnet_common::state_dir::protect_programs(&dir)?);
+            }
+            let manifest = load_staged_and_verify(&host.paths, verify).await?;
+            host.service.stop(daemon);
+            protect_or_restart(host)?;
+            activate_verified(host, &manifest)
+        }
+    }
 }
 
 /// Protects the directories of the stopped service, or starts it again.
 #[cfg(windows)]
-fn protect_or_restart(host: &UpdateHost, dirs: &[PathBuf]) -> anyhow::Result<()> {
-    match crate::daemon::protect_dirs(dirs) {
+fn protect_or_restart(host: &UpdateHost) -> anyhow::Result<()> {
+    match crate::daemon::protect_dirs(&host.dirs()) {
         Ok(set_aside) => {
-            log_moved(&set_aside);
+            log_moved(host, &set_aside);
             Ok(())
         }
         Err(error) => {
-            crate::win_service::append_service_log(&format!("update stopped: {error}"));
+            log(host, &format!("update stopped: {error}"));
             let _ = host.restart_service();
             Err(error.into())
         }
@@ -343,10 +360,15 @@ fn protect_or_restart(host: &UpdateHost, dirs: &[PathBuf]) -> anyhow::Result<()>
 }
 
 #[cfg(windows)]
-fn log_moved(set_aside: &[tunnet_common::state_dir::SetAside]) {
+fn log_moved(host: &UpdateHost, set_aside: &[tunnet_common::state_dir::SetAside]) {
     for line in tunnet_common::state_dir::report(set_aside) {
-        crate::win_service::append_service_log(&line);
+        log(host, &line);
     }
+}
+
+#[cfg(windows)]
+fn log(host: &UpdateHost, line: &str) {
+    crate::win_service::append_service_log(&host.system_dir(), line);
 }
 
 #[cfg(windows)]
@@ -508,10 +530,10 @@ fn process_is_running(pid: u32) -> bool {
 }
 
 #[cfg(windows)]
-fn stop_service_and_wait_for_parent(parent: u32) {
+pub(crate) fn stop_service_and_wait_for(daemon: u32) {
     let _ = tunnet_service::stop(None);
     for _ in 0..100 {
-        if !process_is_running(parent) {
+        if !process_is_running(daemon) {
             break;
         }
         std::thread::sleep(Duration::from_millis(100));

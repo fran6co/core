@@ -17,8 +17,7 @@ pub(crate) struct UpdateHost {
     pub(crate) install_dir: PathBuf,
     /// How long a new program may take to print its version.
     pub(crate) program_wait: Duration,
-    #[cfg(not(windows))]
-    service: Box<dyn ServiceControl>,
+    pub(crate) service: Box<dyn ServiceControl>,
 }
 
 /// Access to the service manager that supervises this daemon.
@@ -29,8 +28,27 @@ pub(crate) trait ServiceControl: Send + Sync {
     fn run(&self, command: &ServiceCommand) -> Result<()>;
 }
 
-#[cfg(not(windows))]
+/// What the update worker does with the service whose programs it replaces.
+#[cfg(windows)]
+pub(crate) trait ServiceControl: Send + Sync {
+    /// Stops it, and waits until the process `daemon` has ended.
+    fn stop(&self, daemon: u32);
+    /// Installs the programs that are in place, and starts it.
+    fn install_and_start(&self) -> Result<()>;
+}
+
 struct InstalledService;
+
+#[cfg(windows)]
+impl ServiceControl for InstalledService {
+    fn stop(&self, daemon: u32) {
+        crate::core_update::stop_service_and_wait_for(daemon);
+    }
+
+    fn install_and_start(&self) -> Result<()> {
+        tunnet_service::start(None)
+    }
+}
 
 #[cfg(not(windows))]
 impl ServiceControl for InstalledService {
@@ -61,15 +79,27 @@ impl UpdateHost {
             paths,
             install_dir,
             program_wait: Duration::from_secs(10),
-            #[cfg(not(windows))]
             service: Box::new(InstalledService),
         })
+    }
+
+    /// Where the service has its programs and its log.
+    #[cfg(windows)]
+    pub(crate) fn system_dir(&self) -> PathBuf {
+        let parent = self.install_dir.parent();
+        parent.expect("the programs are in it").to_path_buf()
+    }
+
+    /// The directories that a privileged daemon uses.
+    #[cfg(windows)]
+    pub(crate) fn dirs(&self) -> [PathBuf; 2] {
+        [self.system_dir(), self.paths.root().to_path_buf()]
     }
 
     /// Starts the service, which the update worker has stopped.
     #[cfg(windows)]
     pub(crate) fn restart_service(&self) -> Result<()> {
-        tunnet_service::start(None)
+        self.service.install_and_start()
     }
 
     #[cfg(not(windows))]

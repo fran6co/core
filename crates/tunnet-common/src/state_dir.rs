@@ -17,6 +17,9 @@ pub use windows::{ProtectError, may_use, protect, protect_new, protect_programs}
 /// Holds what was set aside. Nothing is ever read from it.
 pub const SET_ASIDE_DIR: &str = "set-aside";
 
+/// How the names of the directories start that keep others from being empty.
+pub const GUARD_PREFIX: &str = "keep-this-directory-";
+
 /// The SID of the account that Windows services run as by default.
 pub const SYSTEM: &str = "S-1-5-18";
 /// The SID of the Administrators group.
@@ -104,17 +107,24 @@ fn is_system_or_group(sid: &str) -> bool {
     [SYSTEM, ADMINISTRATORS].contains(&sid)
 }
 
+/// What ordinary accounts could do in the state directory before it was closed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Before {
+    /// Add to it. That is what Windows allows by default.
+    OthersCouldAdd,
+    /// Change what was in it.
+    OthersCouldChange,
+}
+
 /// How far the state directory is closed to ordinary accounts.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Protection {
     /// It is closed, and everything in it was examined after that.
     Complete,
-    /// It was closed, but not everything in it was examined.
-    Begun,
-    /// Ordinary accounts can add to it. That is what Windows allows by default.
-    OthersCanAdd,
-    /// Ordinary accounts can change what is in it.
-    OthersCanChange,
+    /// It is closed, but not everything in it was examined.
+    Begun(Before),
+    /// It is not closed.
+    Open(Before),
 }
 
 /// Why something is not used.
@@ -125,7 +135,11 @@ pub enum Distrust {
     /// With the SID of the owner.
     BelongsTo(String),
     ChangeableByOthers,
-    UpdateBeforeProtection,
+    /// The daemon would run or load it, and it may have been put there before
+    /// the directory was closed.
+    BeforeProtection,
+    /// With the reason why it cannot be judged.
+    Unreadable(String),
 }
 
 impl fmt::Display for Distrust {
@@ -137,9 +151,10 @@ impl fmt::Display for Distrust {
                 write!(f, "it belongs to {owner}, which is not an administrator")
             }
             Self::ChangeableByOthers => f.write_str("ordinary accounts can change it"),
-            Self::UpdateBeforeProtection => {
-                f.write_str("it was saved before the directory was closed to ordinary accounts")
+            Self::BeforeProtection => {
+                f.write_str("it was there before the directory was closed to ordinary accounts")
             }
+            Self::Unreadable(reason) => write!(f, "it cannot be examined: {reason}"),
         }
     }
 }
@@ -232,12 +247,14 @@ impl Entry {
     pub fn protection(&self, administrators: &Administrators) -> Protection {
         if self.is_closed_with(&state_dir_access(Protection::Complete)) {
             Protection::Complete
-        } else if self.is_closed_with(&state_dir_access(Protection::Begun)) {
-            Protection::Begun
+        } else if self.is_closed_with(&state_dir_access(Protection::Begun(
+            Before::OthersCouldChange,
+        ))) {
+            Protection::Begun(Before::OthersCouldChange)
         } else if self.is_changeable_by_others(administrators) {
-            Protection::OthersCanChange
+            Protection::Open(Before::OthersCouldChange)
         } else {
-            Protection::OthersCanAdd
+            Protection::Open(Before::OthersCouldAdd)
         }
     }
 
@@ -264,10 +281,10 @@ impl Entry {
             return Some(Distrust::BelongsTo(self.owner.clone()));
         }
         if protection != Protection::Complete && is_saved_for_rollback(relative) {
-            return Some(Distrust::UpdateBeforeProtection);
+            return Some(Distrust::BeforeProtection);
         }
         // Where others could only add, what they can change was not made there.
-        let changeable_is_foreign = protection == Protection::OthersCanAdd;
+        let changeable_is_foreign = protection == Protection::Open(Before::OthersCouldAdd);
         ((changeable_is_foreign || holds_programs(relative))
             && self.is_changeable_by_others(administrators))
         .then_some(Distrust::ChangeableByOthers)
@@ -308,6 +325,29 @@ pub fn access(readers: Readers, kind: Kind) -> Vec<Grant> {
         grants.push(grant(USERS, READ_AND_EXECUTE, flags));
     }
     grants
+}
+
+/// Reads an entry of an access list: `None` if it allows nothing. `kind` and
+/// `flags` come from its header.
+pub fn read_grant(
+    kind: u8,
+    flags: u8,
+    rights_and_sid: impl FnOnce() -> std::io::Result<(u32, String)>,
+) -> std::io::Result<Option<Grant>> {
+    /// Allow and deny, plain and with a condition.
+    const ALLOW: [u8; 2] = [0, 9];
+    const DENY: [u8; 2] = [1, 10];
+
+    if DENY.contains(&kind) {
+        return Ok(None);
+    }
+    if !ALLOW.contains(&kind) {
+        return Err(std::io::Error::other(format!(
+            "unknown type {kind} in an access list"
+        )));
+    }
+    let (rights, to) = rights_and_sid()?;
+    Ok(Some(Grant { to, rights, flags }))
 }
 
 fn grant(to: &str, rights: u32, flags: u8) -> Grant {
@@ -476,9 +516,9 @@ mod tests {
 
     const PROTECTIONS: [Protection; 4] = [
         Protection::Complete,
-        Protection::Begun,
-        Protection::OthersCanAdd,
-        Protection::OthersCanChange,
+        Protection::Begun(Before::OthersCouldChange),
+        Protection::Open(Before::OthersCouldAdd),
+        Protection::Open(Before::OthersCouldChange),
     ];
 
     #[test]
@@ -539,7 +579,7 @@ mod tests {
         for protection in PROTECTIONS {
             let entry = made_by(SYSTEM, kind);
             let expected =
-                (protection != Protection::Complete).then_some(Distrust::UpdateBeforeProtection);
+                (protection != Protection::Complete).then_some(Distrust::BeforeProtection);
             assert_eq!(
                 entry.distrust(Path::new(name), protection, &administrators()),
                 expected,
@@ -549,15 +589,31 @@ mod tests {
     }
 
     #[rstest]
-    #[case::state_where_others_could_only_add("state.json", Protection::OthersCanAdd, false)]
+    #[case::state_where_others_could_only_add(
+        "state.json",
+        Protection::Open(Before::OthersCouldAdd),
+        false
+    )]
     // A directory at the top of a disk lets every account change what is in it,
     // so there this tells nothing.
-    #[case::state_where_others_could_change("state.json", Protection::OthersCanChange, true)]
-    #[case::state_of_an_interrupted_run("state.json", Protection::Begun, true)]
+    #[case::state_where_others_could_change(
+        "state.json",
+        Protection::Open(Before::OthersCouldChange),
+        true
+    )]
+    #[case::state_of_an_interrupted_run(
+        "state.json",
+        Protection::Begun(Before::OthersCouldChange),
+        true
+    )]
     // Then an administrator allowed it.
     #[case::state_after_the_protection("state.json", Protection::Complete, true)]
-    #[case::a_program("bin/tunnetd.exe", Protection::OthersCanChange, false)]
-    #[case::a_library("runtime/wintun.dll", Protection::Begun, false)]
+    #[case::a_program("bin/tunnetd.exe", Protection::Open(Before::OthersCouldChange), false)]
+    #[case::a_library(
+        "runtime/wintun.dll",
+        Protection::Begun(Before::OthersCouldChange),
+        false
+    )]
     #[case::a_script("posture.d/check.ps1", Protection::Complete, false)]
     fn a_file_that_others_can_change(
         #[case] name: &str,
@@ -583,7 +639,7 @@ mod tests {
             assert_eq!(
                 program.distrust(
                     Path::new("bin/tunnetd.exe"),
-                    Protection::OthersCanAdd,
+                    Protection::Open(Before::OthersCouldAdd),
                     &administrators()
                 ),
                 None,
@@ -647,15 +703,18 @@ mod tests {
 
         assert_eq!(
             protection(made_by(SYSTEM, Kind::Directory)),
-            Protection::OthersCanAdd
+            Protection::Open(Before::OthersCouldAdd)
         );
         let at_the_top_of_a_disk =
             made_by(ADMINISTRATORS, Kind::Directory).granting(AUTHENTICATED_USERS, MODIFY);
         assert_eq!(
             protection(at_the_top_of_a_disk),
-            Protection::OthersCanChange
+            Protection::Open(Before::OthersCouldChange)
         );
-        for expected in [Protection::Begun, Protection::Complete] {
+        for expected in [
+            Protection::Begun(Before::OthersCouldChange),
+            Protection::Complete,
+        ] {
             let access = state_dir_access(expected);
             let entry = closed(ADMINISTRATORS, access.clone());
             assert_eq!(protection(entry.clone()), expected);
@@ -689,7 +748,7 @@ mod tests {
     #[test]
     fn nobody_but_administrators_gets_more_than_to_read() {
         let mut lists = vec![
-            state_dir_access(Protection::Begun),
+            state_dir_access(Protection::Begun(Before::OthersCouldChange)),
             state_dir_access(Protection::Complete),
         ];
         for readers in [Readers::Everyone, Readers::Administrators] {
