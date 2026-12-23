@@ -1,0 +1,53 @@
+{
+  "network_id": "0f67356f-c91e-4c02-ba3d-10c8a23879b9",
+  "invites": {
+    "5d66eb68669470f616f7a9176101d7dc9c055637379d74b397ab1ef99ff105e2": {
+      "secret_hash": "5d66eb68669470f616f7a9176101d7dc9c055637379d74b397ab1ef99ff105e2",
+      "reusable": false,
+      "admission": "approval_required",
+      "expires_at": "2126-12-24T15:00:57.355081761Z",
+      "revoked": false,
+      "bound_endpoint": "ca93ac1705187071d67b83c7ff0efe8108e8ec4530575d7726879333dbdabe7c",
+      "allocated_ip": null,
+      "claimed": false,
+      "created_at": "2026-12-23T15:00:57.355090197Z"
+    },
+    "1170911460e77f08277d160168c72a0ce768a6491179202038a5a8ee003d3b52": {
+      "secret_hash": "1170911460e77f08277d160168c72a0ce768a6491179202038a5a8ee003d3b52",
+      "reusable": true,
+      "admission": "approval_required",
+      "expires_at": "2126-12-24T15:00:57.342993642Z",
+      "revoked": false,
+      "bound_endpoint": null,
+      "allocated_ip": "10.31.0.98",
+      "claimed": false,
+      "created_at": "2026-12-23T15:00:57.343009672Z"
+    },
+    "ada830d8c39b56375c08cd0a06d88f2135baa6f901ee85b972df31c0067d9295": {
+      "secret_hash": "ada830d8c39b56375c08cd0a06d88f2135baa6f901ee85b972df31c0067d9295",
+      "reusable": false,
+      "admission": "immediate",
+      "expires_at": "2126-12-24T15:00:57.349764182Z",
+      "revoked": false,
+      "bound_endpoint": "6e7a1cdd29b0b78fd13af4c5598feff4ef2a97166e3ca6f2e4fbfccd80505bf1",
+      "allocated_ip": "10.31.0.188",
+      "claimed": true,
+      "created_at": "2026-12-23T15:00:57.349787075Z"
+    }
+  },
+  "pending": [
+    {
+      "endpoint_id": "ca93ac1705187071d67b83c7ff0efe8108e8ec4530575d7726879333dbdabe7c",
+      "hostname": "carol",
+      "invite_hash": "5d66eb68669470f616f7a9176101d7dc9c055637379d74b397ab1ef99ff105e2"
+    }
+  ],
+  "approved": [
+    "ed4928c628d1c2c6eae90338905995612959273a5c63f93636c14614ac8737d1"
+  ],
+  "rejected": {
+    "1170911460e77f08277d160168c72a0ce768a6491179202038a5a8ee003d3b52": [
+      "8a875fff1eb38451577acd5afee405456568dd7c89e090863a0557bc7af49f17"
+    ]
+  }
+}

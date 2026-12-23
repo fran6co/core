@@ -40,6 +40,7 @@ use uuid::Uuid;
 use crate::acl::AclEngine;
 use crate::direct::admin::canonical_endpoint_id;
 use crate::direct::auth::AuthCache;
+use crate::direct::authority::JoinSnapshot;
 use crate::direct::document_reader::{DocumentReader, MAX_CONTENT_LEN};
 use crate::direct::effective_membership::{
     EPOCH_KEY, EffectiveMembership, EntryKey, EntryRejection, HeldMembership, LeftOutMember,
@@ -49,7 +50,7 @@ use crate::direct::grants::{
     EpochRecord, Genesis, MEMBER_METADATA_SCHEMA_VERSION, MEMBER_SCHEMA_VERSION, MemberRole,
     NetworkGrant, Revocation, SignedMemberMetadata, SignedMemberRecord, grant_expiry, sign_epoch,
     sign_grant, sign_member_metadata, sign_member_record, sign_revocation, verify_genesis,
-    verify_revocation, verifying_key_from_hex,
+    verify_member_record, verify_revocation, verifying_key_from_hex,
 };
 use crate::direct::missing_content::ContentRequests;
 use crate::direct::relay_docs::{
@@ -227,6 +228,16 @@ fn is_newer_self_record(candidate: &SignedMemberRecord, current: &SignedMemberRe
             && candidate.sequence > current.sequence)
 }
 
+/// The sequence of a new statement, so that it wins over the one at `known` and
+/// over any that the coordinator cannot read or has lost.
+///
+/// It is at least the time in seconds. Every statement took either that or one
+/// more than the one before, so none is ahead of the clock for long.
+fn next_sequence(known: u64) -> u64 {
+    let now = u64::try_from(Timestamp::now().as_second()).unwrap_or_default();
+    known.saturating_add(1).max(now)
+}
+
 static STATE_PERSIST_LOCK: Mutex<()> = Mutex::new(());
 
 fn persist_adopted_self_record(
@@ -287,9 +298,25 @@ struct AppliedMembership {
     revoked: HashSet<String>,
     members: HashMap<String, StoredMember>,
     left_out: HashMap<String, LeftOutMember>,
+    /// See [`EffectiveMembership::left_behind`].
+    left_behind: HashMap<String, SignedMemberRecord>,
+    /// See [`DocsMembership::filed_revocations`].
+    filed_revocations: HashSet<String>,
 }
 
 impl AppliedMembership {
+    /// The addresses of those admitted who are not members at the moment. A
+    /// left out member holds its address once whoever kept it is gone.
+    fn held_by_others(&self) -> Vec<(String, Ipv4Addr)> {
+        let members: HashSet<Ipv4Addr> = self.members.values().map(|m| m.record.ipv4).collect();
+        let left_out = self.left_out.values().map(|left_out| &left_out.record);
+        left_out
+            .filter(|record| !members.contains(&record.ipv4))
+            .chain(self.left_behind.values())
+            .map(|record| (record.endpoint_id.clone(), record.ipv4))
+            .collect()
+    }
+
     /// The record that counts for an endpoint, whether or not a clash left it out.
     fn record(&self, endpoint_id: &str) -> Option<&SignedMemberRecord> {
         let member = self.members.get(endpoint_id).map(|member| &member.record);
@@ -317,6 +344,21 @@ impl AppliedMembership {
     }
 }
 
+/// The highest epoch and the highest sequence among the records of one
+/// endpoint, which need not be in the same record.
+#[derive(Default)]
+struct NewestRecord {
+    epoch: u64,
+    sequence: u64,
+}
+
+impl NewestRecord {
+    fn include(&mut self, record: &SignedMemberRecord) {
+        self.epoch = self.epoch.max(record.grant.network_epoch);
+        self.sequence = self.sequence.max(record.sequence);
+    }
+}
+
 /// Membership derived from the document, not applied yet.
 struct ReadMembership {
     rebuild: u64,
@@ -325,6 +367,8 @@ struct ReadMembership {
     revoked: HashSet<String>,
     members: HashMap<String, StoredMember>,
     left_out: HashMap<String, LeftOutMember>,
+    left_behind: HashMap<String, SignedMemberRecord>,
+    filed_revocations: HashSet<String>,
 }
 
 struct DocsInner {
@@ -749,11 +793,7 @@ impl DocsMembership {
         self.inner.genesis.read().clone()
     }
 
-    fn issue_grant(&self, endpoint_id: &str, role: MemberRole) -> anyhow::Result<NetworkGrant> {
-        self.issue_grant_at_epoch(endpoint_id, role, self.network_epoch())
-    }
-
-    fn issue_grant_at_epoch(
+    fn issue_grant(
         &self,
         endpoint_id: &str,
         role: MemberRole,
@@ -847,17 +887,13 @@ impl DocsMembership {
         &self,
         entry: &MembershipEntry,
     ) -> anyhow::Result<(NetworkGrant, String, SignedMemberRecord)> {
-        // Whoever decided on this admission may not have known of a removal.
-        anyhow::ensure!(
-            !self
-                .inner
-                .applied
-                .lock()
-                .revoked
-                .contains(&entry.endpoint_id),
-            "{} was removed from the network",
-            entry.endpoint_id
-        );
+        let filed = Query::author(self.inner.author).key_exact(revocation_key(&entry.endpoint_id));
+        let filed = self.filed_revocations(filed).await?;
+        if !filed.is_empty() {
+            self.change_membership(|applied| applied.filed_revocations.extend(filed));
+        }
+        self.join_snapshot().check_still_valid(entry)?;
+        let newest = self.newest_record(&entry.endpoint_id).await?;
         let grant = self.issue_grant(
             &entry.endpoint_id,
             if entry.coordinator {
@@ -865,14 +901,9 @@ impl DocsMembership {
             } else {
                 MemberRole::Member
             },
+            self.network_epoch().max(newest.epoch),
         )?;
-        let sequence = self
-            .inner
-            .applied
-            .lock()
-            .members
-            .get(&entry.endpoint_id)
-            .map_or(1, |m| m.record.sequence.saturating_add(1));
+        let sequence = next_sequence(newest.sequence);
         let record = self.build_record(entry, grant.clone(), sequence)?;
         self.write_member_record(&record).await?;
         self.change_membership(|applied| {
@@ -884,8 +915,50 @@ impl DocsMembership {
                 },
             );
             applied.left_out.remove(&entry.endpoint_id);
+            applied.left_behind.remove(&entry.endpoint_id);
         });
         Ok((grant, self.inner.content_key.clone(), record))
+    }
+
+    /// What a new record for `endpoint_id` has to be above, whoever filed the
+    /// ones it has. An interrupted removal leaves some above the network epoch.
+    async fn newest_record(&self, endpoint_id: &str) -> anyhow::Result<NewestRecord> {
+        let coordinator = verifying_key_from_hex(&self.inner.coordinator_verifying_key)
+            .context("coordinator verifying key")?;
+        let mut newest = NewestRecord::default();
+        if let Some(held) = self.current_record(endpoint_id) {
+            newest.include(&held);
+        }
+        self.inner
+            .reader
+            .visit_key(record_key(endpoint_id), |content| {
+                let record: SignedMemberRecord = parse_content(content)?;
+                if record.endpoint_id != endpoint_id {
+                    return Err(EntryRejection::NamesAnotherEndpoint);
+                }
+                verify_member_record(&coordinator, &record, 0)
+                    .map_err(EntryRejection::Unverified)?;
+                newest.include(&record);
+                Ok(())
+            })
+            .await?;
+        Ok(newest)
+    }
+
+    fn join_snapshot(&self) -> JoinSnapshot {
+        let own_address = self.inner.self_record.lock().ipv4;
+        let applied = self.inner.applied.lock();
+        let mut also_held = applied.held_by_others();
+        also_held.push((self.inner.self_endpoint_id.clone(), own_address));
+        JoinSnapshot {
+            members: applied.members.values().map(StoredMember::entry).collect(),
+            also_held,
+            revoked: applied
+                .revoked
+                .union(&applied.filed_revocations)
+                .cloned()
+                .collect(),
+        }
     }
 
     pub async fn publish_admission(
@@ -1095,6 +1168,7 @@ impl DocsMembership {
             for endpoint_id in targets {
                 applied.members.remove(&endpoint_id);
                 applied.left_out.remove(&endpoint_id);
+                applied.left_behind.remove(&endpoint_id);
                 applied.revoked.insert(endpoint_id);
             }
             for record in reissued {
@@ -1119,11 +1193,11 @@ impl DocsMembership {
         let Some(sk) = &self.inner.coordinator_signing_key else {
             anyhow::bail!("coordinator signing key not configured");
         };
-        let grant = self.issue_grant_at_epoch(&record.endpoint_id, record.grant.role, epoch)?;
+        let grant = self.issue_grant(&record.endpoint_id, record.grant.role, epoch)?;
         let record = sign_member_record(
             sk,
             SignedMemberRecord {
-                sequence: record.sequence.saturating_add(1),
+                sequence: next_sequence(record.sequence),
                 grant,
                 ..record
             },
@@ -1197,6 +1271,18 @@ impl DocsMembership {
         .await
     }
 
+    /// The ids under which this node filed a revocation, readable or not. On the
+    /// coordinator that alone proves a removal, since nobody else can write as
+    /// its author.
+    async fn filed_revocations(&self, query: impl Into<Query>) -> anyhow::Result<HashSet<String>> {
+        let keys = self.inner.reader.keys(query).await?;
+        let ids = keys.iter().filter_map(|key| match EntryKey::parse(key) {
+            Ok(EntryKey::Revocation(id)) => Some(id.to_string()),
+            _ => None,
+        });
+        Ok(ids.collect())
+    }
+
     /// How many entries that this node filed as a revocation do not prove one.
     /// Those of other authors do not count: any member can file one.
     async fn unread_revocations(&self) -> anyhow::Result<usize> {
@@ -1247,6 +1333,7 @@ impl DocsMembership {
             revoked: applied.revoked.clone(),
             records: applied
                 .records()
+                .chain(applied.left_behind.values())
                 .map(|record| (record.endpoint_id.clone(), record.clone()))
                 .collect(),
         }
@@ -1315,6 +1402,7 @@ impl DocsMembership {
             revoked,
             records,
             left_out,
+            left_behind,
             outdated,
         } = derivation.finish();
         for endpoint_id in &outdated {
@@ -1349,6 +1437,9 @@ impl DocsMembership {
             )
             .await?;
 
+        let own = Query::author(self.inner.author).key_prefix(REVOCATIONS_PREFIX);
+        let filed_revocations = self.filed_revocations(own).await?;
+
         let members = records
             .into_iter()
             .map(|(endpoint_id, record)| {
@@ -1367,6 +1458,8 @@ impl DocsMembership {
             revoked,
             members,
             left_out,
+            left_behind,
+            filed_revocations,
         })
     }
 
@@ -1380,6 +1473,8 @@ impl DocsMembership {
         applied.order.last_applied = read.rebuild;
         applied.members = read.members;
         applied.revoked = read.revoked;
+        applied.left_behind = read.left_behind;
+        applied.filed_revocations = read.filed_revocations;
         if read.epoch > 0 {
             applied.epoch = read.epoch;
         }
@@ -1472,13 +1567,7 @@ impl DocsMembership {
         let Some(sk) = &self.inner.coordinator_signing_key else {
             anyhow::bail!("coordinator signing key not configured");
         };
-        // Wall-clock floor: a coordinator restored from an older backup still
-        // publishes above what members already hold.
-        let now = u64::try_from(Timestamp::now().as_second()).unwrap_or_default();
-        let sequence = self
-            .relay_config()
-            .map_or(1, |current| current.sequence.saturating_add(1))
-            .max(now);
+        let sequence = next_sequence(self.relay_config().map_or(0, |current| current.sequence));
         let record = sign_relay_config(sk, self.inner.network_id, sequence, policy)?;
         set_json(
             &self.inner.doc,
@@ -1807,12 +1896,8 @@ async fn set_content(
 }
 
 impl crate::direct::join::JoinPublisher for DocsMembership {
-    fn snapshot(&self) -> crate::direct::authority::JoinSnapshot {
-        let applied = self.inner.applied.lock();
-        crate::direct::authority::JoinSnapshot {
-            members: applied.members.values().map(StoredMember::entry).collect(),
-            revoked: applied.revoked.clone(),
-        }
+    fn snapshot(&self) -> JoinSnapshot {
+        self.join_snapshot()
     }
 
     async fn publish(
@@ -1839,10 +1924,12 @@ mod tests {
 
     use super::*;
     use crate::acl::SelfIdentity;
-    use crate::direct::addrplan::select_peer_cidr;
+    use crate::direct::addrplan::{allocate_peer_ip, select_peer_cidr};
+    use crate::direct::authority::{DirectAuthority, JoinDecision};
     use crate::direct::grants::{
         GENESIS_SCHEMA_VERSION, generate_coordinator_keypair, sign_genesis,
     };
+    use crate::direct::join::{JoinPublisher, JoinResponse, resolve_once};
     use crate::direct::missing_content::fetch_missing_content;
     use crate::identity::AgentIdentity;
 
@@ -1994,17 +2081,51 @@ mod tests {
         }
 
         async fn admit_endpoint(&self, endpoint_id: &str, hostname: &str, host: u32) {
-            let entry = MembershipEntry {
-                endpoint_id: endpoint_id.into(),
-                hostname: hostname.into(),
-                ipv4: address(&self.genesis, host),
-                tags: vec![],
-                joined_at: Timestamp::now(),
-                coordinator: false,
-                status: default_active(),
-                ssh_host_key: None,
-            };
+            let mut entry = entry(&self.genesis, endpoint_id, host);
+            entry.hostname = hostname.into();
             self.docs.admit_peer(&entry).await.unwrap();
+        }
+
+        fn authority(&self) -> DirectAuthority {
+            let paths = &self.docs.inner.paths;
+            let genesis = self.genesis.clone();
+            DirectAuthority::load(paths, genesis.network_id, genesis, String::new()).unwrap()
+        }
+
+        /// The address that someone with a new one-time invite is given.
+        async fn decide(&self, authority: &DirectAuthority, endpoint_id: &str) -> Ipv4Addr {
+            let secret = one_time_invite(authority).await;
+            let decision = authority
+                .decide(endpoint_id, "h".into(), &secret, &self.docs.snapshot())
+                .await;
+            let JoinDecision::Admit { entry, .. } = decision else {
+                panic!("{decision:?}");
+            };
+            entry.ipv4
+        }
+
+        /// Someone whom an empty network would give the address of `host`.
+        fn newcomer_preferring(&self, host: u32) -> String {
+            let genesis = &self.genesis;
+            let free = HashSet::new();
+            std::iter::repeat_with(|| AgentIdentity::generate().endpoint_id_hex())
+                .find(|id| {
+                    let preferred =
+                        allocate_peer_ip(&genesis.address_plan, &genesis.network_id, id, &free);
+                    preferred.unwrap() == address(genesis, host)
+                })
+                .unwrap()
+        }
+
+        /// Files a record that was signed without regard to who holds the
+        /// address, by v0.10.5 or before this coordinator was restored.
+        async fn file_record(&self, endpoint_id: &str, host: u32) {
+            let docs = &self.docs;
+            let entry = entry(&self.genesis, endpoint_id, host);
+            let grant = docs.issue_grant(endpoint_id, MemberRole::Member, docs.network_epoch());
+            let record = docs.build_record(&entry, grant.unwrap(), 1).unwrap();
+            docs.write_member_record(&record).await.unwrap();
+            docs.rebuild_from_doc().await.unwrap();
         }
 
         fn is_member(&self, endpoint_id: &str) -> bool {
@@ -2221,6 +2342,256 @@ mod tests {
 
     fn address(genesis: &Genesis, host: u32) -> Ipv4Addr {
         Ipv4Addr::from(u32::from(genesis.address_plan.peer_cidr.network()) + host)
+    }
+
+    fn entry(genesis: &Genesis, endpoint_id: &str, host: u32) -> MembershipEntry {
+        MembershipEntry {
+            endpoint_id: endpoint_id.into(),
+            hostname: "h".into(),
+            ipv4: address(genesis, host),
+            tags: vec![],
+            joined_at: Timestamp::now(),
+            coordinator: false,
+            status: default_active(),
+            ssh_host_key: None,
+        }
+    }
+
+    async fn one_time_invite(authority: &DirectAuthority) -> String {
+        let expires = jiff::Span::new().hours(1);
+        let invite = authority.issue_invite("c", false, false, expires).await;
+        invite.unwrap().invite_secret
+    }
+
+    /// What a removal leaves of someone who was falsely revoked meanwhile.
+    #[tokio::test]
+    async fn those_left_behind_by_a_removal_keep_their_addresses() {
+        let coordinator = OpenedCoordinator::new().await;
+        let docs = &coordinator.docs;
+        let authority = coordinator.authority();
+        let alice = coordinator.admit("alice", 2).await;
+        docs.publish_epoch(1).await.unwrap();
+        docs.rebuild_from_doc().await.unwrap();
+        assert!(docs.snapshot_members().is_empty());
+
+        for host in [1, 2] {
+            let newcomer = coordinator.newcomer_preferring(host);
+            let given = coordinator.decide(&authority, &newcomer).await;
+            assert_ne!(given, address(&coordinator.genesis, host));
+        }
+
+        // The entry is replaced by one whose content has not arrived.
+        let unread = iroh_blobs::Hash::new("not arrived");
+        let inner = &docs.inner;
+        inner
+            .doc
+            .set_hash(inner.author, record_key(&alice), unread, 100)
+            .await
+            .unwrap();
+        for _ in 0..2 {
+            docs.rebuild_from_doc().await.unwrap();
+        }
+        let newcomer = coordinator.newcomer_preferring(2);
+        let alices = address(&coordinator.genesis, 2);
+        assert_ne!(coordinator.decide(&authority, &newcomer).await, alices);
+        assert_eq!(coordinator.decide(&authority, &alice).await, alices);
+    }
+
+    #[tokio::test]
+    async fn the_address_of_a_coordinator_that_is_no_member_is_not_given_out() {
+        let coordinator = OpenedCoordinator::new().await;
+        let docs = &coordinator.docs;
+        docs.kick_peer(&docs.inner.self_endpoint_id).await.unwrap();
+        assert!(docs.snapshot_members().is_empty());
+
+        let newcomer = coordinator.newcomer_preferring(1);
+        let given = coordinator
+            .decide(&coordinator.authority(), &newcomer)
+            .await;
+
+        assert_ne!(given, address(&coordinator.genesis, 1));
+    }
+
+    #[tokio::test]
+    async fn a_left_out_member_holds_its_address_only_once_nobody_else_does() {
+        let coordinator = OpenedCoordinator::new().await;
+        let docs = &coordinator.docs;
+        let bob = coordinator.admit("bob", 2).await;
+        let [second, third] = [7, 8].map(|seed| endpoint(seed).to_string());
+        coordinator.file_record(&second, 2).await;
+        coordinator.file_record(&third, 2).await;
+        let shared = address(&coordinator.genesis, 2);
+        let authority = coordinator.authority();
+        assert_ne!(coordinator.decide(&authority, &third).await, shared);
+
+        // Bob is gone, but no rebuild has given his address to the other yet.
+        docs.kick_peer(&bob).await.unwrap();
+        assert!(!coordinator.is_member(&second));
+        let newcomer = coordinator.newcomer_preferring(2);
+        assert_ne!(coordinator.decide(&authority, &newcomer).await, shared);
+
+        docs.rebuild_from_doc().await.unwrap();
+        assert!(coordinator.is_member(&second));
+    }
+
+    /// Changes the membership between a decision and its publication.
+    struct ChangedMeanwhile<'a, C> {
+        docs: &'a DocsMembership,
+        change: Mutex<Option<C>>,
+    }
+
+    impl<C: Future<Output = ()> + Send> JoinPublisher for ChangedMeanwhile<'_, C> {
+        fn snapshot(&self) -> JoinSnapshot {
+            self.docs.snapshot()
+        }
+
+        async fn publish(
+            &self,
+            entry: MembershipEntry,
+        ) -> anyhow::Result<crate::direct::join::JoinAdmission> {
+            let change = self.change.lock().take();
+            if let Some(change) = change {
+                change.await;
+            }
+            self.docs.publish(entry).await
+        }
+
+        async fn recover(
+            &self,
+            entry: &MembershipEntry,
+        ) -> anyhow::Result<crate::direct::join::JoinAdmission> {
+            self.docs.recover(entry).await
+        }
+    }
+
+    async fn join_while(
+        coordinator: &OpenedCoordinator,
+        authority: &DirectAuthority,
+        endpoint_id: &str,
+        change: impl Future<Output = ()> + Send,
+    ) -> JoinResponse {
+        let secret = one_time_invite(authority).await;
+        let publisher = ChangedMeanwhile {
+            docs: &coordinator.docs,
+            change: Mutex::new(Some(change)),
+        };
+        resolve_once(endpoint_id, "h".into(), &secret, authority, &publisher).await
+    }
+
+    #[tokio::test]
+    async fn an_address_taken_since_the_decision_is_not_published() {
+        let coordinator = OpenedCoordinator::new().await;
+        let authority = coordinator.authority();
+        let newcomer = coordinator.newcomer_preferring(2);
+        let other = endpoint(7).to_string();
+
+        let joined = join_while(&coordinator, &authority, &newcomer, async {
+            coordinator.file_record(&other, 2).await;
+        })
+        .await;
+
+        let given = joined.admission.expect("a new decision").ipv4;
+        assert_ne!(given, address(&coordinator.genesis, 2));
+        coordinator.docs.rebuild_from_doc().await.unwrap();
+        assert!(coordinator.is_member(&newcomer));
+        assert!(coordinator.is_member(&other));
+        assert_eq!(coordinator.decide(&authority, &newcomer).await, given);
+    }
+
+    #[tokio::test]
+    async fn someone_removed_since_the_decision_is_refused_as_removed() {
+        let coordinator = OpenedCoordinator::new().await;
+        let authority = coordinator.authority();
+        let newcomer = coordinator.newcomer_preferring(2);
+
+        let joined = join_while(&coordinator, &authority, &newcomer, async {
+            coordinator.docs.kick_peer(&newcomer).await.unwrap();
+        })
+        .await;
+
+        assert_eq!(joined.reason.as_deref(), Some("revoked"));
+        assert!(!coordinator.is_member(&newcomer));
+        // The address reserved for them is free again.
+        let next = coordinator.newcomer_preferring(2);
+        let given = coordinator.decide(&authority, &next).await;
+        assert_eq!(given, address(&coordinator.genesis, 2));
+    }
+
+    /// Files a revocation whose content this node lacks, as it learns of one
+    /// from its members once it was restored from a backup.
+    async fn announce_revocation(docs: &DocsMembership, author: AuthorId, id: &str) {
+        let content = iroh_blobs::Hash::new("not arrived");
+        let doc = &docs.inner.doc;
+        doc.set_hash(author, revocation_key(id), content, 100)
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn someone_whose_removal_cannot_be_read_is_not_let_in() {
+        let coordinator = OpenedCoordinator::new().await;
+        let docs = &coordinator.docs;
+        let authority = coordinator.authority();
+        let [removed, other] = [7, 8].map(|seed| endpoint(seed).to_string());
+        announce_revocation(docs, docs.inner.author, &removed).await;
+        // Anyone can file one, so theirs must not keep anybody out.
+        let member = docs.docs_protocol().author_create().await.unwrap();
+        announce_revocation(docs, member, &other).await;
+        docs.rebuild_from_doc().await.unwrap();
+
+        let refused = join_while(&coordinator, &authority, &removed, async {}).await;
+        assert_eq!(refused.reason.as_deref(), Some("revoked"));
+        assert!(!coordinator.is_member(&removed));
+        let joined = join_while(&coordinator, &authority, &other, async {}).await;
+        assert!(joined.admission.is_some());
+    }
+
+    #[tokio::test]
+    async fn someone_whose_removal_arrives_since_the_decision_is_not_let_in() {
+        let coordinator = OpenedCoordinator::new().await;
+        let docs = &coordinator.docs;
+        let removed = endpoint(7).to_string();
+
+        let refused = join_while(&coordinator, &coordinator.authority(), &removed, async {
+            announce_revocation(docs, docs.inner.author, &removed).await;
+        })
+        .await;
+
+        assert_eq!(refused.reason.as_deref(), Some("revoked"));
+        assert!(!coordinator.is_member(&removed));
+    }
+
+    #[tokio::test]
+    async fn a_removal_by_part_of_an_id_that_cannot_be_read_calls_for_approval() {
+        let coordinator = OpenedCoordinator::new().await;
+        let docs = &coordinator.docs;
+        let doubtful = endpoint(7).to_string();
+        announce_revocation(docs, docs.inner.author, &doubtful[..6]).await;
+        docs.rebuild_from_doc().await.unwrap();
+
+        let authority = coordinator.authority();
+        let asked = join_while(&coordinator, &authority, &doubtful, async {}).await;
+
+        assert_eq!(asked.reason.as_deref(), Some("pending_approval"));
+        assert!(!coordinator.is_member(&doubtful));
+    }
+
+    #[tokio::test]
+    async fn someone_who_joins_since_the_decision_gets_another_address() {
+        let coordinator = OpenedCoordinator::new().await;
+        let authority = coordinator.authority();
+        let [first, second] = [(); 2].map(|()| coordinator.newcomer_preferring(2));
+
+        let joined = join_while(&coordinator, &authority, &first, async {
+            let meanwhile = join_while(&coordinator, &authority, &second, async {}).await;
+            assert!(meanwhile.admission.is_some());
+        })
+        .await;
+
+        assert!(joined.admission.is_some());
+        coordinator.docs.rebuild_from_doc().await.unwrap();
+        assert!(coordinator.is_member(&first));
+        assert!(coordinator.is_member(&second));
     }
 
     #[tokio::test]

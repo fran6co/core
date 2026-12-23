@@ -82,6 +82,7 @@ impl JoinPublisher for MemNet {
         JoinSnapshot {
             members: g.members.values().cloned().collect(),
             revoked: g.revoked.clone(),
+            ..JoinSnapshot::default()
         }
     }
 

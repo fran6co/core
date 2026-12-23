@@ -19,7 +19,7 @@ use iroh_blobs::store::fs::FsStore;
 use iroh_docs::engine::LiveEvent;
 use iroh_docs::protocol::Docs;
 use iroh_docs::store::Query;
-use iroh_docs::{AuthorId, api::Doc};
+use iroh_docs::{Author, AuthorId, api::Doc};
 use iroh_gossip::net::Gossip;
 use jiff::{SignedDuration, Timestamp};
 use parking_lot::Mutex;
@@ -539,7 +539,8 @@ async fn kick_reissues_grants_and_keeps_coordinator_and_remaining_member_verifie
     .unwrap();
     let saved = persisted.direct_networks().first().unwrap();
     assert_eq!(saved.network_epoch, 1);
-    assert_eq!(saved.self_record.sequence, 2);
+    let reissued = signed_record(&coord, &coord.self_id).await;
+    assert_eq!(saved.self_record.sequence, reissued.sequence);
     assert_eq!(saved.self_record.grant.network_epoch, 1);
     let saved_grant: NetworkGrant =
         serde_json::from_str(saved.network_grant.as_deref().unwrap()).unwrap();
@@ -669,7 +670,8 @@ async fn remaining_member_syncs_after_kick_adopts_grant_and_passes_auth() {
     let saved = persisted.direct_networks().first().unwrap();
     assert_eq!(saved.network_epoch, 1);
     assert_eq!(saved.self_record.grant.network_epoch, 1);
-    assert_eq!(saved.self_record.sequence, 2);
+    let reissued = signed_record(&coord, &alice.self_id).await;
+    assert_eq!(saved.self_record.sequence, reissued.sequence);
     let saved_grant: NetworkGrant =
         serde_json::from_str(saved.network_grant.as_deref().unwrap()).unwrap();
     assert_eq!(saved_grant.network_epoch, 1);
@@ -878,22 +880,45 @@ impl SharedDocument {
     ) -> NodeFixture {
         let identity = AgentIdentity::generate();
         entry.endpoint_id = identity.endpoint_id_hex();
-        let hostname = entry.hostname.clone();
         let admission = self.coord.docs.publish_admission(entry).await.unwrap();
+        self.start_admitted(transport, identity, admission).await
+    }
+
+    async fn start_admitted(
+        &self,
+        transport: Transport,
+        identity: AgentIdentity,
+        admission: JoinAdmission,
+    ) -> NodeFixture {
         self.coord.docs.rebuild_from_doc().await.unwrap();
         let state = joined_state(
             &self.coord.self_id,
             &self.genesis.coordinator_verifying_key,
-            &hostname,
+            &admission.member_record.hostname,
             &admission,
         );
         spawn_node(identity, &self.disco, state, None, transport).await
     }
 
-    /// Starts a node admitted on bob's address after him, up to the point
+    /// Starts a node that was given bob's address after him, up to the point
     /// where it knows that it was left out.
     async fn start_node_on_bobs_address(&self) -> NodeFixture {
-        let node = self.start_member(self.member_on_bobs_address()).await;
+        let identity = AgentIdentity::generate();
+        let mut entry = self.member_on_bobs_address();
+        entry.endpoint_id = identity.endpoint_id_hex();
+        let record = file_record(&self.coord, &self.coord_sk, &entry).await;
+        let admission = JoinAdmission {
+            genesis: self.genesis.clone(),
+            ipv4: record.ipv4,
+            doc_ticket: self.coord.docs.share_write_ticket().await.unwrap(),
+            network_grant: record.grant.clone(),
+            content_key: record.grant.content_key.clone(),
+            member_record: record,
+            topic_hash: "22".repeat(32),
+        };
+        let node = self
+            .start_admitted(self.transport, identity, admission)
+            .await;
         let mut members = vec![
             self.coord.self_id.clone(),
             self.alice.endpoint_id.clone(),
@@ -921,6 +946,37 @@ fn member_at(genesis: &Genesis, hostname: &str, offset: u32) -> MembershipEntry 
         Ipv4Addr::from(coordinator_ip + offset),
         false,
     )
+}
+
+/// Files a member record as v0.10.5 did, which could give one address to
+/// several members. The coordinator learns of it as it reads the document.
+async fn file_record(
+    coord: &NodeFixture,
+    coord_sk: &SigningKey,
+    entry: &MembershipEntry,
+) -> SignedMemberRecord {
+    let grant = coord.docs.current_grant().unwrap();
+    let (_, mut record) = sign_self_record(
+        coord_sk,
+        grant.network_id,
+        &entry.endpoint_id,
+        &entry.hostname,
+        entry.ipv4,
+        false,
+        &grant.content_key,
+    );
+    record.joined_at = entry.joined_at;
+    let record = sign_member_record(coord_sk, record).unwrap();
+    let docs = coord.docs.docs_protocol();
+    let doc = docs.open(coord.docs.namespace_id()).await.unwrap().unwrap();
+    doc.set_bytes(
+        docs.author_default().await.unwrap(),
+        format!("peers/{}/record", entry.endpoint_id),
+        serde_json::to_vec(&record).unwrap(),
+    )
+    .await
+    .unwrap();
+    record
 }
 
 async fn open_as_member(node: &NodeFixture) -> (Doc, AuthorId) {
@@ -2406,7 +2462,7 @@ async fn someone_removed_is_not_kept_while_a_record_is_on_its_way() {
 
 async fn admit_on_bobs_address(net: &SharedDocument) -> String {
     let second = net.member_on_bobs_address();
-    net.coord.docs.admit_peer(&second).await.unwrap();
+    file_record(&net.coord, &net.coord_sk, &second).await;
     second.endpoint_id
 }
 
@@ -2470,7 +2526,7 @@ async fn a_removal_after_an_address_clash_reaches_the_other_nodes() {
         coord_id,
         &disco,
         coord_state,
-        Some(coord_sk),
+        Some(coord_sk.clone()),
         Transport::Authenticated,
     )
     .await;
@@ -2496,7 +2552,7 @@ async fn a_removal_after_an_address_clash_reaches_the_other_nodes() {
     // Joined before the second node, whose address it was given too.
     let mut bob = member_at(&genesis, "bob", 3);
     bob.joined_at = second.docs.self_record().joined_at - SignedDuration::from_secs(1);
-    coord.docs.admit_peer(&bob).await.unwrap();
+    file_record(&coord, &coord_sk, &bob).await;
     // One that began before the admission could still drop bob from the
     // members that a removal re-signs. The result is for other tests.
     let _ = coord.docs.rebuild_from_doc().await;
@@ -2651,6 +2707,130 @@ async fn a_node_left_out_as_it_starts_publishes_its_ssh_host_key() {
     second.shutdown().await;
 }
 
+fn address_of(node: &NodeFixture, endpoint_id: &str) -> Option<Ipv4Addr> {
+    let members = node.docs.snapshot_members();
+    let member = members.iter().find(|m| m.endpoint_id == endpoint_id);
+    member.map(|m| m.ipv4)
+}
+
+/// Two members' authors: one whose entries are read before the coordinator's,
+/// and one whose entries are read after them.
+async fn authors_around_the_coordinator(net: &SharedDocument) -> [AuthorId; 2] {
+    let docs = net.coord.docs.docs_protocol();
+    let coordinator = docs.author_default().await.unwrap().to_bytes();
+    let authors = || {
+        (0u64..).map(|seed| {
+            let mut secret = [0; 32];
+            secret[..8].copy_from_slice(&seed.to_le_bytes());
+            Author::from_bytes(&secret)
+        })
+    };
+    let before = authors().find(|author| author.id().to_bytes() < coordinator);
+    let after = authors().find(|author| author.id().to_bytes() > coordinator);
+    let around = [before.unwrap(), after.unwrap()];
+    for author in &around {
+        docs.author_import(author.clone()).await.unwrap();
+    }
+    around.map(|author| author.id())
+}
+
+async fn a_left_out_member_let_in_again_has_its_new_address_on_every_node() {
+    let net = SharedDocument::between(Transport::Authenticated).await;
+    // As it starts, a node files its own copy of its record. Which copy is
+    // read first depends on the authors, so there is one on either side.
+    let second = net.start_node_on_bobs_address().await;
+    let dave = net.start_member(member_at(&net.genesis, "dave", 3)).await;
+    let key = format!("peers/{}/record", second.self_id);
+    for author in authors_around_the_coordinator(&net).await {
+        copy_entry(&net.doc, author, &key, &key).await;
+    }
+    net.coord.docs.rebuild_from_doc().await.unwrap();
+    assert_eq!(address_of(&net.coord, &second.self_id), None);
+
+    let mut entry = member_at(&net.genesis, "second", 4);
+    entry.endpoint_id = second.self_id.clone();
+    net.coord
+        .docs
+        .publish_admission(entry.clone())
+        .await
+        .unwrap();
+    net.coord.docs.rebuild_from_doc().await.unwrap();
+
+    let has_new_address = |node| address_of(node, &second.self_id) == Some(entry.ipv4);
+    assert!(has_new_address(&net.coord), "not at the coordinator");
+    let nodes = [(&dave, &net.coord), (&second, &net.coord)];
+    wait_while_syncing("the new address at every node", &nodes, async || {
+        has_new_address(&dave) && has_new_address(&second)
+    })
+    .await;
+    assert_eq!(second.docs.self_record().ipv4, entry.ipv4);
+    for node in [dave, second] {
+        node.shutdown().await;
+    }
+}
+
+#[tokio::test]
+async fn a_new_record_wins_over_one_the_coordinator_could_not_read() {
+    let hour_ago = Timestamp::now() - SignedDuration::from_hours(1);
+    let signed_by_a_coordinator_since_restored = hour_ago.as_second().try_into().unwrap();
+    // Up to v0.10.5 the first record had 1, and each removal added 1.
+    for sequence in [5000, signed_by_a_coordinator_since_restored] {
+        let net = SharedDocument::new().await;
+        let docs = &net.coord.docs;
+        let alice = &net.alice.endpoint_id;
+        let mut unread = signed_record(&net.coord, alice).await;
+        unread.sequence = sequence;
+        unread.ipv4 = member_at(&net.genesis, "alice", 7).ipv4;
+        let unread = sign_member_record(&net.coord_sk, unread).unwrap();
+        let content = serde_json::to_vec(&unread).unwrap();
+        let hash = iroh_blobs::Hash::new(&content);
+        let len = content.len() as u64;
+        net.doc
+            .set_hash(
+                net.member_author,
+                format!("peers/{alice}/record"),
+                hash,
+                len,
+            )
+            .await
+            .unwrap();
+        docs.rebuild_from_doc().await.unwrap();
+        assert_eq!(address_of(&net.coord, alice), Some(net.alice.ipv4));
+
+        let mut again = net.alice.clone();
+        again.ipv4 = member_at(&net.genesis, "alice", 4).ipv4;
+        docs.admit_peer(&again).await.unwrap();
+        net.coord.blobs.add_bytes(content).await.unwrap();
+        docs.rebuild_from_doc().await.unwrap();
+
+        assert_eq!(address_of(&net.coord, alice), Some(again.ipv4));
+    }
+}
+
+#[tokio::test]
+async fn a_new_record_wins_over_one_that_an_interrupted_removal_signed() {
+    let net = SharedDocument::new().await;
+    let alice = net.alice.endpoint_id.clone();
+    interrupt_removal_of_bob(&net).await;
+    CoordinatorAuthor::new(&net)
+        .await
+        .reissue_record(&alice, 1)
+        .await;
+    let key = format!("peers/{alice}/record");
+    copy_entry(&net.doc, net.member_author, &key, &key).await;
+    net.coord.docs.rebuild_from_doc().await.unwrap();
+
+    let mut again = net.alice.clone();
+    again.ipv4 = member_at(&net.genesis, "alice", 4).ipv4;
+    net.coord.docs.admit_peer(&again).await.unwrap();
+    // Publishes the epoch of the removal.
+    let restarted = net.restart(|_| {}).await;
+
+    assert_eq!(restarted.docs.network_epoch(), 1);
+    assert_eq!(address_of(&restarted, &alice), Some(again.ipv4));
+    restarted.shutdown().await;
+}
+
 #[tokio::test]
 async fn a_damaged_record_of_a_left_out_member_still_counts() {
     let net = SharedDocument::new().await;
@@ -2757,6 +2937,7 @@ on_both_runtimes! {
     a_coordinator_reaches_a_member_left_out_by_a_clash_and_again_after_a_restart,
     a_removal_after_an_address_clash_reaches_the_other_nodes,
     a_left_out_node_adopts_its_grant_after_a_removal,
+    a_left_out_member_let_in_again_has_its_new_address_on_every_node,
     a_left_out_node_does_not_publish_its_record_again_when_it_restarts,
     a_node_left_out_as_it_starts_publishes_its_ssh_host_key,
 }

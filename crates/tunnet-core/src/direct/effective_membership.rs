@@ -119,6 +119,9 @@ pub(super) struct EffectiveMembership {
     /// The members, each on its own address.
     pub records: HashMap<String, SignedMemberRecord>,
     pub left_out: HashMap<String, LeftOutMember>,
+    /// The newest record of those genuinely admitted whom a removal left
+    /// without one at the network epoch.
+    pub left_behind: HashMap<String, SignedMemberRecord>,
     /// Endpoints with a genuine record that is below the network epoch.
     pub outdated: Vec<String>,
 }
@@ -308,6 +311,7 @@ impl<'a> MembershipDerivation<'a> {
 
     pub(super) fn finish(self) -> EffectiveMembership {
         let mut records = HashMap::new();
+        let mut left_behind = HashMap::new();
         let mut outdated = Vec::new();
         for (endpoint_id, mut by_epoch) in self.records {
             if self.revoked.contains(&endpoint_id) {
@@ -322,11 +326,19 @@ impl<'a> MembershipDerivation<'a> {
                 .max_by_key(|record| (record.sequence, record.grant.network_epoch));
             if let Some(record) = newest {
                 records.insert(endpoint_id, record);
+            } else if let Some((_, record)) = by_epoch.pop_last() {
+                left_behind.insert(endpoint_id, record);
             }
         }
         for (endpoint_id, record) in self.kept {
-            if !self.revoked.contains(&endpoint_id) && record.grant.network_epoch >= self.epoch {
+            if self.revoked.contains(&endpoint_id) {
+                continue;
+            }
+            if record.grant.network_epoch >= self.epoch {
+                left_behind.remove(&endpoint_id);
                 records.entry(endpoint_id).or_insert(record);
+            } else if !records.contains_key(&endpoint_id) {
+                left_behind.entry(endpoint_id).or_insert(record);
             }
         }
         // Only now: a held record keeps its address as if it had been read,
@@ -337,6 +349,7 @@ impl<'a> MembershipDerivation<'a> {
             revoked: self.revoked,
             records,
             left_out,
+            left_behind,
             outdated,
         }
     }

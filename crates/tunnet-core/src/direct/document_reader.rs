@@ -81,6 +81,23 @@ impl DocumentReader {
         .await
     }
 
+    /// The keys of the entries matching `query`, whether or not their content
+    /// can be read.
+    pub(super) async fn keys(&self, query: impl Into<Query>) -> anyhow::Result<Vec<Bytes>> {
+        let entries = self
+            .doc
+            .get_many(query)
+            .await
+            .context("query membership document")?;
+        tokio::pin!(entries);
+        let mut keys = Vec::new();
+        while let Some(entry) = entries.next().await {
+            let entry = entry.context("read membership document entry")?;
+            keys.push(Bytes::copy_from_slice(entry.key()));
+        }
+        Ok(keys)
+    }
+
     /// The content that entries matching `queries` lack, if `select` accepts
     /// their key.
     pub(super) async fn missing(

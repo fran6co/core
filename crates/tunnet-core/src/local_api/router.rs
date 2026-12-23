@@ -1289,6 +1289,7 @@ mod tests {
     use super::*;
     use crate::agent_config::load_connect_allowlist;
     use crate::direct::contact::{contact_id_from_endpoint, contact_id_from_hex};
+    use crate::direct::{JoinDecision, JoinPublisher};
 
     #[rstest]
     #[tokio::test]
@@ -1394,6 +1395,57 @@ mod tests {
         let send = &api.state.send;
         let transfers = [send.list_active(), send.list_history()].concat();
         assert!(transfers.is_empty(), "{transfers:?}");
+    }
+
+    async fn join_requests(api: &ApiFixture) -> Vec<serde_json::Value> {
+        let request = Request::builder()
+            .uri("/v1/direct/requests")
+            .body(Body::empty())
+            .unwrap();
+        let response = api.call(ApiRouter::Mesh, PeerIdentity::Owner, request);
+        let answer: serde_json::Value =
+            serde_json::from_str(&body_text(response.await).await).unwrap();
+        answer["requests"].as_array().unwrap().clone()
+    }
+
+    #[tokio::test]
+    async fn a_join_by_someone_who_may_have_been_removed_is_marked_for_the_approver() {
+        let api = ApiFixture::new().await;
+        let network = api.state.node.direct.values().next().unwrap();
+        let (docs, authority) = (&network.docs, network.authority.as_ref().unwrap());
+        let expires = jiff::Span::new().hours(1);
+        let invite = authority.issue_invite("c", true, true, expires).await;
+        let secret = invite.unwrap().invite_secret;
+        let [removed, newcomer] = [7, 8].map(|seed| {
+            let key = ed25519_dalek::SigningKey::from_bytes(&[seed; 32]);
+            hex::encode(key.verifying_key().to_bytes())
+        });
+        for endpoint_id in [&removed, &newcomer] {
+            let asked = authority
+                .decide(endpoint_id, "h".into(), &secret, &docs.snapshot())
+                .await;
+            assert!(matches!(asked, JoinDecision::Pending));
+        }
+        let doubts = async || -> Vec<serde_json::Value> {
+            let requests = join_requests(&api).await;
+            requests.iter().map(|r| r["doubt"].clone()).collect()
+        };
+        assert_eq!(doubts().await, [json!(null), json!(null)]);
+
+        // It arrives while they wait, as it does at a restored coordinator.
+        let engine = docs.docs_protocol();
+        let doc = engine.open(docs.namespace_id()).await.unwrap().unwrap();
+        let author = engine.author_default().await.unwrap();
+        let content = iroh_blobs::Hash::new("not arrived");
+        doc.set_hash(author, format!("revocations/{}", &removed[..6]), content, 9)
+            .await
+            .unwrap();
+        docs.rebuild_from_doc().await.unwrap();
+
+        assert_eq!(
+            doubts().await,
+            [json!("may_have_been_removed"), json!(null)]
+        );
     }
 
     /// An upload of one empty file.
