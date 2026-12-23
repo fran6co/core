@@ -73,8 +73,8 @@ pub struct KillSession {
 pub struct ListSessions;
 pub struct ShutdownSshRegistry;
 
-/// Unregister a finished session, whose shell may still run; returns true if it had been killed via
-/// `KillSession` (caller should skip duplicate kill logging).
+/// Unregister a finished session, whose shell may still run; returns true if it
+/// had been killed via `KillSession` (caller should skip duplicate kill logging).
 pub struct SessionEnded {
     pub id: Uuid,
 }

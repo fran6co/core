@@ -24,9 +24,9 @@ use crate::actors::ssh_registry::SshRegistryActor;
 const PATIENCE: Duration = Duration::from_secs(30);
 const NETWORK: Uuid = Uuid::from_u128(1);
 /// Every system has it. Nothing runs as this user in a test.
-const USER: &str = "root";
+pub(crate) const USER: &str = "root";
 
-struct Mesh {
+pub(crate) struct Mesh {
     _dir: tempfile::TempDir,
     paths: StatePaths,
     endpoint: iroh::Endpoint,
@@ -35,7 +35,7 @@ struct Mesh {
 }
 
 impl Mesh {
-    async fn on(address: Ipv4Addr) -> Self {
+    pub(crate) async fn on(address: Ipv4Addr) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let endpoint = iroh::Endpoint::builder(iroh::endpoint::presets::Minimal);
         Self {
@@ -47,7 +47,11 @@ impl Mesh {
     }
 
     /// `is_member` is whether the routes know who connects from this machine.
-    async fn start(&self, is_member: bool, allowed_user: &str) -> anyhow::Result<SshServer> {
+    pub(crate) async fn start(
+        &self,
+        is_member: bool,
+        allowed_user: &str,
+    ) -> anyhow::Result<SshServer> {
         let routes = RoutingTable::new();
         let peer = PeerEntry {
             ip: Ipv4Addr::LOCALHOST,
@@ -88,7 +92,7 @@ impl Mesh {
     }
 
     /// Also whether the server let the client in.
-    async fn log_in(&self) -> (Handle<Client>, bool) {
+    pub(crate) async fn log_in(&self) -> (Handle<Client>, bool) {
         let server = (self.address, SSH_INTERNAL_PORT);
         let mut client = russh::client::connect(Arc::default(), server, Client)
             .await
@@ -98,7 +102,7 @@ impl Mesh {
     }
 }
 
-struct Client;
+pub(crate) struct Client;
 
 impl russh::client::Handler for Client {
     type Error = russh::Error;

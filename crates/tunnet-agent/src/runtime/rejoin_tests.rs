@@ -909,6 +909,36 @@ async fn nothing_holds_the_routes_and_the_policy_of_the_mesh_before() {
     coordinator.stop().await;
 }
 
+/// The next mesh would not get the address, and whoever is connected would stay
+/// by the rules of before.
+#[cfg(all(feature = "ssh", target_os = "linux"))]
+#[tokio::test(flavor = "multi_thread")]
+async fn the_ssh_server_of_the_mesh_before_is_stopped() {
+    use crate::ssh::listener_tests::{Mesh, USER};
+
+    let (coordinator, member) = network_of_two().await;
+    let ssh = Mesh::on(Ipv4Addr::new(127, 0, 0, 6)).await;
+    let server = ssh.start(true, USER).await.unwrap();
+    // It has none of its own: this machine has no address in a test network.
+    match &mut *member.runtime.handle().inner.phase.write().await {
+        Phase::Mesh(mesh) => assert!(mesh.ssh.replace(server).is_none()),
+        _ => panic!("the mesh is not running"),
+    }
+    let (client, _) = ssh.log_in().await;
+    let mut session = client.channel_open_session().await.unwrap();
+    let invite = coordinator.invite("home", Invite::OneTime).await;
+
+    member.join_command(&invite).await.unwrap();
+
+    let next = ssh.start(true, USER).await.unwrap();
+    let ended = async { while session.wait().await.is_some() {} };
+    let ended = tokio::time::timeout(PATIENCE, ended).await;
+    ended.expect("someone is still connected to the old server");
+    next.stop().await;
+    member.stop().await;
+    coordinator.stop().await;
+}
+
 /// Nobody has to know that they are a healthy member before they join again.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_healthy_member_who_joins_again_keeps_everything() {

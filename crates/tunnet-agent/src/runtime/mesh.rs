@@ -44,7 +44,7 @@ use crate::ssh::bindings_from_runtime;
 pub(crate) struct MeshSession {
     supervisor: kameo::actor::ActorRef<AgentSupervisor>,
     #[cfg(feature = "ssh")]
-    ssh: Option<crate::ssh::SshServer>,
+    pub(super) ssh: Option<crate::ssh::SshServer>,
     /// They hold sockets that the next mesh needs, or never end by themselves.
     tasks: TaskGroup,
     dns_controller: Option<Arc<DnsController>>,
