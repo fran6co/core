@@ -56,6 +56,8 @@ impl<'a> EntryKey<'a> {
 /// Why one document entry was ignored. Never carries text from the entry.
 #[derive(Debug, thiserror::Error)]
 pub(super) enum EntryRejection {
+    #[error("content has not arrived yet")]
+    NotArrived,
     #[error("stored content cannot be read")]
     Unreadable,
     #[error("unrecognized key")]
@@ -97,11 +99,15 @@ pub(super) struct MembershipDerivation<'a> {
     now: Timestamp,
     held: HeldMembership,
     epoch: u64,
+    /// The epoch that the document proves.
+    published_epoch: u64,
+    /// Above the network epoch only if a removal stopped half-way.
+    highest_signed_epoch: u64,
     revoked: HashSet<String>,
     /// Highest sequence per endpoint and grant epoch. The network epoch, which
     /// decides which of them count, is known only once every entry is in.
     records: HashMap<String, BTreeMap<u64, SignedMemberRecord>>,
-    /// Held records whose entry is unreadable. They count only for endpoints
+    /// Held records whose entry has no readable content. They count only for endpoints
     /// without a readable record that does.
     kept: HashMap<String, SignedMemberRecord>,
 }
@@ -117,11 +123,30 @@ pub(super) struct EffectiveMembership {
     pub outdated: Vec<String>,
 }
 
+/// What the coordinator has yet to sign for its last removal to be complete.
+#[derive(Debug)]
+pub(super) struct UnfinishedRemoval {
+    pub epoch: u64,
+    pub epoch_is_published: bool,
+    /// The newest record of everyone genuinely admitted who has none at `epoch`.
+    pub left_behind: Vec<SignedMemberRecord>,
+    /// Those who would be among them, but whose id starts with a revoked one.
+    pub doubtful: Vec<String>,
+}
+
 /// Genuinely admitted, but on an address that another member keeps.
 #[derive(Debug, Clone)]
 pub(super) struct LeftOutMember {
     pub record: SignedMemberRecord,
     pub address_kept_by: String,
+}
+
+/// Whether an endpoint's id starts with a revoked one, without being revoked.
+///
+/// Up to v0.10.5 a removal by part of an id was signed as it was typed, and
+/// filing it deleted the revocations of all whose id it starts.
+pub(super) fn may_have_been_removed(revoked: &HashSet<String>, endpoint_id: &str) -> bool {
+    !revoked.contains(endpoint_id) && revoked.iter().any(|id| endpoint_id.starts_with(id))
 }
 
 /// Orders members on one address: the first keeps it. Compares only what the
@@ -146,6 +171,8 @@ impl<'a> MembershipDerivation<'a> {
             now,
             held,
             epoch: 0,
+            published_epoch: 0,
+            highest_signed_epoch: 0,
             revoked: HashSet::new(),
             records: HashMap::new(),
             kept: HashMap::new(),
@@ -161,7 +188,10 @@ impl<'a> MembershipDerivation<'a> {
         let content = match content {
             Ok(content) => content,
             Err(rejection) => {
-                if matches!(rejection, EntryRejection::Unreadable) {
+                if matches!(
+                    rejection,
+                    EntryRejection::Unreadable | EntryRejection::NotArrived
+                ) {
                     self.keep_held(key);
                 }
                 return Err(rejection);
@@ -176,8 +206,9 @@ impl<'a> MembershipDerivation<'a> {
         }
     }
 
-    /// An unreadable entry may be genuine, so it must not undo what an earlier
-    /// read of it established. It may also be junk, so it adds nothing else.
+    /// An entry without readable content may be genuine, so it must not undo
+    /// what an earlier read established. It may also be junk, so it adds
+    /// nothing else.
     fn keep_held(&mut self, key: EntryKey) {
         match key {
             EntryKey::Epoch => self.epoch = self.epoch.max(self.held.epoch),
@@ -203,6 +234,7 @@ impl<'a> MembershipDerivation<'a> {
         let epoch: EpochRecord = parse_content(content)?;
         verify_epoch(self.coordinator, &epoch).map_err(EntryRejection::Unverified)?;
         self.epoch = self.epoch.max(epoch.network_epoch);
+        self.published_epoch = self.published_epoch.max(epoch.network_epoch);
         Ok(())
     }
 
@@ -212,6 +244,7 @@ impl<'a> MembershipDerivation<'a> {
             return Err(EntryRejection::NamesAnotherEndpoint);
         }
         verify_revocation(self.coordinator, &revocation).map_err(EntryRejection::Unverified)?;
+        self.highest_signed_epoch = self.highest_signed_epoch.max(revocation.network_epoch);
         self.revoked.insert(revocation.endpoint_id);
         Ok(())
     }
@@ -224,6 +257,7 @@ impl<'a> MembershipDerivation<'a> {
         self.check_record(&record)?;
         let by_epoch = self.records.entry(record.endpoint_id.clone()).or_default();
         let epoch = record.grant.network_epoch;
+        self.highest_signed_epoch = self.highest_signed_epoch.max(epoch);
         if by_epoch
             .get(&epoch)
             .is_none_or(|current| record.sequence > current.sequence)
@@ -243,6 +277,33 @@ impl<'a> MembershipDerivation<'a> {
             return Err(EntryRejection::NotActive);
         }
         Ok(())
+    }
+
+    /// Call once every entry is in. A revocation wins whatever its epoch, and
+    /// expects no record at the new one.
+    pub(super) fn unfinished_removal(&self) -> UnfinishedRemoval {
+        let epoch = self.epoch.max(self.highest_signed_epoch);
+        let mut left_behind = Vec::new();
+        let mut doubtful = Vec::new();
+        for (endpoint_id, by_epoch) in &self.records {
+            let Some((&newest, record)) = by_epoch.last_key_value() else {
+                continue;
+            };
+            if newest >= epoch || self.revoked.contains(endpoint_id) {
+                continue;
+            }
+            if may_have_been_removed(&self.revoked, endpoint_id) {
+                doubtful.push(endpoint_id.clone());
+            } else {
+                left_behind.push(record.clone());
+            }
+        }
+        UnfinishedRemoval {
+            epoch,
+            epoch_is_published: self.published_epoch == epoch,
+            left_behind,
+            doubtful,
+        }
     }
 
     pub(super) fn finish(self) -> EffectiveMembership {
@@ -527,32 +588,49 @@ mod tests {
             }
         }
 
-        /// Derives with `unreadable` keys met before and after the readable
-        /// entries, which must give the same result.
+        /// Derives with the content of the `missing` keys not arrived or
+        /// unreadable, met before and after the readable entries, which must
+        /// all give the same result.
         fn derive_holding(
             &self,
             held: impl Fn() -> HeldMembership,
             entries: &[Entry],
-            unreadable: &[Vec<u8>],
+            missing: &[Vec<u8>],
         ) -> EffectiveMembership {
-            let damaged = || {
-                unreadable
+            let unreadable = || {
+                missing
                     .iter()
                     .map(|key| (key, Err(EntryRejection::Unreadable)))
+            };
+            let not_arrived = || {
+                missing
+                    .iter()
+                    .map(|key| (key, Err(EntryRejection::NotArrived)))
             };
             let readable = || entries.iter().map(|(key, content)| (key, Ok(&content[..])));
             let fold = |entries: Vec<ReadEntry<'_>>| {
                 let mut derivation =
                     MembershipDerivation::new(&self.genesis, &self.vk, self.now, held());
                 for (key, content) in entries {
-                    let unreadable = content.is_err();
-                    assert_eq!(derivation.add(key, content).is_err(), unreadable);
+                    let missing = content.is_err();
+                    assert_eq!(derivation.add(key, content).is_err(), missing);
                 }
                 derivation.finish()
             };
-            let last = fold(readable().chain(damaged()).collect());
-            let first = fold(damaged().chain(readable()).collect());
-            assert_same(&first, &last, "unreadable entries first or last");
+            let last = fold(readable().chain(unreadable()).collect());
+            for (case, order) in [
+                ("unreadable first", unreadable().chain(readable()).collect()),
+                (
+                    "not arrived first",
+                    not_arrived().chain(readable()).collect(),
+                ),
+                (
+                    "not arrived last",
+                    readable().chain(not_arrived()).collect(),
+                ),
+            ] {
+                assert_same(&fold(order), &last, case);
+            }
             last
         }
     }
@@ -935,6 +1013,92 @@ mod tests {
         newer.push((EPOCH_KEY.into(), net.epoch(&net.sk, EPOCH + 2)));
         let newer = net.derive_holding(held, &newer, &[EPOCH_KEY.into()]);
         assert_eq!(newer.epoch, EPOCH + 2);
+    }
+
+    fn left_behind(unfinished: &UnfinishedRemoval) -> Vec<(&str, u64)> {
+        let mut left_behind: Vec<(&str, u64)> = unfinished
+            .left_behind
+            .iter()
+            .map(|record| (record.endpoint_id.as_str(), record.sequence))
+            .collect();
+        left_behind.sort_unstable();
+        left_behind
+    }
+
+    #[test]
+    fn those_left_behind_are_admitted_and_have_no_record_at_the_last_epoch() {
+        let net = Network::new();
+        let unfinished = |entries: &[Entry]| {
+            let mut derivation = MembershipDerivation::new(
+                &net.genesis,
+                &net.vk,
+                net.now,
+                HeldMembership::default(),
+            );
+            for (key, content) in entries {
+                let _ = derivation.add(key, Ok(content));
+            }
+            derivation.unfinished_removal()
+        };
+        // REMOVED has an old record there too.
+        let valid = net.valid_entries();
+        let complete = unfinished(&valid);
+        assert_eq!(left_behind(&complete), []);
+        assert!(complete.epoch_is_published);
+
+        // The highest epoch decides which record is the newest.
+        let at = |epoch, sequence| {
+            let mut spec = net.spec(OUTSIDER, 9);
+            (spec.epoch, spec.sequence) = (epoch, sequence);
+            (record_of(OUTSIDER), net.record(&net.sk, spec))
+        };
+        let mut entries = valid.clone();
+        entries.extend([at(1, 3), at(0, 99), at(1, 7), at(1, 5)]);
+        entries.push((EPOCH_KEY.into(), net.epoch(&net.sk, 2)));
+        let behind = unfinished(&entries);
+        assert_eq!(behind.epoch, 2);
+        assert_eq!(
+            left_behind(&behind),
+            [(ALICE, 5), (BOB, 5), (COORDINATOR, 5), (OUTSIDER, 7)]
+        );
+
+        let mut expired = net.spec(OUTSIDER, 9);
+        (expired.epoch, expired.expires_at) = (0, net.now);
+        let mut entries = valid.clone();
+        entries.push((record_of(OUTSIDER), net.record(&net.sk, expired)));
+        assert_eq!(left_behind(&unfinished(&entries)), []);
+    }
+
+    #[test]
+    fn a_removal_that_never_published_its_epoch_is_unfinished() {
+        let net = Network::new();
+        let unfinished = |entry: Entry| {
+            let held = net.held(EPOCH, &[], vec![]);
+            let mut derivation = MembershipDerivation::new(&net.genesis, &net.vk, net.now, held);
+            for (key, content) in net.valid_entries().iter().chain([&entry]) {
+                derivation.add(key, Ok(content)).unwrap();
+            }
+            derivation.unfinished_removal()
+        };
+        let mut revocation = Revocation {
+            endpoint_id: BOB.into(),
+            network_epoch: EPOCH + 1,
+            reason: "kicked".into(),
+            sig: String::new(),
+        };
+        revocation = sign_revocation(&net.sk, revocation).unwrap();
+        let revocation = serde_json::to_vec(&revocation).unwrap();
+        let revoked_only = unfinished((revocation_of(BOB), revocation));
+        assert_eq!(revoked_only.epoch, EPOCH + 1);
+        assert!(!revoked_only.epoch_is_published);
+        assert_eq!(left_behind(&revoked_only), [(ALICE, 5), (COORDINATOR, 5)]);
+
+        let mut reissued = net.spec(COORDINATOR, 1);
+        (reissued.epoch, reissued.sequence) = (EPOCH + 1, 6);
+        let reissued = unfinished((record_of(COORDINATOR), net.record(&net.sk, reissued)));
+        assert_eq!(reissued.epoch, EPOCH + 1);
+        assert!(!reissued.epoch_is_published);
+        assert_eq!(left_behind(&reissued), [(ALICE, 5), (BOB, 5)]);
     }
 
     /// Two members on one address. Only the join time tells them apart in

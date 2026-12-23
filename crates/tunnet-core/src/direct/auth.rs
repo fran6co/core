@@ -11,8 +11,8 @@ use anyhow::Context;
 use ed25519_dalek::VerifyingKey;
 use iroh::EndpointAddr;
 use iroh::endpoint::{
-    AfterHandshakeOutcome, BeforeConnectOutcome, Connection, EndpointHooks, RecvStream, SendStream,
-    Side,
+    AfterHandshakeOutcome, BeforeConnectOutcome, Connection, ConnectionError, EndpointHooks,
+    RecvStream, SendStream, Side,
 };
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
@@ -206,21 +206,46 @@ async fn write_response(send: &mut SendStream, ok: bool) -> anyhow::Result<()> {
     write_frame(send, if ok { b"ok" } else { b"no" }).await
 }
 
+/// Closes a connection on [`AUTH_ALPN`] whose grant was refused. It may
+/// overtake the answer.
+pub const CLOSE_GRANT_REFUSED: u32 = 401;
+
+#[derive(Debug, thiserror::Error)]
+pub enum AuthClientError {
+    /// The peer answered. It does not say whether the grant is out of date or
+    /// this node was removed.
+    #[error("the peer refused the grant")]
+    Refused,
+    #[error("no answer to the grant: {0:#}")]
+    NoAnswer(anyhow::Error),
+}
+
 /// Client side: authenticate with a network grant, then close.
 pub async fn run_auth_client(
     conn: &Connection,
     grant: NetworkGrant,
     _local_endpoint_hex: &str,
-) -> anyhow::Result<()> {
+) -> Result<(), AuthClientError> {
+    match present_grant(conn, grant).await {
+        Ok(answer) if answer == b"ok" => Ok(()),
+        Ok(_) => Err(AuthClientError::Refused),
+        Err(error) => Err(match conn.close_reason() {
+            Some(ConnectionError::ApplicationClosed(close))
+                if close.error_code == CLOSE_GRANT_REFUSED.into() =>
+            {
+                AuthClientError::Refused
+            }
+            _ => AuthClientError::NoAnswer(error),
+        }),
+    }
+}
+
+async fn present_grant(conn: &Connection, grant: NetworkGrant) -> anyhow::Result<Vec<u8>> {
     let (mut send, mut recv) = conn.open_bi().await.context("open auth stream")?;
     let payload = serde_json::to_vec(&AuthClientHello { grant })?;
     write_frame(&mut send, &payload).await?;
     send.finish()?;
-    let resp = read_frame(&mut recv, 64).await?;
-    if resp.as_slice() != b"ok" {
-        anyhow::bail!("auth rejected by peer");
-    }
-    Ok(())
+    read_frame(&mut recv, 64).await
 }
 
 /// Server handshake: verify signed grant for claimed network, then close.
@@ -256,6 +281,11 @@ pub async fn run_auth_server(
     send.finish()?;
     let _ = send.stopped().await;
     auth.insert(remote_hex.clone(), network_id);
+    // In this order, so that a removal during the handshake wins.
+    if (ctx.is_revoked)(network_id, &remote_hex) {
+        auth.remove_network(&remote_hex, network_id);
+        anyhow::bail!("peer was removed while it authenticated");
+    }
     Ok((remote_hex, network_id))
 }
 
@@ -290,6 +320,9 @@ pub fn build_auth_server_context(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::direct::grants::{
+        MemberRole, generate_coordinator_keypair, grant_expiry, sign_grant,
+    };
     use crate::direct::{DOCS_ALPN, GOSSIP_ALPN};
 
     #[test]
@@ -302,5 +335,57 @@ mod tests {
         assert!(!is_bootstrap_alpn(GOSSIP_ALPN));
         assert!(!is_bootstrap_alpn(iroh_blobs::ALPN));
         assert!(!is_bootstrap_alpn(b"tunnet/tunnel/1"));
+    }
+
+    async fn bind() -> iroh::Endpoint {
+        iroh::Endpoint::builder(iroh::endpoint::presets::Minimal)
+            .alpns(vec![AUTH_ALPN.to_vec()])
+            .bind()
+            .await
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_peer_removed_while_it_authenticates_is_not_let_in() {
+        let (sk, vk) = generate_coordinator_keypair();
+        let (server, client) = (bind().await, bind().await);
+        let now = jiff::Timestamp::now();
+        let grant = NetworkGrant {
+            network_id: Uuid::new_v4(),
+            endpoint_id: client.id().to_string(),
+            role: MemberRole::Member,
+            network_epoch: 0,
+            issued_at: now,
+            expires_at: grant_expiry(now).unwrap(),
+            content_key: String::new(),
+            sig: String::new(),
+        };
+        let grant = sign_grant(&sk, grant).unwrap();
+        // Removed once the server has checked, before it is done.
+        let checked = std::sync::atomic::AtomicBool::new(false);
+        let ctx = AuthServerContext {
+            resolve_coord_vk: Arc::new(move |_| Some(vk)),
+            resolve_min_epoch: Arc::new(|_| 0),
+            is_revoked: Arc::new(move |_, _| checked.swap(true, Ordering::SeqCst)),
+        };
+        let auth = AuthCache::new();
+        let network_id = grant.network_id;
+        let present = async {
+            let conn = client.connect(server.addr(), AUTH_ALPN).await.unwrap();
+            let answer = run_auth_client(&conn, grant.clone(), "").await;
+            conn.closed().await;
+            answer
+        };
+        let serve = async {
+            let conn = server.accept().await.unwrap().await.unwrap();
+            let served = run_auth_server(&conn, &ctx, "", &auth).await;
+            conn.close(0u32.into(), b"done");
+            served
+        };
+
+        let (_, served) = tokio::join!(present, serve);
+
+        assert!(!auth.contains_network(&client.id().to_string(), network_id));
+        assert!(served.is_err());
     }
 }

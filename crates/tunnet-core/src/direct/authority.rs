@@ -16,6 +16,7 @@ use tokio::sync::Mutex;
 use uuid::Uuid;
 
 use super::addrplan::{AddressPlan, allocate_peer_ip};
+use super::effective_membership::may_have_been_removed;
 use super::grants::Genesis;
 use super::invite::{InviteAdmission, InviteCode, invite_secret_hash};
 use super::membership::MembershipEntry;
@@ -406,6 +407,25 @@ fn decide_locked(
         });
     }
 
+    let approved = inner.disk.approved.contains(endpoint_id);
+    // A newcomer cannot be told from someone removed, so a person decides.
+    let doubtful = may_have_been_removed(&snapshot.revoked, endpoint_id);
+    if doubtful && !approved {
+        if !inner
+            .disk
+            .pending
+            .iter()
+            .any(|p| p.endpoint_id == endpoint_id)
+        {
+            tracing::warn!(
+                peer = endpoint_id,
+                "join needs approval whatever the invite: the network has a removal by part of \
+                 this endpoint id, which may have deleted this endpoint's own removal"
+            );
+        }
+        return wait_for_approval(inner, endpoint_id, hostname, hash);
+    }
+
     let reserved = inner.disk.invites.get(&hash).and_then(|rec| {
         if !rec.reusable && rec.claimed && rec.bound_endpoint.as_deref() == Some(endpoint_id) {
             rec.allocated_ip
@@ -430,16 +450,8 @@ fn decide_locked(
         });
     }
 
-    let approved = inner.disk.approved.contains(endpoint_id);
     if admission == InviteAdmission::ApprovalRequired && !approved {
-        inner.disk.pending.retain(|p| p.endpoint_id != endpoint_id);
-        inner.disk.pending.push(PendingJoin {
-            endpoint_id: endpoint_id.to_string(),
-            hostname,
-            invite_hash: hash,
-        });
-        persist(inner).map_err(|_| "persist_failed")?;
-        return Ok(JoinDecision::Pending);
+        return wait_for_approval(inner, endpoint_id, hostname, hash);
     }
 
     let occupied: HashSet<Ipv4Addr> = snapshot.members.iter().map(|m| m.ipv4).collect();
@@ -475,6 +487,22 @@ fn decide_locked(
         },
         recover: false,
     })
+}
+
+fn wait_for_approval(
+    inner: &mut Inner,
+    endpoint_id: &str,
+    hostname: String,
+    invite_hash: String,
+) -> Result<JoinDecision, &'static str> {
+    inner.disk.pending.retain(|p| p.endpoint_id != endpoint_id);
+    inner.disk.pending.push(PendingJoin {
+        endpoint_id: endpoint_id.to_string(),
+        hostname,
+        invite_hash,
+    });
+    persist(inner).map_err(|_| "persist_failed")?;
+    Ok(JoinDecision::Pending)
 }
 
 fn existing_joined_or_now(snapshot: &JoinSnapshot, endpoint_id: &str) -> Timestamp {
@@ -801,6 +829,54 @@ mod tests {
             .decide("kicked-peer", "h".into(), &inv.invite_secret, &snap)
             .await;
         assert!(matches!(d, JoinDecision::Denied { reason: "revoked" }));
+    }
+
+    /// Up to v0.10.5 a removal by part of an id deleted the revocations of
+    /// those whose id it starts, and nothing else says that they were removed.
+    #[tokio::test]
+    async fn someone_who_may_have_been_removed_needs_approval_whatever_the_invite() {
+        let (_d, auth, _) = tmp_auth();
+        let inv = issue_now(&auth, false, false).await;
+        let secret = &inv.invite_secret;
+        let joined = auth
+            .decide("endpoint-a", "a".into(), secret, &empty_snap())
+            .await;
+        let JoinDecision::Admit { entry, .. } = joined else {
+            panic!("expected admit");
+        };
+        auth.confirm("endpoint-a", entry.ipv4).await.unwrap();
+        let snap = JoinSnapshot {
+            members: vec![],
+            revoked: HashSet::from(["endpoint".into()]),
+        };
+
+        // The invite still holds the address reserved for them.
+        for _ in 0..2 {
+            let again = auth.decide("endpoint-a", "a".into(), secret, &snap).await;
+            assert!(matches!(again, JoinDecision::Pending), "{again:?}");
+        }
+        assert_eq!(auth.pending().await.len(), 1);
+        let newcomer_invite = issue_now(&auth, false, false).await;
+        let secret_b = &newcomer_invite.invite_secret;
+        let newcomer = auth.decide("endpoint-b", "b".into(), secret_b, &snap).await;
+        assert!(matches!(newcomer, JoinDecision::Pending), "{newcomer:?}");
+
+        for (endpoint_id, secret) in [("endpoint-a", secret), ("endpoint-b", secret_b)] {
+            auth.approve(endpoint_id).await.unwrap();
+            let approved = auth.decide(endpoint_id, "h".into(), secret, &snap).await;
+            assert!(matches!(approved, JoinDecision::Admit { .. }));
+        }
+
+        // Someone who is a member was not removed.
+        let member = JoinSnapshot {
+            members: vec![entry],
+            revoked: snap.revoked.clone(),
+        };
+        auth.confirm("endpoint-a", member.members[0].ipv4)
+            .await
+            .unwrap();
+        let retry = auth.decide("endpoint-a", "a".into(), secret, &member).await;
+        assert!(matches!(retry, JoinDecision::Admit { recover: true, .. }));
     }
 
     #[tokio::test]

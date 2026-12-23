@@ -1197,6 +1197,7 @@ pub(crate) async fn direct_kick(
 ) -> anyhow::Result<String> {
     let direct = require_direct_coord(state, network)?;
     let network_id = direct.network_id;
+    let peer_id = &crate::direct::admin::canonical_endpoint_id(peer_id)?;
     let result = if let Some(rt) = state.node.direct.get(&network_id) {
         rt.docs.kick_peer(peer_id).await?;
         if let Some(auth) = &state.node.direct_auth {

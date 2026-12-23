@@ -14,12 +14,12 @@ use std::collections::{HashMap, HashSet};
 use std::net::Ipv4Addr;
 use std::str::FromStr;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::SystemTime;
 
 use anyhow::Context;
 use arc_swap::ArcSwap;
 use bytes::Bytes;
-use ed25519_dalek::SigningKey;
+use ed25519_dalek::{SigningKey, VerifyingKey};
 use futures_util::StreamExt;
 use iroh::protocol::ProtocolHandler;
 use iroh::{EndpointAddr, EndpointId};
@@ -38,6 +38,7 @@ use tunnet_common::DnsConfig;
 use uuid::Uuid;
 
 use crate::acl::AclEngine;
+use crate::direct::admin::canonical_endpoint_id;
 use crate::direct::auth::AuthCache;
 use crate::direct::document_reader::{DocumentReader, MAX_CONTENT_LEN};
 use crate::direct::effective_membership::{
@@ -48,8 +49,9 @@ use crate::direct::grants::{
     EpochRecord, Genesis, MEMBER_METADATA_SCHEMA_VERSION, MEMBER_SCHEMA_VERSION, MemberRole,
     NetworkGrant, Revocation, SignedMemberMetadata, SignedMemberRecord, grant_expiry, sign_epoch,
     sign_grant, sign_member_metadata, sign_member_record, sign_revocation, verify_genesis,
-    verifying_key_from_hex,
+    verify_revocation, verifying_key_from_hex,
 };
+use crate::direct::missing_content::ContentRequests;
 use crate::direct::relay_docs::{
     KnownRelayConfig, RELAY_CONFIG_KEY, RelayConfigCell, SignedRelayConfig, persist_relay_config,
     sign_relay_config, verify_relay_config,
@@ -70,50 +72,58 @@ fn peers_for_sync(
         .collect()
 }
 
+struct OpenedReplica {
+    doc: Doc,
+    created_ticket: Option<String>,
+    namespace: String,
+    /// Peers named in the ticket this node joined with.
+    ticket_peers: Vec<EndpointAddr>,
+}
+
+/// Opens the local replica without syncing it. A new document is the
+/// exception: there is nothing in it yet, and creating its ticket starts sync.
 async fn open_membership_replica(
     docs: &Docs,
     direct: &DirectState,
     self_endpoint_id: &str,
     relay_policy: &tunnet_common::EffectiveRelayPolicy,
-) -> anyhow::Result<(Doc, Option<String>, Option<String>)> {
-    if let Some(ticket_str) = &direct.doc_ticket {
-        let ticket = DocTicket::from_str(ticket_str).context("parse doc_ticket")?;
-        let capability = ticket.capability;
+) -> anyhow::Result<OpenedReplica> {
+    let opened = |doc: Doc, ticket_peers| OpenedReplica {
+        namespace: doc.id().to_string(),
+        doc,
+        created_ticket: None,
+        ticket_peers,
+    };
+    if let Some(ticket) = &direct.doc_ticket {
+        let ticket = DocTicket::from_str(ticket).context("parse doc_ticket")?;
         let peers = peers_for_sync(ticket.nodes, self_endpoint_id, relay_policy);
-        if !peers.is_empty() {
-            let (doc, _events) = docs
-                .import_and_subscribe(DocTicket::new(capability, peers))
-                .await
-                .context("import doc ticket")?;
-            let ns = doc.id().to_string();
-            return Ok((doc, None, Some(ns)));
-        }
-        if let Some(ns) = &direct.namespace_id {
-            let id = NamespaceId::from_str(ns).context("parse namespace_id")?;
+        if peers.is_empty()
+            && let Some(namespace) = &direct.namespace_id
+        {
+            let id = NamespaceId::from_str(namespace).context("parse namespace_id")?;
             if let Some(doc) = docs
                 .open(id)
                 .await
                 .context("open namespace on unified docs engine")?
             {
-                return Ok((doc, None, Some(ns.clone())));
+                return Ok(opened(doc, peers));
             }
         }
         let doc = docs
-            .import_namespace(capability)
+            .import_namespace(ticket.capability)
             .await
-            .context("import namespace from self-only doc ticket")?;
-        let ns = doc.id().to_string();
-        return Ok((doc, None, Some(ns)));
+            .context("import namespace from doc ticket")?;
+        return Ok(opened(doc, peers));
     }
 
-    if let Some(ns) = &direct.namespace_id {
-        let id = NamespaceId::from_str(ns).context("parse namespace_id")?;
+    if let Some(namespace) = &direct.namespace_id {
+        let id = NamespaceId::from_str(namespace).context("parse namespace_id")?;
         let doc = docs
             .open(id)
             .await
             .context("open namespace on unified docs engine")?
             .context("namespace not found in unified docs store; re-join with a fresh invite")?;
-        return Ok((doc, None, Some(ns.clone())));
+        return Ok(opened(doc, Vec::new()));
     }
 
     if direct.coordinator {
@@ -122,8 +132,10 @@ async fn open_membership_replica(
             .share(ShareMode::Write, AddrInfoOptions::RelayAndAddresses)
             .await
             .context("share new doc")?;
-        let ns = doc.id().to_string();
-        return Ok((doc, Some(ticket.to_string()), Some(ns)));
+        return Ok(OpenedReplica {
+            created_ticket: Some(ticket.to_string()),
+            ..opened(doc, Vec::new())
+        });
     }
 
     anyhow::bail!(
@@ -149,6 +161,19 @@ pub struct MembershipEntry {
 
 fn default_active() -> String {
     "active".into()
+}
+
+/// Everything filed where membership is derived from.
+fn membership_entries() -> [Query; 3] {
+    [
+        Query::all().key_exact(epoch_key()).build(),
+        Query::all().key_prefix(REVOCATIONS_PREFIX).build(),
+        Query::all().key_prefix(PEERS_PREFIX).build(),
+    ]
+}
+
+fn decides_membership(key: &[u8]) -> bool {
+    EntryKey::parse(key).is_ok_and(|key| !matches!(key, EntryKey::Metadata(_)))
 }
 
 fn genesis_key() -> Bytes {
@@ -239,8 +264,8 @@ pub struct DocsMembership {
     inner: Arc<DocsInner>,
 }
 
-/// Keeps overlapping rebuilds from undoing each other. Rebuilds are numbered as
-/// they start reading; zero means none.
+/// Keeps a rebuild from undoing what changed since it began to read. Rebuilds
+/// are numbered as they start reading; zero means none.
 ///
 /// Not a lock held while reading: iroh-docs never answers a query that is still
 /// queued when it shuts down, and every later rebuild would then wait forever.
@@ -248,6 +273,58 @@ pub struct DocsMembership {
 struct RebuildOrder {
     last_started: u64,
     last_applied: u64,
+    /// Counts every change to what the node holds, by a rebuild or not.
+    changes: u64,
+}
+
+/// What this node holds of the membership. All of it is behind one lock, so
+/// that it changes together and no two threads can lock parts of it in a
+/// different order.
+#[derive(Default)]
+struct AppliedMembership {
+    order: RebuildOrder,
+    epoch: u64,
+    revoked: HashSet<String>,
+    members: HashMap<String, StoredMember>,
+    left_out: HashMap<String, LeftOutMember>,
+}
+
+impl AppliedMembership {
+    /// The record that counts for an endpoint, whether or not a clash left it out.
+    fn record(&self, endpoint_id: &str) -> Option<&SignedMemberRecord> {
+        let member = self.members.get(endpoint_id).map(|member| &member.record);
+        member.or_else(|| {
+            self.left_out
+                .get(endpoint_id)
+                .map(|left_out| &left_out.record)
+        })
+    }
+
+    /// [`Self::record`] of every endpoint.
+    fn records(&self) -> impl Iterator<Item = &SignedMemberRecord> {
+        let members = self.members.values().map(|member| &member.record);
+        members.chain(self.left_out.values().map(|left_out| &left_out.record))
+    }
+
+    fn record_mut(&mut self, endpoint_id: &str) -> Option<&mut SignedMemberRecord> {
+        match self.members.get_mut(endpoint_id) {
+            Some(member) => Some(&mut member.record),
+            None => self
+                .left_out
+                .get_mut(endpoint_id)
+                .map(|left_out| &mut left_out.record),
+        }
+    }
+}
+
+/// Membership derived from the document, not applied yet.
+struct ReadMembership {
+    rebuild: u64,
+    changes_at_start: u64,
+    epoch: u64,
+    revoked: HashSet<String>,
+    members: HashMap<String, StoredMember>,
+    left_out: HashMap<String, LeftOutMember>,
 }
 
 struct DocsInner {
@@ -256,9 +333,8 @@ struct DocsInner {
     doc: Doc,
     reader: DocumentReader,
     author: AuthorId,
-    members: Mutex<HashMap<String, StoredMember>>,
-    /// Locked after `members`, and replaced together with it.
-    left_out: Mutex<HashMap<String, LeftOutMember>>,
+    applied: Mutex<AppliedMembership>,
+    /// Never locked while `applied` is: adopting a record writes it to disk.
     self_record: Mutex<SignedMemberRecord>,
     grant_tx: tokio::sync::watch::Sender<Option<NetworkGrant>>,
     network_id: Uuid,
@@ -268,17 +344,13 @@ struct DocsInner {
     coordinator_signing_key: Option<SigningKey>,
     endpoint_signing_key: SigningKey,
     coordinator_verifying_key: String,
-    network_epoch: Arc<AtomicU64>,
     content_key: String,
-    revoked: Arc<Mutex<HashSet<String>>>,
     hostname: String,
     auto_accept_firewall: bool,
     self_endpoint_id: String,
     paths: StatePaths,
     firewall: Option<crate::direct::FirewallEngine>,
     dns: Arc<ArcSwap<DnsConfig>>,
-    /// Shared with [`crate::direct::spawn_seed_auth`] so membership updates refresh dials.
-    seed_peers: Arc<Mutex<Vec<String>>>,
     coordinator_endpoint_id: Option<String>,
     /// Fired after live membership sync (docs events). The agent uses it to
     /// reconcile connection pools: no polling timers for auth changes.
@@ -291,11 +363,18 @@ struct DocsInner {
     relay_runtime: Option<Arc<crate::direct::DirectRelayRuntime>>,
     /// Serialises relay publishes so two cannot pick the same sequence.
     relay_publish: tokio::sync::Mutex<()>,
-    /// Serialises kicks so concurrent kicks cannot reuse an epoch or sequence.
-    kick_lock: tokio::sync::Mutex<()>,
-    rebuild_order: Mutex<RebuildOrder>,
-    /// Stops the live-event task, including work in flight, at node shutdown.
-    live_events: tokio_util::sync::CancellationToken,
+    /// When the coordinator last had something for every peer to receive: as it
+    /// started, or after a removal.
+    published: tokio::sync::watch::Sender<SystemTime>,
+    /// Peers that have completed a sync begun after `published`. They may still
+    /// lack the content, which each asks for by itself until it has an answer:
+    /// see [`crate::direct::missing_content`].
+    reached: Mutex<HashSet<String>>,
+    content_requests: Arc<ContentRequests>,
+    /// See [`DocsMembership::sign_exclusively`].
+    signing: tokio::sync::Mutex<()>,
+    /// Ends every task and wait on the document at node shutdown.
+    stopping: tokio_util::sync::CancellationToken,
 }
 
 /// Inputs for [`DocsMembership::bootstrap`].
@@ -316,7 +395,6 @@ pub struct DocsBootstrap<'a> {
     pub policy: tunnet_common::policy::PolicyBundle,
     pub firewall: Option<crate::direct::FirewallEngine>,
     pub dns: DnsConfig,
-    pub seed_peers: Arc<Mutex<Vec<String>>>,
     /// Seeded with the persisted relay config; updated on every sync.
     pub relay_config: RelayConfigCell,
     /// Relay runtime to re-apply when the relay config changes.
@@ -340,9 +418,9 @@ impl DocsMembership {
         WeakDocsMembership(Arc::downgrade(&self.inner))
     }
 
-    /// Stop the live-event task. Called by node shutdown.
-    pub(crate) fn stop_live_events(&self) {
-        self.inner.live_events.cancel();
+    /// Called by node shutdown, before the document stops answering.
+    pub(crate) fn stop(&self) {
+        self.inner.stopping.cancel();
     }
 
     pub fn docs_protocol(&self) -> Docs {
@@ -358,11 +436,20 @@ impl DocsMembership {
     }
 
     pub fn network_epoch(&self) -> u64 {
-        self.inner.network_epoch.load(Ordering::Relaxed)
+        self.inner.applied.lock().epoch
+    }
+
+    pub(crate) fn network_id(&self) -> Uuid {
+        self.inner.network_id
+    }
+
+    /// Cancelled when the node stops.
+    pub(crate) fn stopping(&self) -> tokio_util::sync::CancellationToken {
+        self.inner.stopping.clone()
     }
 
     pub fn revoked_snapshot(&self) -> HashSet<String> {
-        self.inner.revoked.lock().clone()
+        self.inner.applied.lock().revoked.clone()
     }
 
     /// Register a hook fired after live membership sync. Used to reconcile
@@ -372,7 +459,9 @@ impl DocsMembership {
     }
 
     fn fire_change_hook(&self) {
-        if let Some(hook) = self.inner.change_hook.lock().clone() {
+        // Released before the hook runs, which may do anything.
+        let hook = self.inner.change_hook.lock().clone();
+        if let Some(hook) = hook {
             hook();
         }
     }
@@ -405,8 +494,9 @@ impl DocsMembership {
     pub fn snapshot_members(&self) -> Vec<MembershipEntry> {
         let mut v: Vec<_> = self
             .inner
-            .members
+            .applied
             .lock()
+            .members
             .values()
             .map(StoredMember::entry)
             .collect();
@@ -414,28 +504,17 @@ impl DocsMembership {
         v
     }
 
-    /// The record that counts for an endpoint, whether or not a clash left it out.
+    /// See [`AppliedMembership::record`].
     fn current_record(&self, endpoint_id: &str) -> Option<SignedMemberRecord> {
-        let members = self.inner.members.lock();
-        if let Some(member) = members.get(endpoint_id) {
-            return Some(member.record.clone());
-        }
-        let left_out = self.inner.left_out.lock();
-        left_out
-            .get(endpoint_id)
-            .map(|member| member.record.clone())
+        self.inner.applied.lock().record(endpoint_id).cloned()
     }
 
-    /// [`Self::current_record`] of every endpoint.
-    fn current_records(&self) -> HashMap<String, SignedMemberRecord> {
-        let members = self.inner.members.lock();
-        let left_out = self.inner.left_out.lock();
-        let members = members.iter().map(|(id, member)| (id, &member.record));
-        let left_out = left_out.iter().map(|(id, member)| (id, &member.record));
-        members
-            .chain(left_out)
-            .map(|(id, record)| (id.clone(), record.clone()))
-            .collect()
+    /// Changes what the node holds without waiting for a rebuild, and keeps a
+    /// rebuild that read the document earlier from undoing it.
+    fn change_membership(&self, change: impl FnOnce(&mut AppliedMembership)) {
+        let mut applied = self.inner.applied.lock();
+        change(&mut applied);
+        applied.order.changes += 1;
     }
 
     pub async fn share_write_ticket(&self) -> anyhow::Result<String> {
@@ -448,87 +527,63 @@ impl DocsMembership {
         Ok(ticket.to_string())
     }
 
-    pub async fn bootstrap(
-        cfg: DocsBootstrap<'_>,
-    ) -> anyhow::Result<(Self, Option<String>, Option<String>)> {
-        let DocsBootstrap {
-            docs,
-            gossip,
-            paths,
-            direct,
-            self_endpoint_id,
-            coordinator_signing_key,
-            endpoint_signing_key,
-            coordinator_verifying_key,
-            content_key,
-            blobs,
-            routes,
-            acl,
-            auth,
-            policy,
-            firewall,
-            dns,
-            seed_peers,
-            relay_config,
-            relay_runtime,
-        } = cfg;
-        paths.ensure_network_dirs(direct.network_id)?;
+    /// Opens the document and derives membership from what the local store
+    /// holds. Starts neither syncing nor a background task.
+    async fn open(cfg: &DocsBootstrap<'_>) -> anyhow::Result<(Self, OpenedReplica)> {
+        let direct = cfg.direct;
+        cfg.paths.ensure_network_dirs(direct.network_id)?;
 
-        let author = docs.author_default().await.context("default author")?;
-        let network_epoch = Arc::new(AtomicU64::new(direct.network_epoch));
-        let revoked = Arc::new(Mutex::new(HashSet::new()));
-
-        let relay_policy = relay_runtime
+        let author = cfg.docs.author_default().await.context("default author")?;
+        let relay_policy = cfg
+            .relay_runtime
             .as_ref()
             .map(|rt| rt.status().policy)
             .unwrap_or(tunnet_common::EffectiveRelayPolicy::N0);
-        let (doc, created_ticket, namespace_str) =
-            open_membership_replica(&docs, direct, self_endpoint_id, &relay_policy).await?;
-
-        let events = doc.subscribe().await.context("subscribe doc")?;
-
+        let replica =
+            open_membership_replica(&cfg.docs, direct, cfg.self_endpoint_id, &relay_policy).await?;
         let (grant_tx, _) = tokio::sync::watch::channel(Some(direct.self_record.grant.clone()));
 
         let membership = Self {
             inner: Arc::new(DocsInner {
-                docs,
-                gossip,
-                doc: doc.clone(),
-                reader: DocumentReader::new(doc.clone(), blobs),
+                docs: cfg.docs.clone(),
+                gossip: cfg.gossip.clone(),
+                doc: replica.doc.clone(),
+                reader: DocumentReader::new(replica.doc.clone(), cfg.blobs.clone()),
                 author,
-                members: Mutex::default(),
-                left_out: Mutex::default(),
+                applied: Mutex::new(AppliedMembership {
+                    epoch: direct.network_epoch,
+                    ..AppliedMembership::default()
+                }),
                 self_record: Mutex::new(direct.self_record.clone()),
                 grant_tx,
                 network_id: direct.network_id,
                 network_name: direct.network_name.clone(),
                 genesis: parking_lot::RwLock::new(Some(direct.genesis.clone())),
                 topic_hash: direct.topic_hash.clone(),
-                coordinator_signing_key,
-                endpoint_signing_key,
-                coordinator_verifying_key,
-                network_epoch: network_epoch.clone(),
-                content_key,
-                revoked: revoked.clone(),
+                coordinator_signing_key: cfg.coordinator_signing_key.clone(),
+                endpoint_signing_key: cfg.endpoint_signing_key.clone(),
+                coordinator_verifying_key: cfg.coordinator_verifying_key.clone(),
+                content_key: cfg.content_key.clone(),
                 hostname: direct.hostname.clone(),
                 auto_accept_firewall: direct.auto_accept_firewall,
-                self_endpoint_id: self_endpoint_id.to_string(),
-                paths: paths.clone(),
-                firewall,
-                dns: Arc::new(ArcSwap::from_pointee(dns)),
-                seed_peers: seed_peers.clone(),
+                self_endpoint_id: cfg.self_endpoint_id.to_string(),
+                paths: cfg.paths.clone(),
+                firewall: cfg.firewall.clone(),
+                dns: Arc::new(ArcSwap::from_pointee(cfg.dns.clone())),
                 coordinator_endpoint_id: direct.coordinator_endpoint_id.clone(),
                 change_hook: Mutex::new(None),
-                relay_config,
-                relay_runtime,
+                relay_config: cfg.relay_config.clone(),
+                relay_runtime: cfg.relay_runtime.clone(),
                 relay_publish: tokio::sync::Mutex::new(()),
-                kick_lock: tokio::sync::Mutex::new(()),
-                rebuild_order: Mutex::default(),
-                live_events: tokio_util::sync::CancellationToken::new(),
+                published: tokio::sync::watch::Sender::new(SystemTime::now()),
+                reached: Mutex::default(),
+                content_requests: Arc::default(),
+                signing: tokio::sync::Mutex::new(()),
+                stopping: tokio_util::sync::CancellationToken::new(),
             }),
         };
 
-        if direct.coordinator && direct.doc_ticket.is_none() && direct.namespace_id.is_none() {
+        if replica.created_ticket.is_some() {
             membership.publish_genesis(&direct.genesis).await?;
         }
         membership.rebuild_from_doc().await?;
@@ -536,30 +591,49 @@ impl DocsMembership {
         // hold a valid record for this endpoint. This keeps self membership
         // available before first sync without overwriting a re-issued record
         // on coordinator restart.
-        if membership.current_record(self_endpoint_id).is_none() {
+        if membership.current_record(cfg.self_endpoint_id).is_none() {
             membership
                 .write_member_record(&direct.self_record)
                 .await
                 .context("publish admitted self record")?;
             membership.rebuild_from_doc().await?;
         }
+        if direct.coordinator
+            && let Err(error) = membership.repair().await
+        {
+            tracing::warn!(?error, "repair membership");
+        }
+        Ok((membership, replica))
+    }
+
+    /// Returns the membership, the ticket if the document is new, and the
+    /// document's namespace.
+    pub async fn bootstrap(
+        cfg: DocsBootstrap<'_>,
+    ) -> anyhow::Result<(Self, Option<String>, String)> {
+        let (membership, replica) = Self::open(&cfg).await?;
+        if let Err(e) = membership.apply_pending_kicks().await {
+            tracing::warn!(?e, "apply pending kicks");
+        }
+        let DocsBootstrap {
+            routes,
+            acl,
+            auth,
+            policy,
+            ..
+        } = cfg;
         membership.project_runtime(&auth, &routes, &acl, &policy);
         if let Err(e) = membership.sync_firewall_policy().await {
             tracing::debug!(?e, "initial firewall policy sync");
         }
-        if let Err(e) = membership.apply_pending_kicks().await {
-            tracing::warn!(?e, "apply pending kicks");
-        }
+        let events = replica.doc.subscribe().await.context("subscribe doc")?;
 
         // Weak, so an idle task keeps nothing alive; cancelled at shutdown,
         // so the membership is released without waiting for iroh-docs to end
         // the event stream.
         let bg = membership.downgrade();
-        let cancel = membership.inner.live_events.clone();
-        let routes_bg = routes.clone();
-        let acl_bg = acl.clone();
-        let auth_bg = auth.clone();
-        let policy_bg = policy.clone();
+        let cancel = membership.inner.stopping.clone();
+        let content_requests = membership.content_requests();
         tokio::spawn(async move {
             let mut kick_tick = tokio::time::interval(std::time::Duration::from_secs(5));
             tokio::pin!(events);
@@ -568,6 +642,15 @@ impl DocsMembership {
                     biased;
                     _ = cancel.cancelled() => break,
                     ev = events.next() => {
+                        if let Some(Ok(LiveEvent::SyncFinished(sync))) = &ev
+                            && let Some(bg) = bg.upgrade()
+                        {
+                            if sync.result.is_ok() {
+                                bg.note_sync(&sync.peer, sync.started);
+                            }
+                            // One that failed may have brought entries as well.
+                            bg.inner.content_requests.ask(sync.peer);
+                        }
                         match ev {
                             Some(Ok(LiveEvent::InsertLocal { .. }))
                             | Some(Ok(LiveEvent::InsertRemote { .. }))
@@ -575,19 +658,9 @@ impl DocsMembership {
                             | Some(Ok(LiveEvent::PendingContentReady))
                             | Some(Ok(LiveEvent::SyncFinished(_))) => {
                                 let Some(bg) = bg.upgrade() else { break };
-                                let resync = async {
-                                    if let Err(e) = bg.rebuild_from_doc().await {
-                                        tracing::debug!(?e, "docs membership rebuild");
-                                        return;
-                                    }
-                                    bg.project_runtime(&auth_bg, &routes_bg, &acl_bg, &policy_bg);
-                                    if let Err(e) = bg.sync_firewall_policy().await {
-                                        tracing::debug!(?e, "docs firewall policy sync");
-                                    }
-                                };
                                 tokio::select! {
                                     _ = cancel.cancelled() => break,
-                                    () = resync => {}
+                                    () = bg.resync(&auth, &routes, &acl, &policy) => {}
                                 }
                             }
                             Some(Ok(LiveEvent::NeighborUp(pk))) => {
@@ -603,6 +676,13 @@ impl DocsMembership {
                             None => break,
                         }
                     }
+                    () = content_requests.fetched() => {
+                        let Some(bg) = bg.upgrade() else { break };
+                        tokio::select! {
+                            _ = cancel.cancelled() => break,
+                            () = bg.resync(&auth, &routes, &acl, &policy) => {}
+                        }
+                    }
                     _ = kick_tick.tick() => {
                         let Some(bg) = bg.upgrade() else { break };
                         tokio::select! {
@@ -614,7 +694,32 @@ impl DocsMembership {
             }
         });
 
-        Ok((membership, created_ticket, namespace_str))
+        // Last: the connection hook refuses to sync with a peer until
+        // membership is projected, and nobody asks again.
+        replica
+            .doc
+            .start_sync(replica.ticket_peers)
+            .await
+            .context("start syncing the membership document")?;
+        Ok((membership, replica.created_ticket, replica.namespace))
+    }
+
+    /// Applies what the document now says, here and to the rest of the node.
+    async fn resync(
+        &self,
+        auth: &AuthCache,
+        routes: &RoutingTable,
+        acl: &AclEngine,
+        policy: &tunnet_common::policy::PolicyBundle,
+    ) {
+        if let Err(e) = self.rebuild_from_doc().await {
+            tracing::debug!(?e, "docs membership rebuild");
+            return;
+        }
+        self.project_runtime(auth, routes, acl, policy);
+        if let Err(e) = self.sync_firewall_policy().await {
+            tracing::debug!(?e, "docs firewall policy sync");
+        }
     }
 
     pub async fn publish_genesis(&self, genesis: &Genesis) -> anyhow::Result<()> {
@@ -626,19 +731,8 @@ impl DocsMembership {
         }
         set_json(&self.inner.doc, self.inner.author, genesis_key(), genesis).await?;
 
-        let epoch = if let Some(sk) = &self.inner.coordinator_signing_key {
-            sign_epoch(
-                sk,
-                EpochRecord {
-                    network_epoch: 0,
-                    sig: String::new(),
-                },
-            )?
-        } else {
-            anyhow::bail!("coordinator signing key required to publish genesis");
-        };
-        set_json(&self.inner.doc, self.inner.author, epoch_key(), &epoch).await?;
-        self.inner.network_epoch.store(0, Ordering::Relaxed);
+        self.publish_epoch(0).await?;
+        self.inner.applied.lock().epoch = 0;
 
         set_str(
             &self.inner.doc,
@@ -656,11 +750,7 @@ impl DocsMembership {
     }
 
     fn issue_grant(&self, endpoint_id: &str, role: MemberRole) -> anyhow::Result<NetworkGrant> {
-        self.issue_grant_at_epoch(
-            endpoint_id,
-            role,
-            self.inner.network_epoch.load(Ordering::Relaxed),
-        )
+        self.issue_grant_at_epoch(endpoint_id, role, self.network_epoch())
     }
 
     fn issue_grant_at_epoch(
@@ -724,12 +814,50 @@ impl DocsMembership {
         .await
     }
 
+    /// Runs `change` while no other admission, removal or repair is under way, so that
+    /// nothing is signed at an epoch that another change is ending.
+    ///
+    /// Ends with the node: iroh-docs never answers a request that is still
+    /// queued when it shuts down, and whoever waits here would wait forever.
+    async fn sign_exclusively<T>(
+        &self,
+        change: impl Future<Output = anyhow::Result<T>>,
+    ) -> anyhow::Result<T> {
+        let change = async {
+            let _signing = self.inner.signing.lock().await;
+            change.await
+        };
+        tokio::select! {
+            biased;
+            () = self.inner.stopping.cancelled() => anyhow::bail!("the node is stopping"),
+            changed = change => changed,
+        }
+    }
+
     /// Coordinator admits a joiner: issue grant + signed member record.
-    /// Runtime projections (AuthCache, routes, seeds) are rebuilt by the caller.
+    /// Runtime projections (AuthCache, routes) are rebuilt by the caller.
     pub async fn admit_peer(
         &self,
         entry: &MembershipEntry,
     ) -> anyhow::Result<(NetworkGrant, String, SignedMemberRecord)> {
+        self.sign_exclusively(self.admit(entry)).await
+    }
+
+    async fn admit(
+        &self,
+        entry: &MembershipEntry,
+    ) -> anyhow::Result<(NetworkGrant, String, SignedMemberRecord)> {
+        // Whoever decided on this admission may not have known of a removal.
+        anyhow::ensure!(
+            !self
+                .inner
+                .applied
+                .lock()
+                .revoked
+                .contains(&entry.endpoint_id),
+            "{} was removed from the network",
+            entry.endpoint_id
+        );
         let grant = self.issue_grant(
             &entry.endpoint_id,
             if entry.coordinator {
@@ -740,22 +868,23 @@ impl DocsMembership {
         )?;
         let sequence = self
             .inner
-            .members
+            .applied
             .lock()
+            .members
             .get(&entry.endpoint_id)
             .map_or(1, |m| m.record.sequence.saturating_add(1));
         let record = self.build_record(entry, grant.clone(), sequence)?;
         self.write_member_record(&record).await?;
-        let mut members = self.inner.members.lock();
-        members.insert(
-            entry.endpoint_id.clone(),
-            StoredMember {
-                record: record.clone(),
-                ssh_host_key: entry.ssh_host_key.clone(),
-            },
-        );
-        self.inner.left_out.lock().remove(&entry.endpoint_id);
-        drop(members);
+        self.change_membership(|applied| {
+            applied.members.insert(
+                entry.endpoint_id.clone(),
+                StoredMember {
+                    record: record.clone(),
+                    ssh_host_key: entry.ssh_host_key.clone(),
+                },
+            );
+            applied.left_out.remove(&entry.endpoint_id);
+        });
         Ok((grant, self.inner.content_key.clone(), record))
     }
 
@@ -780,13 +909,18 @@ impl DocsMembership {
         &self,
         entry: &MembershipEntry,
     ) -> anyhow::Result<crate::direct::join::JoinAdmission> {
-        if self.inner.members.lock().get(&entry.endpoint_id).is_none() {
-            anyhow::bail!("member record not published yet");
-        }
+        anyhow::ensure!(
+            self.inner
+                .applied
+                .lock()
+                .members
+                .contains_key(&entry.endpoint_id),
+            "member record not published yet"
+        );
         self.publish_admission(entry.clone()).await
     }
 
-    /// Rebuild AuthCache, routes, ACL, and seed peers from authoritative membership.
+    /// Rebuild AuthCache, routes, and ACL from authoritative membership.
     pub fn project_runtime(
         &self,
         auth: &AuthCache,
@@ -802,7 +936,6 @@ impl DocsMembership {
         }
         self.evict_revoked_from_auth(auth);
         self.apply_to_routes(routes, acl, policy);
-        self.refresh_seed_peers();
     }
 
     /// Publish endpoint-owned SSH metadata without coordinator authority.
@@ -812,10 +945,7 @@ impl DocsMembership {
             anyhow::bail!("SSH host key is empty");
         }
         anyhow::ensure!(
-            self.inner
-                .members
-                .lock()
-                .contains_key(&self.inner.self_endpoint_id),
+            self.current_record(&self.inner.self_endpoint_id).is_some(),
             "cannot publish SSH metadata without current membership"
         );
         let mut last_sequence = 0;
@@ -851,9 +981,11 @@ impl DocsMembership {
             &record,
         )
         .await?;
-        if let Some(member) = self.inner.members.lock().get_mut(&record.endpoint_id) {
-            member.ssh_host_key = Some(key.to_string());
-        }
+        self.change_membership(|applied| {
+            if let Some(member) = applied.members.get_mut(&record.endpoint_id) {
+                member.ssh_host_key = Some(key.to_string());
+            }
+        });
         Ok(())
     }
 
@@ -868,8 +1000,9 @@ impl DocsMembership {
             tracing::warn!(%error, "persist adopted network grant");
         }
         *current = record.clone();
-        drop(current);
+        // Before the lock is released, so that an older grant is never sent last.
         self.inner.grant_tx.send_replace(Some(record.grant.clone()));
+        drop(current);
         tracing::info!(
             network = %self.inner.network_name,
             epoch = record.grant.network_epoch,
@@ -888,13 +1021,16 @@ impl DocsMembership {
     /// revocations, re-issues grants and member records at the new epoch for
     /// everyone else who is admitted (including the coordinator and members
     /// left out by an address clash), then publishes the new epoch record.
+    /// Writes nothing unless every id is a full endpoint id.
     pub async fn kick_peers(&self, endpoint_ids: &[String]) -> anyhow::Result<()> {
-        let _kick = self.inner.kick_lock.lock().await;
-        let mut targets: Vec<&str> = endpoint_ids
+        self.sign_exclusively(self.remove(endpoint_ids)).await
+    }
+
+    async fn remove(&self, endpoint_ids: &[String]) -> anyhow::Result<()> {
+        let mut targets = endpoint_ids
             .iter()
-            .map(String::as_str)
-            .filter(|id| !id.is_empty())
-            .collect();
+            .map(|id| canonical_endpoint_id(id))
+            .collect::<anyhow::Result<Vec<String>>>()?;
         targets.sort_unstable();
         targets.dedup();
         if targets.is_empty() {
@@ -905,18 +1041,14 @@ impl DocsMembership {
             anyhow::bail!("coordinator signing key not configured");
         };
 
-        let new_epoch = self
-            .inner
-            .network_epoch
-            .load(Ordering::Relaxed)
-            .saturating_add(1);
-        let kicked_set: HashSet<&str> = targets.iter().copied().collect();
+        let new_epoch = self.network_epoch().saturating_add(1);
+        let kicked_set: HashSet<&str> = targets.iter().map(String::as_str).collect();
 
         for endpoint_id in &targets {
             let revocation = sign_revocation(
                 sk,
                 Revocation {
-                    endpoint_id: (*endpoint_id).to_string(),
+                    endpoint_id: endpoint_id.clone(),
                     network_epoch: new_epoch,
                     reason: "kicked".into(),
                     sig: String::new(),
@@ -931,79 +1063,168 @@ impl DocsMembership {
             .await?;
         }
 
-        let existing_revoked = self.inner.revoked.lock().clone();
-        let survivors: Vec<SignedMemberRecord> = self
-            .current_records()
-            .into_values()
-            .filter(|record| {
-                record.status != "kicked"
-                    && !existing_revoked.contains(&record.endpoint_id)
-                    && !kicked_set.contains(record.endpoint_id.as_str())
-            })
-            .collect();
+        let survivors: Vec<SignedMemberRecord> = {
+            let applied = self.inner.applied.lock();
+            applied
+                .records()
+                .filter(|record| {
+                    record.status != "kicked"
+                        && !applied.revoked.contains(&record.endpoint_id)
+                        && !kicked_set.contains(record.endpoint_id.as_str())
+                })
+                .cloned()
+                .collect()
+        };
 
         // Publish re-issued survivor records before bumping meta/epoch so
         // peers that sync records first already hold valid new-epoch grants.
         let mut reissued = Vec::with_capacity(survivors.len());
         for survivor in survivors {
-            let grant =
-                self.issue_grant_at_epoch(&survivor.endpoint_id, survivor.grant.role, new_epoch)?;
-            let record = sign_member_record(
-                sk,
-                SignedMemberRecord {
-                    sequence: survivor.sequence.saturating_add(1),
-                    grant,
-                    ..survivor
-                },
-            )?;
-            self.write_member_record(&record).await?;
+            let record = self.reissue_record(survivor, new_epoch).await?;
             reissued.push(record);
         }
 
-        let epoch = sign_epoch(
-            sk,
-            EpochRecord {
-                network_epoch: new_epoch,
-                sig: String::new(),
-            },
-        )?;
-        set_json(&self.inner.doc, self.inner.author, epoch_key(), &epoch).await?;
-        self.inner.network_epoch.store(new_epoch, Ordering::Relaxed);
+        self.publish_epoch(new_epoch).await?;
 
-        {
-            let mut revoked = self.inner.revoked.lock();
-            for endpoint_id in &targets {
-                revoked.insert((*endpoint_id).to_string());
-            }
-        }
         let new_self_record = reissued
             .iter()
             .find(|record| record.endpoint_id == self.inner.self_endpoint_id)
             .cloned();
-        {
-            let mut members = self.inner.members.lock();
-            let mut left_out = self.inner.left_out.lock();
-            for endpoint_id in &targets {
-                members.remove(*endpoint_id);
-                left_out.remove(*endpoint_id);
+        self.change_membership(|applied| {
+            applied.epoch = applied.epoch.max(new_epoch);
+            for endpoint_id in targets {
+                applied.members.remove(&endpoint_id);
+                applied.left_out.remove(&endpoint_id);
+                applied.revoked.insert(endpoint_id);
             }
             for record in reissued {
-                if let Some(member) = members.get_mut(&record.endpoint_id) {
-                    member.record = record;
-                } else if let Some(member) = left_out.get_mut(&record.endpoint_id) {
-                    member.record = record;
+                if let Some(current) = applied.record_mut(&record.endpoint_id) {
+                    *current = record;
                 }
             }
-        }
+        });
         if let Some(record) = new_self_record {
             self.adopt_self_record(&record);
         }
+        self.expect_everyone_to_sync();
         Ok(())
+    }
+
+    /// Signs and publishes the successor of `record`, at `epoch`.
+    async fn reissue_record(
+        &self,
+        record: SignedMemberRecord,
+        epoch: u64,
+    ) -> anyhow::Result<SignedMemberRecord> {
+        let Some(sk) = &self.inner.coordinator_signing_key else {
+            anyhow::bail!("coordinator signing key not configured");
+        };
+        let grant = self.issue_grant_at_epoch(&record.endpoint_id, record.grant.role, epoch)?;
+        let record = sign_member_record(
+            sk,
+            SignedMemberRecord {
+                sequence: record.sequence.saturating_add(1),
+                grant,
+                ..record
+            },
+        )?;
+        self.write_member_record(&record).await?;
+        Ok(record)
+    }
+
+    async fn publish_epoch(&self, network_epoch: u64) -> anyhow::Result<()> {
+        let Some(sk) = &self.inner.coordinator_signing_key else {
+            anyhow::bail!("coordinator signing key not configured");
+        };
+        let epoch = EpochRecord {
+            network_epoch,
+            sig: String::new(),
+        };
+        let epoch = sign_epoch(sk, epoch)?;
+        set_json(&self.inner.doc, self.inner.author, epoch_key(), &epoch).await
+    }
+
+    /// Completes what past removals left undone: signs a new record for
+    /// everyone genuinely admitted whose newest one is below the epoch, and
+    /// publishes the epoch of a removal that stopped half-way.
+    ///
+    /// Only on what the local store held before syncing. A store restored from
+    /// an old backup receives an epoch and the revocations that go with it in
+    /// any order, and would bring back the people they removed.
+    async fn repair(&self) -> anyhow::Result<()> {
+        self.sign_exclusively(async {
+            let unread = self.unread_revocations().await?;
+            if unread > 0 {
+                tracing::warn!(
+                    network = %self.inner.network_name,
+                    unread,
+                    "own revocations cannot be read; members left behind by a removal stay out"
+                );
+                return Ok(());
+            }
+            let coordinator = verifying_key_from_hex(&self.inner.coordinator_verifying_key)
+                .context("coordinator verifying key")?;
+            let genesis = self.genesis().context("missing genesis")?;
+            let unfinished = self
+                .derive_membership(&genesis, &coordinator)
+                .await?
+                .unfinished_removal();
+            for peer in &unfinished.doubtful {
+                tracing::warn!(
+                    network = %self.inner.network_name,
+                    %peer,
+                    "a member may have been removed: a removal by part of an id may have \
+                     deleted theirs; they stay out until they are admitted again"
+                );
+            }
+            if unfinished.left_behind.is_empty() && unfinished.epoch_is_published {
+                return Ok(());
+            }
+            for record in unfinished.left_behind {
+                let record = self.reissue_record(record, unfinished.epoch).await?;
+                tracing::info!(
+                    network = %self.inner.network_name,
+                    peer = %record.endpoint_id,
+                    epoch = unfinished.epoch,
+                    "signed a new record for a member left behind by a removal"
+                );
+            }
+            if !unfinished.epoch_is_published {
+                self.publish_epoch(unfinished.epoch).await?;
+            }
+            self.rebuild_from_doc().await
+        })
+        .await
+    }
+
+    /// How many entries that this node filed as a revocation do not prove one.
+    /// Those of other authors do not count: any member can file one.
+    async fn unread_revocations(&self) -> anyhow::Result<usize> {
+        let coordinator = verifying_key_from_hex(&self.inner.coordinator_verifying_key)
+            .context("coordinator verifying key")?;
+        let mut unread = 0;
+        self.inner
+            .reader
+            .visit(
+                Query::author(self.inner.author).key_prefix(REVOCATIONS_PREFIX),
+                |_| Ok(true),
+                |_, content| {
+                    let read = content.and_then(|content| {
+                        let revocation: Revocation = parse_content(content)?;
+                        verify_revocation(&coordinator, &revocation)
+                            .map_err(EntryRejection::Unverified)
+                    });
+                    unread += usize::from(read.is_err());
+                    read
+                },
+            )
+            .await?;
+        Ok(unread)
     }
 
     /// Derives membership from the document and applies it.
     pub async fn rebuild_from_doc(&self) -> anyhow::Result<()> {
-        let started_before = self.inner.rebuild_order.lock().last_started;
+        let started_before = self.inner.applied.lock().order.last_started;
         while !self.try_rebuild(started_before).await? {}
         Ok(())
     }
@@ -1012,12 +1233,50 @@ impl DocsMembership {
     /// numbered `started_before` was the latest to have started, or newer.
     ///
     /// What a rebuild applies depends on what the node held when it began, so
-    /// it applies nothing if another one has changed that in the meantime.
+    /// it applies nothing if that has changed in the meantime.
     async fn try_rebuild(&self, started_before: u64) -> anyhow::Result<bool> {
-        let (rebuild, applied_at_start) = {
-            let mut order = self.inner.rebuild_order.lock();
+        let read = self.read_membership().await?;
+        Ok(self.apply_membership(read, started_before))
+    }
+
+    /// What a rebuild starts from.
+    fn held(&self) -> HeldMembership {
+        let applied = self.inner.applied.lock();
+        HeldMembership {
+            epoch: applied.epoch,
+            revoked: applied.revoked.clone(),
+            records: applied
+                .records()
+                .map(|record| (record.endpoint_id.clone(), record.clone()))
+                .collect(),
+        }
+    }
+
+    async fn derive_membership<'a>(
+        &self,
+        genesis: &'a Genesis,
+        coordinator: &'a VerifyingKey,
+    ) -> anyhow::Result<MembershipDerivation<'a>> {
+        let mut derivation =
+            MembershipDerivation::new(genesis, coordinator, Timestamp::now(), self.held());
+        for query in membership_entries() {
+            self.inner
+                .reader
+                .visit(
+                    query,
+                    |key| EntryKey::parse(key).map(|key| !matches!(key, EntryKey::Metadata(_))),
+                    |key, content| derivation.add(key, content),
+                )
+                .await?;
+        }
+        Ok(derivation)
+    }
+
+    async fn read_membership(&self) -> anyhow::Result<ReadMembership> {
+        let (rebuild, changes_at_start) = {
+            let order = &mut self.inner.applied.lock().order;
             order.last_started += 1;
-            (order.last_started, order.last_applied)
+            (order.last_started, order.changes)
         };
         let coord_vk = verifying_key_from_hex(&self.inner.coordinator_verifying_key)
             .context("coordinator verifying key")?;
@@ -1050,25 +1309,7 @@ impl DocsMembership {
 
         self.refresh_relay_config(&coord_vk).await?;
 
-        let held = HeldMembership {
-            epoch: self.inner.network_epoch.load(Ordering::Relaxed),
-            revoked: self.inner.revoked.lock().clone(),
-            records: self.current_records(),
-        };
-        let mut derivation = MembershipDerivation::new(&genesis, &coord_vk, Timestamp::now(), held);
-        for query in [
-            Query::all().key_exact(epoch_key()),
-            Query::all().key_prefix(REVOCATIONS_PREFIX),
-            Query::all().key_prefix(PEERS_PREFIX),
-        ] {
-            reader
-                .visit(
-                    query,
-                    |key| EntryKey::parse(key).map(|key| !matches!(key, EntryKey::Metadata(_))),
-                    |key, content| derivation.add(key, content),
-                )
-                .await?;
-        }
+        let derivation = self.derive_membership(&genesis, &coord_vk).await?;
         let EffectiveMembership {
             epoch,
             revoked,
@@ -1108,12 +1349,7 @@ impl DocsMembership {
             )
             .await?;
 
-        let own_id = &self.inner.self_endpoint_id;
-        let adopted_self = records
-            .get(own_id)
-            .or_else(|| left_out.get(own_id).map(|member| &member.record))
-            .cloned();
-        let map: HashMap<String, StoredMember> = records
+        let members = records
             .into_iter()
             .map(|(endpoint_id, record)| {
                 let ssh_host_key = metadata.remove(&endpoint_id).map(|m| m.ssh_host_key);
@@ -1124,25 +1360,37 @@ impl DocsMembership {
                 (endpoint_id, member)
             })
             .collect();
-        let mut order = self.inner.rebuild_order.lock();
-        if order.last_applied != applied_at_start {
-            return Ok(order.last_applied > started_before);
+        Ok(ReadMembership {
+            rebuild,
+            changes_at_start,
+            epoch,
+            revoked,
+            members,
+            left_out,
+        })
+    }
+
+    /// See [`Self::try_rebuild`].
+    fn apply_membership(&self, read: ReadMembership, started_before: u64) -> bool {
+        let mut applied = self.inner.applied.lock();
+        if applied.order.changes != read.changes_at_start {
+            return applied.order.last_applied > started_before;
         }
-        order.last_applied = rebuild;
-        let known_clashes = {
-            let mut members = self.inner.members.lock();
-            *members = map;
-            std::mem::replace(&mut *self.inner.left_out.lock(), left_out.clone())
-        };
-        self.log_new_clashes(&known_clashes, &left_out);
-        *self.inner.revoked.lock() = revoked;
-        if epoch > 0 {
-            self.inner.network_epoch.store(epoch, Ordering::Relaxed);
+        applied.order.changes += 1;
+        applied.order.last_applied = read.rebuild;
+        applied.members = read.members;
+        applied.revoked = read.revoked;
+        if read.epoch > 0 {
+            applied.epoch = read.epoch;
         }
-        if let Some(record) = adopted_self {
+        let known_clashes = std::mem::replace(&mut applied.left_out, read.left_out.clone());
+        let own_record = applied.record(&self.inner.self_endpoint_id).cloned();
+        drop(applied);
+        self.log_new_clashes(&known_clashes, &read.left_out);
+        if let Some(record) = own_record {
             self.adopt_self_record(&record);
         }
-        Ok(true)
+        true
     }
 
     fn log_new_clashes(
@@ -1177,7 +1425,7 @@ impl DocsMembership {
         self.inner.relay_config.read().signed().cloned()
     }
 
-    async fn refresh_relay_config(&self, vk: &ed25519_dalek::VerifyingKey) -> anyhow::Result<()> {
+    async fn refresh_relay_config(&self, vk: &VerifyingKey) -> anyhow::Result<()> {
         let mut known = self.inner.relay_config.read().clone();
         let mut newer = None;
         self.inner
@@ -1306,23 +1554,74 @@ impl DocsMembership {
         }
     }
 
-    /// Keep Grant AUTH seed dials in sync with verified membership.
-    pub fn refresh_seed_peers(&self) {
-        let mut seeds: Vec<String> = self
-            .snapshot_members()
-            .into_iter()
-            .map(|m| m.endpoint_id)
-            .filter(|id| id != &self.inner.self_endpoint_id)
-            .collect();
-        if let Some(coord) = &self.inner.coordinator_endpoint_id
-            && coord != &self.inner.self_endpoint_id
-            && !seeds.iter().any(|s| s == coord)
-        {
-            seeds.push(coord.clone());
+    /// The endpoints this node keeps itself authenticated with: everyone
+    /// admitted, whether or not a clash left them out.
+    pub fn peers(&self) -> Vec<String> {
+        let mut peers: HashSet<String> = {
+            let applied = self.inner.applied.lock();
+            let admitted = applied.records().map(|record| record.endpoint_id.clone());
+            admitted.collect()
+        };
+        peers.extend(self.inner.coordinator_endpoint_id.clone());
+        peers.remove(&self.inner.self_endpoint_id);
+        peers.into_iter().collect()
+    }
+
+    fn expect_everyone_to_sync(&self) {
+        let mut reached = self.inner.reached.lock();
+        reached.clear();
+        self.inner.published.send_replace(SystemTime::now());
+    }
+
+    /// Changes whenever [`Self::awaits_sync`] holds for every peer again.
+    pub(crate) fn subscribe_published(&self) -> tokio::sync::watch::Receiver<SystemTime> {
+        self.inner.published.subscribe()
+    }
+
+    /// Whether this node is the coordinator and `peer` may lack something it
+    /// published.
+    pub(crate) fn awaits_sync(&self, peer: &str) -> bool {
+        self.inner.coordinator_signing_key.is_some() && !self.inner.reached.lock().contains(peer)
+    }
+
+    /// A sync with `peer` that began at `started` has completed.
+    fn note_sync(&self, peer: &EndpointId, started: SystemTime) {
+        let mut reached = self.inner.reached.lock();
+        let published = *self.inner.published.borrow();
+        // Otherwise a clock set back would have every peer synced over and
+        // over until it catches up.
+        let clock_was_set_back = SystemTime::now() < published;
+        if started >= published || clock_was_set_back {
+            reached.insert(peer.to_string());
         }
-        seeds.sort();
-        seeds.dedup();
-        *self.inner.seed_peers.lock() = seeds;
+    }
+
+    pub(super) fn content_requests(&self) -> Arc<ContentRequests> {
+        self.inner.content_requests.clone()
+    }
+
+    pub(super) fn coordinator(&self) -> Option<EndpointId> {
+        self.inner.coordinator_endpoint_id.as_ref()?.parse().ok()
+    }
+
+    pub(super) fn blobs(&self) -> FsStore {
+        self.inner.reader.blobs().clone()
+    }
+
+    /// Content that decides who is a member, and that this node holds only the
+    /// entries of.
+    pub(super) async fn missing_content(&self) -> anyhow::Result<Vec<iroh_blobs::Hash>> {
+        self.inner
+            .reader
+            .missing(membership_entries(), decides_membership)
+            .await
+    }
+
+    /// Syncs the document with `peers`. iroh-docs adds the few it remembers,
+    /// and never tries again those that do not answer.
+    pub(crate) async fn sync_with(&self, peers: Vec<EndpointId>) -> anyhow::Result<()> {
+        let peers = peers.into_iter().map(EndpointAddr::new).collect();
+        self.inner.doc.start_sync(peers).await
     }
 
     pub fn set_dns(&self, dns: DnsConfig) {
@@ -1339,9 +1638,16 @@ impl DocsMembership {
             return Ok(());
         }
         let kicks: Vec<String> = serde_json::from_slice(&std::fs::read(&kick_path)?)?;
+        let (kicks, invalid): (Vec<String>, Vec<String>) = kicks
+            .into_iter()
+            .partition(|id| canonical_endpoint_id(id).is_ok());
+        for peer in invalid {
+            tracing::warn!(%peer, "dropping a queued removal that names no full endpoint id");
+        }
         self.kick_peers(&kicks).await?;
         let _ = std::fs::remove_file(&kick_path);
-        Ok(())
+        // Gives an address that a removal freed to the member left out of it.
+        self.rebuild_from_doc().await
     }
 
     pub async fn sync_firewall_policy(&self) -> anyhow::Result<()> {
@@ -1502,9 +1808,10 @@ async fn set_content(
 
 impl crate::direct::join::JoinPublisher for DocsMembership {
     fn snapshot(&self) -> crate::direct::authority::JoinSnapshot {
+        let applied = self.inner.applied.lock();
         crate::direct::authority::JoinSnapshot {
-            members: self.snapshot_members(),
-            revoked: self.revoked_snapshot(),
+            members: applied.members.values().map(StoredMember::entry).collect(),
+            revoked: applied.revoked.clone(),
         }
     }
 
@@ -1525,7 +1832,463 @@ impl crate::direct::join::JoinPublisher for DocsMembership {
 
 #[cfg(test)]
 mod tests {
+    use iroh::Endpoint;
+    use iroh::address_lookup::memory::MemoryLookup;
+    use iroh::protocol::Router;
+    use iroh_blobs::BlobsProtocol;
+
     use super::*;
+    use crate::acl::SelfIdentity;
+    use crate::direct::addrplan::select_peer_cidr;
+    use crate::direct::grants::{
+        GENESIS_SCHEMA_VERSION, generate_coordinator_keypair, sign_genesis,
+    };
+    use crate::direct::missing_content::fetch_missing_content;
+    use crate::identity::AgentIdentity;
+
+    /// A coordinator whose membership was only opened: it has no background
+    /// task, so nothing but the test changes what it holds.
+    struct OpenedCoordinator {
+        _state_dir: tempfile::TempDir,
+        endpoint: Endpoint,
+        lookup: MemoryLookup,
+        docs: DocsMembership,
+        genesis: Genesis,
+    }
+
+    impl OpenedCoordinator {
+        async fn new() -> Self {
+            Self::open_following(None).await
+        }
+
+        /// Takes `coordinator` for the one to ask, as any other member would.
+        async fn open_following(coordinator: Option<EndpointId>) -> Self {
+            let state_dir = tempfile::tempdir().unwrap();
+            let paths = StatePaths::from_dir(state_dir.path().to_path_buf());
+            paths.ensure().unwrap();
+            let identity = AgentIdentity::generate();
+            let self_id = identity.endpoint_id_hex();
+            let (sk, vk) = generate_coordinator_keypair();
+            let now = Timestamp::now();
+            let network_id = Uuid::new_v4();
+            let genesis = Genesis {
+                schema_version: GENESIS_SCHEMA_VERSION,
+                network_id,
+                network_name: "home".into(),
+                coordinator_endpoint_id: self_id.clone(),
+                coordinator_verifying_key: hex::encode(vk.to_bytes()),
+                address_plan: select_peer_cidr(&[], &[]).unwrap(),
+                created_at: now,
+                sig: String::new(),
+            };
+            let genesis = sign_genesis(&sk, genesis).unwrap();
+            let grant = NetworkGrant {
+                network_id,
+                endpoint_id: self_id.clone(),
+                role: MemberRole::Coordinator,
+                network_epoch: 0,
+                issued_at: now,
+                expires_at: grant_expiry(now).unwrap(),
+                content_key: String::new(),
+                sig: String::new(),
+            };
+            let self_record = SignedMemberRecord {
+                schema_version: MEMBER_SCHEMA_VERSION,
+                network_id,
+                endpoint_id: self_id.clone(),
+                hostname: "coordinator".into(),
+                ipv4: address(&genesis, 1),
+                tags: vec![],
+                status: default_active(),
+                sequence: 1,
+                joined_at: now,
+                grant: sign_grant(&sk, grant).unwrap(),
+                endpoint_sig: String::new(),
+                coordinator: true,
+            };
+            let direct = DirectState {
+                network_name: genesis.network_name.clone(),
+                join_secret: String::new(),
+                topic_hash: String::new(),
+                network_id,
+                coordinator: true,
+                open: false,
+                hostname: "coordinator".into(),
+                coordinator_endpoint_id: Some(
+                    coordinator.map_or_else(|| self_id.clone(), |id| id.to_string()),
+                ),
+                coordinator_verifying_key: Some(genesis.coordinator_verifying_key.clone()),
+                network_epoch: 0,
+                genesis: genesis.clone(),
+                self_record: sign_member_record(&sk, self_record).unwrap(),
+                doc_ticket: None,
+                namespace_id: None,
+                coordinator_signing_key: None,
+                network_grant: None,
+                content_key: None,
+                auto_accept_firewall: false,
+                created_at: now,
+            };
+
+            let lookup = MemoryLookup::new();
+            let endpoint = Endpoint::builder(iroh::endpoint::presets::Minimal)
+                .secret_key(iroh::SecretKey::from_bytes(&identity.secret_bytes))
+                .address_lookup(lookup.clone())
+                .bind()
+                .await
+                .unwrap();
+            let blobs_dir = paths.blobs_dir();
+            std::fs::create_dir_all(&blobs_dir).unwrap();
+            let blobs = FsStore::load(&blobs_dir).await.unwrap();
+            let gossip = Gossip::builder().spawn(endpoint.clone());
+            let docs = Docs::memory()
+                .spawn(endpoint.clone(), (*blobs).clone(), gossip.clone())
+                .await
+                .unwrap();
+            let routes = RoutingTable::new();
+            let acl = AclEngine::new(
+                SelfIdentity {
+                    endpoint_hex: self_id.clone(),
+                    ip: direct.self_record.ipv4,
+                    tags: vec![],
+                    network: direct.network_name.clone(),
+                },
+                routes.clone(),
+                Default::default(),
+            );
+            let (docs, _) = DocsMembership::open(&DocsBootstrap {
+                docs,
+                gossip,
+                paths: &paths,
+                direct: &direct,
+                self_endpoint_id: &self_id,
+                coordinator_signing_key: Some(sk),
+                endpoint_signing_key: identity.signing_key.clone(),
+                coordinator_verifying_key: genesis.coordinator_verifying_key.clone(),
+                content_key: String::new(),
+                blobs,
+                routes,
+                acl,
+                auth: AuthCache::new(),
+                policy: Default::default(),
+                firewall: None,
+                dns: DnsConfig::default(),
+                relay_config: Arc::new(parking_lot::RwLock::new(KnownRelayConfig::Unpublished)),
+                relay_runtime: None,
+            })
+            .await
+            .unwrap();
+            Self {
+                _state_dir: state_dir,
+                endpoint,
+                lookup,
+                docs,
+                genesis,
+            }
+        }
+
+        async fn admit(&self, hostname: &str, host: u32) -> String {
+            let endpoint_id = AgentIdentity::generate().endpoint_id_hex();
+            self.admit_endpoint(&endpoint_id, hostname, host).await;
+            endpoint_id
+        }
+
+        async fn admit_endpoint(&self, endpoint_id: &str, hostname: &str, host: u32) {
+            let entry = MembershipEntry {
+                endpoint_id: endpoint_id.into(),
+                hostname: hostname.into(),
+                ipv4: address(&self.genesis, host),
+                tags: vec![],
+                joined_at: Timestamp::now(),
+                coordinator: false,
+                status: default_active(),
+                ssh_host_key: None,
+            };
+            self.docs.admit_peer(&entry).await.unwrap();
+        }
+
+        fn is_member(&self, endpoint_id: &str) -> bool {
+            self.docs
+                .inner
+                .applied
+                .lock()
+                .members
+                .contains_key(endpoint_id)
+        }
+    }
+
+    /// Runs on its own thread and runtime, because threads that wait for each
+    /// other would also keep a runtime from ending and a timeout from firing.
+    fn within_a_minute(what: &str, test: impl AsyncFnOnce() + Send + 'static) {
+        let (done, finished) = std::sync::mpsc::channel();
+        let running = std::thread::spawn(move || {
+            tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(8)
+                .enable_all()
+                .build()
+                .unwrap()
+                .block_on(test());
+            done.send(()).unwrap();
+        });
+        match finished.recv_timeout(std::time::Duration::from_secs(60)) {
+            Ok(()) => running.join().unwrap(),
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => panic!("{what} never ended"),
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                std::panic::resume_unwind(running.join().unwrap_err())
+            }
+        }
+    }
+
+    #[test]
+    fn rebuilds_and_removals_do_not_wait_for_each_other_forever() {
+        within_a_minute("rebuilds during removals", async || {
+            let coordinator = OpenedCoordinator::new().await;
+            let removals = 50;
+            let stop = tokio_util::sync::CancellationToken::new();
+            let mut rebuilding = tokio::task::JoinSet::new();
+            for _ in 0..4 {
+                let docs = coordinator.docs.clone();
+                let stop = stop.clone();
+                rebuilding.spawn(async move {
+                    while !stop.is_cancelled() {
+                        docs.rebuild_from_doc().await.unwrap();
+                    }
+                });
+            }
+            // A rebuild spends nearly all its time in the document. These only
+            // do what it does before that, so that they meet every removal.
+            for _ in 0..3 {
+                let docs = coordinator.docs.clone();
+                let stop = stop.clone();
+                rebuilding.spawn(async move {
+                    while !stop.is_cancelled() {
+                        docs.held();
+                        tokio::task::yield_now().await;
+                    }
+                });
+            }
+            for seed in 0..removals {
+                let docs = coordinator.docs.clone();
+                let target = endpoint(seed).to_string();
+                tokio::spawn(async move { docs.kick_peer(&target).await })
+                    .await
+                    .unwrap()
+                    .unwrap();
+            }
+            stop.cancel();
+            while let Some(ended) = rebuilding.join_next().await {
+                ended.unwrap();
+            }
+            assert_eq!(coordinator.docs.network_epoch(), u64::from(removals));
+        });
+    }
+
+    #[tokio::test]
+    async fn an_older_rebuild_does_not_undo_a_repair() {
+        let coordinator = OpenedCoordinator::new().await;
+        let docs = &coordinator.docs;
+        let alice = coordinator.admit("alice", 2).await;
+        docs.publish_epoch(1).await.unwrap();
+        docs.rebuild_from_doc().await.unwrap();
+        assert!(!coordinator.is_member(&alice));
+        let older = docs.read_membership().await.unwrap();
+
+        docs.repair().await.unwrap();
+        docs.apply_membership(older, 0);
+
+        assert!(coordinator.is_member(&alice));
+        assert_eq!(docs.network_epoch(), 1);
+    }
+
+    #[tokio::test]
+    async fn missing_content_needs_no_other_sync_when_the_first_attempt_fails() {
+        let node = OpenedCoordinator::new().await;
+        let content = b"a statement about someone";
+        let peer_dir = tempfile::tempdir().unwrap();
+        let peer_blobs = FsStore::load(peer_dir.path()).await.unwrap();
+        let hash = peer_blobs.add_bytes(&content[..]).await.unwrap().hash;
+        let peer = Endpoint::builder(iroh::endpoint::presets::Minimal)
+            .bind()
+            .await
+            .unwrap();
+        let router = Router::builder(peer.clone())
+            .accept(iroh_blobs::ALPN, BlobsProtocol::new(&peer_blobs, None))
+            .spawn();
+        node.admit_endpoint(&peer.id().to_string(), "peer", 2).await;
+        let inner = &node.docs.inner;
+        inner
+            .doc
+            .set_hash(
+                inner.author,
+                format!("{REVOCATIONS_PREFIX}{}", endpoint(7)),
+                hash,
+                content.len() as u64,
+            )
+            .await
+            .unwrap();
+        assert_eq!(node.docs.missing_content().await.unwrap(), [hash]);
+
+        // What one completed sync leaves behind.
+        inner.content_requests.ask(peer.id());
+        let give_an_address_later = async {
+            // Not needed to pass: it lets the first attempt fail.
+            tokio::time::sleep(std::time::Duration::from_secs(4)).await;
+            assert!(!node.docs.blobs().has(hash).await.unwrap());
+            node.lookup.add_endpoint_info(peer.addr());
+            inner.content_requests.fetched().await;
+        };
+        tokio::select! {
+            () = fetch_missing_content(node.endpoint.clone(), node.docs.downgrade()) => {
+                panic!("stopped fetching while the membership is in use")
+            }
+            fetched = tokio::time::timeout(
+                std::time::Duration::from_secs(90),
+                give_an_address_later,
+            ) => fetched.expect("the content must be fetched"),
+        }
+
+        assert!(node.docs.missing_content().await.unwrap().is_empty());
+        router.shutdown().await.unwrap();
+    }
+
+    /// Resets the first request on a connection that stays open, as iroh-blobs
+    /// does when its store is busy, and serves every later connection.
+    #[derive(Debug, Clone)]
+    struct FailsOnce {
+        blobs: BlobsProtocol,
+        failed: Arc<std::sync::atomic::AtomicBool>,
+    }
+
+    impl ProtocolHandler for FailsOnce {
+        async fn accept(
+            &self,
+            conn: iroh::endpoint::Connection,
+        ) -> Result<(), iroh::protocol::AcceptError> {
+            if self.failed.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                return self.blobs.accept(conn).await;
+            }
+            let (mut send, _recv) = conn.accept_bi().await?;
+            send.reset(3u32.into()).unwrap();
+            conn.closed().await;
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn a_coordinator_that_fails_to_answer_is_asked_again() {
+        let content = b"a statement about someone";
+        let dir = tempfile::tempdir().unwrap();
+        let blobs = FsStore::load(dir.path()).await.unwrap();
+        let hash = blobs.add_bytes(&content[..]).await.unwrap().hash;
+        let failed = Arc::<std::sync::atomic::AtomicBool>::default();
+        let coordinator = Endpoint::builder(iroh::endpoint::presets::Minimal)
+            .bind()
+            .await
+            .unwrap();
+        let fails_once = FailsOnce {
+            blobs: BlobsProtocol::new(&blobs, None),
+            failed: failed.clone(),
+        };
+        let router = Router::builder(coordinator.clone())
+            .accept(iroh_blobs::ALPN, fails_once)
+            .spawn();
+        let node = OpenedCoordinator::open_following(Some(coordinator.id())).await;
+        node.lookup.add_endpoint_info(coordinator.addr());
+        let inner = &node.docs.inner;
+        let key = format!("{REVOCATIONS_PREFIX}{}", endpoint(7));
+        inner
+            .doc
+            .set_hash(inner.author, key, hash, content.len() as u64)
+            .await
+            .unwrap();
+
+        // What one completed sync leaves behind.
+        inner.content_requests.ask(coordinator.id());
+        tokio::select! {
+            () = fetch_missing_content(node.endpoint.clone(), node.docs.downgrade()) => {
+                panic!("stopped fetching while the membership is in use")
+            }
+            fetched = tokio::time::timeout(
+                std::time::Duration::from_secs(90),
+                inner.content_requests.fetched(),
+            ) => fetched.expect("the content must be fetched"),
+        }
+
+        assert!(failed.load(std::sync::atomic::Ordering::SeqCst));
+        assert!(node.docs.blobs().has(hash).await.unwrap());
+        router.shutdown().await.unwrap();
+    }
+
+    fn address(genesis: &Genesis, host: u32) -> Ipv4Addr {
+        Ipv4Addr::from(u32::from(genesis.address_plan.peer_cidr.network()) + host)
+    }
+
+    #[tokio::test]
+    async fn an_older_rebuild_does_not_undo_an_admission() {
+        let coordinator = OpenedCoordinator::new().await;
+        let older = coordinator.docs.read_membership().await.unwrap();
+
+        let alice = coordinator.admit("alice", 2).await;
+        coordinator.docs.apply_membership(older, 0);
+
+        assert!(coordinator.is_member(&alice));
+        coordinator.docs.rebuild_from_doc().await.unwrap();
+        assert!(coordinator.is_member(&alice));
+    }
+
+    #[tokio::test]
+    async fn a_peer_is_reached_by_a_sync_that_began_after_the_last_removal() {
+        let coordinator = OpenedCoordinator::new().await;
+        let docs = &coordinator.docs;
+        let peer = endpoint(7);
+        let awaits_sync = || docs.awaits_sync(&peer.to_string());
+        assert!(awaits_sync());
+        let before_removal = SystemTime::now();
+        docs.note_sync(&peer, before_removal);
+        assert!(!awaits_sync());
+
+        let alice = coordinator.admit("alice", 2).await;
+        assert!(!awaits_sync());
+        docs.kick_peer(&alice).await.unwrap();
+        assert!(awaits_sync());
+        docs.note_sync(&peer, before_removal);
+        assert!(awaits_sync());
+        docs.note_sync(&peer, SystemTime::now());
+        assert!(!awaits_sync());
+    }
+
+    #[tokio::test]
+    async fn waiting_for_another_change_ends_when_the_node_stops() {
+        let coordinator = OpenedCoordinator::new().await;
+        let docs = &coordinator.docs;
+        let alice = endpoint(7).to_string();
+        let never_ends = docs.sign_exclusively(std::future::pending::<anyhow::Result<()>>());
+        let mut never_ends = std::pin::pin!(never_ends);
+        assert!(futures_util::poll!(&mut never_ends).is_pending());
+        let mut removal = std::pin::pin!(docs.kick_peer(&alice));
+        assert!(futures_util::poll!(&mut removal).is_pending());
+
+        docs.stop();
+
+        assert!(removal.await.is_err());
+        assert!(never_ends.await.is_err());
+    }
+
+    #[tokio::test]
+    async fn an_older_rebuild_does_not_undo_a_removal() {
+        let coordinator = OpenedCoordinator::new().await;
+        let alice = coordinator.admit("alice", 2).await;
+        let bob = coordinator.admit("bob", 3).await;
+        let older = coordinator.docs.read_membership().await.unwrap();
+
+        coordinator.docs.kick_peer(&alice).await.unwrap();
+        coordinator.docs.apply_membership(older, 0);
+
+        assert!(!coordinator.is_member(&alice));
+        assert!(coordinator.docs.revoked_snapshot().contains(&alice));
+        let bobs = coordinator.docs.current_record(&bob).unwrap();
+        assert_eq!(bobs.grant.network_epoch, 1);
+    }
 
     fn endpoint(seed: u8) -> EndpointId {
         let sk = SigningKey::from_bytes(&[seed; 32]);

@@ -34,6 +34,7 @@ pub mod join;
 pub mod mdns;
 #[cfg(feature = "direct")]
 pub mod membership;
+mod missing_content;
 #[cfg(feature = "direct")]
 pub mod policy_docs;
 #[cfg(feature = "direct")]
@@ -55,8 +56,8 @@ pub use admin::queue_kick;
 pub use antispoof::{SpoofTracker, source_matches_peer};
 #[cfg(feature = "direct")]
 pub use auth::{
-    AUTH_ALPN, AuthCache, AuthServerContext, DirectAuthHook, SharedAuthServerContext,
-    build_auth_server_context, run_auth_client, run_auth_server,
+    AUTH_ALPN, AuthCache, AuthClientError, AuthServerContext, CLOSE_GRANT_REFUSED, DirectAuthHook,
+    SharedAuthServerContext, build_auth_server_context, run_auth_client, run_auth_server,
 };
 #[cfg(feature = "direct")]
 pub use authority::{DirectAuthority, JoinDecision, JoinSnapshot, PendingJoin};

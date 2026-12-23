@@ -1,10 +1,12 @@
 //! The only way membership code reads content from the shared document.
 
+use std::collections::HashSet;
 use std::time::{Duration, Instant};
 
 use anyhow::Context;
 use bytes::Bytes;
 use futures_util::StreamExt;
+use iroh_blobs::Hash;
 use iroh_blobs::api::blobs::BlobStatus;
 use iroh_blobs::store::fs::FsStore;
 use iroh_docs::api::Doc;
@@ -52,9 +54,8 @@ impl DocumentReader {
             let entry = entry.context("read membership document entry")?;
             let outcome = match select(entry.key()) {
                 Ok(true) => match self.content(&entry).await? {
-                    Some(Ok(content)) => visit(entry.key(), Ok(&content)),
-                    Some(Err(rejection)) => visit(entry.key(), Err(rejection)),
-                    None => continue,
+                    Ok(content) => visit(entry.key(), Ok(&content)),
+                    Err(rejection) => visit(entry.key(), Err(rejection)),
                 },
                 Ok(false) => continue,
                 Err(rejection) => Err(rejection),
@@ -80,13 +81,42 @@ impl DocumentReader {
         .await
     }
 
-    /// `None` while the content has not fully arrived; the docs event for its
-    /// arrival triggers another read. The length claimed by the entry is its
-    /// writer's choice, so only the size known to the blob store counts.
-    async fn content(
+    /// The content that entries matching `queries` lack, if `select` accepts
+    /// their key.
+    pub(super) async fn missing(
         &self,
-        entry: &Entry,
-    ) -> anyhow::Result<Option<Result<Bytes, EntryRejection>>> {
+        queries: impl IntoIterator<Item = Query>,
+        select: impl Fn(&[u8]) -> bool,
+    ) -> anyhow::Result<Vec<Hash>> {
+        let mut missing = HashSet::new();
+        for query in queries {
+            let entries = self
+                .doc
+                .get_many(query)
+                .await
+                .context("query membership document")?;
+            tokio::pin!(entries);
+            while let Some(entry) = entries.next().await {
+                let entry = entry.context("read membership document entry")?;
+                // An honest writer states the real length.
+                if select(entry.key())
+                    && entry.content_len() <= MAX_CONTENT_LEN
+                    && matches!(self.content(&entry).await?, Err(EntryRejection::NotArrived))
+                {
+                    missing.insert(entry.content_hash());
+                }
+            }
+        }
+        Ok(missing.into_iter().collect())
+    }
+
+    pub(super) fn blobs(&self) -> &FsStore {
+        &self.blobs
+    }
+
+    /// The length claimed by the entry is its writer's choice, so only the size
+    /// known to the blob store counts.
+    async fn content(&self, entry: &Entry) -> anyhow::Result<Result<Bytes, EntryRejection>> {
         let hash = entry.content_hash();
         let status = self
             .blobs
@@ -95,7 +125,7 @@ impl DocumentReader {
             .context("query membership entry content")?;
         match status {
             BlobStatus::Complete { size } if size > MAX_CONTENT_LEN => {
-                Ok(Some(Err(EntryRejection::Oversized)))
+                Ok(Err(EntryRejection::Oversized))
             }
             BlobStatus::Complete { .. } => {
                 // Any member can have junk stored here, and a power loss can
@@ -104,16 +134,21 @@ impl DocumentReader {
                     tracing::debug!(%hash, %error, "membership entry content is unreadable");
                     EntryRejection::Unreadable
                 });
-                Ok(Some(content))
+                Ok(content)
             }
+            // The docs event for its arrival triggers another read.
             BlobStatus::NotFound | BlobStatus::Partial { .. } => {
-                tracing::debug!(%hash, "membership entry content has not arrived yet");
-                Ok(None)
+                Ok(Err(EntryRejection::NotArrived))
             }
         }
     }
 
     fn log_skipped(&self, key: &[u8], rejection: &EntryRejection) {
+        if matches!(rejection, EntryRejection::NotArrived) {
+            let key = &key[..key.len().min(MAX_LOGGED_KEY)];
+            tracing::debug!(key = %key.escape_ascii(), "membership entry content has not arrived yet");
+            return;
+        }
         if let Some(suppressed) = self.skip_log.admit(Instant::now()) {
             let key = &key[..key.len().min(MAX_LOGGED_KEY)];
             tracing::warn!(

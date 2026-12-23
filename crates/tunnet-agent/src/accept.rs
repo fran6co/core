@@ -25,8 +25,9 @@ use tunnet_common::ws::ClientMsg;
 use tunnet_common::{SEND_ALPN, TUNNEL_ALPN};
 use tunnet_core::Docs;
 use tunnet_core::direct::{
-    AUTH_ALPN, AuthCache, CONNECT_ALPN, DOCS_ALPN, DirectAuthority, DocsMembership, FirewallEngine,
-    GOSSIP_ALPN, JOIN_ALPN, SharedAuthServerContext, SpoofTracker, run_auth_server,
+    AUTH_ALPN, AuthCache, CLOSE_GRANT_REFUSED, CONNECT_ALPN, DOCS_ALPN, DirectAuthority,
+    DocsMembership, FirewallEngine, GOSSIP_ALPN, JOIN_ALPN, SharedAuthServerContext, SpoofTracker,
+    run_auth_server,
 };
 use tunnet_core::stream::{StreamHandler, StreamProtocolHandler, TUNNEL_STREAM_ALPN};
 use tunnet_core::{AclEngine, ConnPool, RoutingTable, SendManager, StatePaths};
@@ -254,7 +255,7 @@ impl ProtocolHandler for AuthHandler {
             Ok(Ok(_)) => {}
             Ok(Err(e)) => {
                 tracing::debug!(?e, "direct auth handshake failed");
-                conn.close(401u32.into(), b"auth_failed");
+                conn.close(CLOSE_GRANT_REFUSED.into(), b"auth_failed");
             }
             Err(_) => {
                 tracing::debug!(peer = %conn.remote_id(), "direct auth handshake timed out");
