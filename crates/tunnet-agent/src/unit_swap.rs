@@ -5,6 +5,8 @@
 //! update is recorded, the complete previous version is saved. A daemon that
 //! starts and finds the record can then always restore it.
 
+use std::fs::File;
+use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 
 use anyhow::Result;
@@ -57,8 +59,8 @@ impl Step {
                 replace_program(from, &host.install_dir.join(program))?;
             }
             Self::Restore(program) => {
-                let saved = previous.join(program);
-                if saved.is_file() {
+                if !is_restored(host, program)? {
+                    let saved = previous.join(program);
                     replace_program(&saved, &host.install_dir.join(program))?;
                 }
             }
@@ -98,22 +100,51 @@ pub(crate) fn activate(host: &UpdateHost, payload: &Path, pending: PendingUpdate
     let Err(error) = activated else {
         return Ok(());
     };
-    // Without a record, no installed file was touched.
-    let restored = if host.paths.update_pending_file().exists() {
+    let undone = if host.paths.update_pending_file().exists() {
         restoration().iter().try_for_each(|step| step.run(host))
     } else {
+        // Without a record, no installed file was touched.
+        drop_previous(&host.paths);
         Ok(())
     };
     // The update worker stopped the service before it called this.
     #[cfg(windows)]
     let _ = host.restart_service();
-    Err(match restored {
+    Err(match undone {
         Ok(()) => error.context("Core activation failed; the previous version is still installed"),
-        Err(restore_error) => error.context(format!(
-            "Core activation failed; the next start restores the previous version, because \
-             restoring it now failed too: {restore_error:#}"
+        Err(undo_error) => error.context(format!(
+            "Core activation failed, and so did undoing it, which the next start tries again: \
+             {undo_error:#}"
         )),
     })
+}
+
+/// Whether the installed program is the saved one. A program that was not
+/// installed before the update has nothing to be restored.
+fn is_restored(host: &UpdateHost, program: &str) -> Result<bool> {
+    let saved = host.paths.update_previous_dir().join(program);
+    Ok(!saved.is_file() || is_same_file(&saved, &host.install_dir.join(program))?)
+}
+
+/// Compares contents. A missing file is not the same as any other.
+fn is_same_file(a: &Path, b: &Path) -> Result<bool> {
+    if !a.is_file() || !b.is_file() || a.metadata()?.len() != b.metadata()?.len() {
+        return Ok(false);
+    }
+    let mut a = BufReader::new(File::open(a)?);
+    let mut b = BufReader::new(File::open(b)?);
+    loop {
+        let (left, right) = (a.fill_buf()?, b.fill_buf()?);
+        let n = left.len().min(right.len());
+        if left[..n] != right[..n] {
+            return Ok(false);
+        }
+        if n == 0 {
+            return Ok(left.len() == right.len());
+        }
+        a.consume(n);
+        b.consume(n);
+    }
 }
 
 pub(crate) fn forget_pending(paths: &StatePaths) -> Result<()> {
