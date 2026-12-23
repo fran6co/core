@@ -107,4 +107,16 @@ mod tests {
                 .is_err()
         );
     }
+
+    #[test]
+    fn a_command_still_running_after_the_wait_counts_as_accepted() {
+        // It fails in the end, so success can only come from not waiting for it.
+        let command = ServiceCommand::new("sh", ["-c", "sleep 1; exit 1"]);
+        let started = Instant::now();
+
+        command.run_within(Duration::from_millis(100)).unwrap();
+
+        assert!(started.elapsed() < Duration::from_secs(1));
+        assert!(command.run_within(COMMAND_WAIT).is_err());
+    }
 }
