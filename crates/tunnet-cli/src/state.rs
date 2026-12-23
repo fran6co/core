@@ -68,19 +68,32 @@ impl DirectState {
 }
 
 impl PersistedState {
-    pub fn try_load(paths: &StatePaths) -> anyhow::Result<Option<Self>> {
-        let path = paths.state_file();
-        if !path.is_file() {
-            return Ok(None);
-        }
-        let bytes = std::fs::read(&path)?;
-        Ok(Some(serde_json::from_slice(&bytes)?))
-    }
-
     pub fn mode(&self) -> &'static str {
         match self {
             PersistedState::Managed(_) => "Managed",
             PersistedState::Direct { .. } => "Direct",
+        }
+    }
+}
+
+/// What this account can tell about the daemon's state from its file.
+pub enum LocalState {
+    Missing,
+    /// Only administrators may read it. It holds the content key of a Direct
+    /// network.
+    Unreadable,
+    Known(PersistedState),
+}
+
+impl LocalState {
+    pub fn read(paths: &StatePaths) -> anyhow::Result<Self> {
+        match std::fs::read(paths.state_file()) {
+            Ok(state) => Ok(Self::Known(serde_json::from_slice(&state)?)),
+            Err(error) => match error.kind() {
+                std::io::ErrorKind::NotFound => Ok(Self::Missing),
+                std::io::ErrorKind::PermissionDenied => Ok(Self::Unreadable),
+                _ => Err(error.into()),
+            },
         }
     }
 }

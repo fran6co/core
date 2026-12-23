@@ -1,13 +1,15 @@
 //! Rich CLI subcommands that talk to the running agent over IPC.
 
-use crate::state::{PersistedState, StatePaths};
+use crate::state::{LocalState, PersistedState, StatePaths};
 use anyhow::Context;
 use clap::Args;
 use tunnet_client::{
     ApiErrorCode, NetworkSummary, NodeSummary, PeerSummary, PingEvent, PingLost, PingProbe,
     PingSummary, TunnetClient, format_api_error,
 };
-use tunnet_common::local_api::{ServeStartRequest, TunnelStartRequest, ValidateConfigRequest};
+use tunnet_common::local_api::{
+    NodeModeApi, ServeStartRequest, TunnelStartRequest, ValidateConfigRequest,
+};
 
 use crate::output::{self, Output};
 
@@ -217,35 +219,22 @@ pub async fn run_status(args: StatusArgs) -> anyhow::Result<()> {
     let client = TunnetClient::connect();
     let daemon_up = tunnet_client::endpoint_reachable(client.path()).await;
 
-    let Some(persisted) = PersistedState::try_load(&paths)? else {
-        if out.json {
-            return out.print_json(&serde_json::json!({
-                "connected": false,
-                "daemon_running": daemon_up,
-                "service": {
-                    "installed": service.installed,
-                    "active": service.active,
-                    "state": service.state,
-                },
-            }));
-        }
-        print_system_header(&out, daemon_up);
-        out.writeln(format!("  network    {}", out.dim("not connected")));
-        print_daemon_lines(&out, daemon_up, &service);
-        if daemon_up {
-            out.writeln(out.dim(IDLE_HINT));
-        } else {
-            out.writeln(out.dim(
-                "  Start the daemon with `tunnet service start` (or `tunnetd` for foreground).",
-            ));
-        }
-        return Ok(());
-    };
+    let state = LocalState::read(&paths)?;
+    if matches!(state, LocalState::Missing) {
+        return print_unconnected(&out, daemon_up, &service);
+    }
 
-    let mode = persisted.mode();
     if daemon_up {
         match client.node().await {
             Ok(node) => {
+                let mode = match (&state, &node.mode) {
+                    (LocalState::Known(persisted), _) => persisted.mode(),
+                    (_, NodeModeApi::Direct) => "Direct",
+                    (_, NodeModeApi::Managed) => "Managed",
+                    (_, NodeModeApi::Idle) => {
+                        return print_unconnected(&out, daemon_up, &service);
+                    }
+                };
                 let peers_by_network = if args.peers {
                     fetch_peers_by_network(&client, &node).await?
                 } else {
@@ -286,6 +275,10 @@ pub async fn run_status(args: StatusArgs) -> anyhow::Result<()> {
                 return Ok(());
             }
             Err(e) => {
+                let LocalState::Known(persisted) = &state else {
+                    return Err(e);
+                };
+                let mode = persisted.mode();
                 let msg = e.to_string();
                 if out.json {
                     return out.print_json(&serde_json::json!({
@@ -301,7 +294,7 @@ pub async fn run_status(args: StatusArgs) -> anyhow::Result<()> {
                         },
                     }));
                 }
-                let offline = offline_status(&paths, &persisted);
+                let offline = offline_status(&paths, persisted);
                 out.writeln(format!(
                     "{} {}  {}  {}",
                     out.online_dot(false),
@@ -322,7 +315,28 @@ pub async fn run_status(args: StatusArgs) -> anyhow::Result<()> {
         }
     }
 
-    let offline = offline_status(&paths, &persisted);
+    let LocalState::Known(persisted) = &state else {
+        if out.json {
+            return out.print_json(&serde_json::json!({
+                "connected": null,
+                "daemon_running": false,
+                "service": {
+                    "installed": service.installed,
+                    "active": service.active,
+                    "state": service.state,
+                },
+            }));
+        }
+        print_system_header(&out, false);
+        out.writeln(format!(
+            "  network    {}",
+            out.dim("only administrators can see it while the daemon is stopped")
+        ));
+        print_daemon_lines(&out, false, &service);
+        return Ok(());
+    };
+    let mode = persisted.mode();
+    let offline = offline_status(&paths, persisted);
     if out.json {
         return out.print_json(&serde_json::json!({
             "connected": true,
@@ -342,6 +356,37 @@ pub async fn run_status(args: StatusArgs) -> anyhow::Result<()> {
         }));
     }
     print_offline_status(&out, &offline, mode, &service, &paths.dir);
+    Ok(())
+}
+
+fn print_unconnected(
+    out: &Output,
+    daemon_up: bool,
+    service: &tunnet_service::ServiceProbe,
+) -> anyhow::Result<()> {
+    if out.json {
+        return out.print_json(&serde_json::json!({
+            "connected": false,
+            "daemon_running": daemon_up,
+            "service": {
+                "installed": service.installed,
+                "active": service.active,
+                "state": service.state,
+            },
+        }));
+    }
+    print_system_header(out, daemon_up);
+    out.writeln(format!("  network    {}", out.dim("not connected")));
+    print_daemon_lines(out, daemon_up, service);
+    if daemon_up {
+        out.writeln(out.dim(IDLE_HINT));
+    } else {
+        out.writeln(
+            out.dim(
+                "  Start the daemon with `tunnet service start` (or `tunnetd` for foreground).",
+            ),
+        );
+    }
     Ok(())
 }
 
