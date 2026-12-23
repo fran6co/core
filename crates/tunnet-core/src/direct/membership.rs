@@ -249,8 +249,8 @@ pub struct DocsMembership {
     inner: Arc<DocsInner>,
 }
 
-/// Keeps overlapping rebuilds from undoing each other. Rebuilds are numbered as
-/// they start reading; zero means none.
+/// Keeps a rebuild from undoing what changed since it began to read. Rebuilds
+/// are numbered as they start reading; zero means none.
 ///
 /// Not a lock held while reading: iroh-docs never answers a query that is still
 /// queued when it shuts down, and every later rebuild would then wait forever.
@@ -258,12 +258,14 @@ pub struct DocsMembership {
 struct RebuildOrder {
     last_started: u64,
     last_applied: u64,
+    /// Counts every change to what the node holds, by a rebuild or not.
+    changes: u64,
 }
 
 /// Membership derived from the document, not applied yet.
 struct ReadMembership {
     rebuild: u64,
-    applied_at_start: u64,
+    changes_at_start: u64,
     epoch: u64,
     revoked: HashSet<String>,
     members: HashMap<String, StoredMember>,
@@ -456,6 +458,18 @@ impl DocsMembership {
             .chain(left_out)
             .map(|(id, record)| (id.clone(), record.clone()))
             .collect()
+    }
+
+    /// Changes what the node holds without waiting for a rebuild, and keeps a
+    /// rebuild that read the document earlier from undoing it.
+    fn change_membership(
+        &self,
+        change: impl FnOnce(&mut HashMap<String, StoredMember>, &mut HashMap<String, LeftOutMember>),
+    ) {
+        let mut order = self.inner.rebuild_order.lock();
+        let mut members = self.inner.members.lock();
+        change(&mut members, &mut self.inner.left_out.lock());
+        order.changes += 1;
     }
 
     pub async fn share_write_ticket(&self) -> anyhow::Result<String> {
@@ -761,16 +775,16 @@ impl DocsMembership {
             .map_or(1, |m| m.record.sequence.saturating_add(1));
         let record = self.build_record(entry, grant.clone(), sequence)?;
         self.write_member_record(&record).await?;
-        let mut members = self.inner.members.lock();
-        members.insert(
-            entry.endpoint_id.clone(),
-            StoredMember {
-                record: record.clone(),
-                ssh_host_key: entry.ssh_host_key.clone(),
-            },
-        );
-        self.inner.left_out.lock().remove(&entry.endpoint_id);
-        drop(members);
+        self.change_membership(|members, left_out| {
+            members.insert(
+                entry.endpoint_id.clone(),
+                StoredMember {
+                    record: record.clone(),
+                    ssh_host_key: entry.ssh_host_key.clone(),
+                },
+            );
+            left_out.remove(&entry.endpoint_id);
+        });
         Ok((grant, self.inner.content_key.clone(), record))
     }
 
@@ -863,9 +877,11 @@ impl DocsMembership {
             &record,
         )
         .await?;
-        if let Some(member) = self.inner.members.lock().get_mut(&record.endpoint_id) {
-            member.ssh_host_key = Some(key.to_string());
-        }
+        self.change_membership(|members, _| {
+            if let Some(member) = members.get_mut(&record.endpoint_id) {
+                member.ssh_host_key = Some(key.to_string());
+            }
+        });
         Ok(())
     }
 
@@ -980,22 +996,18 @@ impl DocsMembership {
             },
         )?;
         set_json(&self.inner.doc, self.inner.author, epoch_key(), &epoch).await?;
-        self.inner.network_epoch.store(new_epoch, Ordering::Relaxed);
 
-        {
-            let mut revoked = self.inner.revoked.lock();
-            for endpoint_id in &targets {
-                revoked.insert((*endpoint_id).to_string());
-            }
-        }
         let new_self_record = reissued
             .iter()
             .find(|record| record.endpoint_id == self.inner.self_endpoint_id)
             .cloned();
-        {
-            let mut members = self.inner.members.lock();
-            let mut left_out = self.inner.left_out.lock();
+        self.change_membership(|members, left_out| {
+            self.inner
+                .network_epoch
+                .fetch_max(new_epoch, Ordering::Relaxed);
+            let mut revoked = self.inner.revoked.lock();
             for endpoint_id in &targets {
+                revoked.insert((*endpoint_id).to_string());
                 members.remove(*endpoint_id);
                 left_out.remove(*endpoint_id);
             }
@@ -1006,7 +1018,7 @@ impl DocsMembership {
                     member.record = record;
                 }
             }
-        }
+        });
         if let Some(record) = new_self_record {
             self.adopt_self_record(&record);
         }
@@ -1024,17 +1036,17 @@ impl DocsMembership {
     /// numbered `started_before` was the latest to have started, or newer.
     ///
     /// What a rebuild applies depends on what the node held when it began, so
-    /// it applies nothing if another one has changed that in the meantime.
+    /// it applies nothing if that has changed in the meantime.
     async fn try_rebuild(&self, started_before: u64) -> anyhow::Result<bool> {
         let read = self.read_membership().await?;
         Ok(self.apply_membership(read, started_before))
     }
 
     async fn read_membership(&self) -> anyhow::Result<ReadMembership> {
-        let (rebuild, applied_at_start) = {
+        let (rebuild, changes_at_start) = {
             let mut order = self.inner.rebuild_order.lock();
             order.last_started += 1;
-            (order.last_started, order.last_applied)
+            (order.last_started, order.changes)
         };
         let coord_vk = verifying_key_from_hex(&self.inner.coordinator_verifying_key)
             .context("coordinator verifying key")?;
@@ -1138,7 +1150,7 @@ impl DocsMembership {
             .collect();
         Ok(ReadMembership {
             rebuild,
-            applied_at_start,
+            changes_at_start,
             epoch,
             revoked,
             members,
@@ -1149,9 +1161,10 @@ impl DocsMembership {
     /// See [`Self::try_rebuild`].
     fn apply_membership(&self, read: ReadMembership, started_before: u64) -> bool {
         let mut order = self.inner.rebuild_order.lock();
-        if order.last_applied != read.applied_at_start {
+        if order.changes != read.changes_at_start {
             return order.last_applied > started_before;
         }
+        order.changes += 1;
         order.last_applied = read.rebuild;
         let known_clashes = {
             let mut members = self.inner.members.lock();
