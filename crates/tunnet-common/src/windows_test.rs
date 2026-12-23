@@ -41,8 +41,24 @@ pub fn create_dir(dir: &Path, sddl: &str) {
     assert!(created.unwrap(), "{} exists already", dir.display());
 }
 
-/// Whether the Local API of a daemon answers.
+/// Who owns `path` and who may use it, for the message of a failed assertion.
+pub fn describe(path: &Path) -> String {
+    let entry = crate::windows_security::open_itself(path, Default::default())
+        .and_then(|file| crate::windows_security::look_at(&file));
+    format!("{}: {entry:#x?}", path.display())
+}
+
+/// Whether the Local API of a daemon answers, within a few seconds.
 pub fn daemon_answers() -> bool {
+    let (answer, answered) = std::sync::mpsc::channel();
+    // Reading from a pipe has no time limit of its own.
+    std::thread::spawn(move || answer.send(ask_daemon()));
+    answered
+        .recv_timeout(Duration::from_secs(10))
+        .unwrap_or(false)
+}
+
+fn ask_daemon() -> bool {
     use std::io::{Read, Write};
 
     let pipe = OpenOptions::new()
@@ -59,8 +75,9 @@ pub fn daemon_answers() -> bool {
         && &status == b"HTTP/1.1 200"
 }
 
-/// Waits until a daemon answers or `ended`. Returns whether it answers.
-pub fn wait_for_daemon(mut ended: impl FnMut() -> bool) -> bool {
+/// Waits until a daemon answers or `ended`. Returns whether it answers. Fails
+/// with its `output` if neither happens.
+pub fn wait_for_daemon(mut ended: impl FnMut() -> bool, output: impl Fn() -> String) -> bool {
     let deadline = Instant::now() + Duration::from_secs(120);
     loop {
         if daemon_answers() {
@@ -71,7 +88,8 @@ pub fn wait_for_daemon(mut ended: impl FnMut() -> bool) -> bool {
         }
         assert!(
             Instant::now() < deadline,
-            "the daemon neither answers nor ends"
+            "the daemon neither answers nor ends:\n{}",
+            output()
         );
         std::thread::sleep(Duration::from_millis(100));
     }
@@ -81,9 +99,11 @@ pub fn wait_for_daemon(mut ended: impl FnMut() -> bool) -> bool {
 /// start one take turns.
 pub fn one_daemon_at_a_time() -> std::fs::File {
     let turn = std::env::temp_dir().join("tunnet-test-daemon.lock");
+    // Windows does not lock a file that is open for appending only.
     let turn = OpenOptions::new()
         .create(true)
-        .append(true)
+        .truncate(false)
+        .write(true)
         .open(turn)
         .unwrap();
     turn.lock().unwrap();
@@ -262,19 +282,24 @@ impl AccountProcess {
         let output = std::fs::read(&self.output).unwrap_or_default();
         String::from_utf8_lossy(&output).into_owned()
     }
+
+    /// Ends it if it still runs. Returns what the system said about that.
+    pub fn stop(&self) -> String {
+        if self.exit_code(Duration::ZERO).is_some() {
+            return "it had ended".into();
+        }
+        // The program is a child of the shell that writes its output.
+        let killed = Command::new("taskkill")
+            .args(["/t", "/f", "/pid", &self.id.to_string()])
+            .output();
+        let code = self.exit_code(Duration::from_secs(30));
+        format!("taskkill: {killed:?}, exit code: {code:?}")
+    }
 }
 
 impl Drop for AccountProcess {
     fn drop(&mut self) {
-        if self.exit_code(Duration::ZERO).is_none() {
-            // The program is a child of the shell that writes its output.
-            let _ = Command::new("taskkill")
-                .args(["/t", "/f", "/pid", &self.id.to_string()])
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .status();
-            self.exit_code(Duration::from_secs(30));
-        }
+        self.stop();
     }
 }
 

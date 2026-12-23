@@ -6,10 +6,10 @@ use std::ffi::OsStr;
 use std::fs::File;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use tunnet_common::windows_test::{
-    OrdinaryAccount, create_dir, daemon_answers, one_daemon_at_a_time, program_data,
+    OrdinaryAccount, create_dir, daemon_answers, describe, one_daemon_at_a_time, program_data,
     wait_for_daemon,
 };
 
@@ -29,12 +29,22 @@ enum Start {
     Ended(String),
 }
 
-struct Daemon(Child);
+struct Daemon {
+    process: Child,
+    output: PathBuf,
+}
+
+impl Daemon {
+    /// What it has written so far.
+    fn output(&self) -> String {
+        std::fs::read_to_string(&self.output).unwrap()
+    }
+}
 
 impl Drop for Daemon {
     fn drop(&mut self) {
-        let _ = self.0.kill();
-        let _ = self.0.wait();
+        let _ = self.process.kill();
+        let _ = self.process.wait();
     }
 }
 
@@ -77,11 +87,20 @@ impl Machine {
             .stderr(log)
             .spawn()
             .unwrap();
-        let mut daemon = Daemon(child);
-        if wait_for_daemon(|| daemon.0.try_wait().unwrap().is_some()) {
+        let mut daemon = Daemon {
+            process: child,
+            output,
+        };
+        let mut exit = None;
+        let ended = || {
+            exit = daemon.process.try_wait().unwrap();
+            exit.is_some()
+        };
+        let written = || std::fs::read_to_string(self.dir.path().join("daemon.txt")).unwrap();
+        if wait_for_daemon(ended, written) {
             Start::Up(daemon)
         } else {
-            Start::Ended(std::fs::read_to_string(output).unwrap())
+            Start::Ended(format!("{exit:?}\n{}", daemon.output()))
         }
     }
 
@@ -113,16 +132,36 @@ impl Machine {
 
         let daemon = self.user.start(&program, &args, &env, &home);
 
-        let up = wait_for_daemon(|| daemon.exit_code(Duration::ZERO).is_some());
-        assert!(up, "the daemon ended:\n{}", daemon.output());
+        let up = wait_for_daemon(
+            || daemon.exit_code(Duration::ZERO).is_some(),
+            || daemon.output(),
+        );
+        let exit = daemon.exit_code(Duration::ZERO);
+        assert!(up, "the daemon ended: {exit:?}\n{}", daemon.output());
+        let stopped = daemon.stop();
+        // The next test starts another one.
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while daemon_answers() {
+            assert!(Instant::now() < deadline, "it still answers. {stopped}");
+            std::thread::sleep(Duration::from_millis(100));
+        }
     }
 
-    fn can_add_to(&self, dir: &Path) -> bool {
-        self.user.act(|| {
-            let file = std::fs::write(dir.join("added-by-user"), "").is_ok();
-            let subdirectory = std::fs::create_dir(dir.join("added-by-user-dir")).is_ok();
-            file || subdirectory
-        })
+    /// Fails if the ordinary account can add something to `dir`.
+    fn assert_closed(&self, dir: &Path, daemon: &Daemon) {
+        let (file, subdirectory) = self.user.act(|| {
+            (
+                std::fs::write(dir.join("added-by-user"), ""),
+                std::fs::create_dir(dir.join("added-by-user-dir")),
+            )
+        });
+        assert!(
+            file.is_err() && subdirectory.is_err(),
+            "an ordinary account added a file ({file:?}) or a directory ({subdirectory:?}) to {}\n\
+             daemon:\n{}",
+            describe(dir),
+            daemon.output()
+        );
     }
 }
 
@@ -166,9 +205,15 @@ fn a_rollback_that_an_ordinary_account_planted_is_not_done() {
 
     // The daemon starts a copy of the saved program under this name.
     let ran = update.join("tunnet-rollback-worker.exe").exists();
-    assert!(!ran, "the daemon started the planted program");
-    if let Start::Ended(output) = start {
-        panic!("the daemon ended:\n{output}");
+    match start {
+        Start::Up(daemon) => {
+            let output = daemon.output();
+            assert!(!ran, "the daemon started the planted program:\n{output}");
+        }
+        Start::Ended(output) if ran => {
+            panic!("the daemon started the planted program and ended:\n{output}")
+        }
+        Start::Ended(output) => panic!("the daemon ended:\n{output}"),
     }
 }
 
@@ -177,11 +222,11 @@ fn an_ordinary_account_cannot_add_to_the_state_directory_after_a_start() {
     let Some(machine) = Machine::new() else {
         return;
     };
-    let _daemon = machine.start_up();
+    let daemon = machine.start_up();
     let state_dir = machine.state_dir();
 
-    assert!(!machine.can_add_to(&state_dir), "to the state directory");
-    assert!(!machine.can_add_to(&state_dir.join("ipc")), "to ipc");
+    machine.assert_closed(&state_dir, &daemon);
+    machine.assert_closed(&state_dir.join("ipc"), &daemon);
 }
 
 #[test]
@@ -195,12 +240,18 @@ fn a_daemon_does_not_start_from_the_state_directory_of_an_ordinary_account() {
         .act(|| std::fs::create_dir(&state_dir))
         .unwrap();
 
-    let Start::Ended(output) = machine.start() else {
-        panic!("the daemon started from it");
+    let output = match machine.start() {
+        Start::Ended(output) => output,
+        Start::Up(daemon) => panic!(
+            "the daemon started from {}\ndaemon:\n{}",
+            describe(&state_dir),
+            daemon.output()
+        ),
     };
 
     assert!(output.contains("belongs to"), "{output}");
-    assert_eq!(std::fs::read_dir(&state_dir).unwrap().count(), 0);
+    let made: Vec<_> = std::fs::read_dir(&state_dir).unwrap().collect();
+    assert!(made.is_empty(), "{made:?}\n{output}");
 }
 
 #[test]
@@ -221,13 +272,18 @@ fn entries_of_an_ordinary_account_are_set_aside_at_a_start() {
         }
     });
 
-    let _daemon = machine.start_up();
+    let daemon = machine.start_up();
 
     for path in &planted {
-        assert!(!path.exists(), "{} is still used", path.display());
+        let output = daemon.output();
+        assert!(
+            !path.exists(),
+            "still used: {}\ndaemon:\n{output}",
+            describe(path)
+        );
         // Nothing is deleted.
         let name = path.file_name().unwrap().to_str().unwrap();
-        assert_eq!(files_named(&state_dir, name), ["# planted"]);
+        assert_eq!(files_named(&state_dir, name), ["# planted"], "{output}");
     }
 }
 
@@ -253,6 +309,10 @@ fn a_daemon_of_an_ordinary_account_does_not_take_the_directory_of_the_service() 
 
     machine.start_as_user();
 
-    let taken = machine.state_dir().exists();
-    assert!(!taken, "a service could not be installed any more");
+    let state_dir = machine.state_dir();
+    assert!(
+        !state_dir.exists(),
+        "a service could not be installed any more: {}",
+        describe(&state_dir)
+    );
 }
