@@ -1,8 +1,8 @@
 //! Removes what interrupted imports left in the blob store, which never does so
 //! itself.
 //!
-//! Not on Windows: there an ordinary account may have made the directory first,
-//! and a deletion by path would go wherever that account leads it.
+//! Not on Windows: an application that embeds a node chooses the directory, and
+//! nothing here checks there who else can change it.
 
 use std::io;
 use std::path::Path;
