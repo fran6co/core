@@ -122,10 +122,12 @@ impl CoreUpdater {
             return Err(error);
         }
         self.set(CoreUpdatePhase::Activating, |_| {}).await;
+        let updater = self.clone();
         tokio::spawn(async move {
             let _guard = guard;
             if let Err(error) = activate.await {
                 tracing::error!(?error, "Core activation failed");
+                updater.fail(&error).await;
             }
         });
         Ok(self.status().await)
@@ -204,12 +206,15 @@ impl CoreUpdater {
             check_programs(&host, &staged_manifest(&paths)?).await?;
             let worker = paths.update_staging_dir().join("tunnet-update-worker.exe");
             std::fs::copy(staged_payload(&paths)?.join("tunnetd.exe"), &worker)?;
-            std::process::Command::new(worker)
+            // A worker that succeeds ends this process before it exits itself.
+            let status = tokio::process::Command::new(worker)
                 .arg("--activate-core-update")
                 .arg(paths.root())
                 .arg(std::process::id().to_string())
                 .creation_flags(0x08000000)
-                .spawn()?;
+                .status()
+                .await?;
+            ensure!(status.success(), "the update worker failed ({status})");
             Ok(())
         }
     }
