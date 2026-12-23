@@ -29,10 +29,11 @@ use tunnet_core::direct::grants::{
     sign_member_record, sign_revocation, verify_grant,
 };
 use tunnet_core::direct::{
-    AUTH_ALPN, AuthCache, DOCS_ALPN, DocsBootstrap, DocsMembership, EpochRecord, GOSSIP_ALPN,
-    Genesis, JoinAdmission, KnownRelayConfig, MEMBER_SCHEMA_VERSION, MemberRole, MembershipEntry,
-    NetworkGrant, Revocation, SharedAuthServerContext, SignedMemberRecord,
-    build_auth_server_context, grant_expiry, run_auth_client, run_auth_server,
+    AUTH_ALPN, AuthCache, DOCS_ALPN, DocsBootstrap, DocsMembership, EffectiveRelayPolicy,
+    EpochRecord, GOSSIP_ALPN, Genesis, JoinAdmission, KnownRelayConfig, MEMBER_SCHEMA_VERSION,
+    MemberRole, MembershipEntry, NetworkGrant, Revocation, SharedAuthServerContext,
+    SignedMemberRecord, build_auth_server_context, grant_expiry, run_auth_client, run_auth_server,
+    sign_relay_config,
 };
 use tunnet_core::identity::AgentIdentity;
 use tunnet_core::routing::RoutingTable;
@@ -1311,4 +1312,67 @@ async fn damaged_genuine_entries_keep_what_the_node_knew() {
             .expect("a damaged entry must not stop the rebuild");
         assert_known();
     }
+}
+
+#[tokio::test]
+async fn rejected_relay_configs_are_logged() {
+    let warnings = Warnings::default();
+    let _guard = warnings.capture();
+    let net = SharedDocument::new().await;
+    let (other_sk, _) = generate_coordinator_keypair();
+    let forged = sign_relay_config(
+        &other_sk,
+        net.genesis.network_id,
+        9,
+        EffectiveRelayPolicy::Disabled,
+    )
+    .unwrap();
+    let (_, second_author) = open_as_member(&net.coord).await;
+    for (author, content) in [
+        (net.member_author, b"garbage".to_vec()),
+        (second_author, serde_json::to_vec(&forged).unwrap()),
+    ] {
+        net.doc
+            .set_bytes(author, "config/relays", content)
+            .await
+            .unwrap();
+    }
+
+    net.coord.docs.rebuild_from_doc().await.unwrap();
+
+    assert!(net.coord.docs.relay_config().is_none());
+    let logged = warnings.mentioning("key=config/relays");
+    for reason in ["content does not parse", "relay config signature"] {
+        assert!(
+            logged.iter().any(|line| line.contains(reason)),
+            "no {reason:?} in {logged:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn records_left_behind_by_a_removal_do_not_crowd_out_hostile_entries() {
+    let warnings = Warnings::default();
+    let _guard = warnings.capture();
+    let net = SharedDocument::new().await;
+    // As a joiner does, which leaves an epoch 0 record after any removal.
+    let own_record = format!("peers/{}/record", net.alice.endpoint_id);
+    copy_entry(&net.doc, net.member_author, &own_record, &own_record).await;
+    net.coord
+        .docs
+        .kick_peer(&net.bob.endpoint_id)
+        .await
+        .unwrap();
+    for _ in 0..12 {
+        net.coord.docs.rebuild_from_doc().await.unwrap();
+    }
+    net.doc
+        .set_bytes(net.member_author, "revocations/x", "garbage")
+        .await
+        .unwrap();
+
+    net.coord.docs.rebuild_from_doc().await.unwrap();
+
+    assert_eq!(warnings.mentioning(&own_record), Vec::<String>::new());
+    assert!(!warnings.mentioning("key=revocations/x").is_empty());
 }
