@@ -2,10 +2,13 @@
 
 use std::ffi::c_void;
 use std::fs::File;
+use std::io::{Read, Write};
 use std::os::windows::io::{FromRawHandle, OwnedHandle, RawHandle};
 use std::ptr;
+use std::sync::{Arc, mpsc};
 
 use anyhow::bail;
+use parking_lot::Mutex;
 use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, INVALID_HANDLE_VALUE, LocalFree};
 use windows_sys::Win32::Security::Authorization::ConvertStringSidToSidW;
 use windows_sys::Win32::Security::{EqualSid, GetTokenInformation, TOKEN_USER, TokenUser};
@@ -20,35 +23,82 @@ use windows_sys::Win32::System::RemoteDesktop::{
 use windows_sys::Win32::System::Threading::{
     CREATE_UNICODE_ENVIRONMENT, CreateProcessAsUserW, DeleteProcThreadAttributeList,
     EXTENDED_STARTUPINFO_PRESENT, INFINITE, InitializeProcThreadAttributeList,
-    PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE, PROCESS_INFORMATION, STARTUPINFOEXW,
+    PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE, PROCESS_INFORMATION, STARTUPINFOEXW, TerminateProcess,
     UpdateProcThreadAttribute, WaitForSingleObject,
 };
 
 use super::{LaunchRequest, SessionProcess, child_argv};
 use crate::ssh::account::LocalAccount;
 
-struct ConptyShell {
-    process: HANDLE,
-    thread: HANDLE,
-    hpcon: std::sync::Arc<std::sync::Mutex<Option<HPCON>>>,
-    exited: std::sync::Arc<std::sync::atomic::AtomicBool>,
+/// Ended when dropped.
+pub struct Shell(Arc<OwnedHandle>);
+
+impl Drop for Shell {
+    fn drop(&mut self) {
+        // SAFETY: the handle is open for as long as it is held here.
+        unsafe { TerminateProcess(self.0.as_raw(), 1) };
+    }
 }
 
-unsafe impl Send for ConptyShell {}
-unsafe impl Sync for ConptyShell {}
+/// `None` once the console is closed.
+type Console = Arc<Mutex<Option<HPCON>>>;
 
-impl Drop for ConptyShell {
-    fn drop(&mut self) {
-        self.exited
-            .store(true, std::sync::atomic::Ordering::Relaxed);
-        unsafe {
-            windows_sys::Win32::System::Threading::TerminateProcess(self.process, 1);
-            if let Some(hpcon) = self.hpcon.lock().ok().and_then(|mut g| g.take()) {
-                ClosePseudoConsole(hpcon);
+/// The daemon's side of a console. Its pipes only know blocking calls, so each
+/// has a thread. They end once this is dropped and the shell has ended.
+pub struct Terminal {
+    output: tokio::sync::Mutex<tokio::sync::mpsc::Receiver<Vec<u8>>>,
+    input: mpsc::Sender<Vec<u8>>,
+    console: Console,
+}
+
+impl Terminal {
+    fn new(mut output: File, mut input: File, console: Console) -> Self {
+        let (printed, prints) = tokio::sync::mpsc::channel(256);
+        std::thread::spawn(move || {
+            let mut buf = [0; 16 * 1024];
+            while let Ok(read @ 1..) = output.read(&mut buf) {
+                if printed.blocking_send(buf[..read].to_vec()).is_err() {
+                    break;
+                }
             }
-            CloseHandle(self.thread);
-            CloseHandle(self.process);
+        });
+        let (typed, types) = mpsc::channel::<Vec<u8>>();
+        std::thread::spawn(move || {
+            while let Ok(data) = types.recv() {
+                if input.write_all(&data).is_err() {
+                    break;
+                }
+            }
+        });
+        Self {
+            output: tokio::sync::Mutex::new(prints),
+            input: typed,
+            console,
         }
+    }
+
+    /// `None` once the console is closed.
+    pub async fn read(&self) -> Option<Vec<u8>> {
+        self.output.lock().await.recv().await
+    }
+
+    pub async fn write(&self, data: Vec<u8>) {
+        let _ = self.input.send(data);
+    }
+
+    pub fn resize(&self, cols: u16, rows: u16) {
+        let console = self.console.lock();
+        if let Some(console) = *console {
+            // SAFETY: nobody closes the console while it is locked.
+            unsafe { ResizePseudoConsole(console, size_of_console(cols, rows)) };
+        }
+    }
+}
+
+fn size_of_console(cols: u16, rows: u16) -> COORD {
+    COORD {
+        X: cols.max(1) as i16,
+        Y: rows.max(1) as i16,
     }
 }
 
@@ -92,10 +142,7 @@ fn spawn_conpty(
 ) -> anyhow::Result<SessionProcess> {
     let (input_read, input_write) = anon_pipe()?;
     let (output_read, output_write) = anon_pipe()?;
-    let size = COORD {
-        X: cols.max(1) as i16,
-        Y: rows.max(1) as i16,
-    };
+    let size = size_of_console(cols, rows);
     let mut hpcon: HPCON = 0;
     let hr = unsafe {
         CreatePseudoConsole(
@@ -175,50 +222,29 @@ fn spawn_conpty(
         );
     }
 
-    let reader = unsafe { File::from_raw_handle(output_read.into_raw()) };
-    let writer = unsafe { File::from_raw_handle(input_write.into_raw()) };
-    let (resize_tx, resize_rx) = std::sync::mpsc::channel::<(u16, u16)>();
-    let hpcon_slot = std::sync::Arc::new(std::sync::Mutex::new(Some(hpcon)));
-    let hpcon_for_resize = hpcon_slot.clone();
+    let (output, input, process) = unsafe {
+        CloseHandle(pi.hThread);
+        (
+            File::from_raw_handle(output_read.into_raw()),
+            File::from_raw_handle(input_write.into_raw()),
+            Arc::new(OwnedHandle::from_raw_handle(pi.hProcess as RawHandle)),
+        )
+    };
+    let console = Console::new(Mutex::new(Some(hpcon)));
+    let terminal = Terminal::new(output, input, console.clone());
+    let shell = Shell(process.clone());
+    // Closing the console can wait for its output to be read.
     std::thread::spawn(move || {
-        while let Ok((cols, rows)) = resize_rx.recv() {
-            let Some(hpcon) = hpcon_for_resize.lock().ok().and_then(|g| *g) else {
-                break;
-            };
-            let size = COORD {
-                X: cols.max(1) as i16,
-                Y: rows.max(1) as i16,
-            };
-            unsafe {
-                ResizePseudoConsole(hpcon, size);
-            }
-        }
-    });
-    let hpcon_for_exit = hpcon_slot.clone();
-    let exited = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let exited_flag = exited.clone();
-    let process_bits = pi.hProcess as usize;
-    std::thread::spawn(move || {
-        unsafe {
-            WaitForSingleObject(process_bits as HANDLE, INFINITE);
-        }
-        if exited_flag.load(std::sync::atomic::Ordering::Relaxed) {
-            return;
-        }
-        if let Some(hpcon) = hpcon_for_exit.lock().ok().and_then(|mut g| g.take()) {
+        // SAFETY: both handles are open, and the console is closed only here.
+        unsafe { WaitForSingleObject(process.as_raw(), INFINITE) };
+        let hpcon = console.lock().take();
+        if let Some(hpcon) = hpcon {
             unsafe { ClosePseudoConsole(hpcon) };
         }
     });
     Ok(SessionProcess {
-        reader: Box::new(reader),
-        writer: Box::new(writer),
-        shell: Box::new(ConptyShell {
-            process: pi.hProcess,
-            thread: pi.hThread,
-            hpcon: hpcon_slot,
-            exited,
-        }),
-        resize: Some(resize_tx),
+        terminal,
+        _shell: shell,
     })
 }
 

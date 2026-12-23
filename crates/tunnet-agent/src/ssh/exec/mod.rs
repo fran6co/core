@@ -11,13 +11,14 @@ pub struct LaunchRequest {
     pub command: Option<String>,
 }
 
-use crate::actors::ssh_registry::ShellGuard;
-
+/// A shell and its terminal. Dropping them waits for nothing.
+///
+/// The terminal goes first: a shell that this daemon may not kill still learns
+/// that its terminal is gone.
 pub struct SessionProcess {
-    pub reader: Box<dyn std::io::Read + Send>,
-    pub writer: Box<dyn std::io::Write + Send>,
-    pub shell: ShellGuard,
-    pub resize: Option<std::sync::mpsc::Sender<(u16, u16)>>,
+    pub terminal: Terminal,
+    /// Killed when dropped.
+    pub _shell: Shell,
 }
 
 #[cfg(unix)]
@@ -26,20 +27,10 @@ pub(crate) mod unix;
 mod windows;
 
 #[cfg(unix)]
-pub use unix::{spawn_sftp, spawn_shell};
+pub use unix::{Shell, Terminal, spawn_sftp, spawn_shell};
 
 #[cfg(windows)]
-pub use windows::{spawn_sftp, spawn_shell};
-
-#[cfg(not(any(unix, windows)))]
-pub fn spawn_shell(_: &LaunchRequest) -> anyhow::Result<SessionProcess> {
-    anyhow::bail!("SSH sessions are not supported on this platform");
-}
-
-#[cfg(not(any(unix, windows)))]
-pub fn spawn_sftp(_: &LocalAccount) -> anyhow::Result<tokio::process::Child> {
-    anyhow::bail!("SFTP is not supported on this platform");
-}
+pub use windows::{Shell, Terminal, spawn_sftp, spawn_shell};
 
 pub fn child_argv() -> &'static str {
     "__ssh-session"

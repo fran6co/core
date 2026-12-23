@@ -2,13 +2,12 @@
 
 use std::borrow::Cow;
 use std::collections::HashMap;
-use std::io::{Read, Write};
 use std::net::SocketAddr;
 use std::sync::Arc;
 
-use parking_lot::Mutex;
 use russh::server::{Auth, ChannelOpenHandle, Handler, Msg, Session};
 use russh::{Channel, ChannelId, MethodKind, MethodSet, Pty};
+use tokio::sync::mpsc;
 use tokio_util::sync::{CancellationToken, DropGuard};
 use tunnet_common::ws::ClientMsg;
 use tunnet_core::{AclEngine, ConnPool, RoutingTable, TaskGroup};
@@ -17,25 +16,32 @@ use uuid::Uuid;
 use super::authorize::{
     AuthorizedSession, AuthzFailure, BindingPolicy, CheckState, identify_source,
 };
-use super::exec::{self, LaunchRequest};
+use super::exec::{self, LaunchRequest, SessionProcess};
 use super::listener::SshBinding;
 use super::tee::{
     RecorderTarget, RecordingTee, make_meta, recorder_unavailable, resolve_recorder_target,
 };
-use crate::actors::ssh_registry::{RegisterSession, SessionEnded, SshRegistryActor};
+use crate::actors::ssh_registry::{RegisterSession, SessionEnded, SessionMeta, SshRegistryActor};
 use crate::recorder::RecordingStore;
 
-type PtyInTx = std::sync::mpsc::Sender<Vec<u8>>;
-type PtyResizeTx = std::sync::mpsc::Sender<(u16, u16)>;
-type PtyInMap = HashMap<ChannelId, PtyInTx>;
-type PtyResizeMap = HashMap<ChannelId, PtyResizeTx>;
+/// What a client does to the terminal of its shell.
+enum TerminalInput {
+    Data(Vec<u8>),
+    Size { cols: u16, rows: u16 },
+}
+
+struct OpenShell {
+    input: mpsc::UnboundedSender<TerminalInput>,
+    /// Ends the session when dropped.
+    _end: DropGuard,
+}
 
 #[derive(Clone)]
 pub struct SshServeDeps {
     pub routes: RoutingTable,
     pub acl: AclEngine,
     pub sessions: kameo::actor::ActorRef<SshRegistryActor>,
-    pub cp_tx: Option<tokio::sync::mpsc::Sender<ClientMsg>>,
+    pub cp_tx: Option<mpsc::Sender<ClientMsg>>,
     pub pool: ConnPool,
     pub store: Option<Arc<RecordingStore>>,
     pub signed: Option<crate::managed::ControlClient>,
@@ -53,16 +59,15 @@ pub struct SshHandler {
     pending_reauth_url: Option<String>,
     check_period_secs: u64,
     channels: HashMap<ChannelId, Channel<Msg>>,
-    pty_in: Arc<Mutex<PtyInMap>>,
-    pty_resize: Arc<Mutex<PtyResizeMap>>,
+    /// They end with this handler, which is dropped when its connection ends.
+    shells: HashMap<ChannelId, OpenShell>,
+    /// The same for the SFTP sessions.
+    transfers: HashMap<ChannelId, DropGuard>,
     term: String,
     width: u16,
     height: u16,
     env_vars: Vec<(String, String)>,
     tasks: TaskGroup,
-    /// Cancelled as this handler is dropped, which is when its connection ends.
-    ended: CancellationToken,
-    _end: DropGuard,
 }
 
 impl SshHandler {
@@ -73,7 +78,6 @@ impl SshHandler {
         local_addr: SocketAddr,
         tasks: TaskGroup,
     ) -> Self {
-        let ended = CancellationToken::new();
         Self {
             deps,
             binding,
@@ -83,15 +87,13 @@ impl SshHandler {
             pending_reauth_url: None,
             check_period_secs: 3600,
             channels: HashMap::new(),
-            pty_in: Arc::new(Mutex::new(HashMap::new())),
-            pty_resize: Arc::new(Mutex::new(HashMap::new())),
+            shells: HashMap::new(),
+            transfers: HashMap::new(),
             term: "xterm-256color".into(),
             width: 80,
             height: 24,
             env_vars: Vec::new(),
             tasks,
-            _end: ended.clone().drop_guard(),
-            ended,
         }
     }
 
@@ -245,7 +247,7 @@ impl SshHandler {
             }
         }
 
-        let launched = match exec::spawn_shell(&LaunchRequest {
+        let process = match exec::spawn_shell(&LaunchRequest {
             account: authorized.account.clone(),
             term: self.term.clone(),
             width: self.width,
@@ -277,49 +279,29 @@ impl SshHandler {
             recorded: tee.is_some(),
         });
 
+        let killed = CancellationToken::new();
+        let meta = SessionMeta {
+            id: session_id,
+            peer_hex: authorized.source_endpoint.clone(),
+            target_user: authorized.dest_user.clone(),
+        };
+        let kill = killed.clone().drop_guard();
         let _ = self
             .deps
             .sessions
-            .tell(RegisterSession {
-                id: session_id,
-                peer_hex: authorized.source_endpoint.clone(),
-                target_user: authorized.dest_user.clone(),
-                shell: launched.shell,
-            })
+            .tell(RegisterSession { meta, kill })
             .send()
             .await;
 
-        let (pty_out_tx, mut pty_out_rx) = tokio::sync::mpsc::channel::<Vec<u8>>(256);
-        let (pty_in_tx, pty_in_rx) = std::sync::mpsc::channel::<Vec<u8>>();
-        self.pty_in.lock().insert(channel, pty_in_tx);
-        if let Some(resize) = launched.resize {
-            self.pty_resize.lock().insert(channel, resize);
-        }
-
-        let mut reader = launched.reader;
-        std::thread::spawn(move || {
-            let mut buf = [0u8; 16 * 1024];
-            loop {
-                match reader.read(&mut buf) {
-                    Ok(0) => break,
-                    Ok(n) => {
-                        if pty_out_tx.blocking_send(buf[..n].to_vec()).is_err() {
-                            break;
-                        }
-                    }
-                    Err(_) => break,
-                }
-            }
-        });
-        let mut writer = launched.writer;
-        std::thread::spawn(move || {
-            while let Ok(chunk) = pty_in_rx.recv() {
-                if writer.write_all(&chunk).is_err() {
-                    break;
-                }
-                let _ = writer.flush();
-            }
-        });
+        // Nobody reads it, and russh waits for that.
+        self.channels.remove(&channel);
+        let closed = CancellationToken::new();
+        let (input, mut inputs) = mpsc::unbounded_channel();
+        let open = OpenShell {
+            input,
+            _end: closed.clone().drop_guard(),
+        };
+        self.shells.insert(channel, open);
 
         let handle = session.handle();
         let sessions = self.deps.sessions.clone();
@@ -328,45 +310,48 @@ impl SshHandler {
         let signed = self.deps.signed.clone();
         let acl = self.deps.acl.clone();
         let peer_hex = authorized.source_endpoint.clone();
-        let pty_in = self.pty_in.clone();
-        let pty_resize = self.pty_resize.clone();
         let started = std::time::Instant::now();
-        let ended = self.ended.clone();
 
         self.tasks.spawn_finishing(async move {
             let mut tee = tee;
-            loop {
-                let chunk = tokio::select! {
-                    chunk = pty_out_rx.recv() => chunk,
-                    () = ended.cancelled() => None,
-                };
-                let Some(chunk) = chunk else { break };
-                if let Some(t) = tee.as_mut()
-                    && let Err(e) = t.write_output(&chunk)
-                {
-                    tracing::warn!(?e, "recording write failed");
-                    if enforce_recorder {
+            let SessionProcess { terminal, .. } = &process;
+            let print = async {
+                while let Some(chunk) = terminal.read().await {
+                    if let Some(t) = tee.as_mut()
+                        && let Err(e) = t.write_output(&chunk)
+                    {
+                        tracing::warn!(?e, "recording write failed");
+                        if enforce_recorder {
+                            break;
+                        }
+                        tee = None;
+                    }
+                    let chunk = bytes::Bytes::from(chunk);
+                    if handle.data(channel, chunk).await.is_err() {
                         break;
                     }
-                    tee = None;
                 }
-                if handle
-                    .data(channel, bytes::Bytes::from(chunk))
-                    .await
-                    .is_err()
-                {
-                    break;
+            };
+            let take_input = async {
+                while let Some(input) = inputs.recv().await {
+                    match input {
+                        TerminalInput::Data(data) => terminal.write(data).await,
+                        TerminalInput::Size { cols, rows } => terminal.resize(cols, rows),
+                    }
                 }
-            }
+                std::future::pending().await
+            };
+            let was_killed = tokio::select! {
+                () = print => false,
+                () = take_input => false,
+                () = closed.cancelled() => false,
+                () = killed.cancelled() => true,
+            };
             // First, because a client that reads nothing holds up the rest.
-            let killed = sessions
-                .ask(SessionEnded { id: session_id })
-                .await
-                .unwrap_or(false);
+            drop(process);
+            let _ = sessions.tell(SessionEnded { id: session_id }).send().await;
             let _ = handle.eof(channel).await;
             let _ = handle.close(channel).await;
-            pty_in.lock().remove(&channel);
-            pty_resize.lock().remove(&channel);
             let duration_ms = started.elapsed().as_millis() as u64;
             if let Some(t) = tee {
                 match t.finish(store.as_deref(), duration_ms) {
@@ -399,7 +384,7 @@ impl SshHandler {
             if let Some(tx) = &cp_tx {
                 let _ = tx.try_send(ClientMsg::SshSessionEnded {
                     session_id: session_id.to_string(),
-                    status: if killed {
+                    status: if was_killed {
                         "killed".into()
                     } else {
                         "ended".into()
@@ -598,9 +583,10 @@ impl Handler for SshHandler {
         };
         match exec::spawn_sftp(&authorized.account) {
             Ok(mut child) => {
+                let closed = CancellationToken::new();
+                self.transfers.insert(channel, closed.clone().drop_guard());
                 let _ = session.channel_success(channel);
                 let stream = ch.into_stream();
-                let ended = self.ended.clone();
                 self.tasks.spawn_finishing(async move {
                     use tokio::io::{AsyncReadExt, AsyncWriteExt};
                     let mut stdin = match child.stdin.take() {
@@ -612,7 +598,8 @@ impl Handler for SshHandler {
                         None => return,
                     };
                     let (mut reader, mut writer) = tokio::io::split(stream);
-                    let upload = async {
+                    // Its input ends with that of the client.
+                    let upload = async move {
                         let mut buf = [0u8; 8192];
                         loop {
                             let n = reader.read(&mut buf).await?;
@@ -635,8 +622,7 @@ impl Handler for SshHandler {
                         Ok::<_, std::io::Error>(())
                     };
                     let transfer = async { tokio::try_join!(upload, download) };
-                    ended.run_until_cancelled(transfer).await;
-                    let _ = child.kill().await;
+                    closed.run_until_cancelled(transfer).await;
                 });
             }
             Err(e) => {
@@ -676,8 +662,11 @@ impl Handler for SshHandler {
     ) -> Result<(), Self::Error> {
         self.width = col_width.max(1) as u16;
         self.height = row_height.max(1) as u16;
-        if let Some(tx) = self.pty_resize.lock().get(&channel) {
-            let _ = tx.send((self.width, self.height));
+        if let Some(shell) = self.shells.get(&channel) {
+            let _ = shell.input.send(TerminalInput::Size {
+                cols: self.width,
+                rows: self.height,
+            });
         }
         session.channel_success(channel)?;
         Ok(())
@@ -689,8 +678,8 @@ impl Handler for SshHandler {
         data: &[u8],
         _session: &mut Session,
     ) -> Result<(), Self::Error> {
-        if let Some(tx) = self.pty_in.lock().get(&channel) {
-            let _ = tx.send(data.to_vec());
+        if let Some(shell) = self.shells.get(&channel) {
+            let _ = shell.input.send(TerminalInput::Data(data.to_vec()));
         }
         Ok(())
     }
@@ -700,9 +689,19 @@ impl Handler for SshHandler {
         channel: ChannelId,
         session: &mut Session,
     ) -> Result<(), Self::Error> {
-        self.pty_in.lock().remove(&channel);
-        self.pty_resize.lock().remove(&channel);
+        self.shells.remove(&channel);
         session.close(channel)?;
+        Ok(())
+    }
+
+    async fn channel_close(
+        &mut self,
+        channel: ChannelId,
+        _session: &mut Session,
+    ) -> Result<(), Self::Error> {
+        self.channels.remove(&channel);
+        self.shells.remove(&channel);
+        self.transfers.remove(&channel);
         Ok(())
     }
 }
