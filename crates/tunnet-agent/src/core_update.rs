@@ -8,6 +8,8 @@ use tunnet_common::local_api::{CoreUpdatePhase, CoreUpdateStatus, LocalEvent};
 use tunnet_core::StatePaths;
 use tunnet_update::{ArchiveFormat, CoreArtifact, CoreManifest};
 
+use crate::auto_update::PendingUpdate;
+use crate::unit_swap::{self, PROGRAMS};
 use crate::update_host::UpdateHost;
 
 pub struct CoreUpdater {
@@ -31,30 +33,32 @@ impl CoreUpdater {
         events: tokio::sync::broadcast::Sender<LocalEvent>,
     ) -> Arc<Self> {
         let updater = GLOBAL
-            .get_or_init(|| {
-                let health_check = paths.update_pending_file().exists();
-                Arc::new(Self {
-                    paths,
-                    status: tokio::sync::RwLock::new(CoreUpdateStatus {
-                        phase: if health_check {
-                            CoreUpdatePhase::HealthCheck
-                        } else {
-                            CoreUpdatePhase::Idle
-                        },
-                        current_version: env!("CARGO_PKG_VERSION").into(),
-                        available_version: None,
-                        api_version: tunnet_common::local_api::API_VERSION,
-                        downloaded: 0,
-                        total: None,
-                        error: None,
-                    }),
-                    operation: tokio::sync::Mutex::new(()),
-                    events: parking_lot::RwLock::new(events.clone()),
-                })
-            })
+            .get_or_init(|| Arc::new(Self::new(paths, events.clone())))
             .clone();
         *updater.events.write() = events;
         updater
+    }
+
+    fn new(paths: StatePaths, events: tokio::sync::broadcast::Sender<LocalEvent>) -> Self {
+        let health_check = paths.update_pending_file().exists();
+        Self {
+            paths,
+            status: tokio::sync::RwLock::new(CoreUpdateStatus {
+                phase: if health_check {
+                    CoreUpdatePhase::HealthCheck
+                } else {
+                    CoreUpdatePhase::Idle
+                },
+                current_version: env!("CARGO_PKG_VERSION").into(),
+                available_version: None,
+                api_version: tunnet_common::local_api::API_VERSION,
+                downloaded: 0,
+                total: None,
+                error: None,
+            }),
+            operation: tokio::sync::Mutex::new(()),
+            events: parking_lot::RwLock::new(events),
+        }
     }
 
     pub async fn status(&self) -> CoreUpdateStatus {
@@ -100,14 +104,26 @@ impl CoreUpdater {
         self: &Arc<Self>,
         force: bool,
     ) -> anyhow::Result<CoreUpdateStatus> {
+        self.update(self.stage(force), self.activation()).await
+    }
+
+    /// Runs `stage`, then `activate` in the background.
+    async fn update(
+        self: &Arc<Self>,
+        stage: impl Future<Output = anyhow::Result<()>>,
+        activate: impl Future<Output = anyhow::Result<()>> + Send + 'static,
+    ) -> anyhow::Result<CoreUpdateStatus> {
         let _guard = self.operation.lock().await;
-        let result = self.stage(force).await;
-        if let Err(error) = &result {
-            self.fail(error).await;
+        if let Err(error) = stage.await {
+            self.fail(&error).await;
+            return Err(error);
         }
-        result?;
         self.set(CoreUpdatePhase::Activating, |_| {}).await;
-        self.schedule_activation()?;
+        tokio::spawn(async move {
+            if let Err(error) = activate.await {
+                tracing::error!(?error, "Core activation failed");
+            }
+        });
         Ok(self.status().await)
     }
 
@@ -160,7 +176,7 @@ impl CoreUpdater {
         std::fs::create_dir_all(&payload)?;
         extract_archive(artifact.archive_format(), &archive, &payload)?;
         let root = payload_root(&payload)?;
-        for name in unit_names() {
+        for name in PROGRAMS {
             ensure!(root.join(name).is_file(), "Core archive is missing {name}");
         }
         std::fs::write(
@@ -175,31 +191,32 @@ impl CoreUpdater {
         tunnet_update::fetch_manifest(concat!("tunnetd/", env!("CARGO_PKG_VERSION"))).await
     }
 
-    fn schedule_activation(self: &Arc<Self>) -> anyhow::Result<()> {
-        #[cfg(windows)]
-        {
-            let stage = self.paths.update_staging_dir();
+    #[cfg(windows)]
+    fn activation(&self) -> impl Future<Output = anyhow::Result<()>> + Send + use<> {
+        let paths = self.paths.clone();
+        async move {
+            let stage = paths.update_staging_dir();
             let root = payload_root(&stage.join("payload"))?;
             let worker = stage.join("tunnet-update-worker.exe");
             std::fs::copy(root.join("tunnetd.exe"), &worker)?;
             std::process::Command::new(worker)
                 .arg("--activate-core-update")
-                .arg(self.paths.root())
+                .arg(paths.root())
                 .arg(std::process::id().to_string())
                 .creation_flags(0x08000000)
                 .spawn()?;
+            Ok(())
         }
-        #[cfg(unix)]
-        {
-            let host = UpdateHost::current(self.paths.clone())?;
-            tokio::spawn(async move {
-                tokio::time::sleep(std::time::Duration::from_millis(500)).await;
-                if let Err(error) = activate_staged(&host, verify_release).await {
-                    tracing::error!(?error, "Core activation failed");
-                }
-            });
+    }
+
+    #[cfg(not(windows))]
+    fn activation(&self) -> impl Future<Output = anyhow::Result<()>> + Send + use<> {
+        let paths = self.paths.clone();
+        async move {
+            // Lets the reply to the request out before the restart.
+            tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+            activate_staged(&UpdateHost::current(paths)?, verify_release).await
         }
-        Ok(())
     }
 
     async fn fail(&self, error: &anyhow::Error) {
@@ -260,7 +277,7 @@ pub fn maybe_run_activation_worker() -> anyhow::Result<bool> {
     if mode == Some("--rollback-core-update") {
         #[cfg(windows)]
         stop_service_and_wait_for_parent(parent);
-        crate::auto_update::revert_to_previous_worker(&host)?;
+        crate::auto_update::revert_to_previous(&host)?;
     } else {
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
@@ -326,61 +343,10 @@ async fn verify_staged(
 }
 
 fn activate_verified(host: &UpdateHost, manifest: &CoreManifest) -> anyhow::Result<()> {
-    let paths = &host.paths;
-    let install = &host.install_dir;
-    let stage = paths.update_staging_dir();
-    let root = payload_root(&stage.join("payload"))?;
-    let previous = paths.update_previous_dir();
-    if previous.exists() {
-        std::fs::remove_dir_all(&previous)?;
-    }
-    std::fs::create_dir_all(&previous)?;
-    for name in unit_names() {
-        let dest = install.join(name);
-        if dest.is_file() {
-            std::fs::copy(&dest, previous.join(name))?;
-        }
-    }
-    let activate = (|| -> anyhow::Result<()> {
-        for name in unit_names() {
-            crate::auto_update::replace_install_file(&root.join(name), &install.join(name))?;
-        }
-        crate::auto_update::stage_pending(
-            paths,
-            env!("CARGO_PKG_VERSION"),
-            manifest.version.trim_start_matches('v'),
-            manifest.api_version,
-            30,
-        )?;
-        #[cfg(windows)]
-        {
-            tunnet_service::start(None)
-        }
-        #[cfg(not(windows))]
-        {
-            host.restart_service()
-        }
-    })();
-    if let Err(error) = activate {
-        let _ = restore_previous_unit(&previous, install);
-        let _ = std::fs::remove_file(paths.update_pending_file());
-        #[cfg(windows)]
-        let _ = tunnet_service::start(None);
-        return Err(
-            error.context("Core activation failed; restored the previous installation unit")
-        );
-    }
-    Ok(())
-}
-
-fn restore_previous_unit(previous: &Path, install: &Path) -> anyhow::Result<()> {
-    for name in unit_names() {
-        let source = previous.join(name);
-        if source.is_file() {
-            crate::auto_update::replace_install_file(&source, &install.join(name))?;
-        }
-    }
-    Ok(())
+    let payload = payload_root(&host.paths.update_staging_dir().join("payload"))?;
+    let target = manifest.version.trim_start_matches('v');
+    let pending = PendingUpdate::new(&host.version, target, manifest.api_version);
+    unit_swap::activate(host, &payload, pending)
 }
 
 /// Unpacks `archive` into `dest`. A single top-level directory is kept for
@@ -398,25 +364,16 @@ fn extract_archive(format: ArchiveFormat, archive: &Path, dest: &Path) -> anyhow
 }
 
 fn payload_root(root: &Path) -> anyhow::Result<PathBuf> {
-    if root.join(unit_names()[0]).is_file() {
+    if root.join(PROGRAMS[0]).is_file() {
         return Ok(root.into());
     }
     for entry in std::fs::read_dir(root)? {
         let path = entry?.path();
-        if path.is_dir() && path.join(unit_names()[0]).is_file() {
+        if path.is_dir() && path.join(PROGRAMS[0]).is_file() {
             return Ok(path);
         }
     }
     anyhow::bail!("Core archive has no payload directory")
-}
-
-#[cfg(windows)]
-fn unit_names() -> &'static [&'static str] {
-    &["tunnet.exe", "tunnetd.exe"]
-}
-#[cfg(not(windows))]
-fn unit_names() -> &'static [&'static str] {
-    &["tunnet", "tunnetd"]
 }
 
 #[cfg(windows)]
@@ -457,7 +414,7 @@ mod tests {
             flate2::Compression::default(),
         );
         let mut tar = tar::Builder::new(gz);
-        for name in unit_names() {
+        for name in PROGRAMS {
             let body = format!("{name} binary");
             let mut header = tar::Header::new_gnu();
             header.set_size(body.len() as u64);
@@ -473,7 +430,7 @@ mod tests {
         let mut zip = zip::ZipWriter::new(std::fs::File::create(path).unwrap());
         let options = zip::write::SimpleFileOptions::default().unix_permissions(0o755);
         zip.add_directory(format!("{ROOT}/"), options).unwrap();
-        for name in unit_names() {
+        for name in PROGRAMS {
             zip.start_file(format!("{ROOT}/{name}"), options).unwrap();
             zip.write_all(format!("{name} binary").as_bytes()).unwrap();
         }
@@ -482,7 +439,7 @@ mod tests {
 
     fn assert_payload(payload: &Path) {
         let root = payload_root(payload).unwrap();
-        for name in unit_names() {
+        for name in PROGRAMS {
             let path = root.join(name);
             assert_eq!(
                 std::fs::read_to_string(&path).unwrap(),
@@ -547,11 +504,12 @@ mod activation_tests {
     use crate::update_host::test_support::{TestInstall, write_unit};
 
     const ARCHIVE: &[u8] = b"release archive";
+    const NEW: &str = "99.0.0";
 
     fn release(platform: &str, arch: &str, environment: &str, asset: &str) -> CoreManifest {
         CoreManifest {
             schema_version: 1,
-            version: "99.0.0".into(),
+            version: NEW.into(),
             api_version: tunnet_common::local_api::API_VERSION,
             artifacts: vec![CoreArtifact {
                 platform: platform.into(),
@@ -591,7 +549,7 @@ mod activation_tests {
         .unwrap();
         let extension = manifest.artifacts[0].archive_format().extension();
         std::fs::write(stage.join(format!("core.{extension}")), archive).unwrap();
-        write_unit(&stage.join("payload"), "new");
+        write_unit(&stage.join("payload"), NEW);
     }
 
     /// Stands in for the attestation lookup, which needs the network.
@@ -645,7 +603,7 @@ mod activation_tests {
             .await
             .unwrap();
 
-        assert_eq!(install.installed(), ["new", "new"]);
+        assert_eq!(install.installed(), [NEW, NEW]);
         assert!(install.paths().update_pending_file().exists());
     }
 
@@ -657,7 +615,7 @@ mod activation_tests {
             .await
             .unwrap();
 
-        install.assert_restarted_once_into("new");
+        install.assert_restarted_once_into(NEW);
     }
 
     #[tokio::test]

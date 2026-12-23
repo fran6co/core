@@ -10,6 +10,8 @@ use tunnet_core::StatePaths;
 use tunnet_service::{ServiceCommand, ServiceManager};
 
 pub(crate) struct UpdateHost {
+    /// The version of this process.
+    pub(crate) version: String,
     pub(crate) paths: StatePaths,
     pub(crate) install_dir: PathBuf,
     #[cfg(not(windows))]
@@ -52,11 +54,18 @@ impl UpdateHost {
             .context("daemon executable has no parent")?
             .to_path_buf();
         Ok(Self {
+            version: env!("CARGO_PKG_VERSION").into(),
             paths,
             install_dir,
             #[cfg(not(windows))]
             service: Box::new(InstalledService),
         })
+    }
+
+    /// Starts the service, which the update worker has stopped.
+    #[cfg(windows)]
+    pub(crate) fn restart_service(&self) -> Result<()> {
+        tunnet_service::start(None)
     }
 
     #[cfg(not(windows))]
@@ -79,8 +88,7 @@ pub(crate) mod test_support {
     use parking_lot::Mutex;
 
     use super::*;
-
-    pub(crate) const UNIT: [&str; 2] = ["tunnet", "tunnetd"];
+    use crate::unit_swap::PROGRAMS;
 
     /// What the service manager was told, and the `tunnetd` it would start.
     #[derive(Debug, Clone, PartialEq, Eq)]
@@ -132,7 +140,13 @@ pub(crate) mod test_support {
         }
 
         pub(crate) fn host(&self) -> UpdateHost {
+            self.host_running(env!("CARGO_PKG_VERSION"))
+        }
+
+        /// The host as a process of that version sees it.
+        pub(crate) fn host_running(&self, version: &str) -> UpdateHost {
             UpdateHost {
+                version: version.into(),
                 paths: self.paths(),
                 install_dir: self.install_dir(),
                 service: Box::new(RecordingService {
@@ -157,7 +171,7 @@ pub(crate) mod test_support {
 
         /// The version of every installed binary.
         pub(crate) fn installed(&self) -> [String; 2] {
-            UNIT.map(|name| read(&self.install_dir().join(name)))
+            PROGRAMS.map(|name| read(&self.install_dir().join(name)))
         }
 
         pub(crate) fn service_calls(&self) -> Vec<ServiceCall> {
@@ -188,22 +202,35 @@ pub(crate) mod test_support {
         }
     }
 
-    /// Stand-in binaries whose content is their version.
+    /// Stand-in programs that print their name and version.
     pub(crate) fn write_unit(dir: &Path, version: &str) {
-        std::fs::create_dir_all(dir).unwrap();
-        for name in UNIT {
-            std::fs::write(dir.join(name), version).unwrap();
+        for name in PROGRAMS {
+            write_program(dir, name, &format!("echo {name} {version}"));
         }
     }
 
+    pub(crate) fn write_program(dir: &Path, name: &str, script: &str) {
+        use std::os::unix::fs::PermissionsExt;
+
+        std::fs::create_dir_all(dir).unwrap();
+        let path = dir.join(name);
+        std::fs::write(&path, format!("#!/bin/sh\n{script}\n")).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    /// The version a stand-in program would print.
     fn read(path: &Path) -> String {
-        std::fs::read_to_string(path).unwrap_or_else(|e| format!("{}: {e}", path.display()))
+        match std::fs::read_to_string(path) {
+            Ok(script) => script.split_whitespace().last().unwrap_or("").into(),
+            Err(error) => format!("{}: {error}", path.display()),
+        }
     }
 
     fn real_binaries() -> Vec<Option<SystemTime>> {
         let paths = StatePaths::from_dir(PathBuf::from("unused"));
         let dir = UpdateHost::current(paths).unwrap().install_dir;
-        UNIT.iter()
+        PROGRAMS
+            .iter()
             .map(|name| std::fs::metadata(dir.join(name)).ok()?.modified().ok())
             .collect()
     }

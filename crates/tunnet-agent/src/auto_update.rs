@@ -6,17 +6,31 @@ use tokio::sync::Notify;
 use tokio::time::Instant;
 use tunnet_core::StatePaths;
 
+use crate::unit_swap;
 use crate::update_host::UpdateHost;
 
-const DEFAULT_HEALTH_SECS: u64 = 30;
+/// How long a new version has to load its network and stay up.
+const HEALTH_WINDOW_SECS: u64 = 30;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-struct PendingUpdate {
+pub(crate) struct PendingUpdate {
     from_version: String,
     to_version: String,
     api_version: u32,
     health_window_secs: u64,
     boots: u32,
+}
+
+impl PendingUpdate {
+    pub(crate) fn new(from: &str, to: &str, target_api_version: u32) -> Self {
+        Self {
+            from_version: from.into(),
+            to_version: to.into(),
+            api_version: target_api_version,
+            health_window_secs: HEALTH_WINDOW_SECS,
+            boots: 0,
+        }
+    }
 }
 
 /// What a starting daemon finds out about an update installed before it.
@@ -42,10 +56,10 @@ pub(crate) fn check_pending(host: &UpdateHost) -> Result<PendingCheck> {
         serde_json::from_slice(&std::fs::read(&pending_path).context("read update pending")?)
             .context("parse update pending")?;
 
-    if pending.to_version != env!("CARGO_PKG_VERSION")
+    if pending.to_version != host.version
         || pending.api_version != tunnet_common::local_api::API_VERSION
     {
-        tracing::error!(expected = %pending.to_version, running = env!("CARGO_PKG_VERSION"), "activated Core unit failed version/API verification; rolling back");
+        tracing::error!(expected = %pending.to_version, running = %host.version, "activated Core unit failed version/API verification; rolling back");
         return rollback(host, &pending);
     }
 
@@ -121,123 +135,45 @@ fn mark_update_success(paths: &StatePaths, pending: &PendingUpdate) -> Result<()
     {
         return Ok(());
     }
-    let _ = std::fs::remove_file(&pending_path);
-    let prev = paths.update_previous_dir();
-    if prev.exists() {
-        let _ = std::fs::remove_dir_all(&prev);
-    }
+    unit_swap::forget_pending(paths)?;
+    unit_swap::drop_previous(paths);
     Ok(())
 }
 
 fn rollback(host: &UpdateHost, pending: &PendingUpdate) -> Result<PendingCheck> {
     if !host.paths.update_previous_dir().exists() {
         tracing::error!("cannot roll back Core update: previous installation unit missing");
-        let _ = std::fs::remove_file(host.paths.update_pending_file());
+        unit_swap::forget_pending(&host.paths)?;
         return Ok(PendingCheck::NothingPending);
     }
+    tracing::warn!(restored = %pending.from_version, rejected = %pending.to_version, "reverting Core update");
     #[cfg(windows)]
-    {
-        let _ = pending;
-        crate::core_update::schedule_rollback(&host.paths)?;
-    }
+    crate::core_update::schedule_rollback(&host.paths)?;
     #[cfg(not(windows))]
-    revert_to_previous(host, Some(pending))?;
+    revert_to_previous(host)?;
     Ok(PendingCheck::RolledBack)
 }
 
-pub fn revert_to_previous_worker(host: &UpdateHost) -> Result<()> {
-    revert_to_previous(host, None)
-}
-
-fn revert_to_previous(host: &UpdateHost, pending: Option<&PendingUpdate>) -> Result<()> {
-    let paths = &host.paths;
-    let previous = paths.update_previous_dir();
-    ensure!(previous.exists(), "previous installation unit missing");
-
-    restore_unit(&previous, &host.install_dir, core_unit_names())?;
-    let _ = std::fs::remove_dir_all(&previous);
-    let _ = std::fs::remove_file(paths.update_pending_file());
-
-    if let Some(pending) = pending {
-        tracing::warn!(restored = %pending.from_version, rejected = %pending.to_version, "reverted Core update; restarting service");
-    } else {
-        tracing::warn!("reverted Core update; restarting service");
+pub(crate) fn revert_to_previous(host: &UpdateHost) -> Result<()> {
+    ensure!(
+        host.paths.update_previous_dir().exists(),
+        "previous installation unit missing"
+    );
+    for step in unit_swap::restoration() {
+        step.run(host)?;
     }
-    #[cfg(windows)]
-    let _ = tunnet_service::start(None);
-    #[cfg(not(windows))]
+    tracing::warn!("reverted Core update; restarting service");
     if let Err(error) = host.restart_service() {
         tracing::error!(?error, "could not restart into the restored version");
     }
     Ok(())
 }
 
-fn restore_unit(
-    previous: &std::path::Path,
-    install: &std::path::Path,
-    names: &[&str],
-) -> Result<()> {
-    for name in names {
-        let source = previous.join(name);
-        if source.is_file() {
-            replace_install_file(&source, &install.join(name))?;
-        }
-    }
-    Ok(())
-}
-
-pub(crate) fn replace_install_file(src: &std::path::Path, dest: &std::path::Path) -> Result<()> {
-    let staged = dest.with_extension("replacement");
-    let rejected = dest.with_extension("replaced");
-    let _ = std::fs::remove_file(&staged);
-    let _ = std::fs::remove_file(&rejected);
-    std::fs::copy(src, &staged)?;
-    if dest.exists() {
-        std::fs::rename(dest, &rejected)?;
-    }
-    std::fs::rename(staged, dest)?;
-    let _ = std::fs::remove_file(rejected);
-    Ok(())
-}
-
-#[cfg(windows)]
-fn core_unit_names() -> &'static [&'static str] {
-    &["tunnet.exe", "tunnetd.exe"]
-}
-#[cfg(not(windows))]
-fn core_unit_names() -> &'static [&'static str] {
-    &["tunnet", "tunnetd"]
-}
-
-fn write_pending(paths: &StatePaths, pending: &PendingUpdate) -> Result<()> {
+pub(crate) fn write_pending(paths: &StatePaths, pending: &PendingUpdate) -> Result<()> {
     std::fs::create_dir_all(paths.update_dir())?;
     let json = serde_json::to_vec_pretty(pending)?;
     tunnet_common::persistence::atomic_write(paths.update_pending_file(), json)?;
     Ok(())
-}
-
-pub fn stage_pending(
-    paths: &StatePaths,
-    from: &str,
-    to: &str,
-    target_api_version: u32,
-    health_window_secs: u64,
-) -> Result<()> {
-    std::fs::create_dir_all(paths.update_dir())?;
-    write_pending(
-        paths,
-        &PendingUpdate {
-            from_version: from.into(),
-            to_version: to.into(),
-            api_version: target_api_version,
-            health_window_secs: if health_window_secs == 0 {
-                DEFAULT_HEALTH_SECS
-            } else {
-                health_window_secs
-            },
-            boots: 0,
-        },
-    )
 }
 
 #[cfg(test)]
@@ -245,32 +181,16 @@ mod tests {
     use super::*;
 
     #[test]
-    fn rollback_restores_the_complete_previous_unit() {
-        let temp = tempfile::tempdir().unwrap();
-        let previous = temp.path().join("previous");
-        let install = temp.path().join("bin");
-        std::fs::create_dir_all(&previous).unwrap();
-        std::fs::create_dir_all(&install).unwrap();
-        for name in ["tunnet", "tunnetd"] {
-            std::fs::write(previous.join(name), format!("old-{name}")).unwrap();
-            std::fs::write(install.join(name), format!("new-{name}")).unwrap();
-        }
-        restore_unit(&previous, &install, &["tunnet", "tunnetd"]).unwrap();
-        for name in ["tunnet", "tunnetd"] {
-            assert_eq!(
-                std::fs::read_to_string(install.join(name)).unwrap(),
-                format!("old-{name}")
-            );
-        }
-    }
-
-    #[test]
     fn pending_update_records_the_target_api_version() {
         let temp = tempfile::tempdir().unwrap();
         let paths = StatePaths::resolve(Some(temp.path().to_str().unwrap()));
         let target_api_version = tunnet_common::local_api::API_VERSION + 1;
 
-        stage_pending(&paths, "1.2.3", "2.0.0", target_api_version, 30).unwrap();
+        write_pending(
+            &paths,
+            &PendingUpdate::new("1.2.3", "2.0.0", target_api_version),
+        )
+        .unwrap();
 
         let pending: PendingUpdate =
             serde_json::from_slice(&std::fs::read(paths.update_pending_file()).unwrap()).unwrap();
@@ -284,9 +204,9 @@ mod tests {
 
         let install = TestInstall::new(manager, "new");
         write_unit(&install.paths().update_previous_dir(), "old");
-        stage_pending(&install.paths(), "old", "new", 1, 30).unwrap();
+        write_pending(&install.paths(), &PendingUpdate::new("old", "new", 1)).unwrap();
 
-        revert_to_previous_worker(&install.host()).unwrap();
+        revert_to_previous(&install.host()).unwrap();
 
         assert_eq!(install.installed(), ["old", "old"]);
         assert!(!install.paths().update_pending_file().exists());

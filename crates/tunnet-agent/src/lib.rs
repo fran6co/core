@@ -49,6 +49,8 @@ mod auto_update;
 #[cfg(feature = "updater")]
 mod core_update;
 #[cfg(feature = "updater")]
+mod unit_swap;
+#[cfg(feature = "updater")]
 mod update_host;
 
 #[cfg(feature = "local-api")]

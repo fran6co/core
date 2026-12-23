@@ -51,11 +51,15 @@ impl ServiceCommand {
     /// daemon cannot stop while it waits here. So the wait is bounded, and a
     /// command still running after it counts as accepted.
     pub fn run(&self) -> anyhow::Result<()> {
+        self.run_within(COMMAND_WAIT)
+    }
+
+    fn run_within(&self, wait: Duration) -> anyhow::Result<()> {
         let mut child = std::process::Command::new(self.program)
             .args(&self.args)
             .spawn()
             .with_context(|| format!("run `{self}`"))?;
-        let deadline = Instant::now() + COMMAND_WAIT;
+        let deadline = Instant::now() + wait;
         while Instant::now() < deadline {
             if let Some(status) = child.try_wait()? {
                 anyhow::ensure!(status.success(), "`{self}` failed ({status})");
