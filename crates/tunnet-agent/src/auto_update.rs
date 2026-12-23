@@ -1,6 +1,7 @@
+use std::path::Path;
 use std::time::Duration;
 
-use anyhow::{Context, Result, anyhow, ensure};
+use anyhow::{Result, anyhow, ensure};
 use serde::{Deserialize, Serialize};
 use tokio::sync::Notify;
 use tokio::time::Instant;
@@ -46,41 +47,49 @@ pub(crate) enum PendingCheck {
 /// Checks the pending update, if any. Every call counts as a start, so a
 /// process makes it once, before loading the network: a version that fails to
 /// load must have been counted to be rolled back at its next start.
+///
+/// A record concerns the version it replaced and the one on trial. Any other
+/// version was installed by a person since, and is left alone.
 pub(crate) fn check_pending(host: &UpdateHost) -> Result<PendingCheck> {
-    let pending_path = host.paths.update_pending_file();
-    if !pending_path.exists() {
+    let record = host.paths.update_pending_file();
+    if !record.exists() {
         return Ok(PendingCheck::NothingPending);
     }
-
-    let record = std::fs::read(&pending_path).context("read update pending")?;
-    let mut pending: PendingUpdate = match serde_json::from_slice(&record) {
+    let mut pending = match read_pending(&record) {
         Ok(pending) => pending,
         Err(error) => {
-            tracing::error!(%error, "unreadable record of a pending update; rolling back");
-            return rollback(host);
+            tracing::error!(?error, "the record of a pending update is unreadable");
+            return check_without_record(host);
         }
     };
-
-    if pending.to_version != host.version
-        || pending.api_version != tunnet_common::local_api::API_VERSION
-    {
-        tracing::error!(from = %pending.from_version, expected = %pending.to_version, running = %host.version, "activated Core unit failed version/API verification; rolling back");
-        return rollback(host);
-    }
-
-    // A healthy first start would have cleared the pending update.
-    let failed_before = pending.boots > 0;
-    pending.boots = pending.boots.saturating_add(1);
-    write_pending(&host.paths, &pending)?;
-    if failed_before {
-        tracing::error!(
-            boots = pending.boots,
+    if host.version != pending.to_version {
+        if host.version == pending.from_version {
+            return rollback(host);
+        }
+        tracing::warn!(
+            running = %host.version,
             from = %pending.from_version,
             to = %pending.to_version,
-            "new version did not become healthy on its first start; reverting"
+            "another version was installed since the update; dropping its record"
+        );
+        return abandon(host);
+    }
+
+    if pending.api_version != tunnet_common::local_api::API_VERSION {
+        tracing::error!(version = %host.version, "the new version has another API version than announced; rolling back");
+        return rollback(host);
+    }
+    // A healthy first start would have cleared the pending update.
+    if pending.boots > 0 {
+        tracing::error!(
+            from = %pending.from_version,
+            to = %pending.to_version,
+            "the new version did not become healthy on its first start; rolling back"
         );
         return rollback(host);
     }
+    pending.boots = 1;
+    write_pending(&host.paths, &pending)?;
 
     let window = Duration::from_secs(pending.health_window_secs.max(1));
     Ok(PendingCheck::OnTrial(Trial {
@@ -89,6 +98,26 @@ pub(crate) fn check_pending(host: &UpdateHost) -> Result<PendingCheck> {
         window,
         deadline: Instant::now() + window,
     }))
+}
+
+/// Decides by the programs alone. The installed daemon is the running one: if
+/// it is the saved one, a rollback was interrupted. If it is the staged one,
+/// this start belongs to the update, and cannot be counted. Otherwise nothing
+/// connects it to the update.
+fn check_without_record(host: &UpdateHost) -> Result<PendingCheck> {
+    if unit_swap::daemon_is_saved(host)? || unit_swap::daemon_is_staged(host)? {
+        rollback(host)
+    } else {
+        tracing::warn!(running = %host.version, "the update did not install this version; dropping its record");
+        abandon(host)
+    }
+}
+
+/// Forgets the update and keeps what is installed.
+fn abandon(host: &UpdateHost) -> Result<PendingCheck> {
+    unit_swap::forget_pending(&host.paths)?;
+    unit_swap::drop_previous(&host.paths);
+    Ok(PendingCheck::NothingPending)
 }
 
 /// Fails while an update is pending: another one would save the version on
@@ -141,11 +170,18 @@ impl Trial {
     }
 }
 
+/// Restores the saved programs and restarts into them. If they already are the
+/// installed ones, this process runs them, and goes on.
+///
+/// So every restart follows a change to the installed programs that leaves
+/// nothing to restore, and cannot lead to another one.
 fn rollback(host: &UpdateHost) -> Result<PendingCheck> {
-    if !host.paths.update_previous_dir().exists() {
-        tracing::error!("cannot roll back Core update: previous installation unit missing");
-        unit_swap::forget_pending(&host.paths)?;
-        return Ok(PendingCheck::NothingPending);
+    if !unit_swap::has_saved_daemon(host) {
+        tracing::error!("cannot roll back the update: the previous version was not saved");
+        return abandon(host);
+    }
+    if unit_swap::all_restored(host)? {
+        return abandon(host);
     }
     #[cfg(windows)]
     crate::core_update::schedule_rollback(&host.paths)?;
@@ -156,8 +192,8 @@ fn rollback(host: &UpdateHost) -> Result<PendingCheck> {
 
 pub(crate) fn revert_to_previous(host: &UpdateHost) -> Result<()> {
     ensure!(
-        host.paths.update_previous_dir().exists(),
-        "previous installation unit missing"
+        unit_swap::has_saved_daemon(host),
+        "the previous version was not saved"
     );
     for step in unit_swap::restoration() {
         step.run(host)?;
@@ -167,6 +203,10 @@ pub(crate) fn revert_to_previous(host: &UpdateHost) -> Result<()> {
         tracing::error!(?error, "could not restart into the restored version");
     }
     Ok(())
+}
+
+fn read_pending(record: &Path) -> Result<PendingUpdate> {
+    Ok(serde_json::from_slice(&std::fs::read(record)?)?)
 }
 
 pub(crate) fn write_pending(paths: &StatePaths, pending: &PendingUpdate) -> Result<()> {

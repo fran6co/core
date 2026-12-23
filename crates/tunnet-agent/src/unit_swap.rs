@@ -21,6 +21,8 @@ pub(crate) const PROGRAMS: [&str; 2] = ["tunnet.exe", "tunnetd.exe"];
 #[cfg(not(windows))]
 pub(crate) const PROGRAMS: [&str; 2] = ["tunnet", "tunnetd"];
 
+const DAEMON: &str = PROGRAMS[1];
+
 /// One change to the files of an installation.
 pub(crate) enum Step {
     /// Makes room for saving the installed programs.
@@ -117,6 +119,34 @@ pub(crate) fn activate(host: &UpdateHost, payload: &Path, pending: PendingUpdate
              {undo_error:#}"
         )),
     })
+}
+
+pub(crate) fn has_saved_daemon(host: &UpdateHost) -> bool {
+    host.paths.update_previous_dir().join(DAEMON).is_file()
+}
+
+/// Whether the installed programs are the saved ones.
+pub(crate) fn all_restored(host: &UpdateHost) -> Result<bool> {
+    for program in PROGRAMS {
+        if !is_restored(host, program)? {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+/// Whether the installed daemon is the one an update replaced.
+pub(crate) fn daemon_is_saved(host: &UpdateHost) -> Result<bool> {
+    let saved = host.paths.update_previous_dir().join(DAEMON);
+    is_same_file(&saved, &host.install_dir.join(DAEMON))
+}
+
+/// Whether the installed daemon is the one last staged by an update.
+pub(crate) fn daemon_is_staged(host: &UpdateHost) -> Result<bool> {
+    match crate::core_update::staged_payload(&host.paths) {
+        Ok(payload) => is_same_file(&payload.join(DAEMON), &host.install_dir.join(DAEMON)),
+        Err(_) => Ok(false),
+    }
 }
 
 /// Whether the installed program is the saved one. A program that was not

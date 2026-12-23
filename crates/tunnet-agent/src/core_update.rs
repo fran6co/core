@@ -413,7 +413,7 @@ fn target_version(manifest: &CoreManifest) -> &str {
     manifest.version.trim_start_matches('v')
 }
 
-fn staged_payload(paths: &StatePaths) -> anyhow::Result<PathBuf> {
+pub(crate) fn staged_payload(paths: &StatePaths) -> anyhow::Result<PathBuf> {
     payload_root(&paths.update_staging_dir().join("payload"))
 }
 
