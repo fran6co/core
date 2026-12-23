@@ -220,7 +220,10 @@ impl CoreUpdater {
                 .creation_flags(0x08000000)
                 .status()
                 .await?;
-            ensure!(status.success(), "the update worker failed ({status})");
+            ensure!(
+                status.success(),
+                "the update worker failed ({status}); service.log says why"
+            );
             Ok(())
         }
     }
@@ -315,9 +318,25 @@ enum WorkerTask {
     RollBack,
 }
 
-/// Replaces the programs of the service that the process `daemon` runs.
+/// Replaces the programs of the service that the process `daemon` runs. Nobody
+/// reads what the worker writes to its error stream, so the log says why it
+/// failed.
 #[cfg(windows)]
 async fn run_worker(
+    host: &UpdateHost,
+    task: WorkerTask,
+    daemon: u32,
+    verify: impl AsyncFnOnce(&Path, &CoreManifest, &CoreArtifact) -> anyhow::Result<()>,
+) -> anyhow::Result<()> {
+    let done = replace_programs(host, task, daemon, verify).await;
+    if let Err(error) = &done {
+        log(host, &format!("the update worker failed: {error:#}"));
+    }
+    done
+}
+
+#[cfg(windows)]
+async fn replace_programs(
     host: &UpdateHost,
     task: WorkerTask,
     daemon: u32,
@@ -343,7 +362,8 @@ async fn run_worker(
     }
 }
 
-/// Protects the directories of the stopped service, or starts it again.
+/// Protects the directories of the stopped service, or starts it again as it was.
+/// To install it again would need the same protection first.
 #[cfg(windows)]
 fn protect_or_restart(host: &UpdateHost) -> anyhow::Result<()> {
     match crate::daemon::protect_dirs(&host.dirs()) {
@@ -352,8 +372,9 @@ fn protect_or_restart(host: &UpdateHost) -> anyhow::Result<()> {
             Ok(())
         }
         Err(error) => {
-            log(host, &format!("update stopped: {error}"));
-            let _ = host.restart_service();
+            if let Err(error) = host.service.start() {
+                log(host, &format!("the service did not start again: {error:#}"));
+            }
             Err(error.into())
         }
     }
