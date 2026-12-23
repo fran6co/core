@@ -542,7 +542,7 @@ pub fn load_snapshot_cache(paths: &StatePaths) -> Option<tunnet_common::Endpoint
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::direct::{GENESIS_SCHEMA_VERSION, MEMBER_SCHEMA_VERSION, MemberRole, NetworkGrant};
 
@@ -588,7 +588,7 @@ mod tests {
         }
     }
 
-    fn test_direct(name: &str, id: Uuid, cidr: &str, ip: &str) -> DirectState {
+    pub(crate) fn test_direct(name: &str, id: Uuid, cidr: &str, ip: &str) -> DirectState {
         DirectState {
             network_name: name.into(),
             join_secret: String::new(),

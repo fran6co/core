@@ -7,7 +7,7 @@ use crate::direct::{
     SignedRelayConfig, load_persisted_relay_config, persist_relay_config, verifying_key_from_hex,
 };
 use crate::identity::AgentIdentity;
-use crate::secret_store::{SealPolicy, load_agent, persist_agent};
+use crate::secret_store::{SealPolicy, load_agent, persist_agent, persist_joined_again};
 use crate::state::{DirectState, PersistedState, SAVED_STATE, StatePaths};
 
 /// What was saved of a network before it was joined again.
@@ -100,7 +100,7 @@ pub fn replace_direct_network(
         .map_or(Ok(()), |relay_config| {
             persist_relay_config(paths, relay_config)
         })
-        .and_then(|()| persist_agent(paths, &identity, state, keep_seal()).map(|_| ()));
+        .and_then(|()| persist_joined_again(paths, &identity, state, keep_seal()));
     if let Err(error) = saved {
         if let Err(error) = replaced.restore_locked() {
             tracing::error!(?error, "undo a half saved join");

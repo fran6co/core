@@ -807,12 +807,9 @@ async fn a_healthy_member_who_joins_again_keeps_everything() {
     coordinator.stop().await;
 }
 
-/// The coordinator lost its document and made a new one.
-#[tokio::test(flavor = "multi_thread")]
-async fn nothing_of_an_earlier_document_is_left_in_the_network() {
-    let (coordinator, member) = network_with_someone_left_out().await;
-    let id = member.dir.id();
-    let first = member.docs("home").await.namespace_id();
+/// The coordinator lost its document and makes a new one.
+async fn restart_on_a_new_document(coordinator: Node) -> Node {
+    let first = coordinator.docs("home").await.namespace_id();
     let coordinator = coordinator.stop().await;
     let (identity, mut state) = coordinator.load();
     let network = &mut state.direct_networks_mut().unwrap()[0];
@@ -821,8 +818,16 @@ async fn nothing_of_an_earlier_document_is_left_in_the_network() {
     let policy = SealPolicy::from_env_and_flag(true);
     persist_agent(&coordinator.paths(), &identity, state, policy).unwrap();
     let coordinator = coordinator.start().await;
+    assert_ne!(first, coordinator.docs("home").await.namespace_id());
+    coordinator
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn nothing_of_an_earlier_document_is_left_in_the_network() {
+    let (coordinator, member) = network_with_someone_left_out().await;
+    let id = member.dir.id();
+    let coordinator = restart_on_a_new_document(coordinator).await;
     let second = coordinator.docs("home").await.namespace_id();
-    assert_ne!(first, second);
     let invite = coordinator.invite("home", Invite::OneTime).await;
 
     member.join_command(&invite).await.unwrap();
@@ -841,6 +846,31 @@ async fn nothing_of_an_earlier_document_is_left_in_the_network() {
     expected.sort();
     eventually("the member sees everyone of the new document", || async {
         everyone().await == expected
+    })
+    .await;
+    member.stop().await;
+    coordinator.stop().await;
+}
+
+/// The secrets were saved, and then the power went.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_node_that_half_saved_its_join_ends_up_in_the_new_document() {
+    let (coordinator, member) = network_with_someone_left_out().await;
+    let coordinator = restart_on_a_new_document(coordinator).await;
+    let document = coordinator.docs("home").await.namespace_id();
+    let state_file = member.dir.paths().state_file();
+    let old_state = std::fs::read(&state_file).unwrap();
+    let invite = coordinator.invite("home", Invite::OneTime).await;
+    member.join_command(&invite).await.unwrap();
+    let new_address = member.dir.network("home").self_record.ipv4;
+    let member = member.stop().await;
+    std::fs::write(&state_file, old_state).unwrap();
+
+    let member = member.start().await;
+
+    assert_eq!(member.docs("home").await.namespace_id(), document);
+    eventually("the member adopts its new record", || async {
+        member.dir.network("home").self_record.ipv4 == new_address
     })
     .await;
     member.stop().await;
