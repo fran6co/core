@@ -313,11 +313,11 @@ struct DocsInner {
     relay_runtime: Option<Arc<crate::direct::DirectRelayRuntime>>,
     /// Serialises relay publishes so two cannot pick the same sequence.
     relay_publish: tokio::sync::Mutex<()>,
-    /// Serialises kicks so concurrent kicks cannot reuse an epoch or sequence.
-    kick_lock: tokio::sync::Mutex<()>,
+    /// See [`DocsMembership::sign_exclusively`].
+    signing: tokio::sync::Mutex<()>,
     rebuild_order: Mutex<RebuildOrder>,
-    /// Stops the live-event task, including work in flight, at node shutdown.
-    live_events: tokio_util::sync::CancellationToken,
+    /// Ends every task and wait on the document at node shutdown.
+    stopping: tokio_util::sync::CancellationToken,
 }
 
 /// Inputs for [`DocsMembership::bootstrap`].
@@ -362,9 +362,9 @@ impl DocsMembership {
         WeakDocsMembership(Arc::downgrade(&self.inner))
     }
 
-    /// Stop the live-event task. Called by node shutdown.
-    pub(crate) fn stop_live_events(&self) {
-        self.inner.live_events.cancel();
+    /// Called by node shutdown, before the document stops answering.
+    pub(crate) fn stop(&self) {
+        self.inner.stopping.cancel();
     }
 
     pub fn docs_protocol(&self) -> Docs {
@@ -531,9 +531,9 @@ impl DocsMembership {
                 relay_config: cfg.relay_config.clone(),
                 relay_runtime: cfg.relay_runtime.clone(),
                 relay_publish: tokio::sync::Mutex::new(()),
-                kick_lock: tokio::sync::Mutex::new(()),
+                signing: tokio::sync::Mutex::new(()),
                 rebuild_order: Mutex::default(),
-                live_events: tokio_util::sync::CancellationToken::new(),
+                stopping: tokio_util::sync::CancellationToken::new(),
             }),
         };
 
@@ -581,7 +581,7 @@ impl DocsMembership {
         // so the membership is released without waiting for iroh-docs to end
         // the event stream.
         let bg = membership.downgrade();
-        let cancel = membership.inner.live_events.clone();
+        let cancel = membership.inner.stopping.clone();
         tokio::spawn(async move {
             let mut kick_tick = tokio::time::interval(std::time::Duration::from_secs(5));
             tokio::pin!(events);
@@ -753,12 +753,45 @@ impl DocsMembership {
         .await
     }
 
+    /// Runs `change` while no other admission or removal is under way, so that
+    /// nothing is signed at an epoch that another change is ending.
+    ///
+    /// Ends with the node: iroh-docs never answers a request that is still
+    /// queued when it shuts down, and whoever waits here would wait forever.
+    async fn sign_exclusively<T>(
+        &self,
+        change: impl Future<Output = anyhow::Result<T>>,
+    ) -> anyhow::Result<T> {
+        let change = async {
+            let _signing = self.inner.signing.lock().await;
+            change.await
+        };
+        tokio::select! {
+            biased;
+            () = self.inner.stopping.cancelled() => anyhow::bail!("the node is stopping"),
+            changed = change => changed,
+        }
+    }
+
     /// Coordinator admits a joiner: issue grant + signed member record.
     /// Runtime projections (AuthCache, routes, seeds) are rebuilt by the caller.
     pub async fn admit_peer(
         &self,
         entry: &MembershipEntry,
     ) -> anyhow::Result<(NetworkGrant, String, SignedMemberRecord)> {
+        self.sign_exclusively(self.admit(entry)).await
+    }
+
+    async fn admit(
+        &self,
+        entry: &MembershipEntry,
+    ) -> anyhow::Result<(NetworkGrant, String, SignedMemberRecord)> {
+        // Whoever decided on this admission may not have known of a removal.
+        anyhow::ensure!(
+            !self.inner.revoked.lock().contains(&entry.endpoint_id),
+            "{} was removed from the network",
+            entry.endpoint_id
+        );
         let grant = self.issue_grant(
             &entry.endpoint_id,
             if entry.coordinator {
@@ -917,7 +950,10 @@ impl DocsMembership {
     /// everyone else who is admitted (including the coordinator and members
     /// left out by an address clash), then publishes the new epoch record.
     pub async fn kick_peers(&self, endpoint_ids: &[String]) -> anyhow::Result<()> {
-        let _kick = self.inner.kick_lock.lock().await;
+        self.sign_exclusively(self.remove(endpoint_ids)).await
+    }
+
+    async fn remove(&self, endpoint_ids: &[String]) -> anyhow::Result<()> {
         let mut targets: Vec<&str> = endpoint_ids
             .iter()
             .map(String::as_str)
@@ -1740,6 +1776,22 @@ mod tests {
         assert!(coordinator.is_member(&alice));
         coordinator.docs.rebuild_from_doc().await.unwrap();
         assert!(coordinator.is_member(&alice));
+    }
+
+    #[tokio::test]
+    async fn waiting_for_another_change_ends_when_the_node_stops() {
+        let coordinator = OpenedCoordinator::new().await;
+        let docs = &coordinator.docs;
+        let never_ends = docs.sign_exclusively(std::future::pending::<anyhow::Result<()>>());
+        let mut never_ends = std::pin::pin!(never_ends);
+        assert!(futures_util::poll!(&mut never_ends).is_pending());
+        let mut removal = std::pin::pin!(docs.kick_peer("alice"));
+        assert!(futures_util::poll!(&mut removal).is_pending());
+
+        docs.stop();
+
+        assert!(removal.await.is_err());
+        assert!(never_ends.await.is_err());
     }
 
     #[tokio::test]

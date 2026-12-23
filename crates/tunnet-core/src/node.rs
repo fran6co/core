@@ -867,7 +867,7 @@ impl CoreNode {
         }
         #[cfg(feature = "direct")]
         for net in self.direct.values() {
-            net.docs.stop_live_events();
+            net.docs.stop();
         }
         #[cfg(feature = "direct")]
         if let Some(docs) = &self.docs_engine {
