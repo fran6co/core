@@ -1071,6 +1071,10 @@ impl DocsMembership {
                     continue;
                 }
             };
+            if record.endpoint_id != endpoint_id {
+                tracing::warn!(peer = %endpoint_id, "member record names another endpoint");
+                continue;
+            }
             if verify_member_record(&coord_vk, &record, min_epoch).is_err() {
                 tracing::warn!(peer = %endpoint_id, "member record verification failed");
                 continue;
