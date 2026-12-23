@@ -269,8 +269,9 @@ impl Entry {
     /// The owner alone does not prove that an administrator put it there. An
     /// ordinary account can give a file of theirs a second name, or move one
     /// here that it can change. What it could change where it was is still
-    /// written in its access list, unless it could change that too. So nothing
-    /// that was saved for a rollback before the directory was closed is run.
+    /// written in its access list, unless it could change that too. So of what
+    /// was there before the directory was closed, only the programs are run that
+    /// have to be there.
     pub fn distrust(
         &self,
         relative: &Path,
@@ -285,7 +286,7 @@ impl Entry {
         if !administrators.include(&self.owner) {
             return Some(Distrust::BelongsTo(self.owner.clone()));
         }
-        if protection != Protection::Complete && is_saved_for_rollback(relative) {
+        if protection != Protection::Complete && !is_expected_program(relative, self.kind) {
             return Some(Distrust::BeforeProtection);
         }
         // Where others could only add, what they can change was not made there.
@@ -407,13 +408,27 @@ fn holds_programs(relative: &Path) -> bool {
     ["bin", "runtime", "update", "posture.d"].contains(&first_name(relative).as_str())
 }
 
-/// Whether a rollback uses it.
-fn is_saved_for_rollback(relative: &Path) -> bool {
+/// Whether something has to be where programs are run or loaded, while an
+/// earlier version may still run. Nobody but an administrator can replace the
+/// installed programs, but others could have added a library next to them, a
+/// driver, or an update that a rollback goes back to. The daemon makes all of
+/// these again when it needs them.
+fn is_expected_program(relative: &Path, kind: Kind) -> bool {
     let names: Vec<_> = relative
         .components()
-        .map(|name| name.as_os_str().to_ascii_lowercase())
+        .map(|name| name.as_os_str().to_string_lossy().to_ascii_lowercase())
         .collect();
-    names == ["update", "pending.json"] || names == ["update", "previous"]
+    let names: Vec<_> = names.iter().map(String::as_str).collect();
+    match names.as_slice() {
+        ["runtime", ..] => false,
+        ["bin" | "update", guard] if kind == Kind::Directory && guard.starts_with(GUARD_PREFIX) => {
+            true
+        }
+        ["bin", name] => ["tunnet.exe", "tunnetd.exe"].contains(name),
+        // The update that is being installed.
+        ["update", name] => *name == "staged",
+        _ => true,
+    }
 }
 
 /// Whether what is inside a directory counts too. The daemon only adds to the

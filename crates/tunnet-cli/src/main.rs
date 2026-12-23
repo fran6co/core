@@ -21,7 +21,13 @@ use clap::Parser;
 
 fn main() {
     #[cfg(windows)]
-    tunnet_service::setup_elevation_capture();
+    {
+        if let Err(error) = tunnet_common::windows_security::load_system_libraries_only() {
+            eprintln!("{error}");
+            std::process::exit(1);
+        }
+        tunnet_service::setup_elevation_capture();
+    }
 
     let rt = match tokio::runtime::Builder::new_multi_thread()
         .enable_all()

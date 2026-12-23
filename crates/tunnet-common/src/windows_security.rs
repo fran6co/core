@@ -32,6 +32,9 @@ use windows::Win32::Storage::FileSystem::{
     FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, GetFileInformationByHandle,
     GetFinalPathNameByHandleW, READ_CONTROL, ReOpenFile, VOLUME_NAME_NT, WRITE_DAC, WRITE_OWNER,
 };
+use windows::Win32::System::LibraryLoader::{
+    LOAD_LIBRARY_SEARCH_SYSTEM32, SetDefaultDllDirectories,
+};
 use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
 use windows::core::{Error, Owned, PCWSTR, PWSTR};
 
@@ -59,8 +62,13 @@ pub fn process_is_elevated() -> io::Result<bool> {
     Ok(elevation.TokenIsElevated != 0)
 }
 
-/// Restricts where this process finds libraries that it loads by name.
+/// Lets this process find libraries that it loads by name only in System32, and
+/// not next to its program. Programs call this first. For the libraries that
+/// they are linked with it is too late, so their build scripts say the same to
+/// the linker.
 pub fn load_system_libraries_only() -> io::Result<()> {
+    // SAFETY: no preconditions.
+    unsafe { SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_SYSTEM32) }?;
     Ok(())
 }
 
