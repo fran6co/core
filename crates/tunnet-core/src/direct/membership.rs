@@ -812,10 +812,7 @@ impl DocsMembership {
             anyhow::bail!("SSH host key is empty");
         }
         anyhow::ensure!(
-            self.inner
-                .members
-                .lock()
-                .contains_key(&self.inner.self_endpoint_id),
+            self.current_record(&self.inner.self_endpoint_id).is_some(),
             "cannot publish SSH metadata without current membership"
         );
         let mut last_sequence = 0;
