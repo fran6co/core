@@ -70,50 +70,58 @@ fn peers_for_sync(
         .collect()
 }
 
+struct OpenedReplica {
+    doc: Doc,
+    created_ticket: Option<String>,
+    namespace: String,
+    /// Peers named in the ticket this node joined with.
+    ticket_peers: Vec<EndpointAddr>,
+}
+
+/// Opens the local replica without syncing it. A new document is the
+/// exception: there is nothing in it yet, and creating its ticket starts sync.
 async fn open_membership_replica(
     docs: &Docs,
     direct: &DirectState,
     self_endpoint_id: &str,
     relay_policy: &tunnet_common::EffectiveRelayPolicy,
-) -> anyhow::Result<(Doc, Option<String>, Option<String>)> {
-    if let Some(ticket_str) = &direct.doc_ticket {
-        let ticket = DocTicket::from_str(ticket_str).context("parse doc_ticket")?;
-        let capability = ticket.capability;
+) -> anyhow::Result<OpenedReplica> {
+    let opened = |doc: Doc, ticket_peers| OpenedReplica {
+        namespace: doc.id().to_string(),
+        doc,
+        created_ticket: None,
+        ticket_peers,
+    };
+    if let Some(ticket) = &direct.doc_ticket {
+        let ticket = DocTicket::from_str(ticket).context("parse doc_ticket")?;
         let peers = peers_for_sync(ticket.nodes, self_endpoint_id, relay_policy);
-        if !peers.is_empty() {
-            let (doc, _events) = docs
-                .import_and_subscribe(DocTicket::new(capability, peers))
-                .await
-                .context("import doc ticket")?;
-            let ns = doc.id().to_string();
-            return Ok((doc, None, Some(ns)));
-        }
-        if let Some(ns) = &direct.namespace_id {
-            let id = NamespaceId::from_str(ns).context("parse namespace_id")?;
+        if peers.is_empty()
+            && let Some(namespace) = &direct.namespace_id
+        {
+            let id = NamespaceId::from_str(namespace).context("parse namespace_id")?;
             if let Some(doc) = docs
                 .open(id)
                 .await
                 .context("open namespace on unified docs engine")?
             {
-                return Ok((doc, None, Some(ns.clone())));
+                return Ok(opened(doc, peers));
             }
         }
         let doc = docs
-            .import_namespace(capability)
+            .import_namespace(ticket.capability)
             .await
-            .context("import namespace from self-only doc ticket")?;
-        let ns = doc.id().to_string();
-        return Ok((doc, None, Some(ns)));
+            .context("import namespace from doc ticket")?;
+        return Ok(opened(doc, peers));
     }
 
-    if let Some(ns) = &direct.namespace_id {
-        let id = NamespaceId::from_str(ns).context("parse namespace_id")?;
+    if let Some(namespace) = &direct.namespace_id {
+        let id = NamespaceId::from_str(namespace).context("parse namespace_id")?;
         let doc = docs
             .open(id)
             .await
             .context("open namespace on unified docs engine")?
             .context("namespace not found in unified docs store; re-join with a fresh invite")?;
-        return Ok((doc, None, Some(ns.clone())));
+        return Ok(opened(doc, Vec::new()));
     }
 
     if direct.coordinator {
@@ -122,8 +130,10 @@ async fn open_membership_replica(
             .share(ShareMode::Write, AddrInfoOptions::RelayAndAddresses)
             .await
             .context("share new doc")?;
-        let ns = doc.id().to_string();
-        return Ok((doc, Some(ticket.to_string()), Some(ns)));
+        return Ok(OpenedReplica {
+            created_ticket: Some(ticket.to_string()),
+            ..opened(doc, Vec::new())
+        });
     }
 
     anyhow::bail!(
@@ -248,6 +258,16 @@ pub struct DocsMembership {
 struct RebuildOrder {
     last_started: u64,
     last_applied: u64,
+}
+
+/// Membership derived from the document, not applied yet.
+struct ReadMembership {
+    rebuild: u64,
+    applied_at_start: u64,
+    epoch: u64,
+    revoked: HashSet<String>,
+    members: HashMap<String, StoredMember>,
+    left_out: HashMap<String, LeftOutMember>,
 }
 
 struct DocsInner {
@@ -448,53 +468,28 @@ impl DocsMembership {
         Ok(ticket.to_string())
     }
 
-    pub async fn bootstrap(
-        cfg: DocsBootstrap<'_>,
-    ) -> anyhow::Result<(Self, Option<String>, Option<String>)> {
-        let DocsBootstrap {
-            docs,
-            gossip,
-            paths,
-            direct,
-            self_endpoint_id,
-            coordinator_signing_key,
-            endpoint_signing_key,
-            coordinator_verifying_key,
-            content_key,
-            blobs,
-            routes,
-            acl,
-            auth,
-            policy,
-            firewall,
-            dns,
-            seed_peers,
-            relay_config,
-            relay_runtime,
-        } = cfg;
-        paths.ensure_network_dirs(direct.network_id)?;
+    /// Opens the document and derives membership from what the local store
+    /// holds. Starts neither syncing nor a background task.
+    async fn open(cfg: &DocsBootstrap<'_>) -> anyhow::Result<(Self, OpenedReplica)> {
+        let direct = cfg.direct;
+        cfg.paths.ensure_network_dirs(direct.network_id)?;
 
-        let author = docs.author_default().await.context("default author")?;
-        let network_epoch = Arc::new(AtomicU64::new(direct.network_epoch));
-        let revoked = Arc::new(Mutex::new(HashSet::new()));
-
-        let relay_policy = relay_runtime
+        let author = cfg.docs.author_default().await.context("default author")?;
+        let relay_policy = cfg
+            .relay_runtime
             .as_ref()
             .map(|rt| rt.status().policy)
             .unwrap_or(tunnet_common::EffectiveRelayPolicy::N0);
-        let (doc, created_ticket, namespace_str) =
-            open_membership_replica(&docs, direct, self_endpoint_id, &relay_policy).await?;
-
-        let events = doc.subscribe().await.context("subscribe doc")?;
-
+        let replica =
+            open_membership_replica(&cfg.docs, direct, cfg.self_endpoint_id, &relay_policy).await?;
         let (grant_tx, _) = tokio::sync::watch::channel(Some(direct.self_record.grant.clone()));
 
         let membership = Self {
             inner: Arc::new(DocsInner {
-                docs,
-                gossip,
-                doc: doc.clone(),
-                reader: DocumentReader::new(doc.clone(), blobs),
+                docs: cfg.docs.clone(),
+                gossip: cfg.gossip.clone(),
+                doc: replica.doc.clone(),
+                reader: DocumentReader::new(replica.doc.clone(), cfg.blobs.clone()),
                 author,
                 members: Mutex::default(),
                 left_out: Mutex::default(),
@@ -504,23 +499,23 @@ impl DocsMembership {
                 network_name: direct.network_name.clone(),
                 genesis: parking_lot::RwLock::new(Some(direct.genesis.clone())),
                 topic_hash: direct.topic_hash.clone(),
-                coordinator_signing_key,
-                endpoint_signing_key,
-                coordinator_verifying_key,
-                network_epoch: network_epoch.clone(),
-                content_key,
-                revoked: revoked.clone(),
+                coordinator_signing_key: cfg.coordinator_signing_key.clone(),
+                endpoint_signing_key: cfg.endpoint_signing_key.clone(),
+                coordinator_verifying_key: cfg.coordinator_verifying_key.clone(),
+                network_epoch: Arc::new(AtomicU64::new(direct.network_epoch)),
+                content_key: cfg.content_key.clone(),
+                revoked: Arc::default(),
                 hostname: direct.hostname.clone(),
                 auto_accept_firewall: direct.auto_accept_firewall,
-                self_endpoint_id: self_endpoint_id.to_string(),
-                paths: paths.clone(),
-                firewall,
-                dns: Arc::new(ArcSwap::from_pointee(dns)),
-                seed_peers: seed_peers.clone(),
+                self_endpoint_id: cfg.self_endpoint_id.to_string(),
+                paths: cfg.paths.clone(),
+                firewall: cfg.firewall.clone(),
+                dns: Arc::new(ArcSwap::from_pointee(cfg.dns.clone())),
+                seed_peers: cfg.seed_peers.clone(),
                 coordinator_endpoint_id: direct.coordinator_endpoint_id.clone(),
                 change_hook: Mutex::new(None),
-                relay_config,
-                relay_runtime,
+                relay_config: cfg.relay_config.clone(),
+                relay_runtime: cfg.relay_runtime.clone(),
                 relay_publish: tokio::sync::Mutex::new(()),
                 kick_lock: tokio::sync::Mutex::new(()),
                 rebuild_order: Mutex::default(),
@@ -528,7 +523,7 @@ impl DocsMembership {
             }),
         };
 
-        if direct.coordinator && direct.doc_ticket.is_none() && direct.namespace_id.is_none() {
+        if replica.created_ticket.is_some() {
             membership.publish_genesis(&direct.genesis).await?;
         }
         membership.rebuild_from_doc().await?;
@@ -536,30 +531,43 @@ impl DocsMembership {
         // hold a valid record for this endpoint. This keeps self membership
         // available before first sync without overwriting a re-issued record
         // on coordinator restart.
-        if membership.current_record(self_endpoint_id).is_none() {
+        if membership.current_record(cfg.self_endpoint_id).is_none() {
             membership
                 .write_member_record(&direct.self_record)
                 .await
                 .context("publish admitted self record")?;
             membership.rebuild_from_doc().await?;
         }
+        Ok((membership, replica))
+    }
+
+    /// Returns the membership, the ticket if the document is new, and the
+    /// document's namespace.
+    pub async fn bootstrap(
+        cfg: DocsBootstrap<'_>,
+    ) -> anyhow::Result<(Self, Option<String>, String)> {
+        let (membership, replica) = Self::open(&cfg).await?;
+        if let Err(e) = membership.apply_pending_kicks().await {
+            tracing::warn!(?e, "apply pending kicks");
+        }
+        let DocsBootstrap {
+            routes,
+            acl,
+            auth,
+            policy,
+            ..
+        } = cfg;
         membership.project_runtime(&auth, &routes, &acl, &policy);
         if let Err(e) = membership.sync_firewall_policy().await {
             tracing::debug!(?e, "initial firewall policy sync");
         }
-        if let Err(e) = membership.apply_pending_kicks().await {
-            tracing::warn!(?e, "apply pending kicks");
-        }
+        let events = replica.doc.subscribe().await.context("subscribe doc")?;
 
         // Weak, so an idle task keeps nothing alive; cancelled at shutdown,
         // so the membership is released without waiting for iroh-docs to end
         // the event stream.
         let bg = membership.downgrade();
         let cancel = membership.inner.live_events.clone();
-        let routes_bg = routes.clone();
-        let acl_bg = acl.clone();
-        let auth_bg = auth.clone();
-        let policy_bg = policy.clone();
         tokio::spawn(async move {
             let mut kick_tick = tokio::time::interval(std::time::Duration::from_secs(5));
             tokio::pin!(events);
@@ -580,7 +588,7 @@ impl DocsMembership {
                                         tracing::debug!(?e, "docs membership rebuild");
                                         return;
                                     }
-                                    bg.project_runtime(&auth_bg, &routes_bg, &acl_bg, &policy_bg);
+                                    bg.project_runtime(&auth, &routes, &acl, &policy);
                                     if let Err(e) = bg.sync_firewall_policy().await {
                                         tracing::debug!(?e, "docs firewall policy sync");
                                     }
@@ -614,7 +622,14 @@ impl DocsMembership {
             }
         });
 
-        Ok((membership, created_ticket, namespace_str))
+        if !replica.ticket_peers.is_empty() {
+            replica
+                .doc
+                .start_sync(replica.ticket_peers)
+                .await
+                .context("start syncing the membership document")?;
+        }
+        Ok((membership, replica.created_ticket, replica.namespace))
     }
 
     pub async fn publish_genesis(&self, genesis: &Genesis) -> anyhow::Result<()> {
@@ -1011,6 +1026,11 @@ impl DocsMembership {
     /// What a rebuild applies depends on what the node held when it began, so
     /// it applies nothing if another one has changed that in the meantime.
     async fn try_rebuild(&self, started_before: u64) -> anyhow::Result<bool> {
+        let read = self.read_membership().await?;
+        Ok(self.apply_membership(read, started_before))
+    }
+
+    async fn read_membership(&self) -> anyhow::Result<ReadMembership> {
         let (rebuild, applied_at_start) = {
             let mut order = self.inner.rebuild_order.lock();
             order.last_started += 1;
@@ -1105,12 +1125,7 @@ impl DocsMembership {
             )
             .await?;
 
-        let own_id = &self.inner.self_endpoint_id;
-        let adopted_self = records
-            .get(own_id)
-            .or_else(|| left_out.get(own_id).map(|member| &member.record))
-            .cloned();
-        let map: HashMap<String, StoredMember> = records
+        let members = records
             .into_iter()
             .map(|(endpoint_id, record)| {
                 let ssh_host_key = metadata.remove(&endpoint_id).map(|m| m.ssh_host_key);
@@ -1121,25 +1136,39 @@ impl DocsMembership {
                 (endpoint_id, member)
             })
             .collect();
+        Ok(ReadMembership {
+            rebuild,
+            applied_at_start,
+            epoch,
+            revoked,
+            members,
+            left_out,
+        })
+    }
+
+    /// See [`Self::try_rebuild`].
+    fn apply_membership(&self, read: ReadMembership, started_before: u64) -> bool {
         let mut order = self.inner.rebuild_order.lock();
-        if order.last_applied != applied_at_start {
-            return Ok(order.last_applied > started_before);
+        if order.last_applied != read.applied_at_start {
+            return order.last_applied > started_before;
         }
-        order.last_applied = rebuild;
+        order.last_applied = read.rebuild;
         let known_clashes = {
             let mut members = self.inner.members.lock();
-            *members = map;
-            std::mem::replace(&mut *self.inner.left_out.lock(), left_out.clone())
+            *members = read.members;
+            std::mem::replace(&mut *self.inner.left_out.lock(), read.left_out.clone())
         };
-        self.log_new_clashes(&known_clashes, &left_out);
-        *self.inner.revoked.lock() = revoked;
-        if epoch > 0 {
-            self.inner.network_epoch.store(epoch, Ordering::Relaxed);
+        self.log_new_clashes(&known_clashes, &read.left_out);
+        *self.inner.revoked.lock() = read.revoked;
+        if read.epoch > 0 {
+            self.inner
+                .network_epoch
+                .store(read.epoch, Ordering::Relaxed);
         }
-        if let Some(record) = adopted_self {
+        if let Some(record) = self.current_record(&self.inner.self_endpoint_id) {
             self.adopt_self_record(&record);
         }
-        Ok(true)
+        true
     }
 
     fn log_new_clashes(
@@ -1338,7 +1367,8 @@ impl DocsMembership {
         let kicks: Vec<String> = serde_json::from_slice(&std::fs::read(&kick_path)?)?;
         self.kick_peers(&kicks).await?;
         let _ = std::fs::remove_file(&kick_path);
-        Ok(())
+        // Gives an address that a removal freed to the member left out of it.
+        self.rebuild_from_doc().await
     }
 
     pub async fn sync_firewall_policy(&self) -> anyhow::Result<()> {

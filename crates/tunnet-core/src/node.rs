@@ -1002,7 +1002,7 @@ async fn bootstrap_one_direct_network(
     seeds.dedup();
     let seed_peers = std::sync::Arc::new(parking_lot::Mutex::new(seeds.clone()));
 
-    let (docs, new_ticket, new_ns) = DocsMembership::bootstrap(DocsBootstrap {
+    let (docs, new_ticket, namespace) = DocsMembership::bootstrap(DocsBootstrap {
         docs: args.docs_engine.clone(),
         gossip: args.gossip.clone(),
         paths: args.paths,
@@ -1032,14 +1032,13 @@ async fn bootstrap_one_direct_network(
     })?;
 
     let mut secret_updated = false;
-    if new_ticket.is_some() || new_ns.is_some() {
+    if let Some(ticket) = new_ticket {
+        direct.doc_ticket = Some(ticket);
         secret_updated = true;
-        if let Some(t) = new_ticket {
-            direct.doc_ticket = Some(t);
-        }
-        if let Some(ns) = new_ns {
-            direct.namespace_id = Some(ns);
-        }
+    }
+    if direct.namespace_id.as_ref() != Some(&namespace) {
+        direct.namespace_id = Some(namespace);
+        secret_updated = true;
     }
     let live_record = docs.self_record();
     if live_record.grant.network_epoch > direct.self_record.grant.network_epoch
