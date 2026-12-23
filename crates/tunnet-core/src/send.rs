@@ -39,8 +39,8 @@ use received_name::{NameRules, UnsafeName, check_received_name};
 const SENDER_TTL: Duration = Duration::from_secs(60 * 60);
 const PROGRESS_THROTTLE: Duration = Duration::from_secs(1);
 const WRITE_BUFFER_BYTES: usize = 1024 * 1024;
-/// How long the receiver keeps the connection open for its final answer.
-const DONE_DELIVERY_TIMEOUT: Duration = Duration::from_secs(5);
+/// How long the receiver waits for the sender to take one of its answers.
+const ANSWER_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Why an accepted transfer failed. The message is sent to the peer, so local
 /// details such as paths belong in the source.
@@ -828,6 +828,8 @@ impl SendManager {
                 Ok(())
             }
             Err(e) => {
+                // The sender took no answer, or only part of one: nothing more can follow.
+                let sender_listens = !matches!(e, ReceiveError::Answer(_));
                 let peer_reason = e.to_string();
                 let e = anyhow::Error::from(e);
                 self.update_status(
@@ -836,16 +838,18 @@ impl SendManager {
                     Some(format!("{e:#}")),
                     None,
                 );
-                deliver_done(
-                    send,
-                    TransferDone {
-                        transfer_id: transfer_id.clone(),
-                        status: "failed".into(),
-                        error: Some(peer_reason.clone()),
-                        inbox_path: None,
-                    },
-                )
-                .await;
+                if sender_listens {
+                    deliver_done(
+                        send,
+                        TransferDone {
+                            transfer_id: transfer_id.clone(),
+                            status: "failed".into(),
+                            error: Some(peer_reason.clone()),
+                            inbox_path: None,
+                        },
+                    )
+                    .await;
+                }
                 self.emit(ClientMsg::TransferFailed {
                     transfer_id,
                     error: peer_reason,
@@ -865,18 +869,17 @@ impl SendManager {
         send: &mut SendStream,
     ) -> Result<PathBuf, ReceiveError> {
         let transfer_id = &offer.transfer_id;
-        write_wire(
-            send,
-            &SendWireMsg::Decision(TransferDecision {
-                transfer_id: transfer_id.clone(),
-                accepted: true,
-                reason: None,
-            }),
-        )
-        .await
-        .map_err(ReceiveError::Answer)?;
-
         self.update_status(transfer_id, TransferStatus::Transferring, None, None);
+        let accepted = SendWireMsg::Decision(TransferDecision {
+            transfer_id: transfer_id.clone(),
+            accepted: true,
+            reason: None,
+        });
+        tokio::time::timeout(ANSWER_TIMEOUT, write_wire(send, &accepted))
+            .await
+            .unwrap_or_else(|e| Err(e.into()))
+            .map_err(ReceiveError::Answer)?;
+
         let hash = parse_hash(&offer.hash).ok_or(ReceiveError::InvalidHash)?;
         let format = match offer.format {
             SendBlobFormat::Blob => BlobFormat::Raw,
@@ -1322,12 +1325,17 @@ async fn write_wire(send: &mut SendStream, msg: &SendWireMsg) -> anyhow::Result<
 /// Sends the final answer and waits until the peer has it: dropping the last
 /// handle to a connection closes it at once and discards unacknowledged data.
 async fn deliver_done(mut send: SendStream, done: TransferDone) {
-    if let Err(e) = write_wire(&mut send, &SendWireMsg::Done(done)).await {
-        tracing::debug!(?e, "send final answer");
-        return;
+    let delivery = async {
+        write_wire(&mut send, &SendWireMsg::Done(done)).await?;
+        send.finish()?;
+        send.stopped().await?;
+        anyhow::Ok(())
+    };
+    match tokio::time::timeout(ANSWER_TIMEOUT, delivery).await {
+        Ok(Ok(())) => {}
+        Ok(Err(e)) => tracing::debug!(?e, "deliver final answer"),
+        Err(_) => tracing::debug!("the sender did not take the final answer in time"),
     }
-    let _ = send.finish();
-    let _ = tokio::time::timeout(DONE_DELIVERY_TIMEOUT, send.stopped()).await;
 }
 
 async fn read_wire(recv: &mut RecvStream) -> anyhow::Result<SendWireMsg> {
