@@ -2,6 +2,7 @@
 
 use std::net::{Ipv4Addr, SocketAddrV4};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU32, Ordering::SeqCst};
 use std::time::Duration;
 
 use kameo::actor::{ActorRef, Spawn};
@@ -36,14 +37,12 @@ pub(crate) struct Mesh {
 
 impl Mesh {
     pub(crate) async fn new() -> Self {
-        let free = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
-        let port = free.local_addr().unwrap().port();
         let dir = tempfile::tempdir().unwrap();
         let endpoint = iroh::Endpoint::builder(iroh::endpoint::presets::Minimal);
         Self {
             paths: StatePaths::from_dir(dir.path().to_path_buf()),
             endpoint: endpoint.bind().await.unwrap(),
-            address: SocketAddrV4::new(Ipv4Addr::LOCALHOST, port),
+            address: address_of_its_own(),
             dir,
         }
     }
@@ -127,6 +126,19 @@ impl Mesh {
             .unwrap();
         let answer = client.authenticate_none(USER).await.unwrap();
         (client, matches!(answer, AuthResult::Success))
+    }
+}
+
+/// A server can start on it again and again. The system gives none of these
+/// ports to a connection, and tests that run at once have other process ids.
+fn address_of_its_own() -> SocketAddrV4 {
+    static TRIED: AtomicU32 = AtomicU32::new(0);
+    loop {
+        let offset = std::process::id().wrapping_add(TRIED.fetch_add(1, SeqCst)) % 10_000;
+        let address = SocketAddrV4::new(Ipv4Addr::LOCALHOST, 20_000 + offset as u16);
+        if std::net::TcpListener::bind(address).is_ok() {
+            return address;
+        }
     }
 }
 
