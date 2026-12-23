@@ -1014,4 +1014,57 @@ mod tests {
             "{refusal}"
         );
     }
+
+    /// Answers like a daemon from before uploads, until it is dropped.
+    #[cfg(unix)]
+    fn old_daemon(socket: &Path) -> tokio::task::JoinHandle<()> {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::UnixListener::bind(socket).unwrap();
+        let meta = MetaInfo {
+            api_version: 2,
+            daemon_version: "0.10.5".into(),
+            mode: tunnet_common::local_api::NodeModeApi::Direct,
+            features: vec![],
+            permissions: vec![],
+        };
+        let meta = serde_json::to_string(&meta).unwrap();
+        tokio::spawn(async move {
+            loop {
+                let (mut connection, _) = listener.accept().await.unwrap();
+                let mut request = vec![0; 4096];
+                let read = connection.read(&mut request).await.unwrap();
+                let (status, body) = if request[..read].starts_with(b"GET /v1/meta ") {
+                    ("200 OK", meta.as_str())
+                } else {
+                    (
+                        "415 Unsupported Media Type",
+                        "Expected request with `Content-Type`",
+                    )
+                };
+                let len = body.len();
+                let answer = format!("HTTP/1.1 {status}\r\ncontent-length: {len}\r\n\r\n{body}");
+                connection.write_all(answer.as_bytes()).await.unwrap();
+            }
+        })
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn an_old_daemon_has_to_be_updated_before_it_takes_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let photo = dir.path().join("photo.jpg");
+        std::fs::write(&photo, "pixels").unwrap();
+        let socket = dir.path().join("api.sock");
+        let daemon = old_daemon(&socket);
+
+        let client = TunnetClient::with_path(&socket);
+        let refused = client.transfers_send(&photo, "db", None).await.unwrap_err();
+
+        assert_eq!(
+            refused.to_string(),
+            "tunnetd 0.10.5 is too old to take files from this client: update tunnetd"
+        );
+        daemon.abort();
+    }
 }
