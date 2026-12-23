@@ -1270,7 +1270,8 @@ mod tests {
         ApiFixture, ApiRouter, body_text, expect_denied, json_request,
     };
     use super::*;
-    use crate::direct::contact::contact_id_from_hex;
+    use crate::agent_config::load_connect_allowlist;
+    use crate::direct::contact::{contact_id_from_endpoint, contact_id_from_hex};
 
     #[rstest]
     #[tokio::test]
@@ -1309,5 +1310,56 @@ mod tests {
         let after = api.stored_endpoint_id();
         assert_ne!(after, before);
         assert_eq!(replaced.contact_id, contact_id_from_hex(&after).unwrap());
+    }
+
+    #[rstest]
+    #[tokio::test]
+    async fn preapproving_a_contact_is_refused_to_callers_who_may_not_accept_one(
+        #[values(PeerIdentity::OtherUser, PeerIdentity::Unverified)] caller: PeerIdentity,
+    ) {
+        let api = ApiFixture::new().await;
+        let contact = contact_id_from_endpoint(&iroh::SecretKey::generate().public());
+        let mut refusals = Vec::new();
+
+        for (path, body) in [
+            (
+                format!("/v1/direct/connect/pending/{contact}/accept"),
+                json!({}),
+            ),
+            (
+                format!("/v1/direct/connect/pending/{contact}/deny"),
+                json!({}),
+            ),
+            (
+                "/v1/direct/connect/allow".into(),
+                json!({ "contact_id": contact }),
+            ),
+        ] {
+            let request = json_request(Method::POST, &path, body);
+            let response = api.call(ApiRouter::Mesh, caller, request).await;
+            refusals.push(expect_denied(response).await.message);
+        }
+
+        assert_eq!(refusals[2], refusals[0]);
+        assert_eq!(refusals[2], refusals[1]);
+        assert!(load_connect_allowlist(&api.state.node.paths).is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_local_api_admin_user_preapproves_a_contact() {
+        let api = ApiFixture::new().await;
+        let contact = contact_id_from_endpoint(&iroh::SecretKey::generate().public());
+
+        let request = json_request(
+            Method::POST,
+            "/v1/direct/connect/allow",
+            json!({ "contact_id": contact }),
+        );
+        let response = api
+            .call(ApiRouter::Mesh, PeerIdentity::AdminUser, request)
+            .await;
+
+        assert_eq!(response.status(), StatusCode::OK);
+        assert!(load_connect_allowlist(&api.state.node.paths).contains(&contact));
     }
 }
