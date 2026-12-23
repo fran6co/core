@@ -101,12 +101,9 @@ impl Mesh {
         })
     }
 
-    /// Does nothing for a while. A shell does not look for it here by itself.
+    /// Does nothing for a while.
     fn pause() -> String {
-        let path = std::env::var_os("PATH").unwrap();
-        let mut places = std::env::split_paths(&path).map(|dir| dir.join("sleep"));
-        let sleep = places.find(|sleep| sleep.exists()).unwrap();
-        format!("'{}' 0.1", sleep.display())
+        format!("{} 0.1", program("sleep"))
     }
 
     /// A command that ignores that its terminal is gone, and does `what` again
@@ -131,6 +128,14 @@ impl Mesh {
         let answer = client.authenticate_none(USER).await.unwrap();
         (client, matches!(answer, AuthResult::Success))
     }
+}
+
+/// A shell of the server looks in fewer places than this test.
+fn program(name: &str) -> String {
+    let path = std::env::var_os("PATH").unwrap();
+    let mut places = std::env::split_paths(&path).map(|dir| dir.join(name));
+    let program = places.find(|program| program.exists()).unwrap();
+    format!("'{}'", program.display())
 }
 
 pub(crate) struct Started {
@@ -199,6 +204,8 @@ async fn a_server_started_after_another_on_its_address_serves_by_its_own_rules()
 /// A shell that this test runs through the server. It is killed with the test.
 struct Shell {
     pid: libc::pid_t,
+    /// What it printed right after its process id.
+    output: String,
 }
 
 impl Shell {
@@ -214,8 +221,11 @@ impl Shell {
             }
         }
         let output = String::from_utf8(output).unwrap();
-        let pid = output.lines().next().unwrap().trim().parse().unwrap();
-        let shell = Self { pid };
+        let (pid, output) = output.split_once('\n').unwrap();
+        let shell = Self {
+            pid: pid.trim().parse().unwrap(),
+            output: output.into(),
+        };
         assert!(shell.is_there());
         (channel, shell)
     }
@@ -298,13 +308,62 @@ async fn nobody_is_connected_to_a_server_that_has_stopped() {
     closed.expect("a connection outlived the server");
 }
 
+/// As with `echo one | ssh host cat` and `ssh host true </dev/null`.
+#[rstest]
+#[case::a_line("one\n", 2)]
+#[case::a_line_that_does_not_end("one", 2)]
+#[case::nothing("", 0)]
 #[tokio::test(flavor = "multi_thread")]
-async fn a_shell_ends_when_its_client_closes_the_channel() {
+async fn a_command_runs_to_its_end_after_the_input_of_its_client(
+    #[case] typed: &str,
+    #[case] printed: usize,
+    #[values(true, false)] reads_input: bool,
+) {
+    let mesh = Mesh::new().await;
+    let mut ssh = mesh.start(true, USER).await.unwrap();
+    let (client, _) = mesh.log_in().await;
+    let work = if reads_input {
+        program("cat")
+    } else {
+        Mesh::pause()
+    };
+    let command = format!("echo $$; {work}; echo done");
+    let (mut channel, shell) = Shell::run(&client, &command).await;
+    let session = ssh.next_session().await;
+
+    channel.data(typed.as_bytes()).await.unwrap();
+    channel.eof().await.unwrap();
+
+    let mut output = shell.output.clone();
+    while let Some(message) = channel.wait().await {
+        if let ChannelMsg::Data { data } = message {
+            output += std::str::from_utf8(&data).unwrap();
+        }
+    }
+    assert!(output.contains("done"), "{output:?}");
+    if reads_input {
+        // The terminal prints it as well.
+        assert_eq!(output.matches("one").count(), printed, "{output:?}");
+    }
+    assert_eq!(ssh.next_end(&session).await, "ended");
+    ssh.server.stop().await;
+}
+
+#[rstest]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_shell_ends_when_its_client_closes_the_channel(
+    #[values(false, true)] after_the_end_of_input: bool,
+) {
     let mesh = Mesh::new().await;
     let mut ssh = mesh.start(true, USER).await.unwrap();
     let (client, _) = mesh.log_in().await;
     let (channel, shell) = Shell::run(&client, &mesh.stubborn(&Mesh::pause())).await;
     let session = ssh.next_session().await;
+    if after_the_end_of_input {
+        channel.eof().await.unwrap();
+        client.send_ping().await.unwrap();
+        assert!(shell.is_there(), "it did not need the input");
+    }
 
     channel.close().await.unwrap();
 
