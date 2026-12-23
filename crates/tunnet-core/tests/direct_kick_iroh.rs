@@ -1692,3 +1692,20 @@ async fn a_damaged_record_of_a_left_out_member_still_counts() {
     assert!(!members.contains(&net.bob.endpoint_id));
     assert!(members.contains(&second.endpoint_id));
 }
+
+#[tokio::test]
+async fn a_node_that_stops_being_a_member_while_publishing_its_ssh_key_keeps_running() {
+    let net = SharedDocument::new().await;
+    let docs = &net.coord.docs;
+    let mut publishing = std::pin::pin!(docs.set_ssh_host_key("ssh-ed25519 AAAA"));
+    tokio::select! {
+        biased;
+        _ = &mut publishing => panic!("published without waiting for the document"),
+        () = std::future::ready(()) => {}
+    }
+
+    docs.kick_peer(&net.coord.self_id).await.unwrap();
+    assert!(!member_ids(&net.coord).contains(&net.coord.self_id));
+
+    publishing.await.unwrap();
+}
