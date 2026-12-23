@@ -638,11 +638,15 @@ impl DocsMembership {
             membership.publish_genesis(&direct.genesis).await?;
         }
         membership.rebuild_from_doc().await?;
-        // Publish the admitted self record only if the doc does not already
-        // hold a valid record for this endpoint. This keeps self membership
-        // available before first sync without overwriting a re-issued record
-        // on coordinator restart.
-        if membership.current_record(cfg.self_endpoint_id).is_none() {
+        // Publish the admitted self record unless the doc already holds a
+        // valid record for this endpoint. This keeps self membership available
+        // before first sync without overwriting a re-issued record on
+        // coordinator restart. A member that was let in again may have only
+        // its earlier record there.
+        let filed = membership.current_record(cfg.self_endpoint_id);
+        if filed.is_none_or(|filed| {
+            !direct.coordinator && is_newer_self_record(&direct.self_record, &filed)
+        }) {
             membership
                 .write_member_record(&direct.self_record)
                 .await
