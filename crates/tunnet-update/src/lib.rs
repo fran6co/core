@@ -86,6 +86,11 @@ impl CoreArtifact {
             ArchiveFormat::TarGz
         }
     }
+
+    /// Name the archive is saved under while the update is staged.
+    pub fn staged_file_name(&self) -> String {
+        format!("core.{}", self.archive_format().extension())
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]

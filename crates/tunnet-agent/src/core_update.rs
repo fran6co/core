@@ -139,8 +139,7 @@ impl CoreUpdater {
             .await?
             .error_for_status()?;
         let total = response.content_length();
-        let format = artifact.archive_format();
-        let archive = stage.join(format!("core.{}", format.extension()));
+        let archive = stage.join(artifact.staged_file_name());
         let mut file = tokio::fs::File::create(&archive).await?;
         let mut stream = response.bytes_stream();
         let mut downloaded = 0;
@@ -159,7 +158,7 @@ impl CoreUpdater {
         tunnet_update::verify_artifact(&archive, &manifest, &artifact, "tunnetd").await?;
         let payload = stage.join("payload");
         std::fs::create_dir_all(&payload)?;
-        extract_archive(format, &archive, &payload)?;
+        extract_archive(artifact.archive_format(), &archive, &payload)?;
         let root = payload_root(&payload)?;
         for name in unit_names() {
             ensure!(root.join(name).is_file(), "Core archive is missing {name}");
@@ -323,7 +322,7 @@ async fn verify_staged(
     artifact: &CoreArtifact,
     verify: impl AsyncFnOnce(&Path, &CoreManifest, &CoreArtifact) -> anyhow::Result<()>,
 ) -> anyhow::Result<()> {
-    verify(&stage.join("core.zip"), manifest, artifact).await
+    verify(&stage.join(artifact.staged_file_name()), manifest, artifact).await
 }
 
 fn activate_verified(host: &UpdateHost, manifest: &CoreManifest) -> anyhow::Result<()> {
