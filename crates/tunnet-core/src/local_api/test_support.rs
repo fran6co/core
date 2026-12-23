@@ -65,7 +65,7 @@ impl ApiFixture {
         let dir = tempfile::tempdir().unwrap();
         let node = coordinator_node(&dir).await;
         assert!(node.paths.root().starts_with(dir.path()));
-        assert!(node.send.config().inbox_path.starts_with(dir.path()));
+        assert!(node.send.inbox_path().starts_with(dir.path()));
         let state = Arc::new(LocalApiState {
             hostname: "laptop".into(),
             agent_version: "test".into(),
@@ -168,7 +168,7 @@ async fn coordinator_node(dir: &tempfile::TempDir) -> CoreNode {
             ..Default::default()
         },
         send: SendConfig {
-            inbox_path: dir.path().join("inbox"),
+            inbox: Some(dir.path().join("inbox")),
             ..Default::default()
         },
         ..Default::default()

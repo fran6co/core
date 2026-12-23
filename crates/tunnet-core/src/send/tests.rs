@@ -9,6 +9,7 @@ use tunnet_common::{DnsConfig, PeerEntry};
 
 use super::*;
 use crate::acl::SelfIdentity;
+use crate::state::StatePaths;
 
 #[derive(Debug, Clone, Copy)]
 enum SendProtocol {
@@ -112,9 +113,10 @@ impl Node {
             endpoint_hex,
             SendConfig {
                 consent: SendConsentMode::AutoAccept,
-                inbox_path: tmp.path().join("area/inbox"),
+                inbox: Some(tmp.path().join("area/inbox")),
                 pin_blobs: false,
             },
+            ordinary(&StatePaths::from_dir(tmp.path().join("state"))),
         )
         .await
         .unwrap();
@@ -233,10 +235,12 @@ impl Node {
     }
 
     fn ask_before_receiving(&self) {
-        self.mgr.set_config(SendConfig {
-            consent: SendConsentMode::Prompt,
-            ..self.mgr.config()
-        });
+        self.mgr
+            .change_config(SendConfigChange {
+                consent: Some(SendConsentMode::Prompt),
+                ..Default::default()
+            })
+            .unwrap();
     }
 
     async fn wait_for_question(&self, transfer_id: &str) {
@@ -322,6 +326,10 @@ impl Node {
     }
 }
 
+fn ordinary(paths: &StatePaths) -> InboxPolicy {
+    InboxPolicy::new(ProcessRights::Ordinary, paths)
+}
+
 fn file(name: &str, text: &str) -> (String, Option<String>) {
     (name.into(), Some(text.into()))
 }
@@ -332,9 +340,10 @@ fn directory(name: &str) -> (String, Option<String>) {
 
 #[tokio::test]
 async fn opening_a_manager_uses_the_given_inbox_and_leaves_the_real_one_alone() {
-    let real_inbox = SendConfig::default().inbox_path;
+    let policy = ordinary(&StatePaths::resolve(None));
+    let real_inbox = policy.default_inbox();
     let modified = || {
-        std::fs::metadata(&real_inbox)
+        std::fs::metadata(real_inbox)
             .and_then(|m| m.modified())
             .ok()
     };

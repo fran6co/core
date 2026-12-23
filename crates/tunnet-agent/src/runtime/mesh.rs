@@ -181,6 +181,7 @@ pub(crate) async fn start_mesh(
             effective_config: Some(config_store.clone()),
             direct_relay,
             send: args.send.clone(),
+            rights: args.rights,
         },
     )
     .await?;

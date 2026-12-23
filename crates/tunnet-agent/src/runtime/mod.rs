@@ -61,6 +61,7 @@ pub struct AgentConfig {
     pub no_encrypt_state: bool,
     pub data_plane: DataPlaneMode,
     pub send: tunnet_core::SendConfig,
+    pub rights: tunnet_core::ProcessRights,
 }
 
 impl AgentConfig {
@@ -82,6 +83,7 @@ impl AgentConfig {
             no_encrypt_state: false,
             data_plane: DataPlaneMode::Enabled,
             send: tunnet_core::SendConfig::default(),
+            rights: tunnet_core::ProcessRights::current(),
         }
     }
 
@@ -584,7 +586,7 @@ mod tests {
         let runtime = AgentRuntime::start(
             AgentConfig {
                 send: tunnet_core::SendConfig {
-                    inbox_path: dir.path().join("inbox"),
+                    inbox: Some(dir.path().join("inbox")),
                     ..Default::default()
                 },
                 ..AgentConfig::new(dir.path())

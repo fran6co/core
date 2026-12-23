@@ -30,10 +30,12 @@ use tunnet_common::local_api::{
     SshRecordingsResponse, SshSessionsParams, SshSessionsResponse, TransfersResponse,
     TunnelOffRequest, TunnelStartRequest, TunnelsResponse, UpdateRequest, ValidateConfigRequest,
 };
+use tunnet_common::send::SendConsentMode;
 
 use super::auth::PeerIdentity;
 use super::handlers::{self, map_anyhow, result_ok};
 use super::state::LocalApiState;
+use crate::send::SendConfigChange;
 
 type ApiState = Arc<LocalApiState>;
 
@@ -735,12 +737,7 @@ async fn send_config(
     State(state): State<ApiState>,
 ) -> ApiResult<Json<tunnet_common::local_api::SendConfigInfo>> {
     peer.require_cap(SEND)?;
-    let cfg = state.send.config();
-    Ok(Json(tunnet_common::local_api::SendConfigInfo {
-        consent: cfg.consent.as_str().into(),
-        inbox_path: cfg.inbox_path.display().to_string(),
-        pin_blobs: cfg.pin_blobs,
-    }))
+    Ok(Json(handlers::send_config_info(&state.send)))
 }
 
 async fn send_set_config(
@@ -749,31 +746,23 @@ async fn send_set_config(
     Json(body): Json<SendSetConfigRequest>,
 ) -> ApiResult<Json<tunnet_common::local_api::SendConfigInfo>> {
     peer.require_elevated()?;
-    let mut cfg = state.send.config();
-    if let Some(c) = body.consent {
-        match tunnet_common::send::SendConsentMode::parse(&c) {
-            Some(m) => cfg.consent = m,
-            None => {
-                return Err(handlers::api_err(
-                    ApiErrorCode::InvalidRequest,
-                    format!("invalid consent mode: {c}"),
-                )
-                .into());
-            }
-        }
-    }
-    if let Some(p) = body.inbox_path {
-        cfg.inbox_path = std::path::PathBuf::from(p);
-    }
-    if let Some(p) = body.pin_blobs {
-        cfg.pin_blobs = p;
-    }
-    state.send.set_config(cfg.clone());
-    Ok(Json(tunnet_common::local_api::SendConfigInfo {
-        consent: cfg.consent.as_str().into(),
-        inbox_path: cfg.inbox_path.display().to_string(),
-        pin_blobs: cfg.pin_blobs,
-    }))
+    let refused = |reason: String| handlers::api_err(ApiErrorCode::InvalidRequest, reason);
+    let consent = match body.consent {
+        Some(mode) => Some(
+            SendConsentMode::parse(&mode)
+                .ok_or_else(|| refused(format!("invalid consent mode: {mode}")))?,
+        ),
+        None => None,
+    };
+    state
+        .send
+        .change_config(SendConfigChange {
+            consent,
+            inbox: body.inbox_path.map(Into::into),
+            pin_blobs: body.pin_blobs,
+        })
+        .map_err(|e| refused(format!("cannot use the inbox: {e}")))?;
+    Ok(Json(handlers::send_config_info(&state.send)))
 }
 
 async fn direct_invite(

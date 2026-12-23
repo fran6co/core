@@ -697,18 +697,14 @@ impl ControlPlaneActor {
                 inbox_path,
                 pin_blobs,
             } => {
-                let mgr = node.send.clone();
-                tokio::spawn(async move {
-                    let mut cfg = mgr.config();
-                    if let Some(m) = tunnet_common::send::SendConsentMode::parse(&mode) {
-                        cfg.consent = m;
-                    }
-                    if let Some(p) = inbox_path {
-                        cfg.inbox_path = std::path::PathBuf::from(p);
-                    }
-                    cfg.pin_blobs = pin_blobs;
-                    mgr.set_config(cfg);
-                });
+                let change = tunnet_core::SendConfigChange {
+                    consent: tunnet_common::send::SendConsentMode::parse(&mode),
+                    inbox: inbox_path.map(Into::into),
+                    pin_blobs: Some(pin_blobs),
+                };
+                if let Err(error) = node.send.change_config(change) {
+                    tracing::warn!(%error, "SetSendConsent refused: cannot use the inbox");
+                }
             }
             ServerMsg::PostureRecheck =>
             {

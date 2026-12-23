@@ -782,7 +782,7 @@ mod network_relay_config {
             enable_gossip: true,
             direct_relay,
             send: SendConfig {
-                inbox_path: paths.root().join("inbox"),
+                inbox: Some(paths.root().join("inbox")),
                 ..Default::default()
             },
             ..Default::default()

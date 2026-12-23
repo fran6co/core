@@ -778,18 +778,17 @@ pub fn spawn_managed_driver(
                             pin_blobs,
                         } => {
                             if let Some(mgr) = &send {
-                                let mut cfg = mgr.config();
-                                if let Some(m) =
-                                    tunnet_common::send::SendConsentMode::parse(&mode)
-                                {
-                                    cfg.consent = m;
+                                let change = crate::send::SendConfigChange {
+                                    consent: tunnet_common::send::SendConsentMode::parse(&mode),
+                                    inbox: inbox_path.map(Into::into),
+                                    pin_blobs: Some(pin_blobs),
+                                };
+                                match mgr.change_config(change) {
+                                    Ok(()) => tracing::info!(%mode, "SetSendConsent applied"),
+                                    Err(error) => {
+                                        tracing::warn!(%error, "SetSendConsent refused: cannot use the inbox");
+                                    }
                                 }
-                                if let Some(p) = inbox_path {
-                                    cfg.inbox_path = std::path::PathBuf::from(p);
-                                }
-                                cfg.pin_blobs = pin_blobs;
-                                mgr.set_config(cfg);
-                                tracing::info!(%mode, "SetSendConsent applied");
                             }
                         }
                         #[cfg(not(feature = "send"))]

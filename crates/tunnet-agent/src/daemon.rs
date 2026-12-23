@@ -259,6 +259,7 @@ fn agent_config(args: RunArgs, paths: &StatePaths) -> AgentConfig {
         no_encrypt_state: args.no_encrypt_state,
         data_plane: crate::runtime::DataPlaneMode::Enabled,
         send: tunnet_core::SendConfig::default(),
+        rights: tunnet_core::ProcessRights::current(),
     }
 }
 
@@ -482,7 +483,7 @@ mod update_tests {
                 no_mdns: true,
                 no_encrypt_state: true,
                 send: tunnet_core::SendConfig {
-                    inbox_path: install.paths().root().join("inbox"),
+                    inbox: Some(install.paths().root().join("inbox")),
                     ..Default::default()
                 },
                 ..AgentConfig::new(install.paths().root())

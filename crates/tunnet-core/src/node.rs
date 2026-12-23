@@ -43,7 +43,7 @@ use crate::identity::AgentIdentity;
 use crate::iroh_pool::ConnPool;
 use crate::routing::RoutingTable;
 #[cfg(feature = "send")]
-use crate::send::{SendConfig, SendManager};
+use crate::send::{InboxPolicy, ProcessRights, SendConfig, SendManager};
 #[cfg(feature = "serve")]
 use crate::serve::ServeManager;
 #[cfg(feature = "direct")]
@@ -101,6 +101,9 @@ pub struct CoreNodeConfig {
     pub direct_relay: crate::direct::DirectRelayInput,
     #[cfg(feature = "send")]
     pub send: SendConfig,
+    /// Decides the default inbox and which others are accepted.
+    #[cfg(feature = "send")]
+    pub rights: ProcessRights,
 }
 
 impl Default for CoreNodeConfig {
@@ -121,6 +124,8 @@ impl Default for CoreNodeConfig {
             direct_relay: Default::default(),
             #[cfg(feature = "send")]
             send: SendConfig::default(),
+            #[cfg(feature = "send")]
+            rights: ProcessRights::current(),
         }
     }
 }
@@ -467,6 +472,7 @@ impl CoreNode {
             acl.clone(),
             my_id_hex.clone(),
             cfg.send.clone(),
+            InboxPolicy::new(cfg.rights, &paths),
         )
         .await
         .context("open send manager")?;
@@ -696,6 +702,7 @@ impl CoreNode {
                 acl.clone(),
                 my_id_hex.clone(),
                 cfg.send.clone(),
+                InboxPolicy::new(cfg.rights, &paths),
             )
             .await
             .context("open send manager")?;

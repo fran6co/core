@@ -1,0 +1,132 @@
+//! Which directory received files are written to.
+
+use std::path::{Path, PathBuf};
+
+use crate::state::StatePaths;
+
+#[cfg(unix)]
+mod unix;
+#[cfg(windows)]
+mod windows;
+
+/// Whether this process has rights that ordinary accounts lack.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProcessRights {
+    /// root on Unix; SYSTEM or an elevated administrator on Windows.
+    Privileged,
+    Ordinary,
+}
+
+impl ProcessRights {
+    pub fn current() -> Self {
+        #[cfg(unix)]
+        // SAFETY: geteuid has no preconditions and cannot fail.
+        let privileged = unsafe { libc::geteuid() } == 0;
+        #[cfg(windows)]
+        let privileged = windows::process_is_elevated().unwrap_or_else(|error| {
+            tracing::warn!(%error, "cannot tell whether this process is elevated; assuming it is");
+            true
+        });
+        if privileged {
+            Self::Privileged
+        } else {
+            Self::Ordinary
+        }
+    }
+}
+
+/// Which directories a privileged process accepts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum InboxRules {
+    Unix,
+    Windows,
+}
+
+impl InboxRules {
+    const LOCAL: Self = if cfg!(windows) {
+        Self::Windows
+    } else {
+        Self::Unix
+    };
+}
+
+/// Why a directory cannot be the inbox.
+#[derive(Debug, thiserror::Error)]
+pub enum InboxError {
+    #[error("{} is not an absolute path", .0.display())]
+    Relative(PathBuf),
+    #[error("on Windows, a privileged daemon only uses the default inbox, {}", .0.display())]
+    NotTheDefault(PathBuf),
+    #[error("{} is owned by uid {owner}, not root", path.display())]
+    NotOwnedByRoot { path: PathBuf, owner: u32 },
+    #[error("{} is not owned by SYSTEM or Administrators", .0.display())]
+    NotOwnedByAdministrators(PathBuf),
+    #[error("{} is writable by group or others", .0.display())]
+    WritableByOthers(PathBuf),
+    #[error("{} is a link", .0.display())]
+    Link(PathBuf),
+    #[error("{} is not a directory", .0.display())]
+    NotADirectory(PathBuf),
+    #[error("{} goes through too many links", .0.display())]
+    TooManyLinks(PathBuf),
+    #[error("{}: {error}", path.display())]
+    Io {
+        path: PathBuf,
+        error: std::io::Error,
+    },
+}
+
+impl InboxError {
+    fn io(path: &Path) -> impl FnOnce(std::io::Error) -> Self {
+        let path = path.to_path_buf();
+        |error| Self::Io { path, error }
+    }
+}
+
+/// Decides where this process writes received files.
+#[derive(Debug, Clone)]
+pub struct InboxPolicy {
+    rights: ProcessRights,
+    rules: InboxRules,
+    default: PathBuf,
+    #[cfg(unix)]
+    look: unix::Look,
+}
+
+impl InboxPolicy {
+    pub fn new(rights: ProcessRights, _paths: &StatePaths) -> Self {
+        Self {
+            rights,
+            rules: InboxRules::LOCAL,
+            default: home_inbox(),
+            #[cfg(unix)]
+            look: unix::look,
+        }
+    }
+
+    pub fn default_inbox(&self) -> &Path {
+        &self.default
+    }
+
+    /// The setting to keep for a chosen inbox: `None` for the default one.
+    pub(super) fn choose(&self, inbox: PathBuf) -> Result<Option<PathBuf>, InboxError> {
+        let chosen = Some(inbox).filter(|inbox| *inbox != self.default);
+        let _ = self.prepare(chosen.as_deref());
+        Ok(chosen)
+    }
+
+    /// Creates `inbox`, or the default one, if it is missing, and returns the
+    /// path to write to.
+    pub(super) fn prepare(&self, inbox: Option<&Path>) -> Result<PathBuf, InboxError> {
+        let inbox = inbox.unwrap_or(&self.default);
+        std::fs::create_dir_all(inbox).map_err(InboxError::io(inbox))?;
+        Ok(inbox.to_path_buf())
+    }
+}
+
+fn home_inbox() -> PathBuf {
+    if let Ok(home) = std::env::var("HOME").or_else(|_| std::env::var("USERPROFILE")) {
+        return PathBuf::from(home).join("Tunnet").join("inbox");
+    }
+    PathBuf::from("./Tunnet/inbox")
+}
