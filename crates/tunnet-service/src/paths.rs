@@ -359,8 +359,9 @@ mod tests {
     #[test]
     fn a_reset_keeps_the_programs_the_received_files_and_what_was_set_aside() {
         let state = test_root();
+        let program = format!("bin/{}", daemon_name_for_tests());
         for file in [
-            "bin/tunnetd",
+            program.as_str(),
             "inbox/photo.jpg",
             "inbox/album/1.jpg",
             "set-aside/1/state.json",
@@ -376,12 +377,12 @@ mod tests {
 
         let kept = |file: &str| std::fs::read_to_string(state.join(file)).ok();
         let received = [kept("inbox/photo.jpg"), kept("inbox/album/1.jpg")];
-        let program = kept("bin/tunnetd");
+        let kept_program = kept(&program);
         let set_aside = kept("set-aside/1/state.json");
         let state_left = [state.join("state.json"), state.join("blobs")].map(|path| path.exists());
         std::fs::remove_dir_all(&state).unwrap();
         wiped.unwrap();
-        assert_eq!(program.as_deref(), Some("bin/tunnetd"));
+        assert_eq!(kept_program.as_deref(), Some(program.as_str()));
         assert_eq!(set_aside.as_deref(), Some("set-aside/1/state.json"));
         assert_eq!(state_left, [false, false]);
         assert_eq!(

@@ -475,7 +475,9 @@ mod tests {
             let mut moved = Vec::new();
             for SetAside { entry, to, why } in protect(&self.state_dir).unwrap() {
                 let left = self.state_dir.join(&entry).exists();
-                assert!(!left || entry == Path::new(SET_ASIDE_DIR), "{entry:?}");
+                // These are made again right away.
+                let made_again = [SET_ASIDE_DIR, "bin", "ipc"].map(Path::new);
+                assert!(!left || made_again.contains(&entry.as_path()), "{entry:?}");
                 assert!(to.starts_with(self.state_dir.join(SET_ASIDE_DIR)));
                 assert!(std::fs::symlink_metadata(&to).is_ok(), "{}", to.display());
                 moved.push(format!("{}: {why:?}", entry.display()));

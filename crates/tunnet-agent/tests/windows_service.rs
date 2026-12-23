@@ -27,10 +27,15 @@ impl TestService {
         let created = service.sc("create", &["binPath=", command, "start=", "demand"]);
         assert!(created.status.success(), "{created:?}");
         let key = format!(r"HKLM\SYSTEM\CurrentControlSet\Services\{}", service.name);
-        let variable = format!("PROGRAMDATA={}", program_data.display());
+        // An installed Tunnet sets the second one for the whole machine. `reg`
+        // reads `\0` as the separator.
+        let variables = format!(
+            r"PROGRAMDATA={0}\0TUNNET_STATE_DIR={0}\tunnet",
+            program_data.display()
+        );
         let set = Command::new("reg")
             .args(["add", &key, "/v", "Environment", "/t", "REG_MULTI_SZ"])
-            .args(["/d", &variable, "/f"])
+            .args(["/d", &variables, "/f"])
             .output()
             .unwrap();
         assert!(set.status.success(), "{set:?}");
