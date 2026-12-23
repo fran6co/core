@@ -198,10 +198,14 @@ impl SendManager {
         routes: RoutingTable,
         acl: AclEngine,
         self_endpoint_id: String,
-        config: SendConfig,
+        mut config: SendConfig,
         inbox_policy: InboxPolicy,
     ) -> anyhow::Result<Self> {
-        if let Err(error) = inbox_policy.prepare(config.inbox.as_deref()) {
+        let checked = match config.inbox.clone() {
+            Some(inbox) => inbox_policy.choose(inbox).map(|inbox| config.inbox = inbox),
+            None => inbox_policy.prepare(None).map(drop),
+        };
+        if let Err(error) = checked {
             tracing::warn!(%error, "cannot use the inbox; transfers will fail until it is fixed");
         }
         let blobs = BlobsProtocol::new(store.as_ref(), None);
