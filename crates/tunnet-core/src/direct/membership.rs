@@ -15,6 +15,7 @@ use std::net::Ipv4Addr;
 use std::str::FromStr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::SystemTime;
 
 use anyhow::Context;
 use arc_swap::ArcSwap;
@@ -311,6 +312,11 @@ struct DocsInner {
     relay_runtime: Option<Arc<crate::direct::DirectRelayRuntime>>,
     /// Serialises relay publishes so two cannot pick the same sequence.
     relay_publish: tokio::sync::Mutex<()>,
+    /// When the coordinator last had something for every peer to receive: as it
+    /// started, or after a removal.
+    published: tokio::sync::watch::Sender<SystemTime>,
+    /// Peers that have completed a sync begun after `published`.
+    reached: Mutex<HashSet<String>>,
     /// See [`DocsMembership::sign_exclusively`].
     signing: tokio::sync::Mutex<()>,
     rebuild_order: Mutex<RebuildOrder>,
@@ -536,6 +542,8 @@ impl DocsMembership {
                 relay_config: cfg.relay_config.clone(),
                 relay_runtime: cfg.relay_runtime.clone(),
                 relay_publish: tokio::sync::Mutex::new(()),
+                published: tokio::sync::watch::Sender::new(SystemTime::now()),
+                reached: Mutex::default(),
                 signing: tokio::sync::Mutex::new(()),
                 rebuild_order: Mutex::default(),
                 stopping: tokio_util::sync::CancellationToken::new(),
@@ -600,6 +608,12 @@ impl DocsMembership {
                     biased;
                     _ = cancel.cancelled() => break,
                     ev = events.next() => {
+                        if let Some(Ok(LiveEvent::SyncFinished(sync))) = &ev
+                            && sync.result.is_ok()
+                            && let Some(bg) = bg.upgrade()
+                        {
+                            bg.note_sync(&sync.peer, sync.started);
+                        }
                         match ev {
                             Some(Ok(LiveEvent::InsertLocal { .. }))
                             | Some(Ok(LiveEvent::InsertRemote { .. }))
@@ -646,13 +660,13 @@ impl DocsMembership {
             }
         });
 
-        if !replica.ticket_peers.is_empty() {
-            replica
-                .doc
-                .start_sync(replica.ticket_peers)
-                .await
-                .context("start syncing the membership document")?;
-        }
+        // Last: the connection hook refuses to sync with a peer until
+        // membership is projected, and nobody asks again.
+        replica
+            .doc
+            .start_sync(replica.ticket_peers)
+            .await
+            .context("start syncing the membership document")?;
         Ok((membership, replica.created_ticket, replica.namespace))
     }
 
@@ -1039,6 +1053,7 @@ impl DocsMembership {
         if let Some(record) = new_self_record {
             self.adopt_self_record(&record);
         }
+        self.expect_everyone_to_sync();
         Ok(())
     }
 
@@ -1477,16 +1492,49 @@ impl DocsMembership {
         }
     }
 
-    /// The endpoints this node keeps itself authenticated with.
+    /// The endpoints this node keeps itself authenticated with: everyone
+    /// admitted, whether or not a clash left them out.
     pub fn peers(&self) -> Vec<String> {
-        let mut peers: HashSet<String> = self
-            .snapshot_members()
-            .into_iter()
-            .map(|member| member.endpoint_id)
-            .collect();
+        let mut peers: HashSet<String> = self.current_records().into_keys().collect();
         peers.extend(self.inner.coordinator_endpoint_id.clone());
         peers.remove(&self.inner.self_endpoint_id);
         peers.into_iter().collect()
+    }
+
+    fn expect_everyone_to_sync(&self) {
+        let mut reached = self.inner.reached.lock();
+        reached.clear();
+        self.inner.published.send_replace(SystemTime::now());
+    }
+
+    /// Changes whenever [`Self::awaits_sync`] holds for every peer again.
+    pub(crate) fn subscribe_published(&self) -> tokio::sync::watch::Receiver<SystemTime> {
+        self.inner.published.subscribe()
+    }
+
+    /// Whether this node is the coordinator and `peer` may lack something it
+    /// published.
+    pub(crate) fn awaits_sync(&self, peer: &str) -> bool {
+        self.inner.coordinator_signing_key.is_some() && !self.inner.reached.lock().contains(peer)
+    }
+
+    /// A sync with `peer` that began at `started` has completed.
+    fn note_sync(&self, peer: &EndpointId, started: SystemTime) {
+        let mut reached = self.inner.reached.lock();
+        let published = *self.inner.published.borrow();
+        // Otherwise a clock set back would have every peer synced over and
+        // over until it catches up.
+        let clock_was_set_back = SystemTime::now() < published;
+        if started >= published || clock_was_set_back {
+            reached.insert(peer.to_string());
+        }
+    }
+
+    /// Syncs the document with `peers`. iroh-docs adds the few it remembers,
+    /// and never tries again those that do not answer.
+    pub(crate) async fn sync_with(&self, peers: Vec<EndpointId>) -> anyhow::Result<()> {
+        let peers = peers.into_iter().map(EndpointAddr::new).collect();
+        self.inner.doc.start_sync(peers).await
     }
 
     pub fn set_dns(&self, dns: DnsConfig) {
@@ -1881,6 +1929,27 @@ mod tests {
         assert!(coordinator.is_member(&alice));
         coordinator.docs.rebuild_from_doc().await.unwrap();
         assert!(coordinator.is_member(&alice));
+    }
+
+    #[tokio::test]
+    async fn a_peer_is_reached_by_a_sync_that_began_after_the_last_removal() {
+        let coordinator = OpenedCoordinator::new().await;
+        let docs = &coordinator.docs;
+        let peer = endpoint(7);
+        let awaits_sync = || docs.awaits_sync(&peer.to_string());
+        assert!(awaits_sync());
+        let before_removal = SystemTime::now();
+        docs.note_sync(&peer, before_removal);
+        assert!(!awaits_sync());
+
+        let alice = coordinator.admit("alice", 2).await;
+        assert!(!awaits_sync());
+        docs.kick_peer(&alice).await.unwrap();
+        assert!(awaits_sync());
+        docs.note_sync(&peer, before_removal);
+        assert!(awaits_sync());
+        docs.note_sync(&peer, SystemTime::now());
+        assert!(!awaits_sync());
     }
 
     #[tokio::test]
