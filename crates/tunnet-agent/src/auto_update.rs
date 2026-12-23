@@ -91,6 +91,17 @@ pub(crate) fn check_pending(host: &UpdateHost) -> Result<PendingCheck> {
     }))
 }
 
+/// Fails while an update is pending: another one would save the version on
+/// trial as the one to go back to.
+pub(crate) fn ensure_nothing_pending(paths: &StatePaths) -> Result<()> {
+    ensure!(
+        !paths.update_pending_file().exists(),
+        "an update is installed but not confirmed yet; it is confirmed or rolled back once the \
+         daemon has restarted into it"
+    );
+    Ok(())
+}
+
 /// The first start of a new version, up to the end of its health window.
 pub(crate) struct Trial {
     paths: StatePaths,
@@ -116,8 +127,9 @@ impl Trial {
             );
         }
         tokio::time::sleep_until(self.deadline).await;
-        match mark_update_success(&self.paths, &self.pending) {
+        match unit_swap::forget_pending(&self.paths) {
             Ok(()) => {
+                unit_swap::drop_previous(&self.paths);
                 tracing::info!(to = %self.pending.to_version, "auto-update healthy; previous binary discarded");
                 crate::core_update::publish_complete().await;
             }
@@ -127,22 +139,6 @@ impl Trial {
         }
         std::future::pending().await
     }
-}
-
-fn mark_update_success(paths: &StatePaths, pending: &PendingUpdate) -> Result<()> {
-    let pending_path = paths.update_pending_file();
-    if !pending_path.exists() {
-        return Ok(());
-    }
-    if let Ok(bytes) = std::fs::read(&pending_path)
-        && let Ok(current) = serde_json::from_slice::<PendingUpdate>(&bytes)
-        && current.to_version != pending.to_version
-    {
-        return Ok(());
-    }
-    unit_swap::forget_pending(paths)?;
-    unit_swap::drop_previous(paths);
-    Ok(())
 }
 
 fn rollback(host: &UpdateHost) -> Result<PendingCheck> {

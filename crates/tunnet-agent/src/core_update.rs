@@ -9,14 +9,15 @@ use tunnet_common::local_api::{CoreUpdatePhase, CoreUpdateStatus, LocalEvent};
 use tunnet_core::StatePaths;
 use tunnet_update::{ArchiveFormat, CoreArtifact, CoreManifest};
 
-use crate::auto_update::PendingUpdate;
+use crate::auto_update::{PendingUpdate, ensure_nothing_pending};
 use crate::unit_swap::{self, PROGRAMS};
 use crate::update_host::UpdateHost;
 
 pub struct CoreUpdater {
     paths: StatePaths,
     status: tokio::sync::RwLock<CoreUpdateStatus>,
-    operation: tokio::sync::Mutex<()>,
+    /// Held from the start of a request until its activation has ended.
+    operation: Arc<tokio::sync::Mutex<()>>,
     events: parking_lot::RwLock<tokio::sync::broadcast::Sender<LocalEvent>>,
 }
 
@@ -57,7 +58,7 @@ impl CoreUpdater {
                 total: None,
                 error: None,
             }),
-            operation: tokio::sync::Mutex::new(()),
+            operation: Arc::default(),
             events: parking_lot::RwLock::new(events),
         }
     }
@@ -114,13 +115,15 @@ impl CoreUpdater {
         stage: impl Future<Output = anyhow::Result<()>>,
         activate: impl Future<Output = anyhow::Result<()>> + Send + 'static,
     ) -> anyhow::Result<CoreUpdateStatus> {
-        let _guard = self.operation.lock().await;
+        let guard = self.operation.clone().lock_owned().await;
+        ensure_nothing_pending(&self.paths)?;
         if let Err(error) = stage.await {
             self.fail(&error).await;
             return Err(error);
         }
         self.set(CoreUpdatePhase::Activating, |_| {}).await;
         tokio::spawn(async move {
+            let _guard = guard;
             if let Err(error) = activate.await {
                 tracing::error!(?error, "Core activation failed");
             }
@@ -374,6 +377,7 @@ async fn load_staged_and_verify(
     paths: &StatePaths,
     verify: impl AsyncFnOnce(&Path, &CoreManifest, &CoreArtifact) -> anyhow::Result<()>,
 ) -> anyhow::Result<CoreManifest> {
+    ensure_nothing_pending(paths)?;
     let stage = paths.update_staging_dir();
     let manifest = staged_manifest(paths)?;
     let artifact = tunnet_update::current_artifact(&manifest)?;
