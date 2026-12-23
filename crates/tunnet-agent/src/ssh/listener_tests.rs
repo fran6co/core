@@ -407,6 +407,32 @@ async fn a_shell_takes_any_number_of_keys() {
     ssh.server.stop().await;
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn a_channel_runs_only_one_shell() {
+    let mesh = Mesh::new().await;
+    let mut ssh = mesh.start(true, USER).await.unwrap();
+    let (client, _) = mesh.log_in().await;
+    let (mut channel, shell) = Shell::run(&client, &mesh.idle()).await;
+    let session = ssh.next_session().await;
+
+    channel.exec(true, mesh.idle()).await.unwrap();
+
+    let answer = async {
+        loop {
+            match channel.wait().await.expect("the channel stays open") {
+                ChannelMsg::Data { .. } => continue,
+                answer => break answer,
+            }
+        }
+    };
+    let answer = tokio::time::timeout(PATIENCE, answer).await.unwrap();
+    assert!(matches!(answer, ChannelMsg::Failure), "{answer:?}");
+    assert!(shell.is_there());
+    channel.close().await.unwrap();
+    assert_eq!(ssh.next_end(&session).await, "ended");
+    ssh.server.stop().await;
+}
+
 const MIB: usize = 1 << 20;
 
 /// Sends `size` bytes, in lines, because a terminal drops what is too long for
