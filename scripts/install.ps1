@@ -38,22 +38,6 @@ function Test-IsAdmin {
     return $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
 }
 
-# Whether the state directory is as `tunnet service protect` leaves it. Before
-# that, every account can put programs there, and this script must not run them.
-function Test-Protected([string]$Dir) {
-    $item = Get-Item -LiteralPath $Dir -Force -ErrorAction SilentlyContinue
-    if (-not $item -or $item.LinkType) { return $false }
-    $sid = [Security.Principal.SecurityIdentifier]
-    $acl = Get-Acl -LiteralPath $Dir
-    $users = $acl.GetAccessRules($true, $false, $sid) |
-        Where-Object {
-            # Only then may they pass through it (0x20).
-            $_.IdentityReference.Value -eq "S-1-5-32-545" -and ([int]$_.FileSystemRights -band 0x20)
-        }
-    return $acl.AreAccessRulesProtected -and $null -ne $users -and
-        $acl.GetOwner($sid).Value -in @("S-1-5-18", "S-1-5-32-544")
-}
-
 function Get-Arch {
     if ([Environment]::Is64BitOperatingSystem) {
         $arch = if ([System.Runtime.InteropServices.RuntimeInformation]::OSArchitecture -eq [System.Runtime.InteropServices.Architecture]::Arm64) {
@@ -125,7 +109,9 @@ else {
 }
 
 $existingBin = Join-Path $InstallDir "tunnet.exe"
-if ((Test-Path $existingBin) -and (-not $intoStateDir -or (Test-Protected $stateDir))) {
+# Never one from the state directory: before the new client protects it, every
+# account can have put programs there. Then the download is repeated instead.
+if (-not $intoStateDir -and (Test-Path $existingBin)) {
     try {
         $installedOutput = & $existingBin --version 2>&1
         if ($installedOutput -match '(\d+\.\d+\.\d+)') {

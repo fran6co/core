@@ -45,6 +45,12 @@ struct Machine {
     _dir: tempfile::TempDir,
 }
 
+impl Drop for Machine {
+    fn drop(&mut self) {
+        let _ = tunnet_common::state_dir::forget(&self.state_dir());
+    }
+}
+
 impl Machine {
     /// `None` outside of CI, because the script changes the PATH of the machine
     /// for a moment.
@@ -77,7 +83,7 @@ impl Machine {
         std::fs::write(&wrapper, WRAPPER).unwrap();
         let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../scripts/install.ps1");
 
-        let output = Command::new("powershell")
+        let output = Command::new(tunnet_common::windows_security::powershell())
             .args([
                 "-NoProfile",
                 "-NonInteractive",
