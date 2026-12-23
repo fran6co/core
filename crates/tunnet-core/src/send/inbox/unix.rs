@@ -1,13 +1,18 @@
-//! The path of a privileged daemon's inbox, step by step.
+//! The path of a privileged daemon's inbox, judged step by step.
 
 use std::io;
-use std::os::unix::fs::MetadataExt;
-use std::path::{Path, PathBuf};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
+use std::path::{Component, Path, PathBuf};
 
 use super::InboxError;
 
-#[cfg(test)]
 const ROOT: u32 = 0;
+const STICKY: u32 = 0o1000;
+const WRITABLE_BY_OTHERS: u32 = 0o022;
+/// Written by administrators only, readable by every local account.
+const INBOX_MODE: u32 = 0o755;
+/// As many as Linux follows in one path.
+const MAX_LINKS: usize = 40;
 
 /// What a path names, without following it if it is a link.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -22,6 +27,12 @@ pub(in crate::send) enum EntryKind {
     Directory,
     Link { target: PathBuf },
     Other,
+}
+
+impl Entry {
+    fn writable_by_others(&self) -> bool {
+        self.mode & WRITABLE_BY_OTHERS != 0
+    }
 }
 
 pub(in crate::send) type Look = fn(&Path) -> io::Result<Entry>;
@@ -53,12 +64,93 @@ pub(super) enum Resolved {
     Missing(PathBuf),
 }
 
-/// Accepts every path as it is given.
+/// Follows `inbox` as the kernel would, and refuses it at the first step that an
+/// ordinary account could replace.
 pub(super) fn resolve(
     inbox: &Path,
-    _look: impl Fn(&Path) -> io::Result<Entry>,
+    look: impl Fn(&Path) -> io::Result<Entry>,
 ) -> Result<Resolved, InboxError> {
-    Ok(Resolved::Directory(inbox.to_path_buf()))
+    if !inbox.is_absolute() {
+        return Err(InboxError::Relative(inbox.to_path_buf()));
+    }
+    let root = Path::new("/");
+    let mut here = root.to_path_buf();
+    let mut here_entry = look(root).map_err(InboxError::io(root))?;
+    check_step(root, &here_entry)?;
+    let mut ahead = inbox.to_path_buf();
+    let mut links = 0;
+    loop {
+        let mut steps = ahead.components();
+        let Some(step) = steps.next() else { break };
+        let rest = steps.as_path().to_path_buf();
+        let next = match step {
+            Component::Normal(name) => here.join(name),
+            Component::ParentDir => here.parent().unwrap_or(root).to_path_buf(),
+            Component::RootDir => root.to_path_buf(),
+            Component::CurDir | Component::Prefix(_) => here.clone(),
+        };
+        let entry = match look(&next) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Resolved::Missing(next)),
+            entry => entry.map_err(InboxError::io(&next))?,
+        };
+        check_step(&next, &entry)?;
+        if let EntryKind::Link { target } = &entry.kind {
+            links += 1;
+            if links > MAX_LINKS {
+                return Err(InboxError::TooManyLinks(inbox.to_path_buf()));
+            }
+            ahead = target.join(rest);
+        } else {
+            here = next;
+            here_entry = entry;
+            ahead = rest;
+        }
+    }
+    if here_entry.writable_by_others() {
+        return Err(InboxError::WritableByOthers(here));
+    }
+    Ok(Resolved::Directory(here))
+}
+
+/// Accepts an entry that only root can replace, given that the directory it is
+/// in was accepted too: in a sticky directory, others can add entries but not
+/// replace root's.
+fn check_step(path: &Path, entry: &Entry) -> Result<(), InboxError> {
+    let path = path.to_path_buf();
+    if entry.owner != ROOT {
+        return Err(InboxError::NotOwnedByRoot {
+            path,
+            owner: entry.owner,
+        });
+    }
+    match entry.kind {
+        EntryKind::Link { .. } => Ok(()),
+        EntryKind::Other => Err(InboxError::NotADirectory(path)),
+        EntryKind::Directory if entry.writable_by_others() && entry.mode & STICKY == 0 => {
+            Err(InboxError::WritableByOthers(path))
+        }
+        EntryKind::Directory => Ok(()),
+    }
+}
+
+/// Returns the directory that `inbox` leads to, after creating what is missing.
+pub(super) fn prepare(inbox: &Path, look: Look) -> Result<PathBuf, InboxError> {
+    loop {
+        match resolve(inbox, look)? {
+            Resolved::Directory(inbox) => return Ok(inbox),
+            Resolved::Missing(dir) => create_directory(&dir).map_err(InboxError::io(&dir))?,
+        }
+    }
+}
+
+/// Succeeds if something else took the name first; the caller looks at it again.
+fn create_directory(dir: &Path) -> io::Result<()> {
+    match std::fs::DirBuilder::new().mode(INBOX_MODE).create(dir) {
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => Ok(()),
+        // The umask may have taken away the right to read.
+        Ok(()) => std::fs::set_permissions(dir, std::fs::Permissions::from_mode(INBOX_MODE)),
+        Err(e) => Err(e),
+    }
 }
 
 /// Shows what belongs to the user running the tests as root's.

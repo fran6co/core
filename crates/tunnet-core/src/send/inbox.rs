@@ -38,7 +38,9 @@ impl ProcessRights {
 /// Which directories a privileged process accepts.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum InboxRules {
+    /// Those that ordinary accounts can neither write to nor replace.
     Unix,
+    /// Only the default inbox.
     Windows,
 }
 
@@ -108,19 +110,38 @@ impl InboxPolicy {
         &self.default
     }
 
-    /// The setting to keep for a chosen inbox: `None` for the default one.
+    /// The setting to keep for a chosen inbox: `None` for the default one, and
+    /// otherwise, in a privileged process, the path that was checked.
     pub(super) fn choose(&self, inbox: PathBuf) -> Result<Option<PathBuf>, InboxError> {
         let chosen = Some(inbox).filter(|inbox| *inbox != self.default);
-        let _ = self.prepare(chosen.as_deref());
-        Ok(chosen)
+        match (self.rights, self.prepare(chosen.as_deref())) {
+            (ProcessRights::Privileged, prepared) => {
+                let checked = prepared?;
+                Ok(chosen.map(|_| checked))
+            }
+            (ProcessRights::Ordinary, _) => Ok(chosen),
+        }
     }
 
     /// Creates `inbox`, or the default one, if it is missing, and returns the
-    /// path to write to.
+    /// path to write to. In a privileged process that path contains no link,
+    /// and only an administrator can change what it leads to.
     pub(super) fn prepare(&self, inbox: Option<&Path>) -> Result<PathBuf, InboxError> {
+        if self.rights == ProcessRights::Ordinary {
+            let inbox = inbox.unwrap_or(&self.default);
+            std::fs::create_dir_all(inbox).map_err(InboxError::io(inbox))?;
+            return Ok(inbox.to_path_buf());
+        }
+        if self.rules == InboxRules::Windows && inbox.is_some() {
+            return Err(InboxError::NotTheDefault(self.default.clone()));
+        }
         let inbox = inbox.unwrap_or(&self.default);
-        std::fs::create_dir_all(inbox).map_err(InboxError::io(inbox))?;
-        Ok(inbox.to_path_buf())
+        #[cfg(unix)]
+        return unix::prepare(inbox, self.look);
+        #[cfg(windows)]
+        std::fs::create_dir_all(inbox)
+            .map(|()| inbox.to_path_buf())
+            .map_err(InboxError::io(inbox))
     }
 
     /// Reads owners and modes through `look`, so that a test can pass for root.
