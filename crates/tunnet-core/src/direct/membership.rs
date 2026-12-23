@@ -1858,6 +1858,11 @@ mod tests {
 
     impl OpenedCoordinator {
         async fn new() -> Self {
+            Self::open_following(None).await
+        }
+
+        /// Takes `coordinator` for the one to ask, as any other member would.
+        async fn open_following(coordinator: Option<EndpointId>) -> Self {
             let state_dir = tempfile::tempdir().unwrap();
             let paths = StatePaths::from_dir(state_dir.path().to_path_buf());
             paths.ensure().unwrap();
@@ -1909,7 +1914,9 @@ mod tests {
                 coordinator: true,
                 open: false,
                 hostname: "coordinator".into(),
-                coordinator_endpoint_id: Some(self_id.clone()),
+                coordinator_endpoint_id: Some(
+                    coordinator.map_or_else(|| self_id.clone(), |id| id.to_string()),
+                ),
                 coordinator_verifying_key: Some(genesis.coordinator_verifying_key.clone()),
                 network_epoch: 0,
                 genesis: genesis.clone(),
@@ -2141,6 +2148,74 @@ mod tests {
         }
 
         assert!(node.docs.missing_content().await.unwrap().is_empty());
+        router.shutdown().await.unwrap();
+    }
+
+    /// Resets the first request on a connection that stays open, as iroh-blobs
+    /// does when its store is busy, and serves every later connection.
+    #[derive(Debug, Clone)]
+    struct FailsOnce {
+        blobs: BlobsProtocol,
+        failed: Arc<std::sync::atomic::AtomicBool>,
+    }
+
+    impl ProtocolHandler for FailsOnce {
+        async fn accept(
+            &self,
+            conn: iroh::endpoint::Connection,
+        ) -> Result<(), iroh::protocol::AcceptError> {
+            if self.failed.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                return self.blobs.accept(conn).await;
+            }
+            let (mut send, _recv) = conn.accept_bi().await?;
+            send.reset(3u32.into()).unwrap();
+            conn.closed().await;
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn a_coordinator_that_fails_to_answer_is_asked_again() {
+        let content = b"a statement about someone";
+        let dir = tempfile::tempdir().unwrap();
+        let blobs = FsStore::load(dir.path()).await.unwrap();
+        let hash = blobs.add_bytes(&content[..]).await.unwrap().hash;
+        let failed = Arc::<std::sync::atomic::AtomicBool>::default();
+        let coordinator = Endpoint::builder(iroh::endpoint::presets::Minimal)
+            .bind()
+            .await
+            .unwrap();
+        let fails_once = FailsOnce {
+            blobs: BlobsProtocol::new(&blobs, None),
+            failed: failed.clone(),
+        };
+        let router = Router::builder(coordinator.clone())
+            .accept(iroh_blobs::ALPN, fails_once)
+            .spawn();
+        let node = OpenedCoordinator::open_following(Some(coordinator.id())).await;
+        node.lookup.add_endpoint_info(coordinator.addr());
+        let inner = &node.docs.inner;
+        let key = format!("{REVOCATIONS_PREFIX}{}", endpoint(7));
+        inner
+            .doc
+            .set_hash(inner.author, key, hash, content.len() as u64)
+            .await
+            .unwrap();
+
+        // What one completed sync leaves behind.
+        inner.content_requests.ask(coordinator.id());
+        tokio::select! {
+            () = fetch_missing_content(node.endpoint.clone(), node.docs.downgrade()) => {
+                panic!("stopped fetching while the membership is in use")
+            }
+            fetched = tokio::time::timeout(
+                std::time::Duration::from_secs(90),
+                inner.content_requests.fetched(),
+            ) => fetched.expect("the content must be fetched"),
+        }
+
+        assert!(failed.load(std::sync::atomic::Ordering::SeqCst));
+        assert!(node.docs.blobs().has(hash).await.unwrap());
         router.shutdown().await.unwrap();
     }
 

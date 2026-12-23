@@ -803,6 +803,54 @@ mod tests {
         assert!(matches!(d, JoinDecision::Denied { reason: "revoked" }));
     }
 
+    /// Up to v0.10.5 a removal by part of an id deleted the revocations of
+    /// those whose id it starts, and nothing else says that they were removed.
+    #[tokio::test]
+    async fn someone_who_may_have_been_removed_needs_approval_whatever_the_invite() {
+        let (_d, auth, _) = tmp_auth();
+        let inv = issue_now(&auth, false, false).await;
+        let secret = &inv.invite_secret;
+        let joined = auth
+            .decide("endpoint-a", "a".into(), secret, &empty_snap())
+            .await;
+        let JoinDecision::Admit { entry, .. } = joined else {
+            panic!("expected admit");
+        };
+        auth.confirm("endpoint-a", entry.ipv4).await.unwrap();
+        let snap = JoinSnapshot {
+            members: vec![],
+            revoked: HashSet::from(["endpoint".into()]),
+        };
+
+        // The invite still holds the address reserved for them.
+        for _ in 0..2 {
+            let again = auth.decide("endpoint-a", "a".into(), secret, &snap).await;
+            assert!(matches!(again, JoinDecision::Pending), "{again:?}");
+        }
+        assert_eq!(auth.pending().await.len(), 1);
+        let newcomer_invite = issue_now(&auth, false, false).await;
+        let secret_b = &newcomer_invite.invite_secret;
+        let newcomer = auth.decide("endpoint-b", "b".into(), secret_b, &snap).await;
+        assert!(matches!(newcomer, JoinDecision::Pending), "{newcomer:?}");
+
+        for (endpoint_id, secret) in [("endpoint-a", secret), ("endpoint-b", secret_b)] {
+            auth.approve(endpoint_id).await.unwrap();
+            let approved = auth.decide(endpoint_id, "h".into(), secret, &snap).await;
+            assert!(matches!(approved, JoinDecision::Admit { .. }));
+        }
+
+        // Someone who is a member was not removed.
+        let member = JoinSnapshot {
+            members: vec![entry],
+            revoked: snap.revoked.clone(),
+        };
+        auth.confirm("endpoint-a", member.members[0].ipv4)
+            .await
+            .unwrap();
+        let retry = auth.decide("endpoint-a", "a".into(), secret, &member).await;
+        assert!(matches!(retry, JoinDecision::Admit { recover: true, .. }));
+    }
+
     #[tokio::test]
     async fn approve_refuses_a_hostname_two_pending_peers_share() {
         let (_d, auth, _) = tmp_auth();
