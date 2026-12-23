@@ -291,7 +291,7 @@ fn form_encode(s: &str) -> String {
 fn open_browser(url: &str) -> anyhow::Result<()> {
     #[cfg(target_os = "windows")]
     {
-        std::process::Command::new("cmd")
+        std::process::Command::new(tunnet_common::windows_security::system_program("cmd.exe"))
             .args(["/C", "start", "", url])
             .spawn()
             .context("failed to open browser")?;

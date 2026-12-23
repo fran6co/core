@@ -39,7 +39,7 @@ async fn check_domain_joined() -> bool {
             return out.to_lowercase().contains("true");
         }
         if let Some(out) =
-            super::run_command("wmic", &["computersystem", "get", "partofdomain"]).await
+            super::run_command(r"wbem\WMIC", &["computersystem", "get", "partofdomain"]).await
         {
             return out.to_lowercase().contains("true");
         }

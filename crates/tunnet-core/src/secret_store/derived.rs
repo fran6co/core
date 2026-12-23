@@ -78,15 +78,16 @@ fn read_machine_id() -> anyhow::Result<StableMachineId> {
     }
     #[cfg(windows)]
     {
-        let out = std::process::Command::new("reg")
-            .args([
-                "query",
-                r"HKLM\SOFTWARE\Microsoft\Cryptography",
-                "/v",
-                "MachineGuid",
-            ])
-            .output()
-            .context("reg query MachineGuid")?;
+        let out =
+            std::process::Command::new(tunnet_common::windows_security::system_program("reg.exe"))
+                .args([
+                    "query",
+                    r"HKLM\SOFTWARE\Microsoft\Cryptography",
+                    "/v",
+                    "MachineGuid",
+                ])
+                .output()
+                .context("reg query MachineGuid")?;
         let text = String::from_utf8_lossy(&out.stdout);
         for line in text.lines() {
             if line.contains("MachineGuid") {

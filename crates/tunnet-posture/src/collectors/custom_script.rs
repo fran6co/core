@@ -236,6 +236,8 @@ fn check_owner_and_mode(path: &Path, _meta: &std::fs::Metadata) -> Result<(), Po
 
 async fn run_script(path: &Path) -> Result<HashMap<String, PostureValue>, PostureError> {
     let (program, args) = script_command(path);
+    #[cfg(windows)]
+    let program = tunnet_common::windows_security::system_program(program);
 
     let mut cmd = Command::new(program);
     cmd.args(args)
@@ -278,6 +280,13 @@ async fn run_script(path: &Path) -> Result<HashMap<String, PostureValue>, Postur
     parse_script_output(&stdout)
 }
 
+#[cfg(windows)]
+const POWERSHELL: &str = r"WindowsPowerShell\v1.0\powershell.exe";
+#[cfg(not(windows))]
+const POWERSHELL: &str = "powershell";
+const CMD: &str = if cfg!(windows) { "cmd.exe" } else { "cmd" };
+
+/// The program that runs a script. On Windows it is relative to System32.
 fn script_command(path: &Path) -> (&'static str, Vec<String>) {
     let ext = path
         .extension()
@@ -287,7 +296,7 @@ fn script_command(path: &Path) -> (&'static str, Vec<String>) {
 
     match ext.as_str() {
         "ps1" => (
-            "powershell",
+            POWERSHELL,
             vec![
                 "-NoProfile".into(),
                 "-NonInteractive".into(),
@@ -297,7 +306,7 @@ fn script_command(path: &Path) -> (&'static str, Vec<String>) {
                 path.display().to_string(),
             ],
         ),
-        "bat" | "cmd" => ("cmd", vec!["/C".into(), path.display().to_string()]),
+        "bat" | "cmd" => (CMD, vec!["/C".into(), path.display().to_string()]),
         _ => {
             #[cfg(unix)]
             {
@@ -305,7 +314,7 @@ fn script_command(path: &Path) -> (&'static str, Vec<String>) {
             }
             #[cfg(not(unix))]
             {
-                ("cmd", vec!["/C".into(), path.display().to_string()])
+                (CMD, vec!["/C".into(), path.display().to_string()])
             }
         }
     }
