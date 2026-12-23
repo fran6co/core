@@ -14,8 +14,6 @@ use crate::direct::CONNECT_ALPN;
 #[cfg(feature = "local_api")]
 use crate::direct::contact::{contact_id_from_endpoint, parse_contact_id};
 #[cfg(feature = "local_api")]
-use crate::direct::grants::NetworkGrant;
-#[cfg(feature = "local_api")]
 use crate::direct::membership::DocsMembership;
 #[cfg(feature = "local_api")]
 use crate::identity::AgentIdentity;
@@ -135,27 +133,23 @@ fn peer_hostname(peer: &crate::routing::PeerInfo) -> &str {
     }
 }
 
+/// Returns the network's membership if it has `peer` as a member.
 #[cfg(feature = "local_api")]
-fn require_grant(direct: &DirectState) -> anyhow::Result<NetworkGrant> {
-    let raw = direct
-        .network_grant
-        .as_ref()
-        .context("missing network grant; join the network first")?;
-    serde_json::from_str(raw).context("invalid network grant")
-}
-
-#[cfg(feature = "local_api")]
-fn require_member(
-    docs: &DocsMembership,
+fn require_member<'a>(
+    state: &'a LocalApiState,
     network: &DirectState,
     peer: &EndpointId,
-) -> anyhow::Result<()> {
+) -> anyhow::Result<&'a DocsMembership> {
+    let docs = state
+        .node
+        .docs_for(network.network_id)
+        .context("the network is not running")?;
     anyhow::ensure!(
         docs.is_member(peer),
         "contact not found among the members of '{}'",
         network.network_name
     );
-    Ok(())
+    Ok(docs)
 }
 
 /// Dials a member of the network and sends `message` with this node's network
@@ -170,11 +164,7 @@ async fn send_to_member(
     peer: EndpointId,
     mut message: serde_json::Value,
 ) -> anyhow::Result<RecvStream> {
-    let docs = state
-        .node
-        .docs_for(network.network_id)
-        .context("the network is not running")?;
-    require_member(docs, network, &peer)?;
+    require_member(state, network, &peer)?;
     let conn = state
         .node
         .endpoint
@@ -183,7 +173,7 @@ async fn send_to_member(
         .context("dial contact")?;
     let (mut send, recv) = conn.open_bi().await.context("open bi")?;
 
-    require_member(docs, network, &peer)?;
+    let docs = require_member(state, network, &peer)?;
     let grant = docs.current_grant().context("missing network grant")?;
     message["grant"] = serde_json::to_value(grant)?;
     let bytes = serde_json::to_vec(&message)?;
@@ -283,32 +273,23 @@ pub async fn accept_pending(state: &LocalApiState, contact_id: &str) -> anyhow::
         .endpoint_id
         .parse()
         .context("parse pending endpoint")?;
+    require_member(state, &direct, &peer)?;
     let verified = state
         .node
         .routes
-        .lookup_endpoint(&pending.endpoint_id)
-        .context("peer not in verified membership; join the network first")?;
+        .lookup_endpoint_in(direct.network_id, &peer.to_string())
+        .context("there is no route to the contact")?;
     let peer_ip = verified.ip;
     install_peer_route(state, peer, &pending.hostname, peer_ip)?;
 
     // Best-effort: dial back to notify acceptance.
-    if let Ok(conn) = state.node.endpoint.connect(peer, CONNECT_ALPN).await
-        && let Ok(grant) = require_grant(&direct)
-        && let Ok((mut send, _)) = conn.open_bi().await
-    {
-        let resp = serde_json::json!({
-            "grant": grant,
-            "type": "connect_accepted",
-            "status": "accepted",
-            "ipv4": state.node.self_ipv4.to_string(),
-            "hostname": direct.hostname,
-        });
-        if let Ok(bytes) = serde_json::to_vec(&resp) {
-            let _ = send.write_all(&(bytes.len() as u32).to_be_bytes()).await;
-            let _ = send.write_all(&bytes).await;
-            let _ = send.finish();
-        }
-    }
+    let notice = serde_json::json!({
+        "type": "connect_accepted",
+        "status": "accepted",
+        "ipv4": state.node.self_ipv4.to_string(),
+        "hostname": direct.hostname,
+    });
+    let _ = send_to_member(state, &direct, peer, notice).await;
 
     Ok(format!(
         "Accepted {contact_id}; peer route {} installed",
