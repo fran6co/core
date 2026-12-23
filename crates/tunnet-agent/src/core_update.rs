@@ -846,4 +846,44 @@ mod activation_tests {
         assert!(paths.update_pending_file().exists());
         assert_eq!(install.installed(), [NEW, NEW]);
     }
+
+    /// Requests an update whose activation fails, and returns the reason the
+    /// status then gives.
+    async fn reported_failure(install: &TestInstall) -> String {
+        let updater = updater(install.paths());
+        let host = install.host();
+        let activate = async move { activate_staged(&host, matches_digest).await };
+        updater.update(async { Ok(()) }, activate).await.unwrap();
+
+        for _ in 0..200 {
+            let status = updater.status().await;
+            if status.phase == CoreUpdatePhase::Error {
+                return status.error.unwrap_or_default();
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        panic!("the status stays at {:?}", updater.status().await.phase);
+    }
+
+    #[tokio::test]
+    async fn a_failed_activation_is_an_error_in_the_status() {
+        let install = TestInstall::new(ServiceManager::Systemd, "old");
+        stage_release(&install.paths(), &release_for_this_platform(), b"tampered");
+
+        reported_failure(&install).await;
+        assert_not_activated(&install);
+    }
+
+    #[tokio::test]
+    async fn a_refused_restart_is_an_error_in_the_status() {
+        let install = TestInstall::new(ServiceManager::Systemd, "old").refusing_restarts();
+        stage_release(&install.paths(), &release_for_this_platform(), ARCHIVE);
+
+        let error = reported_failure(&install).await;
+
+        assert!(error.contains("refused by the service manager"), "{error}");
+        install.assert_restarted_once_into(NEW);
+        assert_eq!(install.installed(), ["old", "old"]);
+        assert!(!install.paths().update_pending_file().exists());
+    }
 }

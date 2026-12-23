@@ -105,6 +105,7 @@ pub(crate) mod test_support {
         manager: ServiceManager,
         install_dir: PathBuf,
         calls: Arc<Mutex<Vec<ServiceCall>>>,
+        refuses: bool,
     }
 
     impl ServiceControl for RecordingService {
@@ -117,6 +118,7 @@ pub(crate) mod test_support {
                 command: command.to_string(),
                 installed: read(&self.install_dir.join("tunnetd")),
             });
+            anyhow::ensure!(!self.refuses, "refused by the service manager");
             Ok(())
         }
     }
@@ -127,6 +129,7 @@ pub(crate) mod test_support {
         manager: ServiceManager,
         dir: tempfile::TempDir,
         calls: Arc<Mutex<Vec<ServiceCall>>>,
+        refuses_restarts: bool,
         real: Vec<Option<SystemTime>>,
     }
 
@@ -136,11 +139,17 @@ pub(crate) mod test_support {
                 manager,
                 dir: tempfile::tempdir().unwrap(),
                 calls: Arc::default(),
+                refuses_restarts: false,
                 real: real_binaries(),
             };
             write_unit(&install.install_dir(), version);
             install.paths().ensure().unwrap();
             install
+        }
+
+        pub(crate) fn refusing_restarts(mut self) -> Self {
+            self.refuses_restarts = true;
+            self
         }
 
         pub(crate) fn host(&self) -> UpdateHost {
@@ -158,6 +167,7 @@ pub(crate) mod test_support {
                     manager: self.manager,
                     install_dir: self.install_dir(),
                     calls: self.calls.clone(),
+                    refuses: self.refuses_restarts,
                 }),
             }
         }
