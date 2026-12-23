@@ -19,7 +19,7 @@ use iroh_blobs::store::fs::FsStore;
 use iroh_docs::engine::LiveEvent;
 use iroh_docs::protocol::Docs;
 use iroh_docs::store::Query;
-use iroh_docs::{AuthorId, api::Doc};
+use iroh_docs::{Author, AuthorId, api::Doc};
 use iroh_gossip::net::Gossip;
 use jiff::{SignedDuration, Timestamp};
 use parking_lot::Mutex;
@@ -2705,6 +2705,130 @@ async fn a_node_left_out_as_it_starts_publishes_its_ssh_host_key() {
     second.shutdown().await;
 }
 
+fn address_of(node: &NodeFixture, endpoint_id: &str) -> Option<Ipv4Addr> {
+    let members = node.docs.snapshot_members();
+    let member = members.iter().find(|m| m.endpoint_id == endpoint_id);
+    member.map(|m| m.ipv4)
+}
+
+/// Two members' authors: one whose entries are read before the coordinator's,
+/// and one whose entries are read after them.
+async fn authors_around_the_coordinator(net: &SharedDocument) -> [AuthorId; 2] {
+    let docs = net.coord.docs.docs_protocol();
+    let coordinator = docs.author_default().await.unwrap().to_bytes();
+    let authors = || {
+        (0u64..).map(|seed| {
+            let mut secret = [0; 32];
+            secret[..8].copy_from_slice(&seed.to_le_bytes());
+            Author::from_bytes(&secret)
+        })
+    };
+    let before = authors().find(|author| author.id().to_bytes() < coordinator);
+    let after = authors().find(|author| author.id().to_bytes() > coordinator);
+    let around = [before.unwrap(), after.unwrap()];
+    for author in &around {
+        docs.author_import(author.clone()).await.unwrap();
+    }
+    around.map(|author| author.id())
+}
+
+async fn a_left_out_member_let_in_again_has_its_new_address_on_every_node() {
+    let net = SharedDocument::between(Transport::Authenticated).await;
+    // As it starts, a node files its own copy of its record. Which copy is
+    // read first depends on the authors, so there is one on either side.
+    let second = net.start_node_on_bobs_address().await;
+    let dave = net.start_member(member_at(&net.genesis, "dave", 3)).await;
+    let key = format!("peers/{}/record", second.self_id);
+    for author in authors_around_the_coordinator(&net).await {
+        copy_entry(&net.doc, author, &key, &key).await;
+    }
+    net.coord.docs.rebuild_from_doc().await.unwrap();
+    assert_eq!(address_of(&net.coord, &second.self_id), None);
+
+    let mut entry = member_at(&net.genesis, "second", 4);
+    entry.endpoint_id = second.self_id.clone();
+    net.coord
+        .docs
+        .publish_admission(entry.clone())
+        .await
+        .unwrap();
+    net.coord.docs.rebuild_from_doc().await.unwrap();
+
+    let has_new_address = |node| address_of(node, &second.self_id) == Some(entry.ipv4);
+    assert!(has_new_address(&net.coord), "not at the coordinator");
+    let nodes = [(&dave, &net.coord), (&second, &net.coord)];
+    wait_while_syncing("the new address at every node", &nodes, async || {
+        has_new_address(&dave) && has_new_address(&second)
+    })
+    .await;
+    assert_eq!(second.docs.self_record().ipv4, entry.ipv4);
+    for node in [dave, second] {
+        node.shutdown().await;
+    }
+}
+
+#[tokio::test]
+async fn a_new_record_wins_over_one_the_coordinator_could_not_read() {
+    let hour_ago = Timestamp::now() - SignedDuration::from_hours(1);
+    let signed_by_a_coordinator_since_restored = hour_ago.as_second().try_into().unwrap();
+    // Up to v0.10.5 the first record had 1, and each removal added 1.
+    for sequence in [5000, signed_by_a_coordinator_since_restored] {
+        let net = SharedDocument::new().await;
+        let docs = &net.coord.docs;
+        let alice = &net.alice.endpoint_id;
+        let mut unread = signed_record(&net.coord, alice).await;
+        unread.sequence = sequence;
+        unread.ipv4 = member_at(&net.genesis, "alice", 7).ipv4;
+        let unread = sign_member_record(&net.coord_sk, unread).unwrap();
+        let content = serde_json::to_vec(&unread).unwrap();
+        let hash = iroh_blobs::Hash::new(&content);
+        let len = content.len() as u64;
+        net.doc
+            .set_hash(
+                net.member_author,
+                format!("peers/{alice}/record"),
+                hash,
+                len,
+            )
+            .await
+            .unwrap();
+        docs.rebuild_from_doc().await.unwrap();
+        assert_eq!(address_of(&net.coord, alice), Some(net.alice.ipv4));
+
+        let mut again = net.alice.clone();
+        again.ipv4 = member_at(&net.genesis, "alice", 4).ipv4;
+        docs.admit_peer(&again).await.unwrap();
+        net.coord.blobs.add_bytes(content).await.unwrap();
+        docs.rebuild_from_doc().await.unwrap();
+
+        assert_eq!(address_of(&net.coord, alice), Some(again.ipv4));
+    }
+}
+
+#[tokio::test]
+async fn a_new_record_wins_over_one_that_an_interrupted_removal_signed() {
+    let net = SharedDocument::new().await;
+    let alice = net.alice.endpoint_id.clone();
+    interrupt_removal_of_bob(&net).await;
+    CoordinatorAuthor::new(&net)
+        .await
+        .reissue_record(&alice, 1)
+        .await;
+    let key = format!("peers/{alice}/record");
+    copy_entry(&net.doc, net.member_author, &key, &key).await;
+    net.coord.docs.rebuild_from_doc().await.unwrap();
+
+    let mut again = net.alice.clone();
+    again.ipv4 = member_at(&net.genesis, "alice", 4).ipv4;
+    net.coord.docs.admit_peer(&again).await.unwrap();
+    // Publishes the epoch of the removal.
+    let restarted = net.restart(|_| {}).await;
+
+    assert_eq!(restarted.docs.network_epoch(), 1);
+    assert_eq!(address_of(&restarted, &alice), Some(again.ipv4));
+    restarted.shutdown().await;
+}
+
 #[tokio::test]
 async fn a_damaged_record_of_a_left_out_member_still_counts() {
     let net = SharedDocument::new().await;
@@ -2811,6 +2935,7 @@ on_both_runtimes! {
     a_coordinator_reaches_a_member_left_out_by_a_clash_and_again_after_a_restart,
     a_removal_after_an_address_clash_reaches_the_other_nodes,
     a_left_out_node_adopts_its_grant_after_a_removal,
+    a_left_out_member_let_in_again_has_its_new_address_on_every_node,
     a_left_out_node_does_not_publish_its_record_again_when_it_restarts,
     a_node_left_out_as_it_starts_publishes_its_ssh_host_key,
 }
