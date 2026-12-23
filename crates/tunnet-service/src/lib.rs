@@ -105,6 +105,20 @@ pub fn install(state_dir: Option<&str>) -> anyhow::Result<()> {
     install_inner(state_dir, true)
 }
 
+/// Makes the state directory safe to install programs into.
+#[cfg(windows)]
+pub fn protect_for_installation(state_dir: Option<&str>) -> anyhow::Result<()> {
+    win_service::ensure_elevated()?;
+    let dir = resolve_state_dir(state_dir);
+    let set_aside = if win_service::probe().installed {
+        tunnet_common::state_dir::protect(&dir)?
+    } else {
+        tunnet_common::state_dir::protect_new(&dir)?
+    };
+    paths::print_moved(&set_aside);
+    Ok(())
+}
+
 fn install_inner(state_dir: Option<&str>, announce: bool) -> anyhow::Result<()> {
     #[cfg(windows)]
     let exe = {
@@ -112,10 +126,7 @@ fn install_inner(state_dir: Option<&str>, announce: bool) -> anyhow::Result<()> 
         if paths::daemon_outdated(state_dir).unwrap_or(true) && win_service::probe().active {
             win_service::stop_and_wait()?;
         }
-        if !win_service::probe().installed {
-            let dir = resolve_state_dir(state_dir);
-            paths::print_moved(&tunnet_common::state_dir::protect_new(&dir)?);
-        }
+        protect_for_installation(state_dir)?;
         let staged = paths::stage_daemon_exe(state_dir)?;
         staged
             .canonicalize()

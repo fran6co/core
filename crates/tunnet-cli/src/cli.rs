@@ -108,6 +108,11 @@ pub enum ServiceCommand {
     Stop,
     Restart,
     Status,
+    /// Used by the install script before it copies programs into the state
+    /// directory.
+    #[cfg(windows)]
+    #[command(hide = true)]
+    Protect,
 }
 
 pub fn init_logging(cli: &Cli) {

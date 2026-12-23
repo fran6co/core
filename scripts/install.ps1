@@ -38,6 +38,19 @@ function Test-IsAdmin {
     return $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
 }
 
+# Whether the state directory is as `tunnet service protect` leaves it. Before
+# that, every account can put programs there, and this script must not run them.
+function Test-Protected([string]$Dir) {
+    $item = Get-Item -LiteralPath $Dir -Force -ErrorAction SilentlyContinue
+    if (-not $item -or $item.LinkType) { return $false }
+    $sid = [Security.Principal.SecurityIdentifier]
+    $acl = Get-Acl -LiteralPath $Dir
+    $users = $acl.GetAccessRules($true, $false, $sid) |
+        Where-Object { $_.IdentityReference.Value -eq "S-1-5-32-545" }
+    return $acl.AreAccessRulesProtected -and $null -ne $users -and
+        $acl.GetOwner($sid).Value -in @("S-1-5-18", "S-1-5-32-544")
+}
+
 function Get-Arch {
     if ([Environment]::Is64BitOperatingSystem) {
         $arch = if ([System.Runtime.InteropServices.RuntimeInformation]::OSArchitecture -eq [System.Runtime.InteropServices.Architecture]::Arm64) {
@@ -76,13 +89,19 @@ function Get-Sha256([string]$Path) {
     return (Get-FileHash -Algorithm SHA256 -Path $Path).Hash.ToLowerInvariant()
 }
 
+$stateDir = Join-Path $env:ProgramData "tunnet"
+$serviceBin = Join-Path $stateDir "bin"
 if (-not $InstallDir) {
     if ($env:TUNNET_INSTALL_DIR) {
         $InstallDir = $env:TUNNET_INSTALL_DIR
     }
     else {
-        $InstallDir = Join-Path $env:ProgramData "tunnet\bin"
+        $InstallDir = $serviceBin
     }
+}
+$intoStateDir = [IO.Path]::GetFullPath($InstallDir).TrimEnd('\') -eq $serviceBin
+if ($intoStateDir -and -not (Test-IsAdmin)) {
+    Die "only an administrator can install into $InstallDir; run this in an elevated PowerShell"
 }
 
 $arch = Get-Arch
@@ -103,7 +122,7 @@ else {
 }
 
 $existingBin = Join-Path $InstallDir "tunnet.exe"
-if (Test-Path $existingBin) {
+if ((Test-Path $existingBin) -and (-not $intoStateDir -or (Test-Protected $stateDir))) {
     try {
         $installedOutput = & $existingBin --version 2>&1
         if ($installedOutput -match '(\d+\.\d+\.\d+)') {
@@ -203,14 +222,20 @@ try {
         Die "unexpected archive layout (missing $extracted)"
     }
 
-    if (-not (Test-Path $InstallDir)) {
-        New-Item -ItemType Directory -Path $InstallDir -Force | Out-Null
-    }
-
     $SERVICE_NAME = "tunnet"
     if (Get-Service -Name $SERVICE_NAME -ErrorAction SilentlyContinue | Where-Object { $_.Status -eq 'Running' }) {
         Write-Info "Stopping running service before update…"
         Stop-Service -Name $SERVICE_NAME -Force -ErrorAction SilentlyContinue
+    }
+
+    if ($intoStateDir) {
+        & (Join-Path $extracted "tunnet.exe") --state-dir $stateDir service protect
+        if ($LASTEXITCODE -ne 0) {
+            Die "$stateDir cannot be made safe to install into"
+        }
+    }
+    if (-not (Test-Path $InstallDir)) {
+        New-Item -ItemType Directory -Path $InstallDir -Force | Out-Null
     }
 
     $installedCount = 0
