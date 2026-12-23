@@ -16,6 +16,7 @@ use tokio::sync::Mutex;
 use uuid::Uuid;
 
 use super::addrplan::{AddressPlan, allocate_peer_ip};
+use super::effective_membership::may_have_been_removed;
 use super::grants::Genesis;
 use super::invite::{InviteAdmission, InviteCode, invite_secret_hash};
 use super::membership::MembershipEntry;
@@ -406,6 +407,25 @@ fn decide_locked(
         });
     }
 
+    let approved = inner.disk.approved.contains(endpoint_id);
+    // A newcomer cannot be told from someone removed, so a person decides.
+    let doubtful = may_have_been_removed(&snapshot.revoked, endpoint_id);
+    if doubtful && !approved {
+        if !inner
+            .disk
+            .pending
+            .iter()
+            .any(|p| p.endpoint_id == endpoint_id)
+        {
+            tracing::warn!(
+                peer = endpoint_id,
+                "join needs approval whatever the invite: the network has a removal by part of \
+                 this endpoint id, which may have deleted this endpoint's own removal"
+            );
+        }
+        return wait_for_approval(inner, endpoint_id, hostname, hash);
+    }
+
     let reserved = inner.disk.invites.get(&hash).and_then(|rec| {
         if !rec.reusable && rec.claimed && rec.bound_endpoint.as_deref() == Some(endpoint_id) {
             rec.allocated_ip
@@ -430,16 +450,8 @@ fn decide_locked(
         });
     }
 
-    let approved = inner.disk.approved.contains(endpoint_id);
     if admission == InviteAdmission::ApprovalRequired && !approved {
-        inner.disk.pending.retain(|p| p.endpoint_id != endpoint_id);
-        inner.disk.pending.push(PendingJoin {
-            endpoint_id: endpoint_id.to_string(),
-            hostname,
-            invite_hash: hash,
-        });
-        persist(inner).map_err(|_| "persist_failed")?;
-        return Ok(JoinDecision::Pending);
+        return wait_for_approval(inner, endpoint_id, hostname, hash);
     }
 
     let occupied: HashSet<Ipv4Addr> = snapshot.members.iter().map(|m| m.ipv4).collect();
@@ -475,6 +487,22 @@ fn decide_locked(
         },
         recover: false,
     })
+}
+
+fn wait_for_approval(
+    inner: &mut Inner,
+    endpoint_id: &str,
+    hostname: String,
+    invite_hash: String,
+) -> Result<JoinDecision, &'static str> {
+    inner.disk.pending.retain(|p| p.endpoint_id != endpoint_id);
+    inner.disk.pending.push(PendingJoin {
+        endpoint_id: endpoint_id.to_string(),
+        hostname,
+        invite_hash,
+    });
+    persist(inner).map_err(|_| "persist_failed")?;
+    Ok(JoinDecision::Pending)
 }
 
 fn existing_joined_or_now(snapshot: &JoinSnapshot, endpoint_id: &str) -> Timestamp {

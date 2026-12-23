@@ -141,6 +141,14 @@ pub(super) struct LeftOutMember {
     pub address_kept_by: String,
 }
 
+/// Whether an endpoint's id starts with a revoked one, without being revoked.
+///
+/// Up to v0.10.5 a removal by part of an id was signed as it was typed, and
+/// filing it deleted the revocations of all whose id it starts.
+pub(super) fn may_have_been_removed(revoked: &HashSet<String>, endpoint_id: &str) -> bool {
+    !revoked.contains(endpoint_id) && revoked.iter().any(|id| endpoint_id.starts_with(id))
+}
+
 /// Orders members on one address: the first keeps it. Compares only what the
 /// coordinator signed, so that every node keeps the same one.
 fn address_precedence(a: &SignedMemberRecord, b: &SignedMemberRecord) -> Ordering {
@@ -284,9 +292,7 @@ impl<'a> MembershipDerivation<'a> {
             if newest >= epoch || self.revoked.contains(endpoint_id) {
                 continue;
             }
-            // Up to v0.10.5 a removal by part of an id was signed as it was
-            // typed, and filing it deleted the revocations that it starts.
-            if self.revoked.iter().any(|id| endpoint_id.starts_with(id)) {
+            if may_have_been_removed(&self.revoked, endpoint_id) {
                 doubtful.push(endpoint_id.clone());
             } else {
                 left_behind.push(record.clone());
