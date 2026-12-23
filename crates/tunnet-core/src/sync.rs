@@ -321,6 +321,9 @@ pub fn spawn_managed_driver(
         let pools: Vec<crate::iroh_pool::ConnPool> =
             pool.into_iter().chain(tunnel_pool.clone()).collect();
 
+        #[cfg(feature = "send")]
+        let mut transfers = send.clone().map(crate::send::TransferTasks::new);
+
         let mut heartbeat = tokio::time::interval(Duration::from_secs(15));
         heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         // Don't fire immediately; WS connect already slides last_heartbeat_at.
@@ -746,10 +749,8 @@ pub fn spawn_managed_driver(
                         }
                         #[cfg(feature = "send")]
                         ServerMsg::AcceptTransfer { transfer_id } => {
-                            if let Some(mgr) = &send
-                                && let Err(e) = mgr.accept_pending(&transfer_id).await
-                            {
-                                tracing::warn!(?e, %transfer_id, "AcceptTransfer failed");
+                            if let Some(transfers) = &mut transfers {
+                                transfers.accept(&transfer_id);
                             }
                         }
                         #[cfg(not(feature = "send"))]
@@ -761,10 +762,8 @@ pub fn spawn_managed_driver(
                             transfer_id,
                             reason,
                         } => {
-                            if let Some(mgr) = &send
-                                && let Err(e) = mgr.reject_pending(&transfer_id, reason).await
-                            {
-                                tracing::warn!(?e, %transfer_id, "RejectTransfer failed");
+                            if let Some(transfers) = &mut transfers {
+                                transfers.reject(&transfer_id, reason);
                             }
                         }
                         #[cfg(not(feature = "send"))]
@@ -840,6 +839,10 @@ pub fn spawn_managed_driver(
                     }
                 }
             }
+        }
+        #[cfg(feature = "send")]
+        if let Some(transfers) = &mut transfers {
+            transfers.stop().await;
         }
         transport_cancel.cancel();
         let _ = transport_task.await;

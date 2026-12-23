@@ -40,6 +40,7 @@ mod inbox;
 mod partial;
 mod received_name;
 mod reports;
+mod tasks;
 mod upload;
 
 #[cfg(unix)]
@@ -49,6 +50,7 @@ use partial::Partial;
 pub use received_name::UnsafeName;
 use received_name::{NameRules, check_received_name, shortened};
 use reports::Reports;
+pub use tasks::TransferTasks;
 use upload::StagedUpload;
 pub use upload::{UploadArea, UploadError};
 
@@ -79,6 +81,8 @@ enum ReceiveError {
     Save(#[source] anyhow::Error),
     #[error("the sender was removed from the network")]
     Removed,
+    #[error("the transfer was interrupted")]
+    Interrupted,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -187,6 +191,27 @@ struct PendingOffer {
     peer: EndpointId,
     send: SendStream,
     recv: RecvStream,
+}
+
+/// A transfer that is being received. Dropping it ends the transfer as failed,
+/// unless it has ended before.
+struct RunningTransfer {
+    mgr: SendManager,
+    transfer_id: String,
+}
+
+impl RunningTransfer {
+    fn start(mgr: SendManager, transfer_id: String) -> Self {
+        mgr.start_transferring(&transfer_id);
+        Self { mgr, transfer_id }
+    }
+}
+
+impl Drop for RunningTransfer {
+    fn drop(&mut self) {
+        let reason = ReceiveError::Interrupted.to_string();
+        self.mgr.fail(&self.transfer_id, reason.clone(), reason);
+    }
 }
 
 impl SendManager {
@@ -734,7 +759,13 @@ impl SendManager {
         let consent = self.decide_consent(&peer_hex);
         match consent {
             ConsentDecision::Accept => {
-                if let Err(e) = self.accept_offer_inner(offer, peer, send, recv).await {
+                let offer = PendingOffer {
+                    offer,
+                    peer,
+                    send,
+                    recv,
+                };
+                if let Err(e) = self.receive(offer).await {
                     tracing::warn!(?e, "accept offer failed");
                 }
             }
@@ -775,20 +806,10 @@ impl SendManager {
     }
 
     pub async fn accept_pending(&self, transfer_id: &str) -> anyhow::Result<TransferRecord> {
-        let pending = self
-            .inner
-            .pending
-            .lock()
-            .remove(transfer_id)
-            .with_context(|| format!("no pending transfer `{transfer_id}`"))?;
         // On its own task: a Local API client that disconnects drops this future.
-        let mgr = self.clone();
-        tokio::spawn(async move {
-            mgr.accept_offer_inner(pending.offer, pending.peer, pending.send, pending.recv)
-                .await
-        })
-        .await
-        .context("transfer task")??;
+        tokio::spawn(self.accept(transfer_id)?)
+            .await
+            .context("transfer task")??;
         self.inner
             .transfers
             .lock()
@@ -797,32 +818,66 @@ impl SendManager {
             .context("transfer missing after accept")
     }
 
-    /// Refuses a pending offer. The transfer has ended before its sender is told,
-    /// which takes at most [`ANSWER_TIMEOUT`].
     pub async fn reject_pending(
         &self,
         transfer_id: &str,
         reason: Option<String>,
     ) -> anyhow::Result<()> {
-        let pending = self
-            .inner
-            .pending
-            .lock()
-            .remove(transfer_id)
-            .with_context(|| format!("no pending transfer `{transfer_id}`"))?;
-        let reason = reason.unwrap_or_else(|| "rejected".into());
-        self.reject(transfer_id, Some(reason.clone()), reason.clone());
-        deliver(pending.send, refusal(transfer_id.into(), reason)).await;
+        self.refuse(transfer_id, reason)?.await;
         Ok(())
     }
 
-    async fn accept_offer_inner(
+    /// Accepts a pending offer: nobody can decide on it again. The returned
+    /// future receives the transfer. Dropping it ends the transfer as failed and
+    /// deletes what has been saved.
+    fn accept(
         &self,
-        offer: TransferOffer,
-        peer: EndpointId,
-        mut send: SendStream,
-        _recv: RecvStream,
-    ) -> anyhow::Result<()> {
+        transfer_id: &str,
+    ) -> anyhow::Result<impl Future<Output = anyhow::Result<()>> + Send + use<>> {
+        Ok(self.receive(self.take_offer(transfer_id)?))
+    }
+
+    /// Refuses a pending offer, which ends the transfer. The returned future
+    /// tells its sender, which takes at most [`ANSWER_TIMEOUT`].
+    fn refuse(
+        &self,
+        transfer_id: &str,
+        reason: Option<String>,
+    ) -> anyhow::Result<impl Future<Output = ()> + Send + use<>> {
+        let pending = self.take_offer(transfer_id)?;
+        let reason = reason.unwrap_or_else(|| "rejected".into());
+        self.reject(transfer_id, Some(reason.clone()), reason.clone());
+        let answer = refusal(transfer_id.into(), reason);
+        Ok(deliver(pending.send, answer))
+    }
+
+    fn take_offer(&self, transfer_id: &str) -> anyhow::Result<PendingOffer> {
+        self.inner
+            .pending
+            .lock()
+            .remove(transfer_id)
+            .with_context(|| format!("no pending transfer `{transfer_id}`"))
+    }
+
+    fn receive(
+        &self,
+        pending: PendingOffer,
+    ) -> impl Future<Output = anyhow::Result<()>> + Send + use<> {
+        let mgr = self.clone();
+        let running = RunningTransfer::start(mgr.clone(), pending.offer.transfer_id.clone());
+        async move {
+            let _running = running;
+            mgr.receive_and_answer(pending).await
+        }
+    }
+
+    async fn receive_and_answer(&self, pending: PendingOffer) -> anyhow::Result<()> {
+        let PendingOffer {
+            offer,
+            peer,
+            mut send,
+            recv: _recv,
+        } = pending;
         let transfer_id = offer.transfer_id.clone();
         let started = Instant::now();
         // Dropping what is received undoes it. Nothing may wait between the end
@@ -898,7 +953,6 @@ impl SendManager {
         send: &mut SendStream,
     ) -> Result<PathBuf, ReceiveError> {
         let transfer_id = &offer.transfer_id;
-        self.start_transferring(transfer_id);
         let accepted = SendWireMsg::Decision(TransferDecision {
             transfer_id: transfer_id.clone(),
             accepted: true,
