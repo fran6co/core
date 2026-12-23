@@ -135,7 +135,8 @@ pub struct ApiListener {
 struct WindowsListener {
     /// Next server instance waiting for a client.
     pending: tokio::sync::Mutex<Option<tokio::net::windows::named_pipe::NamedPipeServer>>,
-    marker: PathBuf,
+    /// The file that this listener wrote the name of its pipe to.
+    marker: Option<PathBuf>,
 }
 
 /// Accepted duplex connection.
@@ -173,23 +174,30 @@ impl ApiListener {
         }
         #[cfg(windows)]
         {
-            let marker = resolve_bind_marker(&path)?;
-            if let Some(parent) = marker.parent() {
-                std::fs::create_dir_all(parent)?;
-            }
             let name = pipe_name_for();
-            std::fs::write(&marker, &name)?;
+            // The default marker is in the state directory of the service, which
+            // no other account may create or change. Clients that find none use
+            // the same name.
+            let marker = (api_path_override().is_some()
+                || tunnet_common::windows_security::process_is_elevated()?)
+            .then(|| path.clone());
+            if let Some(marker) = &marker {
+                if let Some(parent) = marker.parent() {
+                    std::fs::create_dir_all(parent)?;
+                }
+                std::fs::write(marker, &name)?;
+            }
             let first = create_server_pipe(&name, true)?;
-            tracing::info!(pipe = %name, marker = %marker.display(), "Local API listening (windows)");
+            tracing::info!(pipe = %name, ?marker, "Local API listening (windows)");
             Ok((
                 Self {
                     windows: WindowsListener {
                         pending: tokio::sync::Mutex::new(Some(first)),
-                        marker: marker.clone(),
+                        marker,
                     },
-                    path: marker.clone(),
+                    path: path.clone(),
                 },
-                marker,
+                path,
             ))
         }
         #[cfg(not(any(unix, windows)))]
@@ -221,7 +229,7 @@ impl ApiListener {
             Self {
                 windows: WindowsListener {
                     pending: tokio::sync::Mutex::new(Some(first)),
-                    marker: marker.clone(),
+                    marker: Some(marker.clone()),
                 },
                 path: marker.clone(),
             },
@@ -261,14 +269,6 @@ impl ApiListener {
             anyhow::bail!("Local API not supported on this platform");
         }
     }
-}
-
-#[cfg(windows)]
-fn resolve_bind_marker(preferred: &Path) -> io::Result<PathBuf> {
-    if let Some(parent) = preferred.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
-    Ok(preferred.to_path_buf())
 }
 
 /// Create a named-pipe server instance that Authenticated Users can open.
@@ -328,7 +328,9 @@ impl Drop for ApiListener {
         }
         #[cfg(windows)]
         {
-            let _ = std::fs::remove_file(&self.windows.marker);
+            if let Some(marker) = &self.windows.marker {
+                let _ = std::fs::remove_file(marker);
+            }
         }
     }
 }

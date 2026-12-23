@@ -218,9 +218,7 @@ async fn run_connect(
 ) -> anyhow::Result<()> {
     let paths = StatePaths::resolve(state_dir.as_deref());
     let known_hosts = known_hosts_path(&paths.dir);
-    if let Some(parent) = known_hosts.parent() {
-        let _ = std::fs::create_dir_all(parent);
-    }
+    let _ = crate::known_hosts::create_state_dir(&paths.dir);
 
     let (user_from_target, target) = split_user_host(&target);
     let host = args_target_for_ssh(&target);
@@ -415,9 +413,7 @@ const SSH_CONFIG_END: &str = "# END TUNNET";
 async fn run_ssh_config(path: Option<String>, state_dir: Option<String>) -> anyhow::Result<()> {
     let paths = StatePaths::resolve(state_dir.as_deref());
     let known_hosts = known_hosts_path(&paths.dir);
-    if let Some(parent) = known_hosts.parent() {
-        let _ = std::fs::create_dir_all(parent);
-    }
+    let _ = crate::known_hosts::create_state_dir(&paths.dir);
 
     let config_path = match path {
         Some(p) => std::path::PathBuf::from(p),
