@@ -214,11 +214,13 @@ impl InboxPolicy {
             std::fs::create_dir_all(inbox).map_err(InboxError::io(inbox))?;
             return Ok(inbox.to_path_buf());
         }
-        #[cfg(unix)]
-        if self.rules == InboxRules::Unix {
-            return unix::prepare(inbox, Readers::Everyone, self.look);
+        if self.rules == InboxRules::Windows {
+            return Err(InboxError::NotTheDefault(self.default.path.clone()));
         }
-        Err(InboxError::NotTheDefault(self.default.path.clone()))
+        #[cfg(unix)]
+        return unix::prepare(inbox, Readers::Everyone, self.look);
+        #[cfg(windows)]
+        self.default.prepare()
     }
 
     /// Applies the rule for the inbox to another directory of the daemon's that
