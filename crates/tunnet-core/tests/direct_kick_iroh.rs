@@ -168,7 +168,19 @@ async fn spawn_node(
         },
     )
     .unwrap();
+    start_node(tmp, identity, disco, direct, coord_sk, with_auth_server).await
+}
 
+/// Starts a node on a state directory that may already hold its stores.
+async fn start_node(
+    tmp: tempfile::TempDir,
+    identity: AgentIdentity,
+    disco: &MemoryLookup,
+    direct: DirectState,
+    coord_sk: Option<SigningKey>,
+    with_auth_server: bool,
+) -> NodeFixture {
+    let paths = StatePaths::from_dir(tmp.path().to_path_buf());
     let self_id = identity.endpoint_id_hex();
     let secret = iroh::SecretKey::from_bytes(&identity.secret_bytes);
     let endpoint = Endpoint::builder(iroh::endpoint::presets::Minimal)
@@ -682,6 +694,32 @@ impl SharedDocument {
             member_author,
         }
     }
+
+    /// Stops the coordinator and bootstraps it from its saved state, after `change`.
+    async fn restart(self, change: impl FnOnce(&mut DirectState)) -> NodeFixture {
+        let NodeFixture {
+            _tmp: tmp,
+            paths,
+            endpoint,
+            docs,
+            router,
+            ..
+        } = self.coord;
+        router.shutdown().await.unwrap();
+        endpoint.close().await;
+        let (identity, persisted, _tier) = load_agent(
+            &paths,
+            SealPolicy {
+                allow_encrypt: false,
+            },
+        )
+        .unwrap();
+        let mut direct = persisted.direct_networks().first().unwrap().clone();
+        direct.namespace_id = Some(docs.namespace_id().to_string());
+        change(&mut direct);
+        let disco = MemoryLookup::new();
+        start_node(tmp, identity, &disco, direct, Some(self.coord_sk), false).await
+    }
 }
 
 fn member_at(genesis: &Genesis, hostname: &str, offset: u32) -> MembershipEntry {
@@ -1061,4 +1099,72 @@ async fn coordinator_refuses_to_publish_content_above_the_limit() {
         "an oversized member record was published"
     );
     assert!(!member_ids(&net.coord).contains(&carol.endpoint_id));
+}
+
+/// Leaves `hash` complete in the blob store's database without its data, as a
+/// power loss can. Only content above 16 KiB has a data file.
+fn damage_blob(node: &NodeFixture, hash: iroh_blobs::Hash) {
+    let data = node
+        .paths
+        .blobs_dir()
+        .join(format!("data/{}.data", hash.to_hex()));
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(data)
+        .unwrap()
+        .set_len(0)
+        .unwrap();
+}
+
+/// One member's 20 KiB of junk under every kind of key, damaged once stored.
+async fn write_damaged_junk(net: &SharedDocument) {
+    let mut junk = None;
+    for key in [
+        "meta/genesis".to_string(),
+        "meta/epoch".to_string(),
+        "config/relays".to_string(),
+        "policy/v1/bundle".to_string(),
+        "revocations/x".to_string(),
+        format!("revocations/{}", net.alice.endpoint_id),
+        "peers/x/record".to_string(),
+        format!("peers/{}/record", net.alice.endpoint_id),
+        format!("peers/{}/metadata", net.alice.endpoint_id),
+    ] {
+        let hash = net
+            .doc
+            .set_bytes(net.member_author, key, vec![b'x'; 20 * 1024])
+            .await
+            .unwrap();
+        junk = Some(hash);
+    }
+    let junk = junk.unwrap();
+    damage_blob(&net.coord, junk);
+    assert!(net.coord.blobs.get_bytes(junk).await.is_err());
+}
+
+#[tokio::test]
+async fn damaged_junk_does_not_stop_a_rebuild() {
+    let net = SharedDocument::new().await;
+    let before = member_ids(&net.coord);
+    write_damaged_junk(&net).await;
+
+    let docs = &net.coord.docs;
+    docs.rebuild_from_doc()
+        .await
+        .expect("a damaged entry must not stop the rebuild");
+    assert_eq!(member_ids(&net.coord), before);
+    assert!(docs.revoked_snapshot().is_empty());
+    assert!(docs.read_suggested_policy().await.unwrap().is_none());
+}
+
+#[tokio::test]
+async fn damaged_junk_does_not_stop_a_node_from_starting() {
+    let net = SharedDocument::new().await;
+    let before = member_ids(&net.coord);
+    write_damaged_junk(&net).await;
+
+    let restarted = net.restart(|_| {}).await;
+
+    assert_eq!(member_ids(&restarted), before);
+    restarted.shutdown().await;
 }
