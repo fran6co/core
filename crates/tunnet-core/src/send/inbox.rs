@@ -261,7 +261,7 @@ fn home_inbox() -> PathBuf {
 }
 
 #[cfg(all(test, unix))]
-pub(super) use unix::{Look, look_as_root};
+pub(super) use unix::{Entry, Look, look_as_root};
 
 #[cfg(test)]
 mod tests;

@@ -18,7 +18,7 @@ const MAX_LINKS: usize = 40;
 /// What a path names, without following it if it is a link.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(in crate::send) struct Entry {
-    pub(super) owner: u32,
+    pub(in crate::send) owner: u32,
     pub(super) mode: u32,
     pub(super) kind: EntryKind,
 }

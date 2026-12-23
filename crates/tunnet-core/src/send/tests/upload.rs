@@ -199,12 +199,15 @@ type Body = stream::BoxStream<'static, Result<Bytes, Infallible>>;
 
 impl Uploads {
     async fn spawn() -> Self {
+        Self::spawn_with(|paths| UploadArea::open(paths, ProcessRights::Ordinary)).await
+    }
+
+    async fn spawn_with(open: impl FnOnce(&StatePaths) -> UploadArea) -> Self {
         let (sender, receiver) = Node::spawn_pair().await;
-        let area = UploadArea::open(
-            &StatePaths::from_dir(sender.tmp.path().join("state")),
-            ProcessRights::Ordinary,
-        );
-        std::fs::create_dir(sender.tmp.path().join("state")).unwrap();
+        let state = sender.tmp.path().canonicalize().unwrap().join("state");
+        std::fs::create_dir(&state).unwrap();
+        set_mode(&state, 0o755);
+        let area = open(&StatePaths::from_dir(state));
         Self {
             sender,
             receiver,
@@ -482,4 +485,120 @@ async fn uploads_of_an_earlier_run_are_removed_at_start() {
     UploadArea::open(&paths, ProcessRights::Ordinary);
 
     assert!(!paths.uploads_dir().exists());
+}
+
+/// Shows the uploads directory as alice's, and all else as root's.
+fn look_at_uploads_of_alice(path: &Path) -> std::io::Result<inbox::Entry> {
+    let mut entry = inbox::look_as_root(path)?;
+    if path.ends_with("uploads") {
+        entry.owner = 1000;
+    }
+    Ok(entry)
+}
+
+fn photo() -> Body {
+    in_one_piece(file_upload("photo.jpg", "pixels"))
+}
+
+#[tokio::test]
+async fn a_privileged_daemon_takes_uploads_in_a_directory_only_it_can_open() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let uploads = Uploads::spawn_with(|paths| {
+        std::fs::create_dir(paths.uploads_dir()).unwrap();
+        set_mode(&paths.uploads_dir(), 0o755);
+        std::fs::write(paths.uploads_dir().join("left"), "secret").unwrap();
+        UploadArea::open_as_root(paths, inbox::look_as_root)
+    })
+    .await;
+
+    // Nobody else can take the name before the first upload.
+    let dir = std::fs::symlink_metadata(uploads.area.dir.path()).unwrap();
+    assert_eq!(dir.permissions().mode() & 0o7777, 0o700);
+    let left = std::fs::read_dir(uploads.area.dir.path()).unwrap();
+    assert_eq!(left.count(), 0);
+    uploads.receive(photo()).await.unwrap();
+    let received = uploads.receiver.finished_transfer().await;
+    assert_eq!(received.status, TransferStatus::Completed, "{received:?}");
+}
+
+#[tokio::test]
+async fn a_privileged_daemon_refuses_uploads_into_a_directory_of_another_account() {
+    let uploads = Uploads::spawn_with(|paths| {
+        std::fs::create_dir(paths.uploads_dir()).unwrap();
+        UploadArea::open_as_root(paths, look_at_uploads_of_alice)
+    })
+    .await;
+
+    let refused = uploads.refusal(photo()).await;
+
+    let reason = format!(
+        "this daemon cannot take in files: {} is owned by uid 1000, not root",
+        uploads.area.dir.path().display()
+    );
+    assert_eq!(refused.to_string(), reason);
+}
+
+#[tokio::test]
+async fn a_privileged_daemon_refuses_uploads_where_others_can_replace_the_directory() {
+    let uploads =
+        Uploads::spawn_with(|paths| UploadArea::open_as_root(paths, inbox::look_as_root)).await;
+    let state = uploads.area.dir.path().parent().unwrap();
+    set_mode(state, 0o777);
+
+    let refused = uploads.refusal(photo()).await;
+
+    let reason = format!(
+        "this daemon cannot take in files: {} is writable by group or others",
+        state.display()
+    );
+    assert_eq!(refused.to_string(), reason);
+}
+
+/// The directory that the link leads to, with a file that must survive.
+fn elsewhere(state: &Path) -> PathBuf {
+    let elsewhere = state.with_file_name("elsewhere");
+    std::fs::create_dir(&elsewhere).unwrap();
+    set_mode(&elsewhere, 0o755);
+    std::fs::write(elsewhere.join("mine.txt"), "mine").unwrap();
+    elsewhere
+}
+
+fn names_in(dir: &Path) -> Vec<std::ffi::OsString> {
+    let entries = std::fs::read_dir(dir).unwrap();
+    entries.map(|entry| entry.unwrap().file_name()).collect()
+}
+
+#[rstest]
+#[tokio::test]
+async fn a_link_in_place_of_the_uploads_directory_is_not_followed(
+    #[values(ProcessRights::Privileged, ProcessRights::Ordinary)] rights: ProcessRights,
+    #[values(true, false)] planted_before_start: bool,
+) {
+    let plant = |dir: &Path| {
+        std::fs::remove_dir(dir).ok();
+        std::os::unix::fs::symlink(elsewhere(dir.parent().unwrap()), dir).unwrap();
+    };
+    let uploads = Uploads::spawn_with(|paths| {
+        if planted_before_start {
+            plant(&paths.uploads_dir());
+        }
+        match rights {
+            ProcessRights::Privileged => UploadArea::open_as_root(paths, inbox::look_as_root),
+            ProcessRights::Ordinary => UploadArea::open(paths, rights),
+        }
+    })
+    .await;
+    let dir = uploads.area.dir.path();
+    if !planted_before_start {
+        plant(dir);
+    }
+
+    let refused = uploads.receive(photo()).await.expect_err("a link");
+
+    let elsewhere = dir.parent().unwrap().with_file_name("elsewhere");
+    assert_eq!(names_in(&elsewhere), ["mine.txt"]);
+    let refused = refused.to_string();
+    let link = format!("this daemon cannot take in files: {} ", dir.display());
+    assert!(refused.starts_with(&link), "{refused}");
 }
