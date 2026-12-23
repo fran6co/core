@@ -154,6 +154,15 @@ pub fn sign_grant(sk: &SigningKey, mut grant: NetworkGrant) -> anyhow::Result<Ne
 }
 
 pub fn verify_grant(vk: &VerifyingKey, grant: &NetworkGrant, min_epoch: u64) -> anyhow::Result<()> {
+    verify_grant_at(vk, grant, min_epoch, Timestamp::now())
+}
+
+fn verify_grant_at(
+    vk: &VerifyingKey,
+    grant: &NetworkGrant,
+    min_epoch: u64,
+    now: Timestamp,
+) -> anyhow::Result<()> {
     if grant.network_epoch < min_epoch {
         bail!(
             "grant epoch {} below minimum {}",
@@ -161,7 +170,7 @@ pub fn verify_grant(vk: &VerifyingKey, grant: &NetworkGrant, min_epoch: u64) -> 
             min_epoch
         );
     }
-    if grant.expires_at <= Timestamp::now() {
+    if grant.expires_at <= now {
         bail!("grant expired at {}", grant.expires_at);
     }
     let payload = grant_sign_payload(grant)?;
@@ -269,6 +278,15 @@ pub fn verify_member_record(
     record: &SignedMemberRecord,
     min_epoch: u64,
 ) -> anyhow::Result<()> {
+    verify_member_record_at(coord_vk, record, min_epoch, Timestamp::now())
+}
+
+pub(crate) fn verify_member_record_at(
+    coord_vk: &VerifyingKey,
+    record: &SignedMemberRecord,
+    min_epoch: u64,
+    now: Timestamp,
+) -> anyhow::Result<()> {
     if record.schema_version != MEMBER_SCHEMA_VERSION {
         anyhow::bail!(
             "unsupported member record schema {}; recreate the network with `tunnet create`",
@@ -284,7 +302,7 @@ pub fn verify_member_record(
     if record.coordinator != (record.grant.role == MemberRole::Coordinator) {
         anyhow::bail!("member record and grant role mismatch");
     }
-    verify_grant(coord_vk, &record.grant, min_epoch)?;
+    verify_grant_at(coord_vk, &record.grant, min_epoch, now)?;
     let payload = member_record_sign_payload(record)?;
     verify_sig(coord_vk, &payload, &record.endpoint_sig)
 }

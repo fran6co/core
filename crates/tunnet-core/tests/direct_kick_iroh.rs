@@ -1,7 +1,8 @@
 //! Regression tests for Direct-mode peer kicks: grant re-issuance,
-//! surviving-member sync and persistence, batch pending kicks, and AUTH.
+//! surviving-member sync and persistence, batch pending kicks, AUTH, and
+//! membership derived from a document that any member can write to.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::net::Ipv4Addr;
 use std::sync::Arc;
 use std::time::Duration;
@@ -14,6 +15,8 @@ use iroh::protocol::{AcceptError, ProtocolHandler, Router};
 use iroh_blobs::BlobsProtocol;
 use iroh_blobs::store::fs::FsStore;
 use iroh_docs::protocol::Docs;
+use iroh_docs::store::Query;
+use iroh_docs::{AuthorId, api::Doc};
 use iroh_gossip::net::Gossip;
 use jiff::Timestamp;
 use parking_lot::Mutex;
@@ -22,14 +25,15 @@ use tunnet_common::policy::PolicyBundle;
 use tunnet_core::acl::{AclEngine, SelfIdentity};
 use tunnet_core::direct::addrplan::select_peer_cidr;
 use tunnet_core::direct::grants::{
-    GENESIS_SCHEMA_VERSION, generate_coordinator_keypair, sign_genesis, sign_grant,
-    sign_member_record, verify_grant,
+    GENESIS_SCHEMA_VERSION, generate_coordinator_keypair, sign_epoch, sign_genesis, sign_grant,
+    sign_member_record, sign_revocation, verify_grant,
 };
 use tunnet_core::direct::{
-    AUTH_ALPN, AuthCache, DOCS_ALPN, DocsBootstrap, DocsMembership, GOSSIP_ALPN, Genesis,
-    KnownRelayConfig, MEMBER_SCHEMA_VERSION, MemberRole, MembershipEntry, NetworkGrant,
-    SharedAuthServerContext, SignedMemberRecord, build_auth_server_context, grant_expiry,
-    run_auth_client, run_auth_server,
+    AUTH_ALPN, AuthCache, DOCS_ALPN, DocsBootstrap, DocsMembership, EffectiveRelayPolicy,
+    EpochRecord, GOSSIP_ALPN, Genesis, JoinAdmission, KnownRelayConfig, MEMBER_SCHEMA_VERSION,
+    MemberRole, MembershipEntry, NetworkGrant, Revocation, SharedAuthServerContext,
+    SignedMemberRecord, build_auth_server_context, grant_expiry, run_auth_client, run_auth_server,
+    sign_relay_config,
 };
 use tunnet_core::identity::AgentIdentity;
 use tunnet_core::routing::RoutingTable;
@@ -64,6 +68,7 @@ struct NodeFixture {
     _tmp: tempfile::TempDir,
     paths: StatePaths,
     endpoint: Endpoint,
+    blobs: FsStore,
     docs: DocsMembership,
     router: Router,
     self_id: String,
@@ -164,7 +169,19 @@ async fn spawn_node(
         },
     )
     .unwrap();
+    start_node(tmp, identity, disco, direct, coord_sk, with_auth_server).await
+}
 
+/// Starts a node on a state directory that may already hold its stores.
+async fn start_node(
+    tmp: tempfile::TempDir,
+    identity: AgentIdentity,
+    disco: &MemoryLookup,
+    direct: DirectState,
+    coord_sk: Option<SigningKey>,
+    with_auth_server: bool,
+) -> NodeFixture {
+    let paths = StatePaths::from_dir(tmp.path().to_path_buf());
     let self_id = identity.endpoint_id_hex();
     let secret = iroh::SecretKey::from_bytes(&identity.secret_bytes);
     let endpoint = Endpoint::builder(iroh::endpoint::presets::Minimal)
@@ -255,6 +272,7 @@ async fn spawn_node(
         _tmp: tmp,
         paths,
         endpoint,
+        blobs,
         docs,
         router,
         self_id,
@@ -443,27 +461,7 @@ async fn remaining_member_syncs_after_kick_adopts_grant_and_passes_auth() {
     assert_eq!(coord.docs.network_epoch(), 1);
 
     // Boot Alice with her pre-kick (epoch 0) admission state and ticket.
-    let alice_state = DirectState {
-        network_name: genesis.network_name.clone(),
-        join_secret: String::new(),
-        topic_hash: alice_admission.topic_hash.clone(),
-        network_id: genesis.network_id,
-        coordinator: false,
-        open: false,
-        hostname: "alice".into(),
-        coordinator_endpoint_id: Some(coord.self_id.clone()),
-        coordinator_verifying_key: Some(coord_vk_hex.clone()),
-        network_epoch: 0,
-        genesis: genesis.clone(),
-        self_record: alice_admission.member_record.clone(),
-        doc_ticket: Some(alice_admission.doc_ticket.clone()),
-        namespace_id: None,
-        coordinator_signing_key: None,
-        network_grant: Some(serde_json::to_string(&alice_old_grant).unwrap()),
-        content_key: Some(alice_admission.content_key.clone()),
-        auto_accept_firewall: false,
-        created_at: Timestamp::now(),
-    };
+    let alice_state = joined_state(&coord.self_id, &coord_vk_hex, "alice", &alice_admission);
     let alice = spawn_node(alice_id.clone(), &disco, alice_state, None, false).await;
 
     // Wait for Alice to sync the doc and adopt her re-issued epoch 1 grant
@@ -655,4 +653,729 @@ async fn apply_pending_kicks_batches_into_single_epoch_bump() {
     assert!(coord.docs.revoked_snapshot().contains(&charlie.endpoint_id));
 
     coord.shutdown().await;
+}
+
+/// Coordinator node with two admitted members, plus a second author on its
+/// replica: what any member can write with the ticket it was given.
+struct SharedDocument {
+    coord: NodeFixture,
+    coord_sk: SigningKey,
+    genesis: Genesis,
+    alice: MembershipEntry,
+    bob: MembershipEntry,
+    doc: Doc,
+    member_author: AuthorId,
+}
+
+impl SharedDocument {
+    async fn new() -> Self {
+        let disco = MemoryLookup::new();
+        let coord_id = AgentIdentity::generate();
+        let (coord_sk, coord_vk) = generate_coordinator_keypair();
+        let (genesis, coord_state) = coord_direct_state(
+            &coord_id,
+            &coord_sk,
+            &hex::encode(coord_vk.to_bytes()),
+            &hex::encode([0x5Au8; 32]),
+        );
+        let coord = spawn_node(coord_id, &disco, coord_state, Some(coord_sk.clone()), false).await;
+        let alice = member_at(&genesis, "alice", 1);
+        let bob = member_at(&genesis, "bob", 2);
+        coord.docs.admit_peer(&alice).await.unwrap();
+        coord.docs.admit_peer(&bob).await.unwrap();
+        coord.docs.rebuild_from_doc().await.unwrap();
+        let (doc, member_author) = open_as_member(&coord).await;
+        Self {
+            coord,
+            coord_sk,
+            genesis,
+            alice,
+            bob,
+            doc,
+            member_author,
+        }
+    }
+
+    /// Stops the coordinator and bootstraps it from its saved state, after `change`.
+    async fn restart(self, change: impl FnOnce(&mut DirectState)) -> NodeFixture {
+        let NodeFixture {
+            _tmp: tmp,
+            paths,
+            endpoint,
+            docs,
+            router,
+            ..
+        } = self.coord;
+        router.shutdown().await.unwrap();
+        endpoint.close().await;
+        let (identity, persisted, _tier) = load_agent(
+            &paths,
+            SealPolicy {
+                allow_encrypt: false,
+            },
+        )
+        .unwrap();
+        let mut direct = persisted.direct_networks().first().unwrap().clone();
+        direct.namespace_id = Some(docs.namespace_id().to_string());
+        change(&mut direct);
+        let disco = MemoryLookup::new();
+        start_node(tmp, identity, &disco, direct, Some(self.coord_sk), false).await
+    }
+}
+
+fn member_at(genesis: &Genesis, hostname: &str, offset: u32) -> MembershipEntry {
+    let coordinator_ip = u32::from(genesis.address_plan.peer_cidr.network()) + 1;
+    make_member_entry(
+        AgentIdentity::generate().endpoint_id_hex(),
+        hostname,
+        Ipv4Addr::from(coordinator_ip + offset),
+        false,
+    )
+}
+
+async fn open_as_member(node: &NodeFixture) -> (Doc, AuthorId) {
+    let docs = node.docs.docs_protocol();
+    let doc = docs.open(node.docs.namespace_id()).await.unwrap().unwrap();
+    let author = docs.author_create().await.unwrap();
+    (doc, author)
+}
+
+async fn copy_entry(doc: &Doc, author: AuthorId, from: &str, to: &str) {
+    let entry = doc
+        .get_one(Query::all().key_exact(from))
+        .await
+        .unwrap()
+        .expect("entry to copy");
+    doc.set_hash(
+        author,
+        to.to_string(),
+        entry.content_hash(),
+        entry.content_len(),
+    )
+    .await
+    .unwrap();
+}
+
+fn member_ids(node: &NodeFixture) -> Vec<String> {
+    node.docs
+        .snapshot_members()
+        .into_iter()
+        .map(|m| m.endpoint_id)
+        .collect()
+}
+
+#[tokio::test]
+async fn unreadable_document_store_keeps_the_previous_membership() {
+    let net = SharedDocument::new().await;
+    let before = member_ids(&net.coord);
+    assert_eq!(before.len(), 3);
+
+    ProtocolHandler::shutdown(&net.coord.docs.docs_protocol()).await;
+
+    assert!(net.coord.docs.rebuild_from_doc().await.is_err());
+    assert_eq!(member_ids(&net.coord), before);
+}
+
+#[tokio::test]
+async fn copied_revocation_removes_only_the_endpoint_it_names() {
+    let net = SharedDocument::new().await;
+    net.coord
+        .docs
+        .kick_peer(&net.bob.endpoint_id)
+        .await
+        .unwrap();
+    let genuine = format!("revocations/{}", net.bob.endpoint_id);
+    for victim in [&net.alice.endpoint_id, &net.coord.self_id] {
+        copy_entry(
+            &net.doc,
+            net.member_author,
+            &genuine,
+            &format!("revocations/{victim}"),
+        )
+        .await;
+    }
+
+    net.coord.docs.rebuild_from_doc().await.unwrap();
+
+    let members = member_ids(&net.coord);
+    assert!(
+        members.contains(&net.alice.endpoint_id),
+        "alice was removed"
+    );
+    assert!(
+        members.contains(&net.coord.self_id),
+        "coordinator was removed"
+    );
+    assert_eq!(
+        net.coord.docs.revoked_snapshot(),
+        HashSet::from([net.bob.endpoint_id.clone()])
+    );
+}
+
+/// Above the 256 KiB a node accepts for one entry's content.
+const OVERSIZED: usize = 256 * 1024 + 1;
+
+fn joined_state(
+    coordinator_id: &str,
+    coordinator_vk_hex: &str,
+    hostname: &str,
+    admission: &JoinAdmission,
+) -> DirectState {
+    DirectState {
+        network_name: admission.genesis.network_name.clone(),
+        join_secret: String::new(),
+        topic_hash: admission.topic_hash.clone(),
+        network_id: admission.genesis.network_id,
+        coordinator: false,
+        open: false,
+        hostname: hostname.into(),
+        coordinator_endpoint_id: Some(coordinator_id.into()),
+        coordinator_verifying_key: Some(coordinator_vk_hex.into()),
+        network_epoch: 0,
+        genesis: admission.genesis.clone(),
+        self_record: admission.member_record.clone(),
+        doc_ticket: Some(admission.doc_ticket.clone()),
+        namespace_id: None,
+        coordinator_signing_key: None,
+        network_grant: Some(serde_json::to_string(&admission.network_grant).unwrap()),
+        content_key: Some(admission.content_key.clone()),
+        auto_accept_firewall: false,
+        created_at: Timestamp::now(),
+    }
+}
+
+async fn wait_until(what: &str, condition: impl Fn() -> bool) {
+    let reached = tokio::time::timeout(Duration::from_secs(30), async {
+        while !condition() {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    });
+    if reached.await.is_err() {
+        panic!("timed out waiting for {what}");
+    }
+}
+
+#[tokio::test]
+async fn unparsable_revocations_leave_the_membership_unchanged() {
+    let net = SharedDocument::new().await;
+    let before = member_ids(&net.coord);
+    for (key, content) in [
+        ("revocations/x".to_string(), "garbage"),
+        (format!("revocations/{}", net.alice.endpoint_id), "{}"),
+    ] {
+        net.doc
+            .set_bytes(net.member_author, key, content)
+            .await
+            .unwrap();
+    }
+
+    net.coord
+        .docs
+        .rebuild_from_doc()
+        .await
+        .expect("an unparsable revocation must not stop the rebuild");
+
+    assert_eq!(member_ids(&net.coord), before);
+    assert!(net.coord.docs.revoked_snapshot().is_empty());
+}
+
+#[tokio::test]
+async fn copied_member_record_counts_only_for_the_endpoint_it_names() {
+    let net = SharedDocument::new().await;
+    // Re-admitted, so alice's record outranks the ones it is copied over.
+    net.coord.docs.admit_peer(&net.alice).await.unwrap();
+    net.coord.docs.rebuild_from_doc().await.unwrap();
+    let addresses = |node: &NodeFixture| -> Vec<(String, Ipv4Addr)> {
+        node.docs
+            .snapshot_members()
+            .into_iter()
+            .map(|m| (m.endpoint_id, m.ipv4))
+            .collect()
+    };
+    let before = addresses(&net.coord);
+    let own_grant = net.coord.docs.current_grant().unwrap();
+    let outsider = AgentIdentity::generate().endpoint_id_hex();
+    for target in [
+        &net.coord.self_id,
+        &net.bob.endpoint_id,
+        &outsider,
+        &"zzz".to_string(),
+    ] {
+        copy_entry(
+            &net.doc,
+            net.member_author,
+            &format!("peers/{}/record", net.alice.endpoint_id),
+            &format!("peers/{target}/record"),
+        )
+        .await;
+    }
+
+    net.coord
+        .docs
+        .rebuild_from_doc()
+        .await
+        .expect("a misplaced member record must not stop the rebuild");
+
+    assert_eq!(addresses(&net.coord), before);
+    assert_eq!(net.coord.docs.self_record().endpoint_id, net.coord.self_id);
+    assert_eq!(net.coord.docs.current_grant().unwrap().sig, own_grant.sig);
+}
+
+#[tokio::test]
+async fn a_removal_reaches_a_member_after_another_member_wrote_hostile_entries() {
+    let disco = MemoryLookup::new();
+    let coord_id = AgentIdentity::generate();
+    let (coord_sk, coord_vk) = generate_coordinator_keypair();
+    let coord_vk_hex = hex::encode(coord_vk.to_bytes());
+    let (genesis, coord_state) = coord_direct_state(
+        &coord_id,
+        &coord_sk,
+        &coord_vk_hex,
+        &hex::encode([0x44u8; 32]),
+    );
+    let coord = spawn_node(coord_id, &disco, coord_state, Some(coord_sk), false).await;
+    let bob = member_at(&genesis, "bob", 1);
+    let carol = member_at(&genesis, "carol", 2);
+    coord.docs.admit_peer(&bob).await.unwrap();
+    coord.docs.admit_peer(&carol).await.unwrap();
+    let mut nodes = Vec::new();
+    for (hostname, offset) in [("alice", 3), ("mallory", 4)] {
+        let identity = AgentIdentity::generate();
+        let mut entry = member_at(&genesis, hostname, offset);
+        entry.endpoint_id = identity.endpoint_id_hex();
+        let admission = coord.docs.publish_admission(entry).await.unwrap();
+        let state = joined_state(&coord.self_id, &coord_vk_hex, hostname, &admission);
+        nodes.push(spawn_node(identity, &disco, state, None, false).await);
+    }
+    let [alice, mallory] = nodes.try_into().ok().unwrap();
+    coord.docs.kick_peer(&bob.endpoint_id).await.unwrap();
+    for node in [&alice, &mallory] {
+        wait_until("bob's removal", || {
+            node.docs.revoked_snapshot().contains(&bob.endpoint_id)
+                && member_ids(node).contains(&alice.self_id)
+        })
+        .await;
+    }
+
+    let (doc, author) = open_as_member(&mallory).await;
+    let revocation = format!("revocations/{}", bob.endpoint_id);
+    for victim in [&alice.self_id, &coord.self_id] {
+        copy_entry(&doc, author, &revocation, &format!("revocations/{victim}")).await;
+    }
+    copy_entry(
+        &doc,
+        author,
+        &format!("peers/{}/record", mallory.self_id),
+        &format!("peers/{}/record", alice.self_id),
+    )
+    .await;
+    let oversized = mallory
+        .blobs
+        .add_bytes(vec![b'x'; OVERSIZED])
+        .await
+        .unwrap();
+    doc.set_hash(author, "peers/x/record", oversized.hash, 10)
+        .await
+        .unwrap();
+    let garbage = doc
+        .set_bytes(author, "revocations/x", "garbage")
+        .await
+        .unwrap();
+    // Alice holds the last hostile entry before the removal that must get through.
+    let received = tokio::time::timeout(Duration::from_secs(30), async {
+        while !alice.blobs.has(garbage).await.unwrap() {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    });
+    received.await.expect("alice must receive the entries");
+
+    coord.docs.kick_peer(&carol.endpoint_id).await.unwrap();
+
+    wait_until("carol's removal", || {
+        alice.docs.revoked_snapshot().contains(&carol.endpoint_id)
+    })
+    .await;
+    let mut survivors = vec![
+        coord.self_id.clone(),
+        alice.self_id.clone(),
+        mallory.self_id.clone(),
+    ];
+    survivors.sort();
+    wait_until("the surviving members", || member_ids(&alice) == survivors).await;
+    coord.docs.rebuild_from_doc().await.unwrap();
+    assert_eq!(member_ids(&coord), survivors);
+
+    for node in [alice, mallory, coord] {
+        node.shutdown().await;
+    }
+}
+
+#[tokio::test]
+async fn oversized_entries_are_skipped_without_being_read() {
+    let net = SharedDocument::new().await;
+    let before = member_ids(&net.coord);
+    // Genuine apart from its size, so that only the limit can exclude it.
+    let outsider = AgentIdentity::generate().endpoint_id_hex();
+    let (_, mut record) = sign_self_record(
+        &net.coord_sk,
+        net.genesis.network_id,
+        &outsider,
+        "outsider",
+        Ipv4Addr::from(u32::from(net.genesis.address_plan.peer_cidr.network()) + 9),
+        false,
+        &hex::encode([0x5Au8; 32]),
+    );
+    record.tags = vec!["x".repeat(OVERSIZED)];
+    let record = sign_member_record(&net.coord_sk, record).unwrap();
+    let content = serde_json::to_vec(&record).unwrap();
+    let real_len = content.len() as u64;
+    let hash = net.coord.blobs.add_bytes(content).await.unwrap().hash;
+    let key = format!("peers/{outsider}/record");
+    for claimed_len in [10, real_len] {
+        net.doc
+            .set_hash(net.member_author, key.clone(), hash, claimed_len)
+            .await
+            .unwrap();
+        net.coord.docs.rebuild_from_doc().await.unwrap();
+        assert_eq!(
+            member_ids(&net.coord),
+            before,
+            "an entry of {real_len} bytes claiming {claimed_len} was read"
+        );
+    }
+
+    // Damaged content that was loaded would be rejected as unreadable instead.
+    damage_blob(&net.coord, hash);
+    assert!(net.coord.blobs.get_bytes(hash).await.is_err());
+    let warnings = Warnings::default();
+    let _guard = warnings.capture();
+    net.coord.docs.rebuild_from_doc().await.unwrap();
+    assert_eq!(member_ids(&net.coord), before);
+    let reasons = warnings.mentioning(&key);
+    assert!(!reasons.is_empty());
+    for reason in reasons {
+        assert!(reason.contains("above the size limit"), "{reason}");
+    }
+}
+
+#[tokio::test]
+async fn unreadable_blob_store_keeps_the_previous_membership() {
+    let net = SharedDocument::new().await;
+    let before = member_ids(&net.coord);
+    assert_eq!(before.len(), 3);
+
+    net.coord.blobs.shutdown().await.unwrap();
+
+    let rebuilt = net.coord.docs.rebuild_from_doc().await;
+    assert_eq!(member_ids(&net.coord), before);
+    assert!(rebuilt.is_err());
+}
+
+#[tokio::test]
+async fn coordinator_refuses_to_publish_content_above_the_limit() {
+    let net = SharedDocument::new().await;
+    let policy_naming = |hostname_len: usize| HashMap::from([("h".repeat(hostname_len), vec![])]);
+    let docs = &net.coord.docs;
+
+    docs.publish_firewall_policy(vec![], policy_naming(200 * 1024))
+        .await
+        .unwrap();
+    let published = docs.read_suggested_policy().await.unwrap().unwrap();
+    assert!(
+        docs.publish_firewall_policy(vec![], policy_naming(OVERSIZED))
+            .await
+            .is_err(),
+        "an oversized firewall policy was published"
+    );
+    let current = docs.read_suggested_policy().await.unwrap().unwrap();
+    assert_eq!(current.sig, published.sig);
+
+    let mut carol = member_at(&net.genesis, "carol", 3);
+    carol.tags = vec!["x".repeat(OVERSIZED)];
+    assert!(
+        docs.admit_peer(&carol).await.is_err(),
+        "an oversized member record was published"
+    );
+    assert!(!member_ids(&net.coord).contains(&carol.endpoint_id));
+}
+
+/// Lines logged at WARN or above on this thread, which is where a
+/// `#[tokio::test]` runs the membership tasks.
+#[derive(Clone, Default)]
+struct Warnings(Arc<Mutex<Vec<u8>>>);
+
+impl Warnings {
+    fn capture(&self) -> tracing::subscriber::DefaultGuard {
+        let writer = self.clone();
+        tracing::subscriber::set_default(
+            tracing_subscriber::fmt()
+                .with_max_level(tracing::Level::WARN)
+                .with_ansi(false)
+                .with_writer(move || writer.clone())
+                .finish(),
+        )
+    }
+
+    fn mentioning(&self, text: &str) -> Vec<String> {
+        String::from_utf8(self.0.lock().clone())
+            .unwrap()
+            .lines()
+            .filter(|line| line.contains(text))
+            .map(str::to_string)
+            .collect()
+    }
+}
+
+impl std::io::Write for Warnings {
+    fn write(&mut self, line: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().extend_from_slice(line);
+        Ok(line.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// Leaves `hash` complete in the blob store's database without its data, as a
+/// power loss can. Only content above 16 KiB has a data file.
+fn damage_blob(node: &NodeFixture, hash: iroh_blobs::Hash) {
+    let data = node
+        .paths
+        .blobs_dir()
+        .join(format!("data/{}.data", hash.to_hex()));
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(data)
+        .unwrap()
+        .set_len(0)
+        .unwrap();
+}
+
+/// One member's 20 KiB of junk under every kind of key, damaged once stored.
+async fn write_damaged_junk(net: &SharedDocument) {
+    let mut junk = None;
+    for key in [
+        "meta/genesis".to_string(),
+        "meta/epoch".to_string(),
+        "config/relays".to_string(),
+        "policy/v1/bundle".to_string(),
+        "revocations/x".to_string(),
+        format!("revocations/{}", net.alice.endpoint_id),
+        "peers/x/record".to_string(),
+        format!("peers/{}/record", net.alice.endpoint_id),
+        format!("peers/{}/metadata", net.alice.endpoint_id),
+    ] {
+        let hash = net
+            .doc
+            .set_bytes(net.member_author, key, vec![b'x'; 20 * 1024])
+            .await
+            .unwrap();
+        junk = Some(hash);
+    }
+    let junk = junk.unwrap();
+    damage_blob(&net.coord, junk);
+    assert!(net.coord.blobs.get_bytes(junk).await.is_err());
+}
+
+#[tokio::test]
+async fn damaged_junk_does_not_stop_a_rebuild() {
+    let net = SharedDocument::new().await;
+    let before = member_ids(&net.coord);
+    write_damaged_junk(&net).await;
+
+    let docs = &net.coord.docs;
+    docs.rebuild_from_doc()
+        .await
+        .expect("a damaged entry must not stop the rebuild");
+    assert_eq!(member_ids(&net.coord), before);
+    assert!(docs.revoked_snapshot().is_empty());
+    assert!(docs.read_suggested_policy().await.unwrap().is_none());
+}
+
+#[tokio::test]
+async fn damaged_junk_does_not_stop_a_node_from_starting() {
+    let net = SharedDocument::new().await;
+    let before = member_ids(&net.coord);
+    write_damaged_junk(&net).await;
+
+    let restarted = net.restart(|_| {}).await;
+
+    assert_eq!(member_ids(&restarted), before);
+    restarted.shutdown().await;
+}
+
+#[tokio::test]
+async fn members_survive_a_saved_epoch_ahead_of_the_document() {
+    let net = SharedDocument::new().await;
+    net.coord
+        .docs
+        .kick_peer(&net.bob.endpoint_id)
+        .await
+        .unwrap();
+    net.coord.docs.rebuild_from_doc().await.unwrap();
+    let before = member_ids(&net.coord);
+    assert_eq!(before.len(), 2);
+
+    // A node saves the epoch of its own re-issued record, which a removal
+    // writes before the epoch itself.
+    let restarted = net.restart(|state| state.network_epoch = 2).await;
+
+    assert_eq!(member_ids(&restarted), before);
+    assert_eq!(restarted.docs.network_epoch(), 1);
+    restarted.shutdown().await;
+}
+
+#[tokio::test]
+async fn damaged_genuine_entries_keep_what_the_node_knew() {
+    let net = SharedDocument::new().await;
+    // Spaces after the JSON push genuine content into a data file.
+    let padded = |mut json: Vec<u8>| {
+        json.resize(json.len() + 20 * 1024, b' ');
+        json
+    };
+    let at_epoch_1 = |entry: &MembershipEntry| {
+        let (mut grant, mut record) = sign_self_record(
+            &net.coord_sk,
+            net.genesis.network_id,
+            &entry.endpoint_id,
+            &entry.hostname,
+            entry.ipv4,
+            false,
+            &hex::encode([0x5Au8; 32]),
+        );
+        grant.network_epoch = 1;
+        record.grant = sign_grant(&net.coord_sk, grant).unwrap();
+        let record = sign_member_record(&net.coord_sk, record).unwrap();
+        serde_json::to_vec(&record).unwrap()
+    };
+    let carol = member_at(&net.genesis, "carol", 3);
+    let dave = member_at(&net.genesis, "dave", 4);
+    let epoch = EpochRecord {
+        network_epoch: 1,
+        sig: String::new(),
+    };
+    let epoch = sign_epoch(&net.coord_sk, epoch).unwrap();
+    let removal = Revocation {
+        endpoint_id: dave.endpoint_id.clone(),
+        network_epoch: 1,
+        reason: "kicked".into(),
+        sig: String::new(),
+    };
+    let removal = sign_revocation(&net.coord_sk, removal).unwrap();
+    let write = async |key: String, content: Vec<u8>| {
+        net.doc
+            .set_bytes(net.member_author, key, content)
+            .await
+            .unwrap()
+    };
+    let dave_record = format!("peers/{}/record", dave.endpoint_id);
+    write(dave_record, at_epoch_1(&dave)).await;
+    let large = [
+        write(
+            "meta/epoch".into(),
+            padded(serde_json::to_vec(&epoch).unwrap()),
+        )
+        .await,
+        write(
+            format!("revocations/{}", dave.endpoint_id),
+            padded(serde_json::to_vec(&removal).unwrap()),
+        )
+        .await,
+        write(
+            format!("peers/{}/record", carol.endpoint_id),
+            padded(at_epoch_1(&carol)),
+        )
+        .await,
+    ];
+    // Only carol is current: the other records are from epoch 0 or revoked.
+    let assert_known = || {
+        assert_eq!(
+            member_ids(&net.coord),
+            std::slice::from_ref(&carol.endpoint_id)
+        );
+        assert_eq!(
+            net.coord.docs.revoked_snapshot(),
+            HashSet::from([dave.endpoint_id.clone()])
+        );
+        assert_eq!(net.coord.docs.network_epoch(), 1);
+    };
+    net.coord.docs.rebuild_from_doc().await.unwrap();
+    assert_known();
+
+    for hash in large {
+        damage_blob(&net.coord, hash);
+        assert!(net.coord.blobs.get_bytes(hash).await.is_err());
+    }
+    for _ in 0..2 {
+        net.coord
+            .docs
+            .rebuild_from_doc()
+            .await
+            .expect("a damaged entry must not stop the rebuild");
+        assert_known();
+    }
+}
+
+#[tokio::test]
+async fn rejected_relay_configs_are_logged() {
+    let warnings = Warnings::default();
+    let _guard = warnings.capture();
+    let net = SharedDocument::new().await;
+    let (other_sk, _) = generate_coordinator_keypair();
+    let forged = sign_relay_config(
+        &other_sk,
+        net.genesis.network_id,
+        9,
+        EffectiveRelayPolicy::Disabled,
+    )
+    .unwrap();
+    let (_, second_author) = open_as_member(&net.coord).await;
+    for (author, content) in [
+        (net.member_author, b"garbage".to_vec()),
+        (second_author, serde_json::to_vec(&forged).unwrap()),
+    ] {
+        net.doc
+            .set_bytes(author, "config/relays", content)
+            .await
+            .unwrap();
+    }
+
+    net.coord.docs.rebuild_from_doc().await.unwrap();
+
+    assert!(net.coord.docs.relay_config().is_none());
+    let logged = warnings.mentioning("key=config/relays");
+    for reason in ["content does not parse", "relay config signature"] {
+        assert!(
+            logged.iter().any(|line| line.contains(reason)),
+            "no {reason:?} in {logged:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn records_left_behind_by_a_removal_do_not_crowd_out_hostile_entries() {
+    let warnings = Warnings::default();
+    let _guard = warnings.capture();
+    let net = SharedDocument::new().await;
+    // As a joiner does, which leaves an epoch 0 record after any removal.
+    let own_record = format!("peers/{}/record", net.alice.endpoint_id);
+    copy_entry(&net.doc, net.member_author, &own_record, &own_record).await;
+    net.coord
+        .docs
+        .kick_peer(&net.bob.endpoint_id)
+        .await
+        .unwrap();
+    for _ in 0..12 {
+        net.coord.docs.rebuild_from_doc().await.unwrap();
+    }
+    net.doc
+        .set_bytes(net.member_author, "revocations/x", "garbage")
+        .await
+        .unwrap();
+
+    net.coord.docs.rebuild_from_doc().await.unwrap();
+
+    assert_eq!(warnings.mentioning(&own_record), Vec::<String>::new());
+    assert!(!warnings.mentioning("key=revocations/x").is_empty());
 }

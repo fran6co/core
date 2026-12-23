@@ -39,16 +39,20 @@ use uuid::Uuid;
 
 use crate::acl::AclEngine;
 use crate::direct::auth::AuthCache;
+use crate::direct::document_reader::{DocumentReader, MAX_CONTENT_LEN};
+use crate::direct::effective_membership::{
+    EPOCH_KEY, EffectiveMembership, EntryKey, EntryRejection, HeldMembership, MembershipDerivation,
+    PEERS_PREFIX, REVOCATIONS_PREFIX, parse_content, verify_metadata_entry,
+};
 use crate::direct::grants::{
     EpochRecord, Genesis, MEMBER_METADATA_SCHEMA_VERSION, MEMBER_SCHEMA_VERSION, MemberRole,
     NetworkGrant, Revocation, SignedMemberMetadata, SignedMemberRecord, grant_expiry, sign_epoch,
-    sign_grant, sign_member_metadata, sign_member_record, sign_revocation,
-    validate_member_against_genesis, verify_epoch, verify_genesis, verify_member_metadata,
-    verify_member_record, verify_revocation, verifying_key_from_hex,
+    sign_grant, sign_member_metadata, sign_member_record, sign_revocation, verify_genesis,
+    verifying_key_from_hex,
 };
 use crate::direct::relay_docs::{
     KnownRelayConfig, RELAY_CONFIG_KEY, RelayConfigCell, SignedRelayConfig, persist_relay_config,
-    select_relay_config, sign_relay_config,
+    sign_relay_config, verify_relay_config,
 };
 use crate::routing::RoutingTable;
 use crate::state::{DirectState, StatePaths};
@@ -152,7 +156,7 @@ fn genesis_key() -> Bytes {
 }
 
 fn epoch_key() -> Bytes {
-    Bytes::from("meta/epoch")
+    Bytes::from(EPOCH_KEY)
 }
 
 fn meta_key(field: &str) -> Bytes {
@@ -160,21 +164,36 @@ fn meta_key(field: &str) -> Bytes {
 }
 
 fn record_key(endpoint_id: &str) -> Bytes {
-    Bytes::from(format!("peers/{endpoint_id}/record"))
+    Bytes::from(format!("{PEERS_PREFIX}{endpoint_id}/record"))
 }
 
 fn metadata_key(endpoint_id: &str) -> Bytes {
-    Bytes::from(format!("peers/{endpoint_id}/metadata"))
+    Bytes::from(format!("{PEERS_PREFIX}{endpoint_id}/metadata"))
 }
 
 fn revocation_key(endpoint_id: &str) -> Bytes {
-    Bytes::from(format!("revocations/{endpoint_id}"))
+    Bytes::from(format!("{REVOCATIONS_PREFIX}{endpoint_id}"))
 }
 
 #[derive(Debug, Clone)]
 struct StoredMember {
-    sequence: u64,
-    entry: MembershipEntry,
+    record: SignedMemberRecord,
+    ssh_host_key: Option<String>,
+}
+
+impl StoredMember {
+    fn entry(&self) -> MembershipEntry {
+        MembershipEntry {
+            endpoint_id: self.record.endpoint_id.clone(),
+            hostname: self.record.hostname.clone(),
+            ipv4: self.record.ipv4,
+            tags: self.record.tags.clone(),
+            joined_at: self.record.joined_at,
+            coordinator: self.record.coordinator,
+            status: self.record.status.clone(),
+            ssh_host_key: self.ssh_host_key.clone(),
+        }
+    }
 }
 
 fn is_newer_self_record(candidate: &SignedMemberRecord, current: &SignedMemberRecord) -> bool {
@@ -220,11 +239,22 @@ pub struct DocsMembership {
     inner: Arc<DocsInner>,
 }
 
+/// Keeps overlapping rebuilds from undoing each other. Rebuilds are numbered as
+/// they start reading; zero means none.
+///
+/// Not a lock held while reading: iroh-docs never answers a query that is still
+/// queued when it shuts down, and every later rebuild would then wait forever.
+#[derive(Default)]
+struct RebuildOrder {
+    last_started: u64,
+    last_applied: u64,
+}
+
 struct DocsInner {
     docs: Docs,
     gossip: Gossip,
-    blobs: FsStore,
     doc: Doc,
+    reader: DocumentReader,
     author: AuthorId,
     members: Mutex<HashMap<String, StoredMember>>,
     self_record: Mutex<SignedMemberRecord>,
@@ -261,6 +291,7 @@ struct DocsInner {
     relay_publish: tokio::sync::Mutex<()>,
     /// Serialises kicks so concurrent kicks cannot reuse an epoch or sequence.
     kick_lock: tokio::sync::Mutex<()>,
+    rebuild_order: Mutex<RebuildOrder>,
     /// Stops the live-event task, including work in flight, at node shutdown.
     live_events: tokio_util::sync::CancellationToken,
 }
@@ -375,7 +406,7 @@ impl DocsMembership {
             .members
             .lock()
             .values()
-            .map(|m| m.entry.clone())
+            .map(StoredMember::entry)
             .collect();
         v.sort_by(|a, b| a.endpoint_id.cmp(&b.endpoint_id));
         v
@@ -436,8 +467,8 @@ impl DocsMembership {
             inner: Arc::new(DocsInner {
                 docs,
                 gossip,
-                blobs,
                 doc: doc.clone(),
+                reader: DocumentReader::new(doc.clone(), blobs),
                 author,
                 members: Mutex::new(HashMap::new()),
                 self_record: Mutex::new(direct.self_record.clone()),
@@ -465,6 +496,7 @@ impl DocsMembership {
                 relay_runtime,
                 relay_publish: tokio::sync::Mutex::new(()),
                 kick_lock: tokio::sync::Mutex::new(()),
+                rebuild_order: Mutex::default(),
                 live_events: tokio_util::sync::CancellationToken::new(),
             }),
         };
@@ -689,14 +721,14 @@ impl DocsMembership {
             .members
             .lock()
             .get(&entry.endpoint_id)
-            .map_or(1, |m| m.sequence.saturating_add(1));
+            .map_or(1, |m| m.record.sequence.saturating_add(1));
         let record = self.build_record(entry, grant.clone(), sequence)?;
         self.write_member_record(&record).await?;
         self.inner.members.lock().insert(
             entry.endpoint_id.clone(),
             StoredMember {
-                sequence,
-                entry: entry.clone(),
+                record: record.clone(),
+                ssh_host_key: entry.ssh_host_key.clone(),
             },
         );
         Ok((grant, self.inner.content_key.clone(), record))
@@ -761,29 +793,20 @@ impl DocsMembership {
                 .contains_key(&self.inner.self_endpoint_id),
             "cannot publish SSH metadata without current membership"
         );
-        let stream = self
-            .inner
-            .doc
-            .get_many(Query::all().key_exact(metadata_key(&self.inner.self_endpoint_id)))
+        let mut last_sequence = 0;
+        self.inner
+            .reader
+            .visit_key(metadata_key(&self.inner.self_endpoint_id), |content| {
+                let record = verify_metadata_entry(
+                    self.inner.network_id,
+                    &self.inner.self_endpoint_id,
+                    content,
+                )?;
+                last_sequence = last_sequence.max(record.sequence);
+                Ok(())
+            })
             .await
             .context("read current SSH metadata")?;
-        tokio::pin!(stream);
-        let mut last_sequence = 0;
-        while let Some(item) = stream.next().await {
-            let entry = item.context("SSH metadata entry")?;
-            let Ok(bytes) = self.inner.blobs.get_bytes(entry.content_hash()).await else {
-                continue;
-            };
-            let Ok(record) = serde_json::from_slice::<SignedMemberMetadata>(&bytes) else {
-                continue;
-            };
-            if record.network_id == self.inner.network_id
-                && record.endpoint_id == self.inner.self_endpoint_id
-                && verify_member_metadata(&record).is_ok()
-            {
-                last_sequence = last_sequence.max(record.sequence);
-            }
-        }
         let sequence = last_sequence.saturating_add(1);
         let record = sign_member_metadata(
             &self.inner.endpoint_signing_key,
@@ -808,7 +831,6 @@ impl DocsMembership {
             .lock()
             .get_mut(&record.endpoint_id)
             .unwrap()
-            .entry
             .ssh_host_key = Some(key.to_string());
         Ok(())
     }
@@ -894,31 +916,27 @@ impl DocsMembership {
             .lock()
             .values()
             .filter(|m| {
-                m.entry.status != "kicked"
-                    && !existing_revoked.contains(&m.entry.endpoint_id)
-                    && !kicked_set.contains(m.entry.endpoint_id.as_str())
+                m.record.status != "kicked"
+                    && !existing_revoked.contains(&m.record.endpoint_id)
+                    && !kicked_set.contains(m.record.endpoint_id.as_str())
             })
             .cloned()
             .collect();
 
         // Publish re-issued survivor records before bumping meta/epoch so
         // peers that sync records first already hold valid new-epoch grants.
-        let mut reissued_sequences = Vec::with_capacity(survivors.len());
-        let mut new_self_record = None;
+        let mut reissued = Vec::with_capacity(survivors.len());
         for survivor in &survivors {
-            let role = if survivor.entry.coordinator {
+            let role = if survivor.record.coordinator {
                 MemberRole::Coordinator
             } else {
                 MemberRole::Member
             };
-            let grant = self.issue_grant_at_epoch(&survivor.entry.endpoint_id, role, new_epoch)?;
-            let next_sequence = survivor.sequence.saturating_add(1);
-            let record = self.build_record(&survivor.entry, grant, next_sequence)?;
+            let grant = self.issue_grant_at_epoch(&survivor.record.endpoint_id, role, new_epoch)?;
+            let next_sequence = survivor.record.sequence.saturating_add(1);
+            let record = self.build_record(&survivor.entry(), grant, next_sequence)?;
             self.write_member_record(&record).await?;
-            if survivor.entry.endpoint_id == self.inner.self_endpoint_id {
-                new_self_record = Some(record);
-            }
-            reissued_sequences.push((survivor.entry.endpoint_id.clone(), next_sequence));
+            reissued.push(record);
         }
 
         let epoch = sign_epoch(
@@ -937,14 +955,18 @@ impl DocsMembership {
                 revoked.insert((*endpoint_id).to_string());
             }
         }
+        let new_self_record = reissued
+            .iter()
+            .find(|record| record.endpoint_id == self.inner.self_endpoint_id)
+            .cloned();
         {
             let mut members = self.inner.members.lock();
             for endpoint_id in &targets {
                 members.remove(*endpoint_id);
             }
-            for (endpoint_id, sequence) in reissued_sequences {
-                if let Some(member) = members.get_mut(&endpoint_id) {
-                    member.sequence = sequence;
+            for record in reissued {
+                if let Some(member) = members.get_mut(&record.endpoint_id) {
+                    member.record = record;
                 }
             }
         }
@@ -954,227 +976,157 @@ impl DocsMembership {
         Ok(())
     }
 
+    /// Derives membership from the document and applies it.
     pub async fn rebuild_from_doc(&self) -> anyhow::Result<()> {
+        let started_before = self.inner.rebuild_order.lock().last_started;
+        while !self.try_rebuild(started_before).await? {}
+        Ok(())
+    }
+
+    /// Whether membership now reflects the document as it was when the rebuild
+    /// numbered `started_before` was the latest to have started, or newer.
+    ///
+    /// What a rebuild applies depends on what the node held when it began, so
+    /// it applies nothing if another one has changed that in the meantime.
+    async fn try_rebuild(&self, started_before: u64) -> anyhow::Result<bool> {
+        let (rebuild, applied_at_start) = {
+            let mut order = self.inner.rebuild_order.lock();
+            order.last_started += 1;
+            (order.last_started, order.last_applied)
+        };
         let coord_vk = verifying_key_from_hex(&self.inner.coordinator_verifying_key)
             .context("coordinator verifying key")?;
 
+        let reader = &self.inner.reader;
+        let network_id = self.inner.network_id;
+
         let local_genesis = self.inner.genesis.read().clone();
         let mut verified_genesis = None;
-        for bytes in self.get_all_key_bytes(&genesis_key()).await? {
-            let Ok(candidate) = serde_json::from_slice::<Genesis>(&bytes) else {
-                continue;
-            };
-            if verify_genesis(&coord_vk, &candidate).is_ok()
-                && candidate.network_id == self.inner.network_id
-                && local_genesis
-                    .as_ref()
-                    .is_none_or(|local| local.address_plan == candidate.address_plan)
-            {
-                verified_genesis = Some(candidate);
-                break;
-            }
-        }
+        reader
+            .visit_key(genesis_key(), |content| {
+                let candidate: Genesis = parse_content(content)?;
+                verify_genesis(&coord_vk, &candidate).map_err(EntryRejection::Unverified)?;
+                if candidate.network_id == network_id
+                    && local_genesis
+                        .as_ref()
+                        .is_none_or(|local| local.address_plan == candidate.address_plan)
+                {
+                    verified_genesis.get_or_insert(candidate);
+                    Ok(())
+                } else {
+                    Err(EntryRejection::AnotherNetwork)
+                }
+            })
+            .await?;
         let genesis = verified_genesis
             .or(local_genesis)
             .context("missing valid genesis; recreate with `tunnet create`")?;
         *self.inner.genesis.write() = Some(genesis.clone());
 
-        let mut min_epoch = 0u64;
-        for bytes in self.get_all_key_bytes(&epoch_key()).await? {
-            let Ok(epoch) = serde_json::from_slice::<EpochRecord>(&bytes) else {
-                continue;
-            };
-            if verify_epoch(&coord_vk, &epoch).is_ok() {
-                min_epoch = min_epoch.max(epoch.network_epoch);
-            }
-        }
-
         self.refresh_relay_config(&coord_vk).await?;
 
-        let mut revoked = HashSet::new();
-        let rev_stream = self
-            .inner
-            .doc
-            .get_many(Query::all().key_prefix("revocations/"))
-            .await
-            .context("get_many revocations")?;
-        tokio::pin!(rev_stream);
-        while let Some(item) = rev_stream.next().await {
-            let entry = item.context("revocation entry")?;
-            let key = std::str::from_utf8(entry.key()).unwrap_or("");
-            let Some(endpoint_id) = key.strip_prefix("revocations/") else {
-                continue;
-            };
-            let hash = entry.content_hash();
-            let bytes = match self.inner.blobs.get_bytes(hash).await {
-                Ok(b) => b,
-                Err(e) => {
-                    tracing::warn!(%endpoint_id, hash = %hash, error = %e, "skipping unread revocation blob");
-                    continue;
-                }
-            };
-            let revocation: Revocation = serde_json::from_slice(&bytes)?;
-            if verify_revocation(&coord_vk, &revocation).is_ok() {
-                revoked.insert(endpoint_id.to_string());
-            }
+        let held = HeldMembership {
+            epoch: self.inner.network_epoch.load(Ordering::Relaxed),
+            revoked: self.inner.revoked.lock().clone(),
+            records: self
+                .inner
+                .members
+                .lock()
+                .iter()
+                .map(|(endpoint_id, member)| (endpoint_id.clone(), member.record.clone()))
+                .collect(),
+        };
+        let mut derivation = MembershipDerivation::new(&genesis, &coord_vk, Timestamp::now(), held);
+        for query in [
+            Query::all().key_exact(epoch_key()),
+            Query::all().key_prefix(REVOCATIONS_PREFIX),
+            Query::all().key_prefix(PEERS_PREFIX),
+        ] {
+            reader
+                .visit(
+                    query,
+                    |key| EntryKey::parse(key).map(|key| !matches!(key, EntryKey::Metadata(_))),
+                    |key, content| derivation.add(key, content),
+                )
+                .await?;
+        }
+        let EffectiveMembership {
+            epoch,
+            revoked,
+            records,
+            outdated,
+        } = derivation.finish();
+        for endpoint_id in &outdated {
+            // Every removal leaves some behind, so these are not worth a warning.
+            tracing::debug!(peer = %endpoint_id, "member record is below the network epoch");
         }
 
-        let stream = self
-            .inner
-            .doc
-            .get_many(Query::all().key_prefix("peers/"))
-            .await
-            .context("get_many peers")?;
-        tokio::pin!(stream);
+        // Read only for members: anyone can sign metadata for an endpoint they made up.
+        let mut metadata: HashMap<String, SignedMemberMetadata> = HashMap::new();
+        reader
+            .visit(
+                Query::all().key_prefix(PEERS_PREFIX),
+                |key| {
+                    Ok(matches!(
+                        EntryKey::parse(key),
+                        Ok(EntryKey::Metadata(id)) if records.contains_key(id)
+                    ))
+                },
+                |key, content| {
+                    let EntryKey::Metadata(endpoint_id) = EntryKey::parse(key)? else {
+                        return Err(EntryRejection::UnrecognizedKey);
+                    };
+                    let candidate = verify_metadata_entry(network_id, endpoint_id, content?)?;
+                    if metadata
+                        .get(endpoint_id)
+                        .is_none_or(|current| candidate.sequence > current.sequence)
+                    {
+                        metadata.insert(endpoint_id.to_string(), candidate);
+                    }
+                    Ok(())
+                },
+            )
+            .await?;
 
-        let mut records: HashMap<String, SignedMemberRecord> = HashMap::new();
-        while let Some(item) = stream.next().await {
-            let entry = item.context("peer entry")?;
-            let key = std::str::from_utf8(entry.key()).unwrap_or("");
-            let Some(rest) = key.strip_prefix("peers/") else {
-                continue;
-            };
-            let Some((endpoint_id, field)) = rest.split_once('/') else {
-                continue;
-            };
-            if field != "record" {
-                continue;
-            }
-            if revoked.contains(endpoint_id) {
-                continue;
-            }
-            let hash = entry.content_hash();
-            let bytes = match self.inner.blobs.get_bytes(hash).await {
-                Ok(b) => b,
-                Err(e) => {
-                    tracing::warn!(
-                        peer = %endpoint_id,
-                        hash = %hash,
-                        error = %e,
-                        "skipping unread member record blob"
-                    );
-                    continue;
-                }
-            };
-            let record: SignedMemberRecord = match serde_json::from_slice(&bytes) {
-                Ok(r) => r,
-                Err(e) => {
-                    tracing::warn!(peer = %endpoint_id, error = %e, "invalid member record json");
-                    continue;
-                }
-            };
-            if verify_member_record(&coord_vk, &record, min_epoch).is_err() {
-                tracing::warn!(peer = %endpoint_id, "member record verification failed");
-                continue;
-            }
-            if validate_member_against_genesis(&genesis, &record).is_err() {
-                tracing::warn!(peer = %endpoint_id, "member record outside address plan");
-                continue;
-            }
-            if record.status == "kicked" || revoked.contains(&record.endpoint_id) {
-                continue;
-            }
-            let replace = records.get(endpoint_id).is_none_or(|current| {
-                record.sequence > current.sequence
-                    || (record.sequence == current.sequence
-                        && record.grant.network_epoch > current.grant.network_epoch)
-            });
-            if replace {
-                records.insert(endpoint_id.to_string(), record);
-            }
-        }
         let adopted_self = records.get(&self.inner.self_endpoint_id).cloned();
-        let mut map: HashMap<String, StoredMember> = records
+        let map: HashMap<String, StoredMember> = records
             .into_iter()
             .map(|(endpoint_id, record)| {
-                (
-                    endpoint_id,
-                    StoredMember {
-                        sequence: record.sequence,
-                        entry: MembershipEntry {
-                            endpoint_id: record.endpoint_id,
-                            hostname: record.hostname,
-                            ipv4: record.ipv4,
-                            tags: record.tags,
-                            joined_at: record.joined_at,
-                            coordinator: record.coordinator,
-                            status: "active".into(),
-                            ssh_host_key: None,
-                        },
-                    },
-                )
+                let ssh_host_key = metadata.remove(&endpoint_id).map(|m| m.ssh_host_key);
+                let member = StoredMember {
+                    record,
+                    ssh_host_key,
+                };
+                (endpoint_id, member)
             })
             .collect();
-        let metadata_stream = self
-            .inner
-            .doc
-            .get_many(Query::all().key_prefix("peers/"))
-            .await
-            .context("get_many member metadata")?;
-        tokio::pin!(metadata_stream);
-        let mut effective_metadata: HashMap<String, SignedMemberMetadata> = HashMap::new();
-        while let Some(item) = metadata_stream.next().await {
-            let entry = item.context("member metadata entry")?;
-            let key = std::str::from_utf8(entry.key()).unwrap_or("");
-            let Some(rest) = key.strip_prefix("peers/") else {
-                continue;
-            };
-            let Some((endpoint_id, field)) = rest.split_once('/') else {
-                continue;
-            };
-            if field != "metadata"
-                || !map.contains_key(endpoint_id)
-                || revoked.contains(endpoint_id)
-            {
-                continue;
-            }
-            let Ok(bytes) = self.inner.blobs.get_bytes(entry.content_hash()).await else {
-                continue;
-            };
-            let Ok(metadata) = serde_json::from_slice::<SignedMemberMetadata>(&bytes) else {
-                continue;
-            };
-            if metadata.network_id != self.inner.network_id
-                || metadata.endpoint_id != endpoint_id
-                || verify_member_metadata(&metadata).is_err()
-            {
-                tracing::warn!(peer = %endpoint_id, "ignored invalid member metadata");
-                continue;
-            }
-            let replace = effective_metadata
-                .get(endpoint_id)
-                .is_none_or(|current| metadata.sequence > current.sequence);
-            if replace {
-                effective_metadata.insert(endpoint_id.to_string(), metadata);
-            }
-        }
-        for (endpoint_id, metadata) in effective_metadata {
-            if let Some(member) = map.get_mut(&endpoint_id) {
-                member.entry.ssh_host_key = Some(metadata.ssh_host_key);
-            }
-        }
         let mut addresses = HashMap::new();
         for member in map.values() {
             if let Some(other) =
-                addresses.insert(member.entry.ipv4, member.entry.endpoint_id.clone())
+                addresses.insert(member.record.ipv4, member.record.endpoint_id.clone())
             {
                 anyhow::bail!(
                     "duplicate signed member address {} for endpoints {} and {}",
-                    member.entry.ipv4,
+                    member.record.ipv4,
                     other,
-                    member.entry.endpoint_id
+                    member.record.endpoint_id
                 );
             }
         }
+        let mut order = self.inner.rebuild_order.lock();
+        if order.last_applied != applied_at_start {
+            return Ok(order.last_applied > started_before);
+        }
+        order.last_applied = rebuild;
         *self.inner.members.lock() = map;
         *self.inner.revoked.lock() = revoked;
-        if min_epoch > 0 {
-            self.inner.network_epoch.store(min_epoch, Ordering::Relaxed);
+        if epoch > 0 {
+            self.inner.network_epoch.store(epoch, Ordering::Relaxed);
         }
         if let Some(record) = adopted_self {
             self.adopt_self_record(&record);
         }
-        Ok(())
+        Ok(true)
     }
 
     /// What this node knows about the network relay config.
@@ -1188,9 +1140,22 @@ impl DocsMembership {
     }
 
     async fn refresh_relay_config(&self, vk: &ed25519_dalek::VerifyingKey) -> anyhow::Result<()> {
-        let candidates = self.get_all_key_bytes(RELAY_CONFIG_KEY.as_bytes()).await?;
-        let current = self.inner.relay_config.read().clone();
-        if let Some(record) = select_relay_config(&current, candidates, vk, self.inner.network_id) {
+        let mut known = self.inner.relay_config.read().clone();
+        let mut newer = None;
+        self.inner
+            .reader
+            .visit_key(RELAY_CONFIG_KEY, |content| {
+                let record: SignedRelayConfig = parse_content(content)?;
+                verify_relay_config(vk, self.inner.network_id, &record)
+                    .map_err(EntryRejection::Unverified)?;
+                if known.is_superseded_by(&record) {
+                    known = KnownRelayConfig::Signed(record.clone());
+                    newer = Some(record);
+                }
+                Ok(())
+            })
+            .await?;
+        if let Some(record) = newer {
             self.store_relay_config(record);
         }
         Ok(())
@@ -1387,45 +1352,27 @@ impl DocsMembership {
     pub async fn read_suggested_policy(
         &self,
     ) -> anyhow::Result<Option<crate::direct::policy_docs::SuggestedPolicy>> {
-        use crate::direct::policy_docs::POLICY_BUNDLE_KEY;
+        use crate::direct::policy_docs::{
+            POLICY_BUNDLE_KEY, PolicyBundleDoc, verify_policy_bundle,
+        };
 
         let vk = verifying_key_from_hex(&self.inner.coordinator_verifying_key)?;
-        let mut effective = None;
-        for bytes in self.get_all_key_bytes(POLICY_BUNDLE_KEY.as_bytes()).await? {
-            let Ok(candidate) =
-                serde_json::from_slice::<crate::direct::policy_docs::PolicyBundleDoc>(&bytes)
-            else {
-                continue;
-            };
-            if crate::direct::policy_docs::verify_policy_bundle(&vk, &candidate).is_ok()
-                && effective.as_ref().is_none_or(
-                    |current: &crate::direct::policy_docs::PolicyBundleDoc| {
-                        candidate.version > current.version
-                    },
-                )
-            {
-                effective = Some(candidate);
-            }
-        }
+        let mut effective: Option<PolicyBundleDoc> = None;
+        self.inner
+            .reader
+            .visit_key(POLICY_BUNDLE_KEY, |content| {
+                let candidate: PolicyBundleDoc = parse_content(content)?;
+                verify_policy_bundle(&vk, &candidate).map_err(EntryRejection::Unverified)?;
+                if effective
+                    .as_ref()
+                    .is_none_or(|current| candidate.version > current.version)
+                {
+                    effective = Some(candidate);
+                }
+                Ok(())
+            })
+            .await?;
         Ok(effective)
-    }
-
-    async fn get_all_key_bytes(&self, key: &[u8]) -> anyhow::Result<Vec<Bytes>> {
-        let stream = self
-            .inner
-            .doc
-            .get_many(Query::all().key_exact(key))
-            .await
-            .context("get all key entries")?;
-        tokio::pin!(stream);
-        let mut out = Vec::new();
-        while let Some(item) = stream.next().await {
-            let entry = item?;
-            if let Ok(bytes) = self.inner.blobs.get_bytes(entry.content_hash()).await {
-                out.push(bytes);
-            }
-        }
-        Ok(out)
     }
 
     pub async fn publish_firewall_policy(
@@ -1484,10 +1431,7 @@ impl DocsMembership {
 }
 
 async fn set_str(doc: &Doc, author: AuthorId, key: Bytes, value: &str) -> anyhow::Result<()> {
-    doc.set_bytes(author, key, Bytes::copy_from_slice(value.as_bytes()))
-        .await
-        .context("doc set_bytes")?;
-    Ok(())
+    set_content(doc, author, key, Bytes::copy_from_slice(value.as_bytes())).await
 }
 
 async fn set_json<T: Serialize>(
@@ -1496,8 +1440,23 @@ async fn set_json<T: Serialize>(
     key: Bytes,
     value: &T,
 ) -> anyhow::Result<()> {
-    let json = serde_json::to_vec(value)?;
-    doc.set_bytes(author, key, Bytes::from(json))
+    set_content(doc, author, key, Bytes::from(serde_json::to_vec(value)?)).await
+}
+
+/// Refuses what [`DocumentReader`] would skip on every other node.
+async fn set_content(
+    doc: &Doc,
+    author: AuthorId,
+    key: Bytes,
+    content: Bytes,
+) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        content.len() as u64 <= MAX_CONTENT_LEN,
+        "{} is {} bytes; a membership document entry holds at most {MAX_CONTENT_LEN}",
+        key.escape_ascii(),
+        content.len()
+    );
+    doc.set_bytes(author, key, content)
         .await
         .context("doc set_bytes")?;
     Ok(())

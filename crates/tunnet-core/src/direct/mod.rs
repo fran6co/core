@@ -21,6 +21,10 @@ pub mod connectivity;
 #[cfg(feature = "direct")]
 pub mod discovery;
 #[cfg(feature = "direct")]
+mod document_reader;
+#[cfg(feature = "direct")]
+mod effective_membership;
+#[cfg(feature = "direct")]
 pub mod invite;
 #[cfg(feature = "direct")]
 pub mod ip;
@@ -110,8 +114,8 @@ pub use presence::{
 #[cfg(feature = "direct")]
 pub use relay_docs::{
     KnownRelayConfig, RELAY_CONFIG_KEY, RELAY_CONFIG_SCHEMA_VERSION, RelayConfigCell,
-    SignedRelayConfig, load_persisted_relay_config, persist_relay_config, select_relay_config,
-    sign_relay_config, verify_relay_config,
+    SignedRelayConfig, load_persisted_relay_config, persist_relay_config, sign_relay_config,
+    verify_relay_config,
 };
 pub use relay_policy::{
     DirectRelayInput, DirectRelayMode, DirectRelayResolution, EffectiveRelayPolicy,
