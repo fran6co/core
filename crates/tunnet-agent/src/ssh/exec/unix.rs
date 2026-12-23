@@ -8,19 +8,14 @@ use std::process::{Command, Stdio};
 use anyhow::{Context, bail};
 
 use super::{LaunchRequest, SessionProcess, child_argv, sanitized_path};
-use crate::actors::ssh_registry::SessionKill;
 use crate::ssh::account::LocalAccount;
 
-struct ChildKiller {
-    child: std::sync::Arc<std::sync::Mutex<std::process::Child>>,
-}
+struct Shell(std::process::Child);
 
-impl SessionKill for ChildKiller {
-    fn kill(&mut self) {
-        if let Ok(mut child) = self.child.lock() {
-            let _ = child.kill();
-            let _ = child.wait();
-        }
+impl Drop for Shell {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
     }
 }
 
@@ -51,14 +46,13 @@ pub fn spawn_shell(req: &LaunchRequest) -> anyhow::Result<SessionProcess> {
     cmd.stdin(Stdio::from(slave_in));
     cmd.stdout(Stdio::from(slave));
     cmd.stderr(Stdio::from(slave_err));
-    let child = cmd.spawn().context("spawn SSH session child")?;
-    let child = std::sync::Arc::new(std::sync::Mutex::new(child));
+    let shell = Shell(cmd.spawn().context("spawn SSH session child")?);
     let reader = master.try_clone().context("clone pty master")?;
     let resizer = master.try_clone().context("clone pty master")?;
     Ok(SessionProcess {
         reader: Box::new(reader),
         writer: Box::new(master),
-        killer: Box::new(ChildKiller { child }),
+        shell: Box::new(shell),
         resize: Some(spawn_resizer(resizer)),
     })
 }

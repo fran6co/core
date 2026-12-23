@@ -1,8 +1,8 @@
 //! `SshRegistryActor`: owns active SSH session lifecycle.
 //!
 //! Byte I/O (russh handlers, PTY pumps, SFTP, recording) stays direct async
-//! code. This actor owns low-volume registry state: session IDs, kill
-//! handles, metadata, control-plane kill commands, and cleanup.
+//! code. This actor owns low-volume registry state: session IDs, the
+//! shells, metadata, control-plane kill commands, and cleanup.
 
 use std::collections::{HashMap, HashSet};
 
@@ -19,14 +19,13 @@ pub struct SessionMeta {
     pub target_user: String,
 }
 
-pub trait SessionKill: Send + Sync {
-    fn kill(&mut self);
-}
+/// Kills the shell of a session when dropped, so that nobody can lose track of
+/// one that is still running.
+pub type ShellGuard = Box<dyn Send + Sync>;
 
 pub struct SshRegistryActor {
-    // Killers are not Clone, so restarts begin empty (sessions do not survive
-    // actor restart; new connections re-register). Metadata mirrors killers.
-    killers: HashMap<Uuid, Box<dyn SessionKill>>,
+    // Sessions do not survive an actor restart. Metadata mirrors the shells.
+    shells: HashMap<Uuid, ShellGuard>,
     meta: HashMap<Uuid, SessionMeta>,
     killed: HashSet<Uuid>,
 }
@@ -37,21 +36,19 @@ impl Actor for SshRegistryActor {
 
     async fn on_start(_args: Self::Args, _actor_ref: ActorRef<Self>) -> Result<Self, Self::Error> {
         Ok(Self {
-            killers: HashMap::new(),
+            shells: HashMap::new(),
             meta: HashMap::new(),
             killed: HashSet::new(),
         })
     }
 
-    /// Nobody else can end the shells that are left.
+    /// The shells that are left end before anyone learns that this has stopped.
     async fn on_stop(
         &mut self,
         _actor_ref: WeakActorRef<Self>,
         _reason: ActorStopReason,
     ) -> Result<(), Self::Error> {
-        for killer in self.killers.values_mut() {
-            killer.kill();
-        }
+        self.shells.clear();
         Ok(())
     }
 }
@@ -62,7 +59,7 @@ pub struct RegisterSession {
     pub id: Uuid,
     pub peer_hex: String,
     pub target_user: String,
-    pub killer: Box<dyn SessionKill>,
+    pub shell: ShellGuard,
 }
 
 pub struct UnregisterSession {
@@ -76,7 +73,7 @@ pub struct KillSession {
 pub struct ListSessions;
 pub struct ShutdownSshRegistry;
 
-/// Unregister a finished session; returns true if it had been killed via
+/// Unregister a finished session, whose shell may still run; returns true if it had been killed via
 /// `KillSession` (caller should skip duplicate kill logging).
 pub struct SessionEnded {
     pub id: Uuid,
@@ -93,14 +90,14 @@ impl Message<RegisterSession> for SshRegistryActor {
                 target_user: msg.target_user,
             },
         );
-        self.killers.insert(msg.id, msg.killer);
+        self.shells.insert(msg.id, msg.shell);
     }
 }
 
 impl Message<UnregisterSession> for SshRegistryActor {
     type Reply = ();
     async fn handle(&mut self, msg: UnregisterSession, _ctx: &mut Context<Self, Self::Reply>) {
-        self.killers.remove(&msg.id);
+        self.shells.remove(&msg.id);
         self.meta.remove(&msg.id);
     }
 }
@@ -116,10 +113,9 @@ impl Message<KillSession> for SshRegistryActor {
             tracing::warn!(session_id = %msg.session_id, "KillSshSession: invalid session id");
             return false;
         };
-        if let Some(mut killer) = self.killers.remove(&id) {
+        if self.shells.remove(&id).is_some() {
             self.meta.remove(&id);
             self.killed.insert(id);
-            killer.kill();
             tracing::info!(%id, "killed SSH session");
             true
         } else {
@@ -147,7 +143,7 @@ impl Message<SessionEnded> for SshRegistryActor {
         msg: SessionEnded,
         _ctx: &mut Context<Self, Self::Reply>,
     ) -> Self::Reply {
-        self.killers.remove(&msg.id);
+        self.shells.remove(&msg.id);
         self.meta.remove(&msg.id);
         self.killed.remove(&msg.id)
     }

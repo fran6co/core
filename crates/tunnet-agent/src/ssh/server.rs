@@ -22,7 +22,7 @@ use super::listener::SshBinding;
 use super::tee::{
     RecorderTarget, RecordingTee, make_meta, recorder_unavailable, resolve_recorder_target,
 };
-use crate::actors::ssh_registry::{KillSession, RegisterSession, SessionEnded, SshRegistryActor};
+use crate::actors::ssh_registry::{RegisterSession, SessionEnded, SshRegistryActor};
 use crate::recorder::RecordingStore;
 
 type PtyInTx = std::sync::mpsc::Sender<Vec<u8>>;
@@ -284,7 +284,7 @@ impl SshHandler {
                 id: session_id,
                 peer_hex: authorized.source_endpoint.clone(),
                 target_user: authorized.dest_user.clone(),
-                killer: launched.killer,
+                shell: launched.shell,
             })
             .send()
             .await;
@@ -338,11 +338,7 @@ impl SshHandler {
             loop {
                 let chunk = tokio::select! {
                     chunk = pty_out_rx.recv() => chunk,
-                    () = ended.cancelled() => {
-                        let session_id = session_id.to_string();
-                        sessions.ask(KillSession { session_id }).await.ok();
-                        None
-                    }
+                    () = ended.cancelled() => None,
                 };
                 let Some(chunk) = chunk else { break };
                 if let Some(t) = tee.as_mut()
@@ -362,14 +358,15 @@ impl SshHandler {
                     break;
                 }
             }
-            let _ = handle.eof(channel).await;
-            let _ = handle.close(channel).await;
-            pty_in.lock().remove(&channel);
-            pty_resize.lock().remove(&channel);
+            // First, because a client that reads nothing holds up the rest.
             let killed = sessions
                 .ask(SessionEnded { id: session_id })
                 .await
                 .unwrap_or(false);
+            let _ = handle.eof(channel).await;
+            let _ = handle.close(channel).await;
+            pty_in.lock().remove(&channel);
+            pty_resize.lock().remove(&channel);
             let duration_ms = started.elapsed().as_millis() as u64;
             if let Some(t) = tee {
                 match t.finish(store.as_deref(), duration_ms) {

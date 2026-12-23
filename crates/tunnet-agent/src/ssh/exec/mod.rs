@@ -11,12 +11,12 @@ pub struct LaunchRequest {
     pub command: Option<String>,
 }
 
-use crate::actors::ssh_registry::SessionKill;
+use crate::actors::ssh_registry::ShellGuard;
 
 pub struct SessionProcess {
     pub reader: Box<dyn std::io::Read + Send>,
     pub writer: Box<dyn std::io::Write + Send>,
-    pub killer: Box<dyn SessionKill>,
+    pub shell: ShellGuard,
     pub resize: Option<std::sync::mpsc::Sender<(u16, u16)>>,
 }
 

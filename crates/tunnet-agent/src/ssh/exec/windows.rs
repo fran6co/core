@@ -25,28 +25,19 @@ use windows_sys::Win32::System::Threading::{
 };
 
 use super::{LaunchRequest, SessionProcess, child_argv};
-use crate::actors::ssh_registry::SessionKill;
 use crate::ssh::account::LocalAccount;
 
-struct ConptyKiller {
+struct ConptyShell {
     process: HANDLE,
     thread: HANDLE,
     hpcon: std::sync::Arc<std::sync::Mutex<Option<HPCON>>>,
     exited: std::sync::Arc<std::sync::atomic::AtomicBool>,
 }
 
-unsafe impl Send for ConptyKiller {}
-unsafe impl Sync for ConptyKiller {}
+unsafe impl Send for ConptyShell {}
+unsafe impl Sync for ConptyShell {}
 
-impl SessionKill for ConptyKiller {
-    fn kill(&mut self) {
-        unsafe {
-            windows_sys::Win32::System::Threading::TerminateProcess(self.process, 1);
-        }
-    }
-}
-
-impl Drop for ConptyKiller {
+impl Drop for ConptyShell {
     fn drop(&mut self) {
         self.exited
             .store(true, std::sync::atomic::Ordering::Relaxed);
@@ -221,7 +212,7 @@ fn spawn_conpty(
     Ok(SessionProcess {
         reader: Box::new(reader),
         writer: Box::new(writer),
-        killer: Box::new(ConptyKiller {
+        shell: Box::new(ConptyShell {
             process: pi.hProcess,
             thread: pi.hThread,
             hpcon: hpcon_slot,
