@@ -33,6 +33,8 @@ pub(crate) trait ServiceControl: Send + Sync {
 pub(crate) trait ServiceControl: Send + Sync {
     /// Stops it, and waits until the process `daemon` has ended.
     fn stop(&self, daemon: u32);
+    /// Starts the installed one as it is.
+    fn start(&self) -> Result<()>;
     /// Installs the programs that are in place, and starts it.
     fn install_and_start(&self) -> Result<()>;
 }
@@ -43,6 +45,10 @@ struct InstalledService;
 impl ServiceControl for InstalledService {
     fn stop(&self, daemon: u32) {
         crate::core_update::stop_service_and_wait_for(daemon);
+    }
+
+    fn start(&self) -> Result<()> {
+        tunnet_service::start_installed()
     }
 
     fn install_and_start(&self) -> Result<()> {

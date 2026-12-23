@@ -316,3 +316,11 @@ fn a_daemon_of_an_ordinary_account_does_not_take_the_directory_of_the_service() 
         describe(&state_dir)
     );
 }
+
+/// Another library with the same name may be next to the program: the update
+/// worker runs where an earlier version let every account add files.
+#[test]
+fn the_built_program_loads_its_libraries_from_the_system_only() {
+    let flags = tunnet_common::windows_test::dependent_load_flags(Path::new(TUNNETD));
+    assert_eq!(flags, 0x800, "LOAD_LIBRARY_SEARCH_SYSTEM32");
+}

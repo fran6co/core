@@ -1016,3 +1016,219 @@ mod activation_tests {
         assert_eq!(status.error.as_deref(), Some("cannot be undone"));
     }
 }
+
+#[cfg(all(test, windows))]
+mod worker_tests {
+    use std::fs::OpenOptions;
+    use std::os::windows::fs::OpenOptionsExt;
+    use std::process::Command;
+
+    use parking_lot::Mutex;
+    use tunnet_common::windows_test::{OrdinaryAccount, describe, program_data};
+
+    use super::*;
+    use crate::update_host::ServiceControl;
+
+    /// The daemon that the worker replaces.
+    const DAEMON: u32 = 7;
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum Call {
+        Stop(u32),
+        Start,
+        InstallAndStart,
+    }
+
+    struct RecordingService(Arc<Mutex<Vec<Call>>>);
+
+    impl ServiceControl for RecordingService {
+        fn stop(&self, daemon: u32) {
+            self.0.lock().push(Call::Stop(daemon));
+        }
+
+        fn start(&self) -> anyhow::Result<()> {
+            self.0.lock().push(Call::Start);
+            Ok(())
+        }
+
+        fn install_and_start(&self) -> anyhow::Result<()> {
+            self.0.lock().push(Call::InstallAndStart);
+            Ok(())
+        }
+    }
+
+    /// An installation of an earlier version, whose daemon has staged an update.
+    struct Machine {
+        user: OrdinaryAccount,
+        state_dir: PathBuf,
+        host: UpdateHost,
+        calls: Arc<Mutex<Vec<Call>>>,
+        dir: tempfile::TempDir,
+    }
+
+    impl Machine {
+        fn new() -> Option<Self> {
+            let user = OrdinaryAccount::create()?;
+            let dir = tempfile::tempdir().unwrap();
+            let state_dir = program_data(dir.path()).join("tunnet");
+            let paths = StatePaths::from_dir(state_dir.clone());
+            let bin = state_dir.join("bin");
+            let stage = paths.update_staging_dir();
+            for (dir, version) in [(&bin, "old"), (&stage.join("payload"), "new")] {
+                std::fs::create_dir_all(dir).unwrap();
+                for program in PROGRAMS {
+                    std::fs::write(dir.join(program), version).unwrap();
+                }
+            }
+            std::fs::write(paths.state_file(), "networks").unwrap();
+            std::fs::write(stage.join("core.zip"), "archive").unwrap();
+            let arch = std::env::consts::ARCH;
+            let manifest = CoreManifest {
+                schema_version: 1,
+                version: "99.0.0".into(),
+                api_version: tunnet_common::local_api::API_VERSION,
+                artifacts: vec![CoreArtifact {
+                    platform: "windows".into(),
+                    arch: arch.into(),
+                    environment: Some("msvc".into()),
+                    url: format!(
+                        "https://github.com/tunnetio/core/releases/download/v99.0.0/tunnet-headless-99.0.0-{arch}-pc-windows-msvc.zip"
+                    ),
+                    sha256: "0".repeat(64),
+                }],
+            };
+            let manifest = serde_json::to_vec(&manifest).unwrap();
+            std::fs::write(stage.join("core-manifest.json"), manifest).unwrap();
+            let calls = Arc::default();
+            let host = UpdateHost {
+                version: "1.0.0".into(),
+                paths,
+                install_dir: bin,
+                program_wait: Duration::from_secs(1),
+                service: Box::new(RecordingService(Arc::clone(&calls))),
+            };
+            Some(Self {
+                user,
+                state_dir,
+                host,
+                calls,
+                dir,
+            })
+        }
+
+        async fn activate(&self) -> anyhow::Result<()> {
+            let genuine = async |_: &Path, _: &_, _: &_| Ok(());
+            run_worker(&self.host, WorkerTask::Activate, DAEMON, genuine).await
+        }
+
+        fn calls(&self) -> Vec<Call> {
+            self.calls.lock().clone()
+        }
+
+        fn read(&self, name: &str) -> Option<String> {
+            std::fs::read_to_string(self.state_dir.join(name)).ok()
+        }
+
+        fn installed(&self) -> [Option<String>; 2] {
+            PROGRAMS.map(|program| self.read(&format!("bin\\{program}")))
+        }
+
+        /// Plants a file, and keeps it open in a way that prevents a move.
+        fn plant_and_hold(&self, name: &str) -> std::fs::File {
+            let path = self.state_dir.join(name);
+            let open = self.user.act(|| {
+                std::fs::write(&path, "planted").unwrap();
+                OpenOptions::new().read(true).share_mode(0).open(&path)
+            });
+            open.unwrap()
+        }
+
+        fn log(&self) -> String {
+            self.read("service.log").unwrap_or_default()
+        }
+    }
+
+    fn version(version: &str) -> [Option<String>; 2] {
+        [Some(version.into()), Some(version.into())]
+    }
+
+    #[tokio::test]
+    async fn an_update_keeps_the_state_and_moves_away_what_others_could_change() {
+        let Some(machine) = Machine::new() else {
+            return;
+        };
+        // An administrator's file, in a directory at the top of a disk.
+        let elsewhere = machine.dir.path().join("ProgramData").join("other");
+        std::fs::create_dir(&elsewhere).unwrap();
+        let granted = Command::new("icacls")
+            .arg(&elsewhere)
+            .args(["/grant", "*S-1-5-32-545:(OI)(CI)M"])
+            .output()
+            .unwrap();
+        assert!(granted.status.success(), "{granted:?}");
+        let file = elsewhere.join("file");
+        std::fs::write(&file, "by an administrator").unwrap();
+        let config = machine.state_dir.join("tunnet.toml");
+        machine.user.act(|| {
+            std::fs::write(&file, "planted").unwrap();
+            std::fs::rename(&file, &config).unwrap();
+        });
+
+        machine.activate().await.unwrap();
+
+        let log = machine.log();
+        assert_eq!(machine.installed(), version("new"), "{log}");
+        assert_eq!(
+            machine.calls(),
+            [Call::Stop(DAEMON), Call::InstallAndStart],
+            "{log}"
+        );
+        assert_eq!(machine.read("state.json").as_deref(), Some("networks"));
+        assert!(!config.exists(), "{}\nlog:\n{log}", describe(&config));
+        assert!(log.contains("tunnet.toml is not used"), "{log}");
+        // The new version finds all it needs to go back.
+        let moved = tunnet_common::state_dir::protect(&machine.state_dir).unwrap();
+        assert_eq!(moved, []);
+        for program in PROGRAMS {
+            let saved = machine.read(&format!("update\\previous\\{program}"));
+            assert_eq!(saved.as_deref(), Some("old"), "{program}\n{log}");
+        }
+        assert!(machine.host.paths.update_pending_file().exists(), "{log}");
+    }
+
+    #[tokio::test]
+    async fn a_service_that_cannot_be_protected_during_an_update_starts_as_it_was() {
+        let Some(machine) = Machine::new() else {
+            return;
+        };
+        let _open = machine.plant_and_hold("tunnet.toml");
+
+        let error = machine.activate().await.unwrap_err();
+
+        // To install it means to protect the directory first, which fails too.
+        let details = format!("{error:#}\nlog:\n{}", machine.log());
+        assert_eq!(
+            machine.calls(),
+            [Call::Stop(DAEMON), Call::Start],
+            "{details}"
+        );
+        assert_eq!(machine.installed(), version("old"), "{details}");
+        assert!(machine.log().contains("tunnet.toml"), "{details}");
+    }
+
+    #[tokio::test]
+    async fn an_update_that_fails_before_it_stops_the_service_says_why_in_the_log() {
+        let Some(machine) = Machine::new() else {
+            return;
+        };
+        let _open = machine.plant_and_hold("update\\planted");
+
+        let error = machine.activate().await.unwrap_err();
+
+        let log = machine.log();
+        assert_eq!(machine.calls(), [], "{error:#}");
+        assert_eq!(machine.installed(), version("old"), "{error:#}");
+        let reason = "update\\planted must not be used";
+        assert!(log.contains(reason), "log: {log}\nerror: {error:#}");
+    }
+}

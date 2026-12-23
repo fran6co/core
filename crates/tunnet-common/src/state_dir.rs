@@ -514,11 +514,26 @@ mod tests {
         ("firewall_pending/6b8c5cfa.json", FILE),
     ];
 
-    const PROTECTIONS: [Protection; 4] = [
+    const PROTECTIONS: [Protection; 5] = [
         Protection::Complete,
+        Protection::Begun(Before::OthersCouldAdd),
         Protection::Begun(Before::OthersCouldChange),
         Protection::Open(Before::OthersCouldAdd),
         Protection::Open(Before::OthersCouldChange),
+    ];
+
+    /// What the daemon would run or load, and does not need to find.
+    const UNPROVEN: [(&str, Kind); 10] = [
+        ("update/pending.json", FILE),
+        ("update/previous", Kind::Directory),
+        ("Update/PREVIOUS", Kind::Directory),
+        ("update/tunnet-rollback-worker.exe", FILE),
+        ("runtime", Kind::Directory),
+        ("runtime/wintun-0123456789abcdef.dll", FILE),
+        ("bin/version.dll", FILE),
+        ("bin/tunnetd.exe.local", Kind::Directory),
+        ("bin/tunnetd.exe.manifest", FILE),
+        ("bin/keep-this-directory-1.dll", FILE),
     ];
 
     #[test]
@@ -542,6 +557,10 @@ mod tests {
         for owner in [SYSTEM, ADMINISTRATORS, ADA] {
             for (name, kind) in ENTRIES {
                 for protection in PROTECTIONS {
+                    let unproven = UNPROVEN.iter().any(|(unproven, _)| *unproven == name);
+                    if unproven && protection != Protection::Complete {
+                        continue;
+                    }
                     let entry = made_by(owner, kind);
                     assert_eq!(
                         entry.distrust(Path::new(name), protection, &administrators()),
@@ -568,23 +587,40 @@ mod tests {
         }
     }
 
-    #[rstest]
-    #[case::the_record("update/pending.json", FILE)]
-    #[case::the_programs("update/previous", Kind::Directory)]
-    #[case::in_other_letters("Update/PREVIOUS", Kind::Directory)]
-    fn a_rollback_needs_an_update_saved_after_the_protection(
-        #[case] name: &str,
-        #[case] kind: Kind,
-    ) {
-        for protection in PROTECTIONS {
-            let entry = made_by(SYSTEM, kind);
-            let expected =
-                (protection != Protection::Complete).then_some(Distrust::BeforeProtection);
-            assert_eq!(
-                entry.distrust(Path::new(name), protection, &administrators()),
-                expected,
-                "{protection:?}"
-            );
+    /// A file with a forged access list looks as if an administrator made it.
+    #[test]
+    fn a_program_is_used_only_if_it_was_saved_after_the_protection() {
+        for (name, kind) in UNPROVEN {
+            for protection in PROTECTIONS {
+                let entry = made_by(SYSTEM, kind);
+                let expected =
+                    (protection != Protection::Complete).then_some(Distrust::BeforeProtection);
+                assert_eq!(
+                    entry.distrust(Path::new(name), protection, &administrators()),
+                    expected,
+                    "{name} {protection:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_running_service_and_a_started_update_keep_what_they_need() {
+        for (name, kind) in [
+            ("bin", Kind::Directory),
+            ("bin/tunnetd.exe", FILE),
+            ("bin/Tunnet.EXE", FILE),
+            ("bin/keep-this-directory-1", Kind::Directory),
+            ("update", Kind::Directory),
+            ("update/staged", Kind::Directory),
+            ("update/staged/tunnet-update-worker.exe", FILE),
+            ("update/keep-this-directory-1", Kind::Directory),
+        ] {
+            for protection in PROTECTIONS {
+                let entry = made_by(ADMINISTRATORS, kind);
+                let distrust = entry.distrust(Path::new(name), protection, &administrators());
+                assert_eq!(distrust, None, "{name} {protection:?}");
+            }
         }
     }
 
@@ -603,17 +639,18 @@ mod tests {
     )]
     #[case::state_of_an_interrupted_run(
         "state.json",
+        Protection::Begun(Before::OthersCouldAdd),
+        false
+    )]
+    #[case::state_of_an_interrupted_run_where_others_could_change(
+        "state.json",
         Protection::Begun(Before::OthersCouldChange),
         true
     )]
     // Then an administrator allowed it.
     #[case::state_after_the_protection("state.json", Protection::Complete, true)]
     #[case::a_program("bin/tunnetd.exe", Protection::Open(Before::OthersCouldChange), false)]
-    #[case::a_library(
-        "runtime/wintun.dll",
-        Protection::Begun(Before::OthersCouldChange),
-        false
-    )]
+    #[case::a_library("runtime/wintun.dll", Protection::Complete, false)]
     #[case::a_script("posture.d/check.ps1", Protection::Complete, false)]
     fn a_file_that_others_can_change(
         #[case] name: &str,
@@ -712,6 +749,7 @@ mod tests {
             Protection::Open(Before::OthersCouldChange)
         );
         for expected in [
+            Protection::Begun(Before::OthersCouldAdd),
             Protection::Begun(Before::OthersCouldChange),
             Protection::Complete,
         ] {
@@ -721,6 +759,41 @@ mod tests {
             assert_ne!(protection(entry.granting(ALICE, 0x2)), expected);
             // The account could give itself any right.
             assert_ne!(protection(closed(ADA, access)), expected);
+        }
+    }
+
+    /// So that a run that is interrupted leaves behind what it found.
+    #[test]
+    fn closing_the_state_directory_keeps_what_others_could_do_before() {
+        for before in [Before::OthersCouldAdd, Before::OthersCouldChange] {
+            let access = state_dir_access(Protection::Open(before));
+            let entry = closed(ADMINISTRATORS, access);
+            assert_eq!(
+                entry.protection(&administrators()),
+                Protection::Begun(before)
+            );
+        }
+    }
+
+    #[test]
+    fn an_access_list_with_an_unknown_entry_allows_everything() {
+        let to_alice = || Ok((0x2, ALICE.to_string()));
+        for kind in [0, 9] {
+            let read = read_grant(kind, 0x3, to_alice).unwrap();
+            assert_eq!(read, Some(grant(ALICE, 0x2, 0x3)));
+        }
+        for kind in [1, 10] {
+            assert_eq!(read_grant(kind, 0, to_alice).unwrap(), None);
+        }
+        for kind in [2, 5, 6, 11, 17, 255] {
+            let read = read_grant(kind, ONLY_BELOW, || panic!("its layout is unknown"));
+            let mut entry = made_by(ADMINISTRATORS, FILE);
+            entry.grants = Some(vec![read.unwrap().unwrap()]);
+            assert_eq!(
+                entry.distrust_as_program(&administrators()),
+                Some(Distrust::ChangeableByOthers),
+                "{kind}"
+            );
         }
     }
 
@@ -747,10 +820,7 @@ mod tests {
 
     #[test]
     fn nobody_but_administrators_gets_more_than_to_read() {
-        let mut lists = vec![
-            state_dir_access(Protection::Begun(Before::OthersCouldChange)),
-            state_dir_access(Protection::Complete),
-        ];
+        let mut lists = Vec::from(PROTECTIONS.map(state_dir_access));
         for readers in [Readers::Everyone, Readers::Administrators] {
             for kind in [FILE, Kind::Directory] {
                 lists.push(access(readers, kind));

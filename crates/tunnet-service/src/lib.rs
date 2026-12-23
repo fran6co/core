@@ -261,6 +261,12 @@ pub fn start(state_dir: Option<&str>) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Starts the installed service without installing it again.
+#[cfg(windows)]
+pub fn start_installed() -> anyhow::Result<()> {
+    win_service::start_and_wait()
+}
+
 pub fn stop(_state_dir: Option<&str>) -> anyhow::Result<()> {
     #[cfg(target_os = "linux")]
     {

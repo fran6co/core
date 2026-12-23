@@ -292,8 +292,10 @@ fn descriptor(grants: &[Grant]) -> io::Result<SecurityDescriptor> {
 #[cfg(test)]
 mod tests {
     use std::fs::OpenOptions;
+    use std::os::windows::ffi::OsStrExt;
     use std::os::windows::fs::OpenOptionsExt;
     use std::os::windows::io::AsRawHandle;
+    use std::os::windows::process::CommandExt;
     use std::process::Command;
 
     use windows::Wdk::Foundation::OBJECT_ATTRIBUTES;
@@ -302,10 +304,13 @@ mod tests {
     };
     use windows::Win32::Foundation::{HANDLE, NTSTATUS, STATUS_ACCESS_DENIED, UNICODE_STRING};
     use windows::Win32::Storage::FileSystem::{
-        FILE_ADD_FILE, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAGS_AND_ATTRIBUTES, FILE_SHARE_NONE,
-        FILE_TRAVERSE, FILE_WRITE_DATA, WRITE_DAC,
+        FILE_ADD_FILE, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
+        FILE_FLAGS_AND_ATTRIBUTES, FILE_SHARE_NONE, FILE_TRAVERSE, FILE_WRITE_ATTRIBUTES,
+        FILE_WRITE_DATA, WRITE_DAC,
     };
-    use windows::Win32::System::IO::IO_STATUS_BLOCK;
+    use windows::Win32::System::IO::{DeviceIoControl, IO_STATUS_BLOCK};
+    use windows::Win32::System::Ioctl::FSCTL_SET_REPARSE_POINT;
+    use windows::Win32::System::SystemServices::IO_REPARSE_TAG_MOUNT_POINT;
     use windows::core::{Owned, PWSTR};
 
     use super::super::{ADMINISTRATORS, Entry, Kind, Readers, SET_ASIDE_DIR, SYSTEM, access};
@@ -337,6 +342,25 @@ mod tests {
             let path = self.state_dir.join(name);
             std::fs::create_dir_all(path.parent().unwrap()).unwrap();
             std::fs::write(path, name).unwrap();
+        }
+
+        /// As the ordinary account, moves a file in that an administrator made
+        /// elsewhere, in a directory where that account has these rights.
+        fn move_in(&self, name: &str, rights: &str) {
+            let elsewhere = self.dir.path().join("ProgramData").join("other");
+            if !elsewhere.exists() {
+                std::fs::create_dir(&elsewhere).unwrap();
+                let grant = format!("*S-1-5-32-545:(OI)(CI){rights}");
+                icacls(&elsewhere, &["/grant", &grant]);
+            }
+            let file = elsewhere.join("file");
+            std::fs::write(&file, "by an administrator").unwrap();
+            let to = self.state_dir.join(name);
+            self.user.act(|| {
+                std::fs::write(&file, "planted").unwrap();
+                std::fs::rename(&file, &to).unwrap();
+            });
+            assert_ne!(entry(&to).owner, self.user.sid(), "{}", describe(&to));
         }
 
         fn read(&self, name: &str) -> Option<String> {
@@ -542,20 +566,85 @@ mod tests {
         let Some(machine) = Machine::new() else {
             return;
         };
-        // As in a directory at the top of the disk.
-        let elsewhere = machine.dir.path().join("ProgramData").join("other");
-        std::fs::create_dir(&elsewhere).unwrap();
-        icacls(&elsewhere, &["/grant", "*S-1-5-32-545:(OI)(CI)M"]);
-        std::fs::write(elsewhere.join("file"), "by an administrator").unwrap();
-        machine.user.act(|| {
-            std::fs::write(elsewhere.join("file"), "planted").unwrap();
-            let planted = machine.state_dir.join("state.json");
-            std::fs::rename(elsewhere.join("file"), planted).unwrap();
-        });
-        let owner = entry(&machine.state_dir.join("state.json")).owner;
-        assert_ne!(owner, machine.user.sid());
+        machine.move_in("state.json", "M");
 
         assert_eq!(machine.protect(), ["state.json: ChangeableByOthers"]);
+    }
+
+    #[test]
+    fn such_a_file_is_moved_away_too_after_an_update_closed_the_programs() {
+        let Some(machine) = Machine::new() else {
+            return;
+        };
+        machine.move_in("tunnet.toml", "M");
+
+        assert_eq!(protect_programs(&machine.state_dir).unwrap(), []);
+
+        assert_eq!(machine.protect(), ["tunnet.toml: ChangeableByOthers"]);
+    }
+
+    #[test]
+    fn such_a_file_is_moved_away_too_after_a_start_that_failed() {
+        let Some(machine) = Machine::new() else {
+            return;
+        };
+        machine.move_in("tunnet.toml", "M");
+        // It is examined before the other one, so the first start gets no further.
+        let blocking = SET_ASIDE_DIR;
+        let open = machine.user.act(|| {
+            machine.write(blocking);
+            OpenOptions::new()
+                .read(true)
+                .share_mode(0)
+                .open(machine.state_dir.join(blocking))
+        });
+        let failed = protect(&machine.state_dir);
+        assert!(
+            matches!(failed, Err(ProtectError::Stuck { .. })),
+            "{failed:?}"
+        );
+        assert!(machine.read("tunnet.toml").is_some());
+        drop(open);
+
+        let moved = machine.protect();
+
+        assert_eq!(moved.len(), 2, "{moved:?}");
+        assert_eq!(moved[1], "tunnet.toml: ChangeableByOthers");
+    }
+
+    /// The daemon would run or load each of these as SYSTEM.
+    #[test]
+    fn a_program_with_a_forged_access_list_is_moved_away() {
+        let Some(machine) = Machine::new() else {
+            return;
+        };
+        machine.write("bin\\tunnetd.exe");
+        for name in [
+            "bin\\netapi32.dll",
+            "runtime\\wintun-1.dll",
+            "update\\tunnet-rollback-worker.exe",
+        ] {
+            let path = machine.state_dir.join(name);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            machine.move_in(name, "F");
+            // The access list that the file would have if it was made there.
+            machine.user.act(|| {
+                replace_access_list(&path, "D:(A;;FA;;;SY)(A;;FA;;;BA)(A;;0x1200a9;;;BU)");
+            });
+        }
+
+        assert_eq!(
+            machine.protect(),
+            [
+                "bin\\netapi32.dll: BeforeProtection",
+                "runtime: BeforeProtection",
+                "update\\tunnet-rollback-worker.exe: BeforeProtection",
+            ]
+        );
+
+        assert!(machine.read("bin\\tunnetd.exe").is_some());
+        machine.write("runtime\\wintun-1.dll");
+        assert_eq!(machine.protect(), [""; 0]);
     }
 
     #[test]
@@ -680,19 +769,114 @@ mod tests {
         };
         machine.user.act(|| {
             machine.write("tunnet.toml");
-            icacls_as_user(&machine.state_dir.join("tunnet.toml"));
+            let path = machine.state_dir.join("tunnet.toml");
+            // Everything to everyone, as the owner may.
+            replace_access_list(&path, "D:P(D;;FA;;;WD)");
         });
 
         assert_eq!(machine.protect().len(), 1);
     }
 
-    /// Denies everything to everyone, as the owner may.
-    fn icacls_as_user(path: &Path) {
+    #[test]
+    fn an_entry_with_an_unusual_access_list_is_moved_away() {
+        let Some(machine) = Machine::new() else {
+            return;
+        };
+        machine.user.act(|| {
+            machine.write("tunnet.toml");
+            // An entry for one type of object, as directory services have them.
+            replace_access_list(
+                &machine.state_dir.join("tunnet.toml"),
+                "D:P(OA;;FA;bf967aba-0de6-11d0-a285-00aa003049e2;;WD)",
+            );
+        });
+
+        let moved = machine.protect();
+
+        assert_eq!(moved.len(), 1, "{moved:?}");
+        assert!(moved[0].starts_with("tunnet.toml: BelongsTo"), "{moved:?}");
+    }
+
+    /// Plants files with names that Windows reads in another way, unless the
+    /// path starts with `\\\\?\\`.
+    fn strange_names_are_moved_away(strange: &[&str]) {
+        let Some(machine) = Machine::new() else {
+            return;
+        };
+        let exact = machine.state_dir.canonicalize().unwrap();
+        let names = || {
+            let entries = std::fs::read_dir(&exact).unwrap();
+            let names = entries.map(|entry| entry.unwrap().file_name().into_string().unwrap());
+            names.collect::<Vec<_>>()
+        };
+        machine.user.act(|| {
+            for name in strange {
+                std::fs::write(exact.join(name), "planted").unwrap();
+            }
+        });
+        assert_eq!(names().len(), strange.len(), "{:?}", names());
+
+        let moved = protect(&machine.state_dir).unwrap();
+
+        let mut moved: Vec<_> = moved
+            .iter()
+            .map(|moved| moved.entry.to_str().unwrap())
+            .collect();
+        moved.sort();
+        assert_eq!(moved, strange);
+        let left = names();
+        assert!(
+            !strange
+                .iter()
+                .any(|name| left.iter().any(|left| left == name)),
+            "{left:?}"
+        );
+        assert_protected(&machine.state_dir);
+    }
+
+    #[test]
+    fn a_file_with_the_name_of_a_device_is_moved_away() {
+        strange_names_are_moved_away(&["nul"]);
+    }
+
+    #[test]
+    fn a_name_that_ends_with_a_dot_or_a_space_is_moved_away() {
+        strange_names_are_moved_away(&["state.json ", "tunnet.toml."]);
+    }
+
+    fn replace_access_list(path: &Path, sddl: &str) {
         let file = open_itself(path, WRITE_DAC).unwrap();
-        SecurityDescriptor::parse("D:P(D;;FA;;;WD)")
+        SecurityDescriptor::parse(sddl)
             .unwrap()
             .replace_access_list(&file)
             .unwrap();
+    }
+
+    /// Runs the command that the refusal of a state directory suggests.
+    #[test]
+    fn the_advice_for_an_account_that_is_trusted_keeps_its_networks() {
+        let Some(machine) = Machine::new() else {
+            return;
+        };
+        std::fs::remove_dir(&machine.state_dir).unwrap();
+        machine.user.act(|| {
+            machine.write("state.json");
+            machine.write("bin\\tunnetd.exe");
+        });
+
+        let refused = protect(&machine.state_dir).unwrap_err().to_string();
+        let command = refused.split('`').nth(1);
+        let command = command.unwrap_or_else(|| panic!("no command in: {refused}"));
+        let output = Command::new("cmd")
+            .raw_arg(format!("/d /s /c \"{command}\""))
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{command}: {output:?}");
+
+        let moved = machine.protect();
+
+        assert_eq!(moved, ["bin: ChangeableByOthers"]);
+        assert!(machine.read("state.json").is_some());
     }
 
     #[test]
@@ -749,6 +933,80 @@ mod tests {
                 None,
                 0,
             )
+        }
+    }
+
+    /// Turns an open directory, which has to be empty, into a junction.
+    fn turn_into_link(dir: &File, target: &Path) -> windows::core::Result<()> {
+        let shown: Vec<u16> = target.as_os_str().encode_wide().collect();
+        let path: Vec<u16> = "\\??\\".encode_utf16().chain(shown.clone()).collect();
+        let size = |text: &[u16]| size_of_val(text) as u16;
+        // Where each of the two names starts and how long it is, without the
+        // NUL after it.
+        let names = [0, size(&path), size(&path) + 2, size(&shown)];
+        let data: Vec<u16> = names
+            .into_iter()
+            .chain(path)
+            .chain([0])
+            .chain(shown)
+            .chain([0])
+            .collect();
+        let tag = IO_REPARSE_TAG_MOUNT_POINT;
+        let header = [tag as u16, (tag >> 16) as u16, size(&data), 0];
+        let buffer: Vec<u16> = header.into_iter().chain(data).collect();
+        let mut returned = 0;
+        // SAFETY: the handle is open and the buffer has the given size.
+        unsafe {
+            DeviceIoControl(
+                HANDLE(dir.as_raw_handle()),
+                FSCTL_SET_REPARSE_POINT,
+                Some(buffer.as_ptr().cast()),
+                size_of_val(buffer.as_slice()) as u32,
+                None,
+                0,
+                Some(&mut returned),
+                None,
+            )
+        }
+    }
+
+    #[test]
+    fn a_directory_that_was_opened_before_cannot_lead_elsewhere_after() {
+        let Some(machine) = Machine::new() else {
+            return;
+        };
+        let elsewhere = machine.dir.path().join("elsewhere");
+        std::fs::create_dir(&elsewhere).unwrap();
+        // The daemon makes all of these, and leaves them empty for a time.
+        let names = [
+            "direct_pending_kick",
+            "ipc",
+            "docs\\6b8c5cfa",
+            "blobs",
+            "early",
+        ];
+        let dirs = names.map(|name| machine.state_dir.join(name));
+        let open = dirs.each_ref().map(|dir| {
+            std::fs::create_dir_all(dir).unwrap();
+            machine.user.act(|| {
+                OpenOptions::new()
+                    .access_mode((FILE_ADD_FILE | FILE_WRITE_ATTRIBUTES).0)
+                    .custom_flags((FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT).0)
+                    .open(dir)
+                    .unwrap_or_else(|error| panic!("{error} {}", describe(dir)))
+            })
+        });
+        let early = machine.user.act(|| turn_into_link(&open[4], &elsewhere));
+        early.expect("the way in that this test is about");
+
+        // Twice, as a daemon that starts again.
+        assert_eq!(machine.protect(), ["early: Link"]);
+        assert_eq!(machine.protect(), [""; 0]);
+
+        for (dir, open) in dirs[..4].iter().zip(&open) {
+            let turned = machine.user.act(|| turn_into_link(open, &elsewhere));
+            let link = std::fs::symlink_metadata(dir).unwrap().is_symlink();
+            assert!(turned.is_err() && !link, "{turned:?} {}", describe(dir));
         }
     }
 

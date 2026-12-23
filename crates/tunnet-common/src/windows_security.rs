@@ -423,3 +423,30 @@ impl SecurityDescriptor {
         Ok(())
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use windows::Win32::System::LibraryLoader::LoadLibraryW;
+
+    use super::*;
+
+    #[test]
+    fn a_library_next_to_the_program_is_not_loaded() {
+        let program = std::env::current_exe().unwrap();
+        let name = format!("tunnet-test-{}.dll", uuid::Uuid::new_v4());
+        let library = program.with_file_name(&name);
+        let system = std::env::var_os("SystemRoot").unwrap();
+        let system = Path::new(&system).join("System32").join("version.dll");
+        std::fs::copy(system, &library).unwrap();
+        // SAFETY: the name is NUL-terminated, and the library is a harmless one.
+        let load = |name: &str| unsafe { LoadLibraryW(PCWSTR(wide(OsStr::new(name)).as_ptr())) };
+
+        load_system_libraries_only().unwrap();
+        let planted = load(&name);
+        let system = load("version.dll");
+
+        let _ = std::fs::remove_file(&library);
+        assert!(planted.is_err(), "loaded {}", library.display());
+        assert!(system.is_ok(), "{system:?}");
+    }
+}

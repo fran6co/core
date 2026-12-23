@@ -68,6 +68,33 @@ pub fn describe(path: &Path) -> String {
     format!("{}: {entry:#x?}", path.display())
 }
 
+/// How Windows looks for the libraries that a program is linked with: the
+/// `DependentLoadFlags` in the load configuration of a 64-bit program.
+pub fn dependent_load_flags(program: &Path) -> u16 {
+    let program = std::fs::read(program).unwrap();
+    let u16_at = |at: usize| u16::from_le_bytes(program[at..at + 2].try_into().unwrap());
+    let u32_at = |at: usize| u32::from_le_bytes(program[at..at + 4].try_into().unwrap()) as usize;
+
+    let headers = u32_at(0x3c);
+    assert_eq!(&program[headers..headers + 4], b"PE\0\0");
+    let (sections, optional_size) = (u16_at(headers + 6), u16_at(headers + 20));
+    let optional = headers + 24;
+    assert_eq!(u16_at(optional), 0x20b, "not a 64-bit program");
+    // The eleventh of the data directories, which start at 112.
+    let config = u32_at(optional + 112 + 10 * 8);
+    assert_ne!(config, 0, "no load configuration");
+    let section = (0..usize::from(sections))
+        .map(|index| optional + usize::from(optional_size) + index * 40)
+        .find(|header| {
+            let start = u32_at(header + 12);
+            (start..start + u32_at(header + 16)).contains(&config)
+        })
+        .expect("a section with the load configuration");
+    let config = config - u32_at(section + 12) + u32_at(section + 20);
+    assert!(u32_at(config) >= 80, "a short load configuration");
+    u16_at(config + 78)
+}
+
 /// Whether the Local API of a daemon answers, within a few seconds.
 pub fn daemon_answers() -> bool {
     let (answer, answered) = std::sync::mpsc::channel();
