@@ -2,6 +2,7 @@ use iroh::Endpoint;
 use iroh::address_lookup::memory::MemoryLookup;
 use iroh::protocol::{AcceptError, Router};
 use tunnet_common::policy::PolicyBundle;
+use tunnet_common::{DnsConfig, PeerEntry};
 
 use super::*;
 use crate::acl::SelfIdentity;
@@ -39,6 +40,7 @@ impl ProtocolHandler for SendHandler {
 struct Node {
     tmp: tempfile::TempDir,
     mgr: SendManager,
+    routes: RoutingTable,
     _router: Router,
 }
 
@@ -85,7 +87,54 @@ impl Node {
             .accept(SEND_ALPN, handler(SendProtocol::Offers))
             .accept(iroh_blobs::ALPN, handler(SendProtocol::Blobs))
             .spawn();
-        Self { tmp, mgr, _router }
+        Self {
+            tmp,
+            mgr,
+            routes,
+            _router,
+        }
+    }
+
+    /// Two nodes that are members of the same network.
+    async fn spawn_pair() -> (Self, Self) {
+        let lookup = MemoryLookup::new();
+        let (sender, receiver) = (Self::spawn(&lookup).await, Self::spawn(&lookup).await);
+        sender.add_peer(&receiver, "receiver");
+        receiver.add_peer(&sender, "sender");
+        (sender, receiver)
+    }
+
+    fn add_peer(&self, peer: &Self, hostname: &str) {
+        self.routes.replace_network(
+            Uuid::nil(),
+            &[PeerEntry {
+                ip: "10.0.0.2".parse().unwrap(),
+                endpoint_id: peer.mgr.inner.self_endpoint_id.clone(),
+                hostname: hostname.into(),
+                tags: vec![],
+                ssh_host_key: None,
+            }],
+            &DnsConfig::default(),
+            "test",
+            &self.mgr.inner.self_endpoint_id,
+            1,
+        );
+    }
+
+    /// Waits until this node's only transfer has ended.
+    async fn finished_transfer(&self) -> TransferRecord {
+        let finished = tokio::time::timeout(Duration::from_secs(20), async {
+            loop {
+                if let Some(record) = self.mgr.list_history().pop() {
+                    return record;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        });
+        match finished.await {
+            Ok(record) => record,
+            Err(_) => panic!("still in progress: {:?}", self.mgr.list_active()),
+        }
     }
 
     /// Everything under `area`, with file contents, except `area/inbox` itself.
@@ -222,6 +271,69 @@ async fn a_directory_never_lands_in_one_that_exists() {
             directory("inbox/photos-1"),
             file("inbox/photos-1/mine.txt", "theirs"),
             file("inbox/photos/mine.txt", "mine"),
+        ]
+    );
+}
+
+/// Sends a directory holding `files` and returns what the receiver ends up with.
+#[cfg(unix)]
+async fn send_directory(files: &[(&str, &str)]) -> Vec<(String, Option<String>)> {
+    let (sender, receiver) = Node::spawn_pair().await;
+    let source = sender.tmp.path().join("photos");
+    for (name, text) in files {
+        let path = source.join(name);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, text).unwrap();
+    }
+
+    sender
+        .mgr
+        .send_file(&source, "receiver", None)
+        .await
+        .unwrap();
+
+    let received = receiver.finished_transfer().await;
+    assert_eq!(received.status, TransferStatus::Completed, "{received:?}");
+    receiver.received()
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_backslash_in_a_sent_name_is_an_ordinary_character_on_unix() {
+    let received = send_directory(&[(r"a\b.txt", "text")]).await;
+
+    assert_eq!(
+        received,
+        [
+            directory("inbox/photos"),
+            file(r"inbox/photos/a\b.txt", "text")
+        ]
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn an_ordinary_directory_arrives_intact() {
+    let received = send_directory(&[
+        ("top.txt", "top"),
+        ("2024/12:30 lunch.txt", "colon and space"),
+        ("2024/été/日本 🗻.txt", "non-ASCII"),
+        ("2024/été/...dots ", "dots and trailing space"),
+        ("NUL", "a device on Windows only"),
+    ])
+    .await;
+
+    assert_eq!(
+        received,
+        [
+            directory("inbox/photos"),
+            directory("inbox/photos/2024"),
+            file("inbox/photos/2024/12:30 lunch.txt", "colon and space"),
+            directory("inbox/photos/2024/été"),
+            file("inbox/photos/2024/été/...dots ", "dots and trailing space"),
+            file("inbox/photos/2024/été/日本 🗻.txt", "non-ASCII"),
+            file("inbox/photos/NUL", "a device on Windows only"),
+            file("inbox/photos/top.txt", "top"),
         ]
     );
 }
