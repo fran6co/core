@@ -50,6 +50,9 @@ pub(crate) enum PendingCheck {
 ///
 /// A record concerns the version it replaced and the one on trial. Any other
 /// version was installed by a person since, and is left alone.
+///
+/// An error means that the update can be neither tried nor undone. The running
+/// version goes on without a trial, and every later start tries again.
 pub(crate) fn check_pending(host: &UpdateHost) -> Result<PendingCheck> {
     let record = host.paths.update_pending_file();
     if !record.exists() {
@@ -89,7 +92,13 @@ pub(crate) fn check_pending(host: &UpdateHost) -> Result<PendingCheck> {
         return rollback(host);
     }
     pending.boots = 1;
-    write_pending(&host.paths, &pending)?;
+    if let Err(error) = write_pending(&host.paths, &pending) {
+        tracing::error!(
+            ?error,
+            "the first start of the new version cannot be counted; rolling back"
+        );
+        return rollback(host);
+    }
 
     let window = Duration::from_secs(pending.health_window_secs.max(1));
     Ok(PendingCheck::OnTrial(Trial {
@@ -163,7 +172,8 @@ impl Trial {
                 crate::core_update::publish_complete().await;
             }
             Err(error) => {
-                tracing::warn!(?error, "failed to clear update pending after health window");
+                let error = error.context("the update is healthy, but cannot be confirmed");
+                crate::core_update::report_failure(&self.paths, &error).await;
             }
         }
         std::future::pending().await
@@ -196,7 +206,14 @@ pub(crate) fn revert_to_previous(host: &UpdateHost) -> Result<()> {
         "the previous version was not saved"
     );
     for step in unit_swap::restoration() {
-        step.run(host)?;
+        if let Err(error) = step.run(host) {
+            if !unit_swap::all_restored(host)? {
+                return Err(error);
+            }
+            // The restored version tries again to delete the record.
+            tracing::error!(?error, "could not delete the record of the update");
+            break;
+        }
     }
     tracing::warn!("reverted Core update; restarting service");
     if let Err(error) = host.restart_service() {

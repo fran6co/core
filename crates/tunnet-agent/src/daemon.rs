@@ -162,10 +162,14 @@ async fn run_daemon(
     shutdown: Option<tokio_util::sync::CancellationToken>,
     on_ready: Option<tokio::sync::oneshot::Sender<()>>,
 ) -> anyhow::Result<()> {
-    let check = crate::auto_update::check_pending(&host).unwrap_or_else(|error| {
-        tracing::warn!(?error, "auto-update pending check failed");
-        PendingCheck::NothingPending
-    });
+    let check = match crate::auto_update::check_pending(&host) {
+        Ok(check) => check,
+        Err(error) => {
+            let error = error.context("a pending update can be neither confirmed nor undone");
+            crate::core_update::report_failure(&host.paths, &error).await;
+            PendingCheck::NothingPending
+        }
+    };
     let paths = host.paths;
     let loaded = Arc::new(Notify::new());
     let agent = run_agent(config, paths.clone(), shutdown, on_ready, loaded.clone());

@@ -85,6 +85,10 @@ impl CoreUpdater {
         channel: impl Future<Output = anyhow::Result<(Vec<u8>, CoreManifest)>>,
     ) -> anyhow::Result<CoreUpdateStatus> {
         let _guard = self.operation.lock().await;
+        if ensure_nothing_pending(&self.paths).is_err() {
+            // No other update is possible until this one is dealt with.
+            return Ok(self.status().await);
+        }
         self.set(CoreUpdatePhase::Checking, |s| s.error = None)
             .await;
         match channel.await {
@@ -255,6 +259,17 @@ fn ensure_upgrade_allowed(
         "Tunnet Core is already up to date"
     );
     Ok(())
+}
+
+/// Shows a problem with a pending update in the update status.
+pub async fn report_failure(paths: &StatePaths, error: &anyhow::Error) {
+    tracing::error!(?error, "pending Core update failed");
+    // The Local API brings its own event channel when it starts.
+    let (events, _) = tokio::sync::broadcast::channel(1);
+    GLOBAL
+        .get_or_init(|| Arc::new(CoreUpdater::new(paths.clone(), events)))
+        .fail(error)
+        .await;
 }
 
 pub async fn publish_complete() {
