@@ -112,7 +112,7 @@ use clap::Parser;
 pub fn run_cli() {
     install_crypto_provider();
 
-    #[cfg(feature = "updater")]
+    #[cfg(all(feature = "updater", windows))]
     match crate::core_update::maybe_run_activation_worker() {
         Ok(true) => return,
         Ok(false) => {}

@@ -287,6 +287,10 @@ pub async fn publish_complete() {
 #[cfg(windows)]
 use std::os::windows::process::CommandExt;
 
+/// Runs this process as the update worker if its arguments say so. The daemon
+/// starts a copy of itself for this, because it cannot replace its own program
+/// while it runs.
+#[cfg(windows)]
 pub fn maybe_run_activation_worker() -> anyhow::Result<bool> {
     let args: Vec<_> = std::env::args_os().collect();
     let mode = args.get(1).and_then(|v| v.to_str());
@@ -299,7 +303,6 @@ pub fn maybe_run_activation_worker() -> anyhow::Result<bool> {
     let state = args
         .get(2)
         .context("activation worker missing state directory")?;
-    #[cfg(windows)]
     let parent: u32 = args
         .get(3)
         .and_then(|v| v.to_str())
@@ -307,7 +310,6 @@ pub fn maybe_run_activation_worker() -> anyhow::Result<bool> {
         .parse()?;
     let host = UpdateHost::current(StatePaths::resolve(Some(&state.to_string_lossy())))?;
     if mode == Some("--rollback-core-update") {
-        #[cfg(windows)]
         stop_service_and_wait_for_parent(parent);
         crate::auto_update::revert_to_previous(&host)?;
     } else {
@@ -315,7 +317,6 @@ pub fn maybe_run_activation_worker() -> anyhow::Result<bool> {
             .enable_all()
             .build()?;
         let manifest = runtime.block_on(load_staged_and_verify(&host.paths, verify_release))?;
-        #[cfg(windows)]
         stop_service_and_wait_for_parent(parent);
         activate_verified(&host, &manifest)?;
     }
