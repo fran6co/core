@@ -114,7 +114,7 @@ pub enum TransferDirection {
     Inbound,
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct SendConfig {
     pub consent: SendConsentMode,
     /// `None` for the default inbox of the [`InboxPolicy`].

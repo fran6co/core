@@ -1126,4 +1126,47 @@ mod tests {
         assert_eq!(routes.version(), 42);
         assert!(routes.lookup_endpoint(&peer_a).is_some());
     }
+
+    #[cfg(all(unix, feature = "direct", feature = "local_api"))]
+    #[tokio::test]
+    async fn the_control_plane_cannot_give_a_privileged_node_an_unsafe_inbox() {
+        use crate::local_api::test_support::ApiFixture;
+        use crate::send::ProcessRights;
+        use std::os::unix::fs::PermissionsExt;
+
+        let api = ApiFixture::with_rights(ProcessRights::Privileged).await;
+        let node = &api.state.node;
+        let before = (node.send.config(), node.send.inbox_path());
+        let inbox = node.paths.root().with_file_name("open to all");
+        std::fs::create_dir(&inbox).unwrap();
+        std::fs::set_permissions(&inbox, std::fs::Permissions::from_mode(0o777)).unwrap();
+        // Nothing listens there, so only this test sends commands.
+        let pending = crate::ws_client::PendingControl::new(
+            "http://127.0.0.1:9".into(),
+            node.endpoint_id_hex(),
+            node.identity.signing_key.clone(),
+        );
+        let commands = pending.server_tx.clone();
+        let ctx = ManagedDriverCtx::from_node(node, Uuid::nil(), "laptop".into(), "test", 30);
+        let driver = spawn_managed_driver(pending, ctx);
+
+        let unsafe_settings = ServerMsg::SetSendConsent {
+            mode: "auto_accept".into(),
+            inbox_path: Some(inbox.to_str().unwrap().into()),
+            pin_blobs: true,
+        };
+        commands.send(unsafe_settings).await.unwrap();
+        // The driver takes a command only when it is done with the one before.
+        commands.send(ServerMsg::PostureRecheck).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(20), async {
+            while commands.capacity() < commands.max_capacity() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the driver takes both commands");
+
+        assert_eq!((node.send.config(), node.send.inbox_path()), before);
+        driver.abort();
+    }
 }

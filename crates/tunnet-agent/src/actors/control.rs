@@ -960,9 +960,10 @@ impl Message<ShutdownControl> for ControlPlaneActor {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::actors::test_support::test_node;
+    use crate::actors::test_support::{test_node, test_node_with_rights};
     use kameo::actor::Spawn;
     use kameo::supervision::{RestartPolicy, SupervisionStrategy};
+    use tunnet_core::ProcessRights;
 
     async fn test_args(node: CoreNode) -> ControlPlaneActorArgs {
         let route = RouteActor::spawn_with_mailbox(
@@ -1045,5 +1046,37 @@ mod tests {
         tokio::time::timeout(Duration::from_secs(15), sup.wait_for_shutdown())
             .await
             .expect("shutdown drain");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn the_control_plane_cannot_give_a_privileged_daemon_an_unsafe_inbox() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let (node, tmp) = test_node_with_rights(ProcessRights::Privileged).await;
+        let send = node.send.clone();
+        let before = (send.config(), send.inbox_path());
+        let inbox = tmp.path().join("open to all");
+        std::fs::create_dir(&inbox).unwrap();
+        std::fs::set_permissions(&inbox, std::fs::Permissions::from_mode(0o777)).unwrap();
+        let control = ControlPlaneActor::spawn_with_mailbox(
+            test_args(node).await,
+            kameo::mailbox::bounded(super::super::CONTROL_MAILBOX),
+        );
+        control.wait_for_startup().await;
+
+        let unsafe_settings = ServerMsg::SetSendConsent {
+            mode: "auto_accept".into(),
+            inbox_path: Some(inbox.to_str().unwrap().into()),
+            pin_blobs: true,
+        };
+        control
+            .ask(InboundServerMsg(unsafe_settings))
+            .await
+            .expect("the command is handled");
+
+        assert_eq!((send.config(), send.inbox_path()), before);
+        control.stop_gracefully().await.unwrap();
+        control.wait_for_shutdown().await;
     }
 }

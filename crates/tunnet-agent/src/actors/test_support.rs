@@ -9,6 +9,12 @@ use crate::metrics::AgentMetrics;
 
 /// Minimal offline `CoreNode` for actor lifecycle tests.
 pub async fn test_node() -> (tunnet_core::CoreNode, tempfile::TempDir) {
+    test_node_with_rights(tunnet_core::ProcessRights::Ordinary).await
+}
+
+pub async fn test_node_with_rights(
+    rights: tunnet_core::ProcessRights,
+) -> (tunnet_core::CoreNode, tempfile::TempDir) {
     let identity = tunnet_core::AgentIdentity::generate();
     let endpoint = iroh::Endpoint::builder(iroh::endpoint::presets::N0)
         .bind()
@@ -46,7 +52,7 @@ pub async fn test_node() -> (tunnet_core::CoreNode, tempfile::TempDir) {
             inbox: Some(tmp.path().join("inbox")),
             ..Default::default()
         },
-        tunnet_core::InboxPolicy::new(tunnet_core::ProcessRights::Ordinary, &paths),
+        tunnet_core::InboxPolicy::new(rights, &paths),
     )
     .await
     .expect("open send manager");

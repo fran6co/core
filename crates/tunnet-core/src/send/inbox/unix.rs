@@ -6,6 +6,9 @@ use std::path::{Path, PathBuf};
 
 use super::InboxError;
 
+#[cfg(test)]
+const ROOT: u32 = 0;
+
 /// What a path names, without following it if it is a link.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(in crate::send) struct Entry {
@@ -57,3 +60,17 @@ pub(super) fn resolve(
 ) -> Result<Resolved, InboxError> {
     Ok(Resolved::Directory(inbox.to_path_buf()))
 }
+
+/// Shows what belongs to the user running the tests as root's.
+#[cfg(test)]
+pub(in crate::send) fn look_as_root(path: &Path) -> io::Result<Entry> {
+    let mut entry = look(path)?;
+    // SAFETY: geteuid has no preconditions and cannot fail.
+    if entry.owner == unsafe { libc::geteuid() } {
+        entry.owner = ROOT;
+    }
+    Ok(entry)
+}
+
+#[cfg(test)]
+mod tests;

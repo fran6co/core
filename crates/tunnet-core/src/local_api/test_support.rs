@@ -42,7 +42,7 @@ use crate::direct::{
 use crate::identity::AgentIdentity;
 use crate::node::{CoreNode, CoreNodeConfig};
 use crate::secret_store::{SealPolicy, load_agent, persist_agent};
-use crate::send::SendConfig;
+use crate::send::{ProcessRights, SendConfig};
 use crate::state::{DirectState, PersistedState, StatePaths};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -55,15 +55,19 @@ pub(super) enum ApiRouter {
 
 /// Both routers, over an offline node that coordinates one Direct network.
 /// The node keeps all its files, its inbox included, in a temporary directory.
-pub(super) struct ApiFixture {
-    pub(super) state: Arc<LocalApiState>,
+pub(crate) struct ApiFixture {
+    pub(crate) state: Arc<LocalApiState>,
     _dir: tempfile::TempDir,
 }
 
 impl ApiFixture {
     pub(super) async fn new() -> Self {
+        Self::with_rights(ProcessRights::Ordinary).await
+    }
+
+    pub(crate) async fn with_rights(rights: ProcessRights) -> Self {
         let dir = tempfile::tempdir().unwrap();
-        let node = coordinator_node(&dir).await;
+        let node = coordinator_node(&dir, rights).await;
         assert!(node.paths.root().starts_with(dir.path()));
         assert!(node.send.inbox_path().starts_with(dir.path()));
         let state = Arc::new(LocalApiState {
@@ -145,7 +149,7 @@ pub(super) async fn expect_denied(response: Response, permission: &str) -> ApiEr
     error
 }
 
-async fn coordinator_node(dir: &tempfile::TempDir) -> CoreNode {
+async fn coordinator_node(dir: &tempfile::TempDir, rights: ProcessRights) -> CoreNode {
     let paths = StatePaths::from_dir(dir.path().join("state"));
     let identity = AgentIdentity::generate();
     let persisted = PersistedState::Direct {
@@ -171,6 +175,7 @@ async fn coordinator_node(dir: &tempfile::TempDir) -> CoreNode {
             inbox: Some(dir.path().join("inbox")),
             ..Default::default()
         },
+        rights,
         ..Default::default()
     };
     let started = CoreNode::bootstrap(identity, persisted, paths, config).await;

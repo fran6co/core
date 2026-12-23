@@ -1344,6 +1344,42 @@ mod tests {
         assert_eq!(send_settings(&api).await, changed);
     }
 
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_privileged_daemon_refuses_an_unsafe_inbox_and_keeps_its_settings() {
+        use crate::send::ProcessRights;
+        use std::os::unix::fs::PermissionsExt;
+
+        let api = ApiFixture::with_rights(ProcessRights::Privileged).await;
+        let before = send_settings(&api).await;
+        let inbox = api.state.node.paths.root().with_file_name("open to all");
+        std::fs::create_dir(&inbox).unwrap();
+        std::fs::set_permissions(&inbox, std::fs::Permissions::from_mode(0o777)).unwrap();
+
+        let change = json!({ "consent": "auto_accept", "inbox_path": inbox, "pin_blobs": true });
+        let request = json_request(Method::PUT, "/v1/send/config", change);
+        let response = api
+            .call(ApiRouter::Mesh, PeerIdentity::Elevated, request)
+            .await;
+
+        let status = response.status();
+        let body = body_text(response).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "not refused: {body}");
+        let error: ApiError = serde_json::from_str(&body).unwrap();
+        assert_eq!(error.code, ApiErrorCode::InvalidRequest);
+        let reason = error
+            .message
+            .strip_prefix("cannot use the inbox: ")
+            .unwrap();
+        // The user running the tests owns the first step of the path that is refused.
+        let foreign = reason.contains(" is owned by uid ");
+        assert!(
+            foreign || reason.ends_with(" is writable by group or others"),
+            "{reason}"
+        );
+        assert_eq!(send_settings(&api).await, before);
+    }
+
     /// The send settings, as the API shows them to an ordinary account.
     async fn send_settings(api: &ApiFixture) -> serde_json::Value {
         let request = json_request(Method::GET, "/v1/send/config", json!(null));

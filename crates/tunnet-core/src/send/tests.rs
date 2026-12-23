@@ -82,11 +82,16 @@ struct Node {
 
 impl Node {
     async fn spawn(lookup: &MemoryLookup) -> Self {
-        Self::spawn_serving(lookup, Serving::Normally).await
+        Self::spawn_with(lookup, Serving::Normally, ordinary).await
     }
 
-    async fn spawn_serving(lookup: &MemoryLookup, serving: Serving) -> Self {
+    async fn spawn_with(
+        lookup: &MemoryLookup,
+        serving: Serving,
+        policy: fn(&StatePaths) -> InboxPolicy,
+    ) -> Self {
         let tmp = tempfile::tempdir().unwrap();
+        let policy = policy(&StatePaths::from_dir(tmp.path().join("state")));
         let endpoint = Endpoint::builder(iroh::endpoint::presets::Minimal)
             .address_lookup(lookup.clone())
             .bind()
@@ -116,7 +121,7 @@ impl Node {
                 inbox: Some(tmp.path().join("area/inbox")),
                 pin_blobs: false,
             },
-            ordinary(&StatePaths::from_dir(tmp.path().join("state"))),
+            policy,
         )
         .await
         .unwrap();
@@ -138,13 +143,20 @@ impl Node {
 
     /// Two nodes that are members of the same network.
     async fn spawn_pair() -> (Self, Self) {
-        Self::spawn_pair_with_sender(Serving::Normally).await
+        Self::spawn_pair_with(Serving::Normally, ordinary).await
     }
 
     async fn spawn_pair_with_sender(serving: Serving) -> (Self, Self) {
+        Self::spawn_pair_with(serving, ordinary).await
+    }
+
+    async fn spawn_pair_with(
+        serving: Serving,
+        receiver_policy: fn(&StatePaths) -> InboxPolicy,
+    ) -> (Self, Self) {
         let lookup = MemoryLookup::new();
-        let sender = Self::spawn_serving(&lookup, serving).await;
-        let receiver = Self::spawn(&lookup).await;
+        let sender = Self::spawn_with(&lookup, serving, ordinary).await;
+        let receiver = Self::spawn_with(&lookup, Serving::Normally, receiver_policy).await;
         sender.add_peer(&receiver, "receiver");
         receiver.add_peer(&sender, "sender");
         (sender, receiver)
@@ -328,6 +340,18 @@ impl Node {
 
 fn ordinary(paths: &StatePaths) -> InboxPolicy {
     InboxPolicy::new(ProcessRights::Ordinary, paths)
+}
+
+/// Judges the inbox as root would, if the files of the tests were root's.
+#[cfg(unix)]
+fn posing_as_root(paths: &StatePaths) -> InboxPolicy {
+    InboxPolicy::new(ProcessRights::Privileged, paths).with_look(inbox::look_as_root)
+}
+
+#[cfg(unix)]
+fn set_mode(path: &Path, mode: u32) {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
 }
 
 fn file(name: &str, text: &str) -> (String, Option<String>) {
@@ -850,4 +874,58 @@ async fn giving_up_on_a_dial_does_not_block_later_ones() {
         .await
         .expect("a later dial ends")
         .expect_err("nobody answers there");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn an_inbox_that_became_unsafe_fails_the_next_transfer() {
+    let (sender, receiver) = Node::spawn_pair_with(Serving::Normally, posing_as_root).await;
+    let source = sender.tmp.path().join("photo.jpg");
+    std::fs::write(&source, "pixels").unwrap();
+    let send = || sender.mgr.send_file(&source, "receiver", None);
+    send().await.unwrap();
+    let first = receiver.finished_transfer().await;
+    assert_eq!(first.status, TransferStatus::Completed, "{first:?}");
+    receiver.mgr.inner.transfers.lock().clear();
+    sender.finished_transfer().await;
+    sender.mgr.inner.transfers.lock().clear();
+    let area = receiver.tmp.path().join("area").canonicalize().unwrap();
+
+    set_mode(&area, 0o777);
+    send().await.unwrap();
+
+    let received = receiver.finished_transfer().await;
+    assert_eq!(receiver.received(), [file("inbox/photo.jpg", "pixels")]);
+    assert_eq!(received.status, TransferStatus::Failed);
+    let reason = format!(
+        "could not save the transfer: cannot use the inbox: {} is writable by group or others",
+        area.display()
+    );
+    assert_eq!(received.error, Some(reason));
+    let sent = sender.finished_transfer().await;
+    assert_eq!(sent.status, TransferStatus::Failed);
+    assert_eq!(sent.error.as_deref(), Some("could not save the transfer"));
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_privileged_daemon_keeps_and_uses_the_path_it_checked() {
+    let node = Node::spawn_with(&MemoryLookup::new(), Serving::Normally, posing_as_root).await;
+    let root = node.tmp.path().canonicalize().unwrap();
+    std::fs::create_dir(root.join("area/album")).unwrap();
+    set_mode(&root.join("area/album"), 0o755);
+    let link = root.join("link");
+    std::os::unix::fs::symlink("area/inbox/../album", &link).unwrap();
+
+    node.mgr
+        .change_config(SendConfigChange {
+            inbox: Some(link),
+            ..Default::default()
+        })
+        .unwrap();
+
+    assert_eq!(node.mgr.inbox_path(), root.join("area/album"));
+    let (offer, hash) = node.file_offer("photo.jpg", "pixels").await;
+    let saved = node.mgr.export_to_inbox(&offer, hash).await.unwrap();
+    assert_eq!(saved, root.join("area/album/photo.jpg"));
 }

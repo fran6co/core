@@ -26,7 +26,7 @@ pub mod server;
 #[cfg(feature = "local_api")]
 pub mod state;
 #[cfg(all(test, feature = "local_api"))]
-mod test_support;
+pub(crate) mod test_support;
 #[cfg(feature = "local_api")]
 pub mod transport;
 

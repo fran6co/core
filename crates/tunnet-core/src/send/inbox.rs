@@ -122,6 +122,12 @@ impl InboxPolicy {
         std::fs::create_dir_all(inbox).map_err(InboxError::io(inbox))?;
         Ok(inbox.to_path_buf())
     }
+
+    /// Reads owners and modes through `look`, so that a test can pass for root.
+    #[cfg(all(test, unix))]
+    pub(super) fn with_look(self, look: unix::Look) -> Self {
+        Self { look, ..self }
+    }
 }
 
 fn home_inbox() -> PathBuf {
@@ -130,3 +136,9 @@ fn home_inbox() -> PathBuf {
     }
     PathBuf::from("./Tunnet/inbox")
 }
+
+#[cfg(all(test, unix))]
+pub(super) use unix::look_as_root;
+
+#[cfg(test)]
+mod tests;
