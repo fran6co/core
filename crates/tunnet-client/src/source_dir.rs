@@ -120,7 +120,7 @@ mod windows {
         pub(crate) fn open(path: &Path) -> io::Result<Self> {
             Ok(Self {
                 path: path.to_path_buf(),
-                real_path: path.canonicalize()?,
+                real_path: path.canonicalize().map_err(no_real_path)?,
             })
         }
 
@@ -144,11 +144,19 @@ mod windows {
         pub(crate) fn open_file(&self, name: &Path) -> io::Result<File> {
             let path = self.real_path.join(name);
             let file = File::open(&path)?;
-            if final_path(&file)? != path {
+            if final_path(&file).map_err(no_real_path)? != path {
                 return Err(io::Error::other("it is behind a link"));
             }
             Ok(file)
         }
+    }
+
+    fn no_real_path(error: io::Error) -> io::Error {
+        let reason = format!(
+            "Windows cannot tell its real path, which is needed to send a directory without \
+             following links; some virtual drives do not support this ({error})"
+        );
+        io::Error::new(error.kind(), reason)
     }
 
     /// Where an open file is, in the form that `canonicalize` gives.
@@ -188,8 +196,10 @@ mod tests {
         let photos = tmp.path().join("photos");
         std::fs::create_dir_all(photos.join("2024/may")).unwrap();
         std::fs::write(photos.join("2024/may/photo.jpg"), "pixels").unwrap();
-        if symlink_dir(photos.join("2024"), photos.join("link")).is_err() {
-            return; // Windows may not let this account make links
+        if let Err(error) = symlink_dir(photos.join("2024"), photos.join("link")) {
+            // Windows only lets elevated processes make links.
+            assert!(cfg!(windows) && std::env::var_os("CI").is_none(), "{error}");
+            return;
         }
         symlink_dir(&photos, tmp.path().join("chosen")).unwrap();
 
