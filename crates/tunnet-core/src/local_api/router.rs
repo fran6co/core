@@ -1101,7 +1101,7 @@ async fn direct_connect_rotate(
     Extension(peer): Extension<PeerIdentity>,
     State(state): State<ApiState>,
 ) -> ApiResult<Json<DirectContactResponse>> {
-    peer.require_cap(STATUS_READ)?;
+    peer.require_elevated()?;
     let contact_id = crate::direct::connect::rotate_identity(&state)
         .await
         .map_err(map_anyhow)?;
