@@ -891,19 +891,18 @@ async fn giving_up_on_a_dial_does_not_block_later_ones() {
 #[tokio::test]
 async fn an_inbox_that_became_unsafe_fails_the_next_transfer() {
     let (sender, receiver) = Node::spawn_pair_with(Serving::Normally, posing_as_root).await;
-    let source = sender.tmp.path().join("photo.jpg");
-    std::fs::write(&source, "pixels").unwrap();
-    let send = || sender.mgr.send_file(&source, "receiver", None);
-    send().await.unwrap();
-    let first = receiver.finished_transfer().await;
-    assert_eq!(first.status, TransferStatus::Completed, "{first:?}");
-    receiver.mgr.inner.transfers.lock().clear();
-    sender.finished_transfer().await;
-    sender.mgr.inner.transfers.lock().clear();
+    let (offer, hash) = receiver.file_offer("photo.jpg", "pixels").await;
+    receiver.mgr.export_to_inbox(&offer, hash).await.unwrap();
     let area = receiver.tmp.path().join("area").canonicalize().unwrap();
 
     set_mode(&area, 0o777);
-    send().await.unwrap();
+    let source = sender.tmp.path().join("photo.jpg");
+    std::fs::write(&source, "pixels").unwrap();
+    sender
+        .mgr
+        .send_file(&source, "receiver", None)
+        .await
+        .unwrap();
 
     let received = receiver.finished_transfer().await;
     assert_eq!(receiver.received(), [file("inbox/photo.jpg", "pixels")]);
