@@ -1,18 +1,23 @@
 //! P2P file transfer via iroh-blobs + Tunnet offer ALPN.
 
 use std::collections::HashMap;
+use std::fs::File;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, bail};
+use futures_util::StreamExt;
 use iroh::EndpointId;
 use iroh::endpoint::{Connection, RecvStream, SendStream};
 use iroh::protocol::ProtocolHandler;
+use iroh_blobs::api::blobs::EncodedItem;
 use iroh_blobs::format::collection::Collection;
+use iroh_blobs::protocol::ChunkRanges;
 use iroh_blobs::store::fs::FsStore;
 use iroh_blobs::{BlobFormat, BlobsProtocol, Hash, HashAndFormat};
 use parking_lot::Mutex;
+use tokio::io::AsyncWriteExt;
 use tokio::sync::mpsc;
 use tunnet_common::local_api::LocalEvent;
 use tunnet_common::send::{
@@ -33,6 +38,7 @@ use received_name::{NameRules, UnsafeName, check_received_name};
 
 const SENDER_TTL: Duration = Duration::from_secs(60 * 60);
 const PROGRESS_THROTTLE: Duration = Duration::from_secs(1);
+const WRITE_BUFFER_BYTES: usize = 1024 * 1024;
 /// How long the receiver keeps the connection open for its final answer.
 const DONE_DELIVERY_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -922,7 +928,6 @@ impl SendManager {
             .fetch(conn, HashAndFormat { hash, format });
 
         let mut stream = progress.stream();
-        use futures_util::StreamExt;
         let mut last_emit = Instant::now() - PROGRESS_THROTTLE;
         let mut last_pct = -1.0f32;
         while let Some(item) = stream.next().await {
@@ -991,7 +996,7 @@ impl SendManager {
         safe_name: &str,
     ) -> anyhow::Result<PathBuf> {
         create_inbox(inbox)?;
-        let dest_dir = create_unique_dir(&inbox.join(safe_name))
+        let (dest_dir, ()) = create_unique(&inbox.join(safe_name), |dir| std::fs::create_dir(dir))
             .with_context(|| format!("create {safe_name:?} in {}", inbox.display()))?;
         if let Err(e) = self.write_collection(collection, &dest_dir).await {
             if let Err(e) = std::fs::remove_dir_all(&dest_dir) {
@@ -1009,8 +1014,14 @@ impl SendManager {
         safe_name: &str,
     ) -> anyhow::Result<PathBuf> {
         create_inbox(inbox)?;
-        let target = unique_path(inbox.join(safe_name));
-        self.write_blob(hash, &target).await?;
+        let (target, file) = create_unique(&inbox.join(safe_name), |f| File::create_new(f))
+            .with_context(|| format!("create {safe_name:?} in {}", inbox.display()))?;
+        if let Err(e) = self.write_blob(hash, file).await {
+            if let Err(e) = std::fs::remove_file(&target) {
+                tracing::warn!(?e, file = %target.display(), "remove partial transfer");
+            }
+            return Err(e);
+        }
         Ok(target)
     }
 
@@ -1025,14 +1036,19 @@ impl SendManager {
                 std::fs::create_dir_all(parent)
                     .with_context(|| format!("create {}", parent.display()))?;
             }
-            self.write_blob(*hash, &target)
+            let file = File::create_new(&target).with_context(|| format!("create {name:?}"))?;
+            self.write_blob(*hash, file)
                 .await
                 .with_context(|| format!("write {name:?}"))?;
         }
         Ok(())
     }
 
-    async fn write_blob(&self, hash: Hash, target: &Path) -> anyhow::Result<()> {
+    /// Writes through the open file: the store's own export opens its target by
+    /// path and truncates whatever it finds there.
+    async fn write_blob(&self, hash: Hash, file: File) -> anyhow::Result<()> {
+        let file = tokio::fs::File::from_std(file);
+        let mut file = tokio::io::BufWriter::with_capacity(WRITE_BUFFER_BYTES, file);
         if let Some(key) = self.content_key() {
             let enc = self
                 .inner
@@ -1041,14 +1057,24 @@ impl SendManager {
                 .await
                 .map_err(|e| anyhow::anyhow!("get encrypted blob: {e}"))?;
             let plain = crate::direct::grants::decrypt_content(&key, &enc)?;
-            tokio::fs::write(target, &plain).await?;
+            file.write_all(&plain).await?;
         } else {
-            self.inner
+            let mut items = self
+                .inner
                 .store
-                .export(hash, target)
-                .await
-                .map_err(|e| anyhow::anyhow!("export: {e}"))?;
+                .export_bao(hash, ChunkRanges::all())
+                .stream();
+            loop {
+                match items.next().await {
+                    Some(EncodedItem::Leaf(leaf)) => file.write_all(&leaf.data).await?,
+                    Some(EncodedItem::Size(_) | EncodedItem::Parent(_)) => {}
+                    Some(EncodedItem::Done) => break,
+                    Some(EncodedItem::Error(e)) => bail!("read blob: {e}"),
+                    None => bail!("the store does not have the whole blob"),
+                }
+            }
         }
+        file.flush().await?;
         Ok(())
     }
 
@@ -1251,23 +1277,25 @@ fn create_inbox(inbox: &Path) -> anyhow::Result<()> {
     std::fs::create_dir_all(inbox).with_context(|| format!("create inbox {}", inbox.display()))
 }
 
-/// Creates `path`, or a free variant of it, and never reuses a directory that
-/// another transfer made in the meantime.
-fn create_unique_dir(path: &Path) -> std::io::Result<PathBuf> {
-    loop {
-        let dir = unique_path(path.to_path_buf());
-        match std::fs::create_dir(&dir) {
-            Ok(()) => return Ok(dir),
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && dir.exists() => {}
+/// Creates `path`, or the first variant of it that is free. `create` must fail
+/// with `AlreadyExists` if anything has the name, even a dangling link, so that
+/// nothing can take the name between looking and creating.
+fn create_unique<T>(
+    path: &Path,
+    create: impl Fn(&Path) -> std::io::Result<T>,
+) -> std::io::Result<(PathBuf, T)> {
+    for candidate in candidate_paths(path) {
+        match create(&candidate) {
+            Ok(created) => return Ok((candidate, created)),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
             Err(e) => return Err(e),
         }
     }
+    Err(std::io::ErrorKind::AlreadyExists.into())
 }
 
-fn unique_path(path: PathBuf) -> PathBuf {
-    if !path.exists() {
-        return path;
-    }
+/// `photo.jpg`, `photo-1.jpg`, `photo-2.jpg`, and finally a random variant.
+fn candidate_paths(path: &Path) -> impl Iterator<Item = PathBuf> {
     let stem = path
         .file_stem()
         .map(|s| s.to_string_lossy().into_owned())
@@ -1276,14 +1304,11 @@ fn unique_path(path: PathBuf) -> PathBuf {
         .extension()
         .map(|s| format!(".{}", s.to_string_lossy()))
         .unwrap_or_default();
-    let parent = path.parent().map(Path::to_path_buf).unwrap_or_default();
-    for i in 1..10_000 {
-        let candidate = parent.join(format!("{stem}-{i}{ext}"));
-        if !candidate.exists() {
-            return candidate;
-        }
-    }
-    parent.join(format!("{stem}-{}{ext}", Uuid::new_v4()))
+    let suffixes = (1..10_000)
+        .map(|i| i.to_string())
+        .chain(std::iter::once_with(|| Uuid::new_v4().to_string()));
+    std::iter::once(path.to_path_buf())
+        .chain(suffixes.map(move |suffix| path.with_file_name(format!("{stem}-{suffix}{ext}"))))
 }
 
 async fn write_wire(send: &mut SendStream, msg: &SendWireMsg) -> anyhow::Result<()> {
