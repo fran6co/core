@@ -11,6 +11,9 @@ use super::*;
 use crate::acl::SelfIdentity;
 use crate::state::StatePaths;
 
+#[cfg(all(unix, feature = "local_api"))]
+mod upload;
+
 #[derive(Debug, Clone, Copy)]
 enum SendProtocol {
     Offers,
@@ -204,6 +207,21 @@ impl Node {
             Ok(record) => record,
             Err(_) => panic!("still in progress: {:?}", self.mgr.list_active()),
         }
+    }
+
+    /// Waits until the transfer `id` has ended on this node.
+    #[cfg(all(unix, feature = "local_api"))]
+    async fn finished(&self, id: &str) -> TransferRecord {
+        let finished = tokio::time::timeout(Duration::from_secs(20), async {
+            loop {
+                let ended = self.mgr.list_history();
+                if let Some(record) = ended.into_iter().find(|t| t.transfer_id == id) {
+                    return record;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        });
+        finished.await.expect("the transfer ends")
     }
 
     /// Makes an offer as a peer that skips this crate's sending side would, and
@@ -454,7 +472,17 @@ async fn a_directory_never_lands_in_one_that_exists() {
 /// Sends a directory holding `files` and returns what the receiver ends up with.
 #[cfg(unix)]
 async fn send_directory(files: &[(&str, &str)]) -> Vec<(String, Option<String>)> {
+    send_directory_with(None, files).await
+}
+
+#[cfg(unix)]
+async fn send_directory_with(
+    content_key: Option<String>,
+    files: &[(&str, &str)],
+) -> Vec<(String, Option<String>)> {
     let (sender, receiver) = Node::spawn_pair().await;
+    sender.mgr.set_content_key(content_key.clone());
+    receiver.mgr.set_content_key(content_key);
     let source = sender.tmp.path().join("photos");
     for (name, text) in files {
         let path = source.join(name);
@@ -510,6 +538,24 @@ async fn an_ordinary_directory_arrives_intact() {
             file("inbox/photos/2024/été/日本 🗻.txt", "non-ASCII"),
             file("inbox/photos/NUL", "a device on Windows only"),
             file("inbox/photos/top.txt", "top"),
+        ]
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn an_encrypted_directory_arrives_intact() {
+    let key = Some("5a".repeat(32));
+
+    let received = send_directory_with(key, &[("a/1.txt", "one"), ("2.txt", "two")]).await;
+
+    assert_eq!(
+        received,
+        [
+            directory("inbox/photos"),
+            file("inbox/photos/2.txt", "two"),
+            directory("inbox/photos/a"),
+            file("inbox/photos/a/1.txt", "one"),
         ]
     );
 }

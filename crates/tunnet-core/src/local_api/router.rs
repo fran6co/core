@@ -1344,6 +1344,31 @@ mod tests {
         assert_eq!(send_settings(&api).await, changed);
     }
 
+    #[tokio::test]
+    async fn a_request_to_send_a_path_is_refused_whatever_the_path_leads_to() {
+        let api = ApiFixture::new().await;
+        api.add_peer("receiver");
+        let dir = tempfile::tempdir().unwrap();
+        let secret = dir.path().join("secret.txt");
+        std::fs::write(&secret, "secret").unwrap();
+        let mut answers = Vec::new();
+
+        for path in [secret, dir.path().join("missing.txt")] {
+            let body = json!({ "path": path, "target": "receiver" });
+            let request = json_request(Method::POST, "/v1/transfers/send", body);
+            let response = api
+                .call(ApiRouter::Mesh, PeerIdentity::OtherUser, request)
+                .await;
+            answers.push((response.status(), body_text(response).await));
+        }
+
+        assert!(answers[0].0.is_client_error(), "not refused: {answers:?}");
+        assert_eq!(answers[0], answers[1], "the daemon looked at the path");
+        let send = &api.state.send;
+        let transfers = [send.list_active(), send.list_history()].concat();
+        assert!(transfers.is_empty(), "{transfers:?}");
+    }
+
     #[rstest]
     #[tokio::test]
     async fn a_request_to_validate_a_path_is_refused(

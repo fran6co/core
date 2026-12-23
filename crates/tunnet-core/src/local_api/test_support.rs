@@ -21,6 +21,7 @@ use tunnet_common::local_api::{
     DeviceLabelRequest, DeviceTagAddRequest, DeviceTagRemoveRequest, JsonPayload,
     LocalEnrollRequest, NetworkUpgradeRequest, PolicyOpRequest, PostureCheckRequest,
 };
+use tunnet_common::{DnsConfig, PeerEntry};
 
 use super::auth::PeerIdentity;
 use super::bootstrap::BootstrapOps;
@@ -89,6 +90,25 @@ impl ApiFixture {
             node,
         });
         Self { state, _dir: dir }
+    }
+
+    /// Adds a peer that is offline.
+    pub(super) fn add_peer(&self, hostname: &str) {
+        let node = &self.state.node;
+        node.routes.replace_network(
+            uuid::Uuid::nil(),
+            &[PeerEntry {
+                ip: "10.0.0.2".parse().unwrap(),
+                endpoint_id: iroh::SecretKey::generate().public().to_string(),
+                hostname: hostname.into(),
+                tags: vec![],
+                ssh_host_key: None,
+            }],
+            &DnsConfig::default(),
+            "test",
+            &node.identity.endpoint_id_hex(),
+            1,
+        );
     }
 
     /// Sends `request` to `router` on a connection from `caller`.

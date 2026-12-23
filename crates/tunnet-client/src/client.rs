@@ -923,4 +923,58 @@ mod tests {
         .unwrap_err();
         assert!(err.to_string().contains("seq=1 timeout"), "{err}");
     }
+
+    /// Asks to send `path`. Fails if that reaches for the daemon, and returns
+    /// why the client itself refused.
+    #[cfg(unix)]
+    async fn refusal_before_any_request(path: &Path) -> String {
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("api.sock");
+        let daemon = tokio::net::UnixListener::bind(&socket).unwrap();
+        let client = TunnetClient::with_path(&socket);
+        let error = tokio::select! {
+            biased;
+            _ = daemon.accept() => panic!("asked the daemon to send {}", path.display()),
+            sent = client.transfers_send(path, "receiver", None) => sent.unwrap_err(),
+        };
+        format!("{error:#}")
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_file_the_caller_cannot_read_is_refused_before_any_request() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let secret = dir.path().join("photos/2024/secret.jpg");
+        std::fs::create_dir_all(secret.parent().unwrap()).unwrap();
+        std::fs::write(&secret, "secret").unwrap();
+        std::fs::set_permissions(&secret, std::fs::Permissions::from_mode(0)).unwrap();
+        if std::fs::File::open(&secret).is_ok() {
+            return; // root reads everything
+        }
+
+        for path in [&secret, &dir.path().join("photos")] {
+            let refusal = refusal_before_any_request(path).await;
+            assert!(refusal.contains(secret.to_str().unwrap()), "{refusal}");
+            assert!(refusal.contains("Permission denied"), "{refusal}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn only_files_and_directories_that_exist_are_sent() {
+        let dir = tempfile::tempdir().unwrap();
+        let missing = dir.path().join("missing.jpg");
+        let special = dir.path().join("special");
+        let _special = std::os::unix::net::UnixListener::bind(&special).unwrap();
+
+        let refusal = refusal_before_any_request(&missing).await;
+        assert!(refusal.contains("No such file"), "{refusal}");
+        let refusal = refusal_before_any_request(&special).await;
+        assert!(
+            refusal.contains("neither a file nor a directory"),
+            "{refusal}"
+        );
+    }
 }

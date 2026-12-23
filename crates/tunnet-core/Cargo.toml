@@ -98,6 +98,7 @@ required-features = ["direct"]
 
 [dev-dependencies]
 tempfile = "3"
+tunnet-client = { path = "../tunnet-client", default-features = false }
 tracing-subscriber.workspace = true
 rstest.workspace = true
 iroh = { workspace = true, features = ["test-utils"] }
