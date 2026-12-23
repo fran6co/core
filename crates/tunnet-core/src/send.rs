@@ -242,11 +242,14 @@ impl SendManager {
                 events_tx: Mutex::new(None),
             }),
         };
-        let weak = mgr.clone();
+        let weak = Arc::downgrade(&mgr.inner);
         tokio::spawn(async move {
             loop {
                 tokio::time::sleep(Duration::from_secs(60)).await;
-                weak.gc_retained_tags().await;
+                let Some(inner) = weak.upgrade() else {
+                    break;
+                };
+                Self { inner }.gc_retained_tags().await;
             }
         });
         Ok(mgr)
