@@ -324,6 +324,28 @@ async fn an_upload_cut_off_anywhere_leaves_nothing(#[case] upload: Vec<u8>) {
 }
 
 #[rstest]
+#[case::parent("../../x")]
+#[case::absolute("/etc/cron.d/x")]
+#[case::empty("")]
+#[case::empty_component("a//b")]
+#[case::nul("a\0b")]
+#[tokio::test]
+async fn an_unsafe_name_fails_the_upload(#[case] name: &str) {
+    let uploads = Uploads::spawn().await;
+    for upload in [
+        file_upload(name, "bad"),
+        directory_upload(&[("good.txt", "good"), (name, "bad")]),
+    ] {
+        let refused = uploads.refusal(in_one_piece(upload)).await;
+
+        assert!(
+            matches!(&refused, UploadError::UnsafeName { name: refused, .. } if refused == name),
+            "{refused}"
+        );
+    }
+}
+
+#[rstest]
 #[case::path(br#"{"target":"receiver","path":"/etc/shadow"}"#.to_vec())]
 #[case::extra_path(
     br#"{"target":"receiver","name":"a","content":"directory","path":"/etc/shadow"}"#.to_vec()
