@@ -311,6 +311,25 @@ mod tests {
         }
     }
 
+    /// Some file systems give a file a new number when it leaves the cache.
+    #[tokio::test]
+    async fn a_file_that_only_has_another_number_did_not_change() {
+        let dir = tempfile::tempdir().unwrap();
+        let photo = dir.path().join("photo.jpg");
+        std::fs::write(&photo, "pixels").unwrap();
+        let upload = Upload::open(dir.path()).unwrap();
+        let modified = std::fs::metadata(&photo).unwrap().modified().unwrap();
+        let copy = dir.path().join("copy.jpg");
+        std::fs::write(&copy, "pixels").unwrap();
+        let file = std::fs::File::options().write(true).open(&copy).unwrap();
+        file.set_modified(modified).unwrap();
+        std::fs::rename(&copy, &photo).unwrap();
+
+        let (_, sent) = stream(upload).await;
+
+        assert!(sent.is_ok(), "counted as changed");
+    }
+
     #[cfg(unix)]
     #[tokio::test]
     async fn a_file_replaced_by_a_pipe_does_not_hang_the_upload() {
