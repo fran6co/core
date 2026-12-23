@@ -456,7 +456,7 @@ async fn apply_decision<P: JoinPublisher>(
             };
             match published {
                 Ok(admission) => {
-                    if let Err(e) = authority.confirm(&entry.endpoint_id, entry.ipv4).await {
+                    if let Err(e) = authority.confirm(&entry.endpoint_id).await {
                         tracing::warn!(?e, "join confirm persist failed");
                     }
                     JoinResponse::admitted(admission)
