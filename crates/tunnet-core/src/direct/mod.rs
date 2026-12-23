@@ -21,6 +21,10 @@ pub mod connectivity;
 #[cfg(feature = "direct")]
 pub mod discovery;
 #[cfg(feature = "direct")]
+mod document_reader;
+#[cfg(feature = "direct")]
+mod effective_membership;
+#[cfg(feature = "direct")]
 pub mod invite;
 #[cfg(feature = "direct")]
 pub mod ip;
