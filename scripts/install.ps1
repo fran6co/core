@@ -107,8 +107,15 @@ else {
     $versionBare = $Version.TrimStart('v')
 }
 
+$SERVICE_NAME = "tunnet"
+# After an installation that failed, an earlier version may still be the service.
+function Test-IsService([string]$Daemon) {
+    $service = Get-ItemProperty -LiteralPath "HKLM:\SYSTEM\CurrentControlSet\Services\$SERVICE_NAME" -Name ImagePath -ErrorAction SilentlyContinue
+    return $service -and $service.ImagePath.ToLowerInvariant().Contains($Daemon.ToLowerInvariant())
+}
+
 $existingBin = Join-Path $InstallDir "tunnet.exe"
-if (Test-Path $existingBin) {
+if ((Test-Path $existingBin) -and ($NoService -or (Test-IsService (Join-Path $InstallDir "tunnetd.exe")))) {
     try {
         $installedOutput = & $existingBin --version 2>&1
         if ($installedOutput -match '(\d+\.\d+\.\d+)') {
@@ -146,6 +153,7 @@ Write-Info "  dest:    $InstallDir"
 
 $tmp = Join-Path ([System.IO.Path]::GetTempPath()) ("tunnet-install-" + [guid]::NewGuid().ToString("n"))
 New-Item -ItemType Directory -Path $tmp | Out-Null
+$wasRunning = $false
 try {
     $archivePath = $null
     foreach ($i in 0..($archiveCandidates.Count - 1)) {
@@ -212,7 +220,6 @@ try {
         New-Item -ItemType Directory -Path $InstallDir -Force | Out-Null
     }
 
-    $SERVICE_NAME = "tunnet"
     $wasRunning = [bool](Get-Service -Name $SERVICE_NAME -ErrorAction SilentlyContinue | Where-Object { $_.Status -eq 'Running' })
     if ($wasRunning) {
         Write-Info "Stopping running service before update…"
@@ -262,25 +269,18 @@ try {
             }
             & $tunnet @serviceArgs
             if ($LASTEXITCODE -ne 0) {
-                Write-Warn "service install returned exit code $LASTEXITCODE"
+                Die "the service was not installed (exit code $LASTEXITCODE)"
             }
-            else {
-                Write-Info "Windows service installed (binaries in $InstallDir)"
-            }
+            Write-Info "Windows service installed (binaries in $InstallDir)"
             Write-Info "Starting service…"
             & $tunnet service start
             if ($LASTEXITCODE -ne 0) {
-                Write-Warn "service start returned exit code $LASTEXITCODE"
+                Die "the service does not start (exit code $LASTEXITCODE)"
             }
         }
         else {
             Write-Warn "administrator required to install/manage the Windows service"
         }
-    }
-
-    if ($wasRunning -and (Get-Service -Name $SERVICE_NAME).Status -ne 'Running') {
-        Write-Warn "starting the service again as it was"
-        Start-Service -Name $SERVICE_NAME
     }
 
     Write-Info ""
@@ -293,4 +293,8 @@ try {
 }
 finally {
     Remove-Item -Recurse -Force $tmp -ErrorAction SilentlyContinue
+    if ($wasRunning -and (Get-Service -Name $SERVICE_NAME).Status -ne 'Running') {
+        Write-Warn "starting the service again"
+        Start-Service -Name $SERVICE_NAME
+    }
 }
