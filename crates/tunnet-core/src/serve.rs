@@ -20,6 +20,7 @@ use tokio_rustls::TlsAcceptor;
 use tunnet_common::ws::ClientMsg;
 
 use crate::routing::RoutingTable;
+use crate::task_group::TaskGroup;
 use tunnet_common::local_api::ServeInfo;
 
 #[derive(Debug, Clone)]
@@ -47,6 +48,8 @@ pub struct ServeManager {
     /// Optional WS client channel for ServePeerJoined / ServePeerLeft.
     client_tx: Arc<Mutex<Option<mpsc::Sender<ClientMsg>>>>,
     next_generation: Arc<AtomicU64>,
+    /// Connections go on when their serve is stopped, but not without the node.
+    connections: TaskGroup,
 }
 
 struct Inner {
@@ -78,6 +81,7 @@ impl ServeManager {
             routes,
             client_tx: Arc::new(Mutex::new(None)),
             next_generation: Arc::new(AtomicU64::new(1)),
+            connections: TaskGroup::default(),
         }
     }
 
@@ -178,6 +182,7 @@ impl ServeManager {
         let client_tx = self.client_tx.clone();
         let serve_id = id.clone();
         let generation = self.next_generation.fetch_add(1, Ordering::Relaxed);
+        let connections = self.connections.clone();
         let mgr = self.clone();
         let port_c = port;
 
@@ -192,6 +197,7 @@ impl ServeManager {
                     client_tx,
                     stop_rx,
                     ready_tx,
+                    connections,
                 )
                 .await;
                 if let Err(e) = &result {
@@ -215,6 +221,7 @@ impl ServeManager {
                     client_tx,
                     stop_rx,
                     ready_tx,
+                    connections,
                 )
                 .await;
                 if let Err(e) = &result {
@@ -314,11 +321,12 @@ impl ServeManager {
         Ok(info)
     }
 
-    /// Stops every serve.
+    /// Stops every serve and ends its connections.
     pub async fn shutdown(&self) {
         for serve in self.list() {
             self.stop(serve.port).await.ok();
         }
+        self.connections.stop().await;
     }
 }
 
@@ -435,6 +443,7 @@ async fn run_tcp_proxy(
     client_tx: Arc<Mutex<Option<mpsc::Sender<ClientMsg>>>>,
     mut stop: oneshot::Receiver<()>,
     ready: oneshot::Sender<anyhow::Result<()>>,
+    connections: TaskGroup,
 ) -> anyhow::Result<()> {
     let listener = match TcpListener::bind(bind).await {
         Ok(l) => {
@@ -472,7 +481,7 @@ async fn run_tcp_proxy(
                         peer_hostname,
                     },
                 );
-                tokio::spawn(async move {
+                connections.spawn(async move {
                     let result = proxy_tcp(inbound, local).await;
                     let (bytes_in, bytes_out) = result.unwrap_or((0, 0));
                     report(
@@ -502,6 +511,7 @@ async fn run_tls_proxy(
     client_tx: Arc<Mutex<Option<mpsc::Sender<ClientMsg>>>>,
     mut stop: oneshot::Receiver<()>,
     ready: oneshot::Sender<anyhow::Result<()>>,
+    connections: TaskGroup,
 ) -> anyhow::Result<()> {
     let listener = match TcpListener::bind(bind).await {
         Ok(l) => {
@@ -540,7 +550,7 @@ async fn run_tls_proxy(
                         peer_hostname,
                     },
                 );
-                tokio::spawn(async move {
+                connections.spawn(async move {
                     let tls = match acceptor.accept(inbound).await {
                         Ok(s) => s,
                         Err(e) => {

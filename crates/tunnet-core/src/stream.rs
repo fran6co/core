@@ -9,6 +9,7 @@ use iroh::EndpointId;
 use iroh::endpoint::{Connection, RecvStream, SendStream};
 use iroh::protocol::{AcceptError, ProtocolHandler};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::task::JoinSet;
 
 pub const TUNNEL_STREAM_ALPN: &[u8] = b"tunnet/stream/1";
 
@@ -87,11 +88,17 @@ pub struct AcceptedStream {
 }
 
 /// Handle an already-accepted connection negotiated with [`TUNNEL_STREAM_ALPN`].
+/// Its streams end with it.
 pub async fn serve_stream_connection(conn: Connection, handler: StreamHandler) {
     let peer = conn.remote_id();
     let peer_hex = format!("{peer}");
+    let mut streams = JoinSet::new();
     loop {
-        let (send, mut recv) = match conn.accept_bi().await {
+        let accepted = tokio::select! {
+            accepted = conn.accept_bi() => accepted,
+            Some(_) = streams.join_next() => continue,
+        };
+        let (send, mut recv) = match accepted {
             Ok(pair) => pair,
             Err(e) => {
                 tracing::debug!(%peer_hex, ?e, "accept_bi closed");
@@ -113,7 +120,7 @@ pub async fn serve_stream_connection(conn: Connection, handler: StreamHandler) {
             recv,
         };
         let h = handler.clone();
-        tokio::spawn(async move { h(accepted).await });
+        streams.spawn(async move { h(accepted).await });
     }
 }
 

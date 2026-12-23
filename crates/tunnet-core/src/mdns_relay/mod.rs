@@ -23,6 +23,7 @@ use parking_lot::Mutex;
 use tokio::sync::mpsc;
 
 use crate::routing::RoutingTable;
+use crate::task_group::TaskGroup;
 
 use proxy::ServiceProxy;
 use responder::Responder;
@@ -38,20 +39,33 @@ pub struct SpawnConfig {
     pub routes: RoutingTable,
 }
 
-/// Start the service-relay subsystem. Returns a join handle for the orchestrator.
-pub fn spawn(cfg: SpawnConfig) -> tokio::task::JoinHandle<()> {
-    tokio::spawn(async move {
+/// Start the service-relay subsystem, which runs until `tasks` stops.
+pub fn spawn(cfg: SpawnConfig, tasks: &TaskGroup) {
+    let proxies = tasks.clone();
+    tasks.spawn(async move {
         let ended = match ServiceDaemon::new() {
-            Ok(daemon) => run(cfg, daemon).await,
+            Ok(daemon) => run(cfg, daemon, proxies).await,
             Err(e) => Err(anyhow::anyhow!("ServiceDaemon: {e}")),
         };
         if let Err(e) = ended {
             tracing::error!(?e, "mDNS service relay exited");
         }
-    })
+    });
 }
 
-async fn run(cfg: SpawnConfig, daemon: ServiceDaemon) -> anyhow::Result<()> {
+/// Ends the thread and the sockets of the daemon, which only a command does.
+struct ShutDownOnDrop(ServiceDaemon);
+
+impl Drop for ShutDownOnDrop {
+    fn drop(&mut self) {
+        if let Err(error) = self.0.shutdown() {
+            tracing::warn!(%error, "shut the mDNS daemon down");
+        }
+    }
+}
+
+async fn run(cfg: SpawnConfig, daemon: ServiceDaemon, tasks: TaskGroup) -> anyhow::Result<()> {
+    let _shut_down = ShutDownOnDrop(daemon.clone());
     tracing::info!(mesh = %cfg.mesh_ip, "mDNS service relay starting");
 
     let advertised: AdvertisedSet = Arc::new(Mutex::new(HashSet::new()));
@@ -62,22 +76,17 @@ async fn run(cfg: SpawnConfig, daemon: ServiceDaemon) -> anyhow::Result<()> {
     spawn_scanner(daemon.clone(), cfg.mesh_ip, advertised.clone(), scan_tx)?;
 
     let responder = Arc::new(Responder::new(daemon.clone(), advertised.clone()));
-    let proxy = ServiceProxy::new(cfg.mesh_ip);
+    let proxy = ServiceProxy::new(cfg.mesh_ip, tasks);
 
-    let gossip_task = {
-        let gossip = cfg.gossip.clone();
-        let topic = cfg.topic_hex.clone();
-        let bootstrap = cfg.bootstrap.clone();
-        let routes = cfg.routes.clone();
-        let self_id = cfg.endpoint_id.clone();
-        tokio::spawn(async move {
-            if let Err(e) =
-                gossip::run_gossip(gossip, topic, bootstrap, routes, self_id, out_rx, in_tx).await
-            {
-                tracing::warn!(?e, "mdns-relay gossip stopped");
-            }
-        })
-    };
+    let gossip_task = gossip::run_gossip(
+        cfg.gossip.clone(),
+        cfg.topic_hex.clone(),
+        cfg.bootstrap.clone(),
+        cfg.routes.clone(),
+        cfg.endpoint_id.clone(),
+        out_rx,
+        in_tx,
+    );
 
     let mut local = LocalServiceTable::default();
     let mut remote = RemoteServiceTable::default();
@@ -134,14 +143,13 @@ async fn run(cfg: SpawnConfig, daemon: ServiceDaemon) -> anyhow::Result<()> {
                     responder.apply(&expired);
                 }
             }
-            _ = &mut gossip_task => {
-                tracing::warn!("mdns-relay gossip task ended");
+            ended = &mut gossip_task => {
+                tracing::warn!(?ended, "mdns-relay gossip ended");
                 break;
             }
         }
     }
 
-    let _ = daemon.shutdown();
     Ok(())
 }
 
@@ -167,7 +175,7 @@ mod tests {
             endpoint_id: endpoint.id().to_string(),
             routes: RoutingTable::new(),
         };
-        let relay = tokio::spawn(run(config, daemon.clone()));
+        let relay = tokio::spawn(run(config, daemon.clone(), TaskGroup::default()));
         tokio::task::yield_now().await;
 
         relay.abort();

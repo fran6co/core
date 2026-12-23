@@ -140,17 +140,19 @@ pub fn spawn_listeners(
     metrics: AgentMetrics,
     metrics_bind: &str,
     overlay_ip: std::net::Ipv4Addr,
-) -> [tokio::task::JoinHandle<()>; 2] {
+    tasks: &tunnet_core::TaskGroup,
+) {
     let port = metrics_port(metrics_bind);
-    [
+    for bind in [
         format!("127.0.0.1:{}", port),
         format!("{}:{}", overlay_ip, port),
-    ]
-    .map(|bind| tokio::spawn(serve_metrics(metrics.clone(), bind)))
+    ] {
+        tasks.spawn(serve_metrics(metrics.clone(), bind, tasks.clone()));
+    }
 }
 
 #[cfg(feature = "metrics-serve")]
-pub async fn serve_metrics(metrics: AgentMetrics, bind: String) {
+async fn serve_metrics(metrics: AgentMetrics, bind: String, tasks: tunnet_core::TaskGroup) {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     let listener = match tokio::net::TcpListener::bind(&bind).await {
         Ok(l) => l,
@@ -165,7 +167,7 @@ pub async fn serve_metrics(metrics: AgentMetrics, bind: String) {
             continue;
         };
         let m = metrics.clone();
-        tokio::spawn(async move {
+        tasks.spawn(async move {
             let mut buf = [0u8; 1024];
             let _ = sock.read(&mut buf).await; // best-effort: read the request line
             let body = m.render();

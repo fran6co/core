@@ -21,6 +21,7 @@ use tunnet_common::match_redirect;
 use crate::inspect::{InspectorHub, inspect_bidirectional, start_local_inspect_session};
 use crate::iroh_pool::ConnPool;
 use crate::stream::splice_bidirectional;
+use crate::task_group::TaskGroup;
 use tunnet_common::local_api::TunnelInfo;
 
 #[derive(Clone)]
@@ -28,6 +29,7 @@ pub struct TunnelManager {
     pool: ConnPool,
     inspector: InspectorHub,
     inner: Arc<Mutex<Inner>>,
+    tasks: TaskGroup,
 }
 
 struct Inner {
@@ -42,12 +44,14 @@ struct ActiveTunnel {
 
 impl TunnelManager {
     pub fn new(pool: ConnPool) -> Self {
+        let tasks = TaskGroup::default();
         Self {
             pool,
-            inspector: InspectorHub::new(),
+            inspector: InspectorHub::new(tasks.clone()),
             inner: Arc::new(Mutex::new(Inner {
                 tunnels: HashMap::new(),
             })),
+            tasks,
         }
     }
 
@@ -86,6 +90,7 @@ impl TunnelManager {
             mesh_ip,
             local_port,
             inspect_addr,
+            &self.tasks,
         )
         .await?;
 
@@ -208,7 +213,8 @@ impl TunnelManager {
         let rules = redirect_rules.clone();
         let proto = protocol.to_string();
         let inspect_store = inspect.then(|| self.inspector.store());
-        tokio::spawn(async move {
+        let tasks = self.tasks.clone();
+        self.tasks.spawn(async move {
             if let Err(e) = run_tunnel_session(
                 conn,
                 control_send,
@@ -220,6 +226,7 @@ impl TunnelManager {
                 inspect_store,
                 tid.clone(),
                 stop_rx,
+                tasks,
             )
             .await
             {
@@ -272,11 +279,12 @@ impl TunnelManager {
         self.stop(&id)
     }
 
-    /// Stops every tunnel.
+    /// Stops every tunnel and the inspector, and ends their connections.
     pub async fn shutdown(&self) {
         for tunnel in self.list() {
             self.stop(&tunnel.id).ok();
         }
+        self.tasks.stop().await;
     }
 }
 
@@ -292,6 +300,7 @@ async fn run_tunnel_session(
     inspect_store: Option<crate::inspect::ExchangeStore>,
     tunnel_id: String,
     mut stop: oneshot::Receiver<()>,
+    tasks: TaskGroup,
 ) -> anyhow::Result<()> {
     let mut ping = tokio::time::interval(Duration::from_secs(20));
 
@@ -332,7 +341,7 @@ async fn run_tunnel_session(
                 let proto = protocol.clone();
                 let store = inspect_store.clone();
                 let tid = tunnel_id.clone();
-                tokio::spawn(async move {
+                tasks.spawn(async move {
                     if let Err(e) = handle_relay_stream(
                         send,
                         recv,

@@ -11,12 +11,11 @@ use std::time::Instant;
 
 use anyhow::Context;
 use kameo::actor::Spawn;
-use tokio::task::JoinHandle;
 use tunnet_core::direct::DiscoveryOptions;
 use tunnet_core::direct::build_auth_server_context;
 #[cfg(feature = "local-api")]
 use tunnet_core::local_api::LocalApiState;
-use tunnet_core::{CoreNode, CoreNodeConfig};
+use tunnet_core::{CoreNode, CoreNodeConfig, TaskGroup};
 use uuid::Uuid;
 
 use crate::accept::AcceptDeps;
@@ -47,7 +46,7 @@ pub(crate) struct MeshSession {
     #[cfg(feature = "ssh")]
     ssh: Option<crate::ssh::SshServer>,
     /// They hold sockets that the next mesh needs, or never end by themselves.
-    background: Vec<JoinHandle<()>>,
+    tasks: TaskGroup,
     dns_controller: Option<Arc<DnsController>>,
     /// Released when the mesh drains. iroh mDNS is bound at construction.
     _multicast: crate::multicast_demand::MulticastLease,
@@ -73,7 +72,7 @@ impl MeshSession {
         }
         drain(
             self.supervisor,
-            self.background,
+            self.tasks,
             self.dns_controller,
             self.router,
             &self.node,
@@ -519,7 +518,7 @@ async fn compose_mesh(
         api_state
     };
 
-    let mut background = Vec::new();
+    let tasks = TaskGroup::default();
 
     // Dataplane up via the owning actor (builds TUN, DNS, routes).
     // Kameo flattens `Result` replies into the `ask` error channel.
@@ -540,7 +539,7 @@ async fn compose_mesh(
             }
         }
         let dataplane_bg = dataplane_ref.clone();
-        background.push(tokio::spawn(async move {
+        tasks.spawn(async move {
             let mut tick = tokio::time::interval(std::time::Duration::from_secs(2));
             loop {
                 tick.tick().await;
@@ -551,7 +550,7 @@ async fn compose_mesh(
                     tracing::warn!(%error, "Direct lifecycle reconciliation degraded");
                 }
             }
-        }));
+        });
     } else {
         tracing::info!("data plane disabled (mesh-only mode); skipping TUN bring-up");
     }
@@ -747,11 +746,7 @@ async fn compose_mesh(
     });
 
     #[cfg(feature = "metrics-serve")]
-    background.extend(crate::metrics::spawn_listeners(
-        metrics.clone(),
-        &args.metrics_bind,
-        metrics_bind,
-    ));
+    crate::metrics::spawn_listeners(metrics.clone(), &args.metrics_bind, metrics_bind, &tasks);
 
     if agent_cfg.effective_service_relay() && lan {
         if let Some(gossip) = node.shared_gossip() {
@@ -763,7 +758,7 @@ async fn compose_mesh(
                 .filter_map(|p| p.endpoint_hex.parse().ok())
                 .collect();
             let topic = tunnet_common::mdns_relay_topic_hex(&network_id);
-            background.push(tunnet_core::mdns_relay::spawn(
+            tunnet_core::mdns_relay::spawn(
                 tunnet_core::mdns_relay::SpawnConfig {
                     gossip,
                     topic_hex: topic,
@@ -772,7 +767,8 @@ async fn compose_mesh(
                     endpoint_id: node.endpoint_id_hex(),
                     routes: node.routes.clone(),
                 },
-            ));
+                &tasks,
+            );
         } else {
             tracing::warn!("mDNS service relay skipped (no shared Gossip)");
         }
@@ -791,7 +787,7 @@ async fn compose_mesh(
         supervisor,
         #[cfg(feature = "ssh")]
         ssh,
-        background,
+        tasks,
         dns_controller,
         _multicast: multicast,
         node,
@@ -847,7 +843,7 @@ fn spawn_view_pump(
 /// Graceful drain with bounded waits; abort only as a final fallback.
 async fn drain(
     supervisor: kameo::actor::ActorRef<AgentSupervisor>,
-    background: Vec<JoinHandle<()>>,
+    tasks: TaskGroup,
     dns_controller: Option<Arc<DnsController>>,
     router: iroh::protocol::Router,
     node: &CoreNode,
@@ -860,10 +856,7 @@ async fn drain(
         supervisor.wait_for_shutdown().await;
     })
     .await;
-    for task in background {
-        task.abort();
-        task.await.ok();
-    }
+    tasks.stop().await;
     if let Some(dns) = dns_controller {
         match tokio::task::spawn_blocking(move || dns.restore()).await {
             Ok(Ok(())) => {}
