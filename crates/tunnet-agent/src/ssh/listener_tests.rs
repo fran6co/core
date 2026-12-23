@@ -133,7 +133,6 @@ async fn a_server_started_after_another_on_its_address_serves_by_its_own_rules()
     }
 }
 
-#[cfg(target_os = "linux")]
 #[tokio::test(flavor = "multi_thread")]
 async fn nobody_is_connected_to_a_server_that_has_stopped() {
     let mesh = Mesh::on(Ipv4Addr::new(127, 0, 0, 2)).await;

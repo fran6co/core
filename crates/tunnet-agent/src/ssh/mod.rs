@@ -12,7 +12,7 @@ mod exec;
 mod host_key;
 mod intercept;
 mod listener;
-#[cfg(all(test, unix))]
+#[cfg(all(test, target_os = "linux"))]
 mod listener_tests;
 mod server;
 mod session_child;
