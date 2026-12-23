@@ -970,3 +970,54 @@ async fn a_removal_reaches_a_member_after_another_member_wrote_hostile_entries()
         node.shutdown().await;
     }
 }
+
+#[tokio::test]
+async fn oversized_entries_are_skipped_without_being_read() {
+    let net = SharedDocument::new().await;
+    let before = member_ids(&net.coord);
+    // Genuine apart from its size, so that only the limit can exclude it.
+    let outsider = AgentIdentity::generate().endpoint_id_hex();
+    let (_, mut record) = sign_self_record(
+        &net.coord_sk,
+        net.genesis.network_id,
+        &outsider,
+        "outsider",
+        Ipv4Addr::from(u32::from(net.genesis.address_plan.peer_cidr.network()) + 9),
+        false,
+        &hex::encode([0x5Au8; 32]),
+    );
+    record.tags = vec!["x".repeat(OVERSIZED)];
+    let record = sign_member_record(&net.coord_sk, record).unwrap();
+    let content = serde_json::to_vec(&record).unwrap();
+    let real_len = content.len() as u64;
+    let hash = net.coord.blobs.add_bytes(content).await.unwrap().hash;
+    let key = format!("peers/{outsider}/record");
+    for claimed_len in [10, real_len] {
+        net.doc
+            .set_hash(net.member_author, key.clone(), hash, claimed_len)
+            .await
+            .unwrap();
+        net.coord.docs.rebuild_from_doc().await.unwrap();
+        assert_eq!(
+            member_ids(&net.coord),
+            before,
+            "an entry of {real_len} bytes claiming {claimed_len} was read"
+        );
+    }
+
+    // With its data gone, any attempt to read the content would be an error.
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(
+            net.coord
+                .paths
+                .blobs_dir()
+                .join(format!("data/{}.data", hash.to_hex())),
+        )
+        .unwrap()
+        .set_len(0)
+        .unwrap();
+    assert!(net.coord.blobs.get_bytes(hash).await.is_err());
+    net.coord.docs.rebuild_from_doc().await.unwrap();
+    assert_eq!(member_ids(&net.coord), before);
+}
