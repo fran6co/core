@@ -988,3 +988,80 @@ async fn a_default_inbox_that_is_a_link_fails_transfers_until_it_is_removed() {
     node.mgr.export_to_inbox(&offer, hash).await.unwrap();
     assert_eq!(node.received(), [file("inbox/photo.jpg", "pixels")]);
 }
+
+/// Gives everything created in `dir` from now on the mode that `create` asks
+/// for, limited to `limit` instead of to the umask.
+#[cfg(target_os = "linux")]
+fn set_default_access(dir: &Path, limit: u16) {
+    use std::os::unix::ffi::OsStrExt;
+
+    const VERSION: u32 = 2;
+    const OWNER: u16 = 0x01;
+    const GROUP: u16 = 0x04;
+    const OTHERS: u16 = 0x20;
+    let mut list = VERSION.to_le_bytes().to_vec();
+    for (who, rights) in [(OWNER, limit >> 6), (GROUP, limit >> 3), (OTHERS, limit)] {
+        list.extend(who.to_le_bytes());
+        list.extend((rights & 0o7).to_le_bytes());
+        list.extend(u32::MAX.to_le_bytes());
+    }
+    let path = std::ffi::CString::new(dir.as_os_str().as_bytes()).unwrap();
+    // SAFETY: both strings are NUL-terminated and `list` has the given length.
+    let result = unsafe {
+        libc::setxattr(
+            path.as_ptr(),
+            c"system.posix_acl_default".as_ptr(),
+            list.as_ptr().cast(),
+            list.len(),
+            0,
+        )
+    };
+    assert_eq!(result, 0, "{}", std::io::Error::last_os_error());
+}
+
+#[cfg(target_os = "linux")]
+#[rstest]
+#[case::lax(0o777)]
+#[case::strict(0o700)]
+#[tokio::test]
+async fn only_root_can_write_to_what_a_privileged_daemon_receives(#[case] default_access: u16) {
+    use std::os::unix::fs::PermissionsExt;
+
+    let node = Node::spawn_with(&MemoryLookup::new(), Serving::Normally, posing_as_root).await;
+    let inbox = node.mgr.inbox_path();
+    set_default_access(&inbox, default_access);
+    let (photo, photo_hash) = node.file_offer("photo.jpg", "pixels").await;
+    let (photos, photos_hash) = node
+        .directory_offer(&[("a/b/1.jpg", "one"), ("a/2.jpg", "two")])
+        .await;
+
+    node.mgr.export_to_inbox(&photo, photo_hash).await.unwrap();
+    node.mgr
+        .export_to_inbox(&photos, photos_hash)
+        .await
+        .unwrap();
+
+    let modes = [
+        "photo.jpg",
+        "photos",
+        "photos/a",
+        "photos/a/b",
+        "photos/a/b/1.jpg",
+        "photos/a/2.jpg",
+    ]
+    .map(|name| {
+        let meta = std::fs::metadata(inbox.join(name)).unwrap();
+        format!("{name} {:o}", meta.permissions().mode() & 0o7777)
+    });
+    assert_eq!(
+        modes,
+        [
+            "photo.jpg 644",
+            "photos 755",
+            "photos/a 755",
+            "photos/a/b 755",
+            "photos/a/b/1.jpg 644",
+            "photos/a/2.jpg 644",
+        ]
+    );
+}
