@@ -13,6 +13,8 @@ fn main() {
     // tunnet-cli does the same.
     if std::env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc") {
         println!("cargo::rustc-link-arg-bins=/DEPENDENTLOADFLAG:0x800");
+        // With a manifest inside, files next to the program cannot redirect them.
+        println!("cargo::rustc-link-arg-bins=/MANIFEST:EMBED");
     }
 
     let proto_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../proto");

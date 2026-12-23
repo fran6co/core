@@ -5,5 +5,7 @@ fn main() {
     // tunnet-agent does the same.
     if std::env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc") {
         println!("cargo::rustc-link-arg-bins=/DEPENDENTLOADFLAG:0x800");
+        // With a manifest inside, files next to the program cannot redirect them.
+        println!("cargo::rustc-link-arg-bins=/MANIFEST:EMBED");
     }
 }
