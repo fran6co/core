@@ -4,7 +4,10 @@
 //! signed it for the endpoint named in its key. Anything else is rejected on
 //! its own and never affects the other entries.
 
+use std::cmp::Ordering;
+use std::collections::hash_map::Entry;
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::net::Ipv4Addr;
 
 use ed25519_dalek::VerifyingKey;
 use jiff::Timestamp;
@@ -107,9 +110,27 @@ pub(super) struct MembershipDerivation<'a> {
 pub(super) struct EffectiveMembership {
     pub epoch: u64,
     pub revoked: HashSet<String>,
+    /// The members, each on its own address.
     pub records: HashMap<String, SignedMemberRecord>,
+    pub left_out: HashMap<String, LeftOutMember>,
     /// Endpoints with a genuine record that is below the network epoch.
     pub outdated: Vec<String>,
+}
+
+/// Genuinely admitted, but on an address that another member keeps.
+#[derive(Debug, Clone)]
+pub(super) struct LeftOutMember {
+    pub record: SignedMemberRecord,
+    pub address_kept_by: String,
+}
+
+/// Orders members on one address: the first keeps it. Compares only what the
+/// coordinator signed, so that every node keeps the same one.
+fn address_precedence(a: &SignedMemberRecord, b: &SignedMemberRecord) -> Ordering {
+    b.coordinator
+        .cmp(&a.coordinator)
+        .then_with(|| a.joined_at.cmp(&b.joined_at))
+        .then_with(|| a.endpoint_id.cmp(&b.endpoint_id))
 }
 
 impl<'a> MembershipDerivation<'a> {
@@ -247,13 +268,50 @@ impl<'a> MembershipDerivation<'a> {
                 records.entry(endpoint_id).or_insert(record);
             }
         }
+        // Only now: a held record keeps its address as if it had been read,
+        // and one that no longer counts keeps none.
+        let (records, left_out) = resolve_address_clashes(records);
         EffectiveMembership {
             epoch: self.epoch,
             revoked: self.revoked,
             records,
+            left_out,
             outdated,
         }
     }
+}
+
+fn resolve_address_clashes(
+    records: HashMap<String, SignedMemberRecord>,
+) -> (
+    HashMap<String, SignedMemberRecord>,
+    HashMap<String, LeftOutMember>,
+) {
+    let mut by_precedence: Vec<SignedMemberRecord> = records.into_values().collect();
+    by_precedence.sort_unstable_by(address_precedence);
+    let mut holders: HashMap<Ipv4Addr, String> = HashMap::new();
+    let mut members = HashMap::new();
+    let mut left_out = HashMap::new();
+    for record in by_precedence {
+        let endpoint_id = record.endpoint_id.clone();
+        match holders.entry(record.ipv4) {
+            Entry::Vacant(address) => {
+                address.insert(endpoint_id.clone());
+                members.insert(endpoint_id, record);
+            }
+            Entry::Occupied(holder) => {
+                let address_kept_by = holder.get().clone();
+                left_out.insert(
+                    endpoint_id,
+                    LeftOutMember {
+                        record,
+                        address_kept_by,
+                    },
+                );
+            }
+        }
+    }
+    (members, left_out)
 }
 
 /// Endpoint-signed metadata filed under `endpoint_id`.
@@ -275,8 +333,6 @@ pub(super) fn verify_metadata_entry(
 
 #[cfg(test)]
 mod tests {
-    use std::net::Ipv4Addr;
-
     use ed25519_dalek::SigningKey;
     use jiff::SignedDuration;
 

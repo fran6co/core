@@ -41,8 +41,8 @@ use crate::acl::AclEngine;
 use crate::direct::auth::AuthCache;
 use crate::direct::document_reader::{DocumentReader, MAX_CONTENT_LEN};
 use crate::direct::effective_membership::{
-    EPOCH_KEY, EffectiveMembership, EntryKey, EntryRejection, HeldMembership, MembershipDerivation,
-    PEERS_PREFIX, REVOCATIONS_PREFIX, parse_content, verify_metadata_entry,
+    EPOCH_KEY, EffectiveMembership, EntryKey, EntryRejection, HeldMembership, LeftOutMember,
+    MembershipDerivation, PEERS_PREFIX, REVOCATIONS_PREFIX, parse_content, verify_metadata_entry,
 };
 use crate::direct::grants::{
     EpochRecord, Genesis, MEMBER_METADATA_SCHEMA_VERSION, MEMBER_SCHEMA_VERSION, MemberRole,
@@ -257,6 +257,8 @@ struct DocsInner {
     reader: DocumentReader,
     author: AuthorId,
     members: Mutex<HashMap<String, StoredMember>>,
+    /// Locked after `members`, and replaced together with it.
+    left_out: Mutex<HashMap<String, LeftOutMember>>,
     self_record: Mutex<SignedMemberRecord>,
     grant_tx: tokio::sync::watch::Sender<Option<NetworkGrant>>,
     network_id: Uuid,
@@ -470,7 +472,8 @@ impl DocsMembership {
                 doc: doc.clone(),
                 reader: DocumentReader::new(doc.clone(), blobs),
                 author,
-                members: Mutex::new(HashMap::new()),
+                members: Mutex::default(),
+                left_out: Mutex::default(),
                 self_record: Mutex::new(direct.self_record.clone()),
                 grant_tx,
                 network_id: direct.network_id,
@@ -1054,6 +1057,7 @@ impl DocsMembership {
             epoch,
             revoked,
             records,
+            left_out,
             outdated,
         } = derivation.finish();
         for endpoint_id in &outdated {
@@ -1100,25 +1104,17 @@ impl DocsMembership {
                 (endpoint_id, member)
             })
             .collect();
-        let mut addresses = HashMap::new();
-        for member in map.values() {
-            if let Some(other) =
-                addresses.insert(member.record.ipv4, member.record.endpoint_id.clone())
-            {
-                anyhow::bail!(
-                    "duplicate signed member address {} for endpoints {} and {}",
-                    member.record.ipv4,
-                    other,
-                    member.record.endpoint_id
-                );
-            }
-        }
         let mut order = self.inner.rebuild_order.lock();
         if order.last_applied != applied_at_start {
             return Ok(order.last_applied > started_before);
         }
         order.last_applied = rebuild;
-        *self.inner.members.lock() = map;
+        let known_clashes = {
+            let mut members = self.inner.members.lock();
+            *members = map;
+            std::mem::replace(&mut *self.inner.left_out.lock(), left_out.clone())
+        };
+        self.log_new_clashes(&known_clashes, &left_out);
         *self.inner.revoked.lock() = revoked;
         if epoch > 0 {
             self.inner.network_epoch.store(epoch, Ordering::Relaxed);
@@ -1127,6 +1123,28 @@ impl DocsMembership {
             self.adopt_self_record(&record);
         }
         Ok(true)
+    }
+
+    fn log_new_clashes(
+        &self,
+        known: &HashMap<String, LeftOutMember>,
+        left_out: &HashMap<String, LeftOutMember>,
+    ) {
+        for (endpoint_id, member) in left_out {
+            if known.get(endpoint_id).is_some_and(|known| {
+                known.address_kept_by == member.address_kept_by
+                    && known.record.ipv4 == member.record.ipv4
+            }) {
+                continue;
+            }
+            tracing::warn!(
+                network = %self.inner.network_name,
+                address = %member.record.ipv4,
+                kept = %member.address_kept_by,
+                left_out = %endpoint_id,
+                "two members hold one address; one of them is left out"
+            );
+        }
     }
 
     /// What this node knows about the network relay config.
