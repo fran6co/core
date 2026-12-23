@@ -1034,3 +1034,31 @@ async fn unreadable_blob_store_keeps_the_previous_membership() {
     assert_eq!(member_ids(&net.coord), before);
     assert!(rebuilt.is_err());
 }
+
+#[tokio::test]
+async fn coordinator_refuses_to_publish_content_above_the_limit() {
+    let net = SharedDocument::new().await;
+    let policy_naming = |hostname_len: usize| HashMap::from([("h".repeat(hostname_len), vec![])]);
+    let docs = &net.coord.docs;
+
+    docs.publish_firewall_policy(vec![], policy_naming(200 * 1024))
+        .await
+        .unwrap();
+    let published = docs.read_suggested_policy().await.unwrap().unwrap();
+    assert!(
+        docs.publish_firewall_policy(vec![], policy_naming(OVERSIZED))
+            .await
+            .is_err(),
+        "an oversized firewall policy was published"
+    );
+    let current = docs.read_suggested_policy().await.unwrap().unwrap();
+    assert_eq!(current.sig, published.sig);
+
+    let mut carol = member_at(&net.genesis, "carol", 3);
+    carol.tags = vec!["x".repeat(OVERSIZED)];
+    assert!(
+        docs.admit_peer(&carol).await.is_err(),
+        "an oversized member record was published"
+    );
+    assert!(!member_ids(&net.coord).contains(&carol.endpoint_id));
+}
