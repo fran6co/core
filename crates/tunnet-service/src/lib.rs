@@ -118,6 +118,9 @@ fn install_inner(state_dir: Option<&str>, announce: bool) -> anyhow::Result<()> 
                 );
             }
         }
+        if let Some(message) = state_not_taken_over() {
+            eprintln!("warning: {message}");
+        }
     }
     #[cfg(not(windows))]
     let exe = {
@@ -158,6 +161,14 @@ fn install_inner(state_dir: Option<&str>, announce: bool) -> anyhow::Result<()> 
         }
     }
     Ok(())
+}
+
+/// What to tell a person whose networks were not taken over from an earlier
+/// version.
+#[cfg(windows)]
+pub fn state_not_taken_over() -> Option<String> {
+    let installation = tunnet_common::installation::Installation::system();
+    installation.state_not_taken_over(&InstalledService::new(&installation.state_dir()))
 }
 
 pub fn uninstall() -> anyhow::Result<()> {

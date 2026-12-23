@@ -84,6 +84,10 @@ pub(super) fn rename(from: &Path, to: &Path) -> io::Result<()> {
     std::fs::rename(from, to)
 }
 
+pub(super) fn flush_service_registration() -> io::Result<()> {
+    Ok(())
+}
+
 pub(super) fn free_space(_dir: &Path) -> io::Result<u64> {
     Ok(u64::MAX)
 }

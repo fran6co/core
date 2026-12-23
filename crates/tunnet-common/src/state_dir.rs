@@ -311,18 +311,20 @@ fn holds_programs(relative: &Path) -> bool {
     first_name(relative) == "posture.d"
 }
 
+/// What stays in the state directory of an earlier version. The daemon makes it
+/// again when it needs it, except for the received files.
+pub const STAYS_BEHIND: [&str; 6] = [
+    "bin",
+    "ipc",
+    "runtime",
+    "update",
+    "uploads",
+    crate::send::INBOX_DIR_NAME,
+];
+
 /// Whether `relative` in the state directory of an earlier version stays there.
-/// The daemon makes the rest of these again when it needs it.
 pub fn stays_behind(relative: &Path) -> bool {
-    [
-        "bin",
-        "ipc",
-        "runtime",
-        "update",
-        "uploads",
-        crate::send::INBOX_DIR_NAME,
-    ]
-    .contains(&first_name(relative).as_str())
+    STAYS_BEHIND.contains(&first_name(relative).as_str())
 }
 
 /// The program that the command line of a service starts.

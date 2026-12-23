@@ -16,11 +16,13 @@ use std::io;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail, ensure};
+use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use crate::send::INBOX_DIR_NAME;
 use crate::state_dir::{
-    ADMINISTRATORS, Before, Distrust, Kind, LEFT_BEHIND, Readers, SYSTEM, readers, stays_behind,
+    ADMINISTRATORS, Before, Distrust, Kind, LEFT_BEHIND, Readers, STAYS_BEHIND, SYSTEM, readers,
+    stays_behind,
 };
 
 #[cfg(windows)]
@@ -32,8 +34,8 @@ mod platform;
 
 const DAEMON: &str = "tunnetd.exe";
 
-/// In a copied state directory while the earlier version can still run. Holds
-/// the path of its program.
+/// In a copied state directory while the earlier version can still run. Holds a
+/// [`MovedFrom`].
 const MOVED_FROM: &str = "moved-from";
 /// Free space for the programs, besides the state.
 const ROOM_FOR_PROGRAMS: u64 = 256 << 20;
@@ -56,6 +58,15 @@ pub struct Installation {
     pub dir: PathBuf,
     /// `%ProgramData%\tunnet`.
     pub old_dir: PathBuf,
+}
+
+/// Where a copied state comes from.
+#[derive(Serialize, Deserialize)]
+struct MovedFrom {
+    /// The program of the earlier version.
+    program: PathBuf,
+    /// What was not copied.
+    not_used: HashSet<String>,
 }
 
 /// Something of an earlier version that was not copied, relative to its state
@@ -134,6 +145,10 @@ impl Installation {
             Ok(not_used)
         };
         let changed = change();
+        if changed.is_err() && earlier.is_some() && service.program().ok() == Some(earlier) {
+            // It may have filled the disk.
+            let _ = self.discard_copies();
+        }
         changed.map_err(|error: anyhow::Error| match ran.then(|| service.start()) {
             Some(Err(start)) => {
                 error.context(format!("the service does not start again: {start:#}"))
@@ -153,9 +168,33 @@ impl Installation {
         }
         let program = service.program()?;
         let program = program.filter(|program| runs_from(program, &self.old_dir));
-        // The earlier version may have gone on after a copy that was not used.
-        let is_complete = self.state_dir().try_exists()? && !self.moved_from_file().try_exists()?;
+        // The earlier version may have gone on after a copy that was not used, and
+        // a command of this one can make an empty directory.
+        let is_complete = has_state(&self.state_dir()) && !self.moved_from_file().try_exists()?;
         Ok(program.filter(|_| !is_complete))
+    }
+
+    /// What to tell a person whose networks may be in the old directory, while this
+    /// version has none. They are not taken over if no service ran from there.
+    pub fn state_not_taken_over(&self, service: &dyn Service) -> Option<String> {
+        let program = service.program().ok()?;
+        let is_earlier = program.is_some_and(|program| runs_from(&program, &self.old_dir));
+        if is_earlier || has_state(&self.state_dir()) || !has_state(&self.old_dir) {
+            return None;
+        }
+        let old = shown(&self.old_dir);
+        let excluded = STAYS_BEHIND
+            .map(|name| format!("\"{old}\\{name}\""))
+            .join(" ");
+        Some(format!(
+            "{old} has state of an earlier version. It is not used, because no service ran from \
+             there and every account can put files there. If it is yours, keep its networks with \
+             these commands, as an administrator:\n\
+             tunnet service stop\n\
+             robocopy \"{old}\" \"{}\" /e /xj /xd {excluded}\n\
+             tunnet service start",
+            shown(&self.state_dir())
+        ))
     }
 
     /// Whether the earlier version can still run in place of this one.
@@ -166,7 +205,7 @@ impl Installation {
     /// Makes the service run the earlier version again. State that this version
     /// wrote is deleted.
     pub fn go_back(&self, service: &dyn Service) -> Result<()> {
-        let program = read_path(&self.moved_from_file())?;
+        let MovedFrom { program, .. } = read(&self.moved_from_file())?;
         service.stop()?;
         if let Err(error) = service.use_program(&program) {
             // The new version tries this again when it starts.
@@ -195,22 +234,25 @@ impl Installation {
     /// while the service runs another version.
     pub fn finish(&self, service: &dyn Service) -> Result<Option<PathBuf>> {
         let program = service.program()?;
-        if program.is_some_and(|program| !is_same_name(&program, &self.daemon())) {
-            return Ok(None);
+        if let Some(program) = program {
+            if !is_same_name(&program, &self.daemon()) {
+                return Ok(None);
+            }
+            platform::replace_in_machine_path(&self.old_dir.join("bin"), &self.programs())?;
         }
         let left_behind = self.state_dir().join(LEFT_BEHIND);
         if self.can_go_back() {
+            // Its old program is about to go.
+            platform::flush_service_registration()?;
             step()?;
             platform::rename(&self.moved_from_file(), &left_behind)?;
         }
         if !left_behind.exists() {
             return Ok(None);
         }
-        let program = read_path(&left_behind)?;
+        let MovedFrom { program, not_used } = read(&left_behind)?;
         step()?;
-        platform::replace_in_machine_path(&self.old_dir.join("bin"), &self.programs())?;
-        let old = Old::hold(old_root(&program))?;
-        old.delete_what_is_not_needed()?;
+        Old::hold(old_root(&program))?.delete_all_but(&not_used)?;
         step()?;
         std::fs::remove_file(left_behind)?;
         Ok(self.earlier_inbox())
@@ -221,7 +263,7 @@ impl Installation {
     }
 
     fn check_space(&self, program: &Path) -> Result<()> {
-        let needed = Old::hold(old_root(program))?.size()? + ROOM_FOR_PROGRAMS;
+        let needed = Old::hold(old_root(program))?.size() + ROOM_FOR_PROGRAMS;
         std::fs::create_dir_all(&self.dir)?;
         let free = platform::free_space(&self.dir)?;
         ensure!(
@@ -242,10 +284,22 @@ impl Installation {
         let copy = self.unfinished();
         step()?;
         platform::create_closed(&copy)?;
-        let program = program.to_str().context("the service has a strange path")?;
-        step()?;
-        write(&copy.join(MOVED_FROM), &mut program.as_bytes())?;
         let not_used = old.copy_to(&copy)?;
+        let moved_from = MovedFrom {
+            program: program.into(),
+            not_used: not_used.iter().map(|(entry, _)| name_of(entry)).collect(),
+        };
+        step()?;
+        let moved_from = serde_json::to_vec(&moved_from)?;
+        write(&copy.join(MOVED_FROM), &mut moved_from.as_slice())?;
+        if self.state_dir().try_exists()? {
+            // It has no networks, but may have received files.
+            let kept = self.dir.join(format!("earlier-state-{}", Uuid::new_v4()));
+            step()?;
+            platform::rename(&self.state_dir(), &kept)?;
+            // Works only if there is nothing in it.
+            let _ = std::fs::remove_dir(kept);
+        }
         step()?;
         platform::rename(&copy, &self.state_dir())?;
         Ok(not_used)
@@ -297,12 +351,19 @@ impl Old {
         let (entry, real, held) = open().with_context(|| format!("open {}", root.display()))?;
         let administrators = platform::administrators()?;
         if let Some(why) = entry.distrust_as_state_dir(&administrators) {
-            bail!(
-                "the state in {0} is not used: {why}. If you trust that account with this machine, \
-                 keep your networks with this command, as an administrator, and try again:\n\
-                 icacls \"{0}\" /setowner *{ADMINISTRATORS} /t",
-                shown(&root)
-            );
+            let dir = shown(&root);
+            let advice = match entry.kind {
+                Kind::Directory => commands_without_links(
+                    &root,
+                    &format!(
+                        "If you trust that account with this machine, keep your networks with this \
+                         command, as an administrator, and try again:\n\
+                         icacls \"{dir}\" /setowner *{ADMINISTRATORS} /t"
+                    ),
+                ),
+                _ => String::new(),
+            };
+            bail!("the state in {dir} is not used: {why}. {advice}");
         }
         ensure!(
             entry.kind == Kind::Directory,
@@ -319,33 +380,13 @@ impl Old {
 
     /// The size of what is there. An account that changes it meanwhile only makes
     /// the copy fail.
-    fn size(&self) -> io::Result<u64> {
+    fn size(&self) -> u64 {
         let mut size = 0;
-        for relative in self.all(|relative| !stays_behind(relative))? {
+        for relative in all_in(&self.root, |relative| !stays_behind(relative)) {
             let meta = std::fs::symlink_metadata(self.root.join(relative));
             size += meta.map_or(0, |meta| meta.len());
         }
-        Ok(size)
-    }
-
-    /// Everything there for which `wanted` holds, without what is behind links.
-    /// Directories come before what is in them.
-    fn all(&self, wanted: impl Fn(&Path) -> bool) -> io::Result<Vec<PathBuf>> {
-        let mut all = vec![PathBuf::new()];
-        let mut next = 0;
-        while let Some(dir) = all.get(next).cloned() {
-            next += 1;
-            let path = self.root.join(&dir);
-            let is_dir = std::fs::symlink_metadata(&path).is_ok_and(|meta| meta.is_dir());
-            if is_dir {
-                // One that cannot be read counts as empty here.
-                let names = names_in(&path).unwrap_or_default();
-                let entries = names.into_iter().map(|name| dir.join(name));
-                all.extend(entries.filter(|entry| wanted(entry)));
-            }
-        }
-        all.remove(0);
-        Ok(all)
+        size
     }
 
     /// Opens `relative`, unless a link leads elsewhere on the way to it.
@@ -404,17 +445,32 @@ impl Old {
 
     /// Deletes what was copied or is not needed. State that was not copied may be
     /// all that is left of a network, so it stays, and so do the received files.
-    fn delete_what_is_not_needed(&self) -> Result<()> {
+    fn delete_all_but(&self, not_used: &HashSet<String>) -> Result<()> {
         platform::close_to_additions(&self.held)?;
         let is_inbox = |relative: &Path| relative.as_os_str().eq_ignore_ascii_case(INBOX_DIR_NAME);
-        let all = self.all(|relative| !is_inbox(relative))?;
-        let kept = self.not_copied(&all)?;
+        let is_not_used = |relative: &Path| not_used.contains(&name_of(relative));
+        let deletable = all_in(&self.root, |relative| {
+            !is_inbox(relative) && !is_not_used(relative)
+        });
+        let administrators = platform::administrators()?;
+        // With the directories that they are in.
+        let mut kept = HashSet::new();
+        for relative in not_used.iter().map(Path::new) {
+            kept.extend(relative.ancestors().skip(1));
+            if let Ok(Some(file)) = self.open(relative, false) {
+                let entry = platform::look_at(&file)?;
+                let why = entry.distrust(relative, self.before, &administrators);
+                if why == Some(Distrust::ChangeableByOthers) {
+                    // It belongs to an administrator, and can hold secrets.
+                    platform::close(&file, entry.kind)?;
+                }
+            }
+        }
         let mut left = None;
-        for relative in all
-            .iter()
-            .rev()
-            .filter(|relative| !kept.contains(*relative))
-        {
+        for relative in deletable.iter().rev().map(PathBuf::as_path) {
+            if kept.contains(relative) {
+                continue;
+            }
             step()?;
             let deleted = match self.open(relative, true) {
                 Ok(Some(file)) => platform::delete(file),
@@ -423,7 +479,7 @@ impl Old {
             };
             match deleted {
                 Err(error) if error.kind() != io::ErrorKind::NotFound => {
-                    left.get_or_insert((relative.clone(), error));
+                    left.get_or_insert((relative, error));
                 }
                 _ => {}
             }
@@ -439,36 +495,38 @@ impl Old {
         }
         Ok(())
     }
+}
 
-    /// What of `all` was not copied although it looks like state, with the
-    /// directories that it is in.
-    fn not_copied(&self, all: &[PathBuf]) -> Result<HashSet<PathBuf>> {
-        let administrators = platform::administrators()?;
-        let mut foreign = HashSet::new();
-        let mut kept = HashSet::new();
-        for relative in all.iter().filter(|relative| !stays_behind(relative)) {
-            let is_in_foreign = relative.parent().is_some_and(|dir| foreign.contains(dir));
-            let is_foreign = is_in_foreign
-                || match self.open(relative, false) {
-                    Ok(Some(file)) => {
-                        let entry = platform::look_at(&file)?;
-                        let why = entry.distrust(relative, self.before, &administrators);
-                        if why == Some(Distrust::ChangeableByOthers) {
-                            // It belongs to an administrator, and can hold secrets.
-                            platform::close(&file, entry.kind)?;
-                        }
-                        why.is_some()
-                    }
-                    Ok(None) => true,
-                    Err(error) => error.kind() != io::ErrorKind::NotFound,
-                };
-            if is_foreign {
-                foreign.insert(relative.clone());
-                kept.extend(relative.ancestors().map(Path::to_path_buf));
-            }
+/// Everything in `root` for which `wanted` holds, without what is behind links.
+/// Directories come before what is in them. One that cannot be read counts as
+/// empty.
+fn all_in(root: &Path, wanted: impl Fn(&Path) -> bool) -> Vec<PathBuf> {
+    let mut all = vec![PathBuf::new()];
+    let mut next = 0;
+    while let Some(dir) = all.get(next).cloned() {
+        next += 1;
+        let path = root.join(&dir);
+        if std::fs::symlink_metadata(&path).is_ok_and(|meta| meta.is_dir()) {
+            let names = names_in(&path).unwrap_or_default();
+            let entries = names.into_iter().map(|name| dir.join(name));
+            all.extend(entries.filter(|entry| wanted(entry)));
         }
-        Ok(kept)
     }
+    all.remove(0);
+    all
+}
+
+/// Whether a daemon has state in `dir`, as far as this account can tell.
+fn has_state(dir: &Path) -> bool {
+    ["state.json", "state.enc"].iter().any(|name| {
+        let found = std::fs::symlink_metadata(dir.join(name));
+        !found.is_err_and(|error| error.kind() == io::ErrorKind::NotFound)
+    })
+}
+
+/// How [`MovedFrom`] calls an entry. Others can choose names that are no text.
+fn name_of(entry: &Path) -> String {
+    entry.to_string_lossy().into_owned()
 }
 
 /// Makes sure that only administrators can use the state directory `dir`, and
@@ -497,15 +555,45 @@ fn how_to_close(dir: &Path, why: &Distrust) -> String {
     if *why == Distrust::Link {
         return "Choose the directory that it leads to".into();
     }
-    let dir = shown(dir);
-    format!(
+    let shown = shown(dir);
+    // First the directory itself, so that nobody adds to it meanwhile.
+    let commands = format!(
         "Other accounts may have put something there, so first look at what is in it. Then run \
          these commands as an administrator:\n\
-         icacls \"{dir}\" /setowner *{ADMINISTRATORS} /t\n\
-         icacls \"{dir}\" /reset\n\
-         icacls \"{dir}\" /inheritance:r /grant:r \"*{SYSTEM}:(OI)(CI)F\" \
+         icacls \"{shown}\" /setowner *{ADMINISTRATORS}\n\
+         icacls \"{shown}\" /reset\n\
+         icacls \"{shown}\" /inheritance:r /grant:r \"*{SYSTEM}:(OI)(CI)F\" \
          \"*{ADMINISTRATORS}:(OI)(CI)F\"\n\
-         icacls \"{dir}\\*\" /reset /t"
+         icacls \"{shown}\" /setowner *{ADMINISTRATORS} /t\n\
+         icacls \"{shown}\\*\" /reset /t"
+    );
+    commands_without_links(dir, &commands)
+}
+
+/// The advice `commands`, unless something in `dir` could lead them elsewhere:
+/// `icacls /t` changes what is behind a junction too.
+fn commands_without_links(dir: &Path, commands: &str) -> String {
+    const SHOWN: usize = 10;
+    let leads_elsewhere = |entry: &PathBuf| {
+        let path = dir.join(entry);
+        std::fs::symlink_metadata(&path)
+            .is_ok_and(|meta| meta.is_symlink() || (meta.is_dir() && names_in(&path).is_err()))
+    };
+    let mut found = all_in(dir, |_| true);
+    found.retain(leads_elsewhere);
+    if found.is_empty() {
+        return commands.into();
+    }
+    let more = found.len().saturating_sub(SHOWN);
+    let more = if more > 0 {
+        format!(" and {more} more")
+    } else {
+        String::new()
+    };
+    found.truncate(SHOWN);
+    format!(
+        "It contains links or directories that cannot be read, which another account may have put \
+         there: {found:?}{more}. Remove them and try again"
     )
 }
 
@@ -564,9 +652,9 @@ fn write(to: &Path, from: &mut impl io::Read) -> io::Result<File> {
     Ok(file)
 }
 
-fn read_path(file: &Path) -> Result<PathBuf> {
-    let path = std::fs::read_to_string(file).with_context(|| format!("read {}", file.display()))?;
-    Ok(path.into())
+fn read(file: &Path) -> Result<MovedFrom> {
+    let content = std::fs::read(file).with_context(|| format!("read {}", file.display()))?;
+    serde_json::from_slice(&content).with_context(|| format!("read {}", file.display()))
 }
 
 fn names_in(dir: &Path) -> io::Result<Vec<OsString>> {
@@ -666,7 +754,7 @@ mod tests {
     /// A machine with v0.10.5 on it, whose service runs.
     pub(super) struct Machine {
         pub(super) installation: Installation,
-        program: RefCell<Option<PathBuf>>,
+        pub(super) program: RefCell<Option<PathBuf>>,
         pub(super) runs: Cell<bool>,
         _dir: tempfile::TempDir,
     }

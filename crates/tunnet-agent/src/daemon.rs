@@ -86,7 +86,14 @@ pub fn prepare(
             require_closed(dir)?;
         }
     }
-    Ok(init_logging(cli))
+    let guard = init_logging(cli);
+    #[cfg(windows)]
+    if tunnet_core::ProcessRights::current() == tunnet_core::ProcessRights::Privileged
+        && let Some(message) = tunnet_service::state_not_taken_over()
+    {
+        tracing::warn!("{message}");
+    }
+    Ok(guard)
 }
 
 fn init_logging(cli: &DaemonCli) -> Option<tracing_appender::non_blocking::WorkerGuard> {

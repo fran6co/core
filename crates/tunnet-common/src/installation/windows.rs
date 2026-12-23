@@ -14,6 +14,7 @@ use windows::Win32::Storage::FileSystem::{
     FILE_SHARE_READ, FILE_SHARE_WRITE, GetDiskFreeSpaceExW, MOVEFILE_WRITE_THROUGH, MoveFileExW,
     WRITE_DAC, WRITE_OWNER,
 };
+use windows::Win32::System::Registry::{HKEY, RegFlushKey};
 use windows::core::PCWSTR;
 use winreg::RegKey;
 use winreg::enums::{HKEY_LOCAL_MACHINE, KEY_READ, KEY_WRITE};
@@ -26,6 +27,8 @@ pub(super) use crate::windows_security::{administrators, let_everyone_read, look
 pub(super) type Handle = File;
 
 const MACHINE_ENVIRONMENT: &str = r"SYSTEM\CurrentControlSet\Control\Session Manager\Environment";
+
+const SERVICE: &str = r"SYSTEM\CurrentControlSet\Services\tunnet";
 
 /// Opens whatever has that name, a link included.
 pub(super) fn open(path: &Path, to_delete: bool) -> io::Result<Handle> {
@@ -96,6 +99,19 @@ pub(super) fn rename(from: &Path, to: &Path) -> io::Result<()> {
             renamed => return Ok(renamed?),
         }
     }
+}
+
+/// Writes to the disk which program the service runs. Windows does that some time
+/// after a change.
+pub(super) fn flush_service_registration() -> io::Result<()> {
+    let services = RegKey::predef(HKEY_LOCAL_MACHINE).open_subkey(SERVICE);
+    let service = match services {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+        service => service?,
+    };
+    // SAFETY: the key is open.
+    unsafe { RegFlushKey(HKEY(service.raw_handle())) }.ok()?;
+    Ok(())
 }
 
 /// The free space on the disk of an existing directory.
@@ -355,5 +371,30 @@ mod tests {
         std::fs::remove_dir(chosen.join("link")).unwrap();
         run_suggested(&require_closed(&chosen).unwrap_err().to_string());
         require_closed(&chosen).unwrap();
+    }
+
+    #[test]
+    fn the_suggested_command_keeps_the_networks_of_a_service_that_is_gone() {
+        let Some(machine) = Machine::new() else {
+            return;
+        };
+        let installation = &machine.installation;
+        machine.program.replace(None);
+        machine.update().unwrap();
+
+        let message = installation.state_not_taken_over(&machine).unwrap();
+        let command = message
+            .lines()
+            .find(|line| line.starts_with("robocopy "))
+            .unwrap();
+        let output = Command::new("cmd")
+            .raw_arg(format!("/d /s /c \"{command}\""))
+            .output()
+            .unwrap();
+
+        // Below 8 it has copied everything.
+        assert!(output.status.code().unwrap() < 8, "{command}: {output:?}");
+        machine.assert_state("state.json");
+        assert_eq!(installation.state_not_taken_over(&machine), None);
     }
 }

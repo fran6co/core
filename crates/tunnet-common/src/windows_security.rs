@@ -232,8 +232,8 @@ pub fn reopen(file: &File, access: FILE_ACCESS_RIGHTS) -> io::Result<File> {
             HANDLE(file.as_raw_handle()),
             access.0,
             FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-            // Also opens directories.
-            FILE_FLAG_BACKUP_SEMANTICS,
+            // Also opens directories, and no link that one became meanwhile.
+            FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
         )?;
         Ok(File::from_raw_handle(again.0))
     }

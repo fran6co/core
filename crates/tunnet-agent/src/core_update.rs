@@ -472,6 +472,13 @@ pub async fn finish_move(
     service: impl tunnet_common::installation::Service + Send + 'static,
     paths: StatePaths,
 ) {
+    // The runtime treats unreadable state as belonging to no network.
+    if let Err(error) = tunnet_core::PersistedState::try_load(&paths) {
+        tracing::error!(
+            "this version cannot load its state, so the earlier version stays where it is: {error:#}"
+        );
+        return;
+    }
     let finished = tokio::task::spawn_blocking(move || installation.finish(&service)).await;
     match finished.map_err(anyhow::Error::from).flatten() {
         Ok(None) => {}
