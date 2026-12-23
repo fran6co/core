@@ -37,6 +37,8 @@ const EVERYTHING: u32 = 0x1f_01ff;
 const READ_AND_EXECUTE: u32 = 0x12_00a9;
 /// To open what is in a directory by its name, but not to list it.
 const PASS_THROUGH: u32 = 0x12_00a0;
+/// To see when it was changed and the like.
+const LOOK_AT_ATTRIBUTES: u32 = 0x10_0080;
 
 /// Add to a file, or add files and directories to a directory.
 const WRITE_OR_ADD: u32 = 0x2 | 0x4;
@@ -247,10 +249,12 @@ impl Entry {
     pub fn protection(&self, administrators: &Administrators) -> Protection {
         if self.is_closed_with(&state_dir_access(Protection::Complete)) {
             Protection::Complete
-        } else if self.is_closed_with(&state_dir_access(Protection::Begun(
-            Before::OthersCouldChange,
-        ))) {
-            Protection::Begun(Before::OthersCouldChange)
+        } else if let Some(begun) = [Before::OthersCouldAdd, Before::OthersCouldChange]
+            .map(Protection::Begun)
+            .into_iter()
+            .find(|begun| self.is_closed_with(&state_dir_access(*begun)))
+        {
+            begun
         } else if self.is_changeable_by_others(administrators) {
             Protection::Open(Before::OthersCouldChange)
         } else {
@@ -284,7 +288,10 @@ impl Entry {
             return Some(Distrust::BeforeProtection);
         }
         // Where others could only add, what they can change was not made there.
-        let changeable_is_foreign = protection == Protection::Open(Before::OthersCouldAdd);
+        let changeable_is_foreign = matches!(
+            protection,
+            Protection::Begun(Before::OthersCouldAdd) | Protection::Open(Before::OthersCouldAdd)
+        );
         ((changeable_is_foreign || holds_programs(relative))
             && self.is_changeable_by_others(administrators))
         .then_some(Distrust::ChangeableByOthers)
@@ -300,14 +307,20 @@ impl Entry {
     }
 }
 
-/// The access list to give the state directory itself, after which it is
-/// protected as far as `protection` says. Its two forms tell whether everything
-/// in it was examined since it was closed.
+/// The access list to give the state directory itself, to close it. Its three
+/// forms tell the next run how far this one got, and what others could do
+/// before.
 pub fn state_dir_access(protection: Protection) -> Vec<Grant> {
     let mut grants = access(Readers::Administrators, Kind::Directory);
-    if protection == Protection::Complete {
-        grants.push(grant(USERS, PASS_THROUGH, 0));
-    }
+    let for_users = match protection {
+        Protection::Complete => Some(PASS_THROUGH),
+        Protection::Begun(Before::OthersCouldAdd) | Protection::Open(Before::OthersCouldAdd) => {
+            None
+        }
+        Protection::Begun(Before::OthersCouldChange)
+        | Protection::Open(Before::OthersCouldChange) => Some(LOOK_AT_ATTRIBUTES),
+    };
+    grants.extend(for_users.map(|rights| grant(USERS, rights, 0)));
     grants
 }
 
