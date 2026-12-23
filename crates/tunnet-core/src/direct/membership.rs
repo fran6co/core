@@ -2488,6 +2488,65 @@ mod tests {
         assert_eq!(given, address(&coordinator.genesis, 2));
     }
 
+    /// Files a revocation whose content this node lacks, as it learns of one
+    /// from its members once it was restored from a backup.
+    async fn announce_revocation(docs: &DocsMembership, author: AuthorId, id: &str) {
+        let content = iroh_blobs::Hash::new("not arrived");
+        let doc = &docs.inner.doc;
+        doc.set_hash(author, revocation_key(id), content, 100)
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn someone_whose_removal_cannot_be_read_is_not_let_in() {
+        let coordinator = OpenedCoordinator::new().await;
+        let docs = &coordinator.docs;
+        let authority = coordinator.authority();
+        let [removed, other] = [7, 8].map(|seed| endpoint(seed).to_string());
+        announce_revocation(docs, docs.inner.author, &removed).await;
+        // Anyone can file one, so theirs must not keep anybody out.
+        let member = docs.docs_protocol().author_create().await.unwrap();
+        announce_revocation(docs, member, &other).await;
+        docs.rebuild_from_doc().await.unwrap();
+
+        let refused = join_while(&coordinator, &authority, &removed, async {}).await;
+        assert_eq!(refused.reason.as_deref(), Some("revoked"));
+        assert!(!coordinator.is_member(&removed));
+        let joined = join_while(&coordinator, &authority, &other, async {}).await;
+        assert!(joined.admission.is_some());
+    }
+
+    #[tokio::test]
+    async fn someone_whose_removal_arrives_since_the_decision_is_not_let_in() {
+        let coordinator = OpenedCoordinator::new().await;
+        let docs = &coordinator.docs;
+        let removed = endpoint(7).to_string();
+
+        let refused = join_while(&coordinator, &coordinator.authority(), &removed, async {
+            announce_revocation(docs, docs.inner.author, &removed).await;
+        })
+        .await;
+
+        assert_eq!(refused.reason.as_deref(), Some("revoked"));
+        assert!(!coordinator.is_member(&removed));
+    }
+
+    #[tokio::test]
+    async fn a_removal_by_part_of_an_id_that_cannot_be_read_calls_for_approval() {
+        let coordinator = OpenedCoordinator::new().await;
+        let docs = &coordinator.docs;
+        let doubtful = endpoint(7).to_string();
+        announce_revocation(docs, docs.inner.author, &doubtful[..6]).await;
+        docs.rebuild_from_doc().await.unwrap();
+
+        let authority = coordinator.authority();
+        let asked = join_while(&coordinator, &authority, &doubtful, async {}).await;
+
+        assert_eq!(asked.reason.as_deref(), Some("pending_approval"));
+        assert!(!coordinator.is_member(&doubtful));
+    }
+
     #[tokio::test]
     async fn someone_who_joins_since_the_decision_gets_another_address() {
         let coordinator = OpenedCoordinator::new().await;
