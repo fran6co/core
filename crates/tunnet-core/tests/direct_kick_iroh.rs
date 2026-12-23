@@ -539,7 +539,8 @@ async fn kick_reissues_grants_and_keeps_coordinator_and_remaining_member_verifie
     .unwrap();
     let saved = persisted.direct_networks().first().unwrap();
     assert_eq!(saved.network_epoch, 1);
-    assert_eq!(saved.self_record.sequence, 2);
+    let reissued = signed_record(&coord, &coord.self_id).await;
+    assert_eq!(saved.self_record.sequence, reissued.sequence);
     assert_eq!(saved.self_record.grant.network_epoch, 1);
     let saved_grant: NetworkGrant =
         serde_json::from_str(saved.network_grant.as_deref().unwrap()).unwrap();
@@ -669,7 +670,8 @@ async fn remaining_member_syncs_after_kick_adopts_grant_and_passes_auth() {
     let saved = persisted.direct_networks().first().unwrap();
     assert_eq!(saved.network_epoch, 1);
     assert_eq!(saved.self_record.grant.network_epoch, 1);
-    assert_eq!(saved.self_record.sequence, 2);
+    let reissued = signed_record(&coord, &alice.self_id).await;
+    assert_eq!(saved.self_record.sequence, reissued.sequence);
     let saved_grant: NetworkGrant =
         serde_json::from_str(saved.network_grant.as_deref().unwrap()).unwrap();
     assert_eq!(saved_grant.network_epoch, 1);

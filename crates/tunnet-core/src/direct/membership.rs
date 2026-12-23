@@ -49,7 +49,7 @@ use crate::direct::grants::{
     EpochRecord, Genesis, MEMBER_METADATA_SCHEMA_VERSION, MEMBER_SCHEMA_VERSION, MemberRole,
     NetworkGrant, Revocation, SignedMemberMetadata, SignedMemberRecord, grant_expiry, sign_epoch,
     sign_grant, sign_member_metadata, sign_member_record, sign_revocation, verify_genesis,
-    verify_revocation, verifying_key_from_hex,
+    verify_member_record, verify_revocation, verifying_key_from_hex,
 };
 use crate::direct::missing_content::ContentRequests;
 use crate::direct::relay_docs::{
@@ -227,6 +227,16 @@ fn is_newer_self_record(candidate: &SignedMemberRecord, current: &SignedMemberRe
             && candidate.sequence > current.sequence)
 }
 
+/// The sequence of a new statement, so that it wins over the one at `known` and
+/// over any that the coordinator cannot read or has lost.
+///
+/// It is at least the time in seconds. Every statement took either that or one
+/// more than the one before, so none is ahead of the clock for long.
+fn next_sequence(known: u64) -> u64 {
+    let now = u64::try_from(Timestamp::now().as_second()).unwrap_or_default();
+    known.saturating_add(1).max(now)
+}
+
 static STATE_PERSIST_LOCK: Mutex<()> = Mutex::new(());
 
 fn persist_adopted_self_record(
@@ -314,6 +324,21 @@ impl AppliedMembership {
                 .get_mut(endpoint_id)
                 .map(|left_out| &mut left_out.record),
         }
+    }
+}
+
+/// The highest epoch and the highest sequence among the records of one
+/// endpoint, which need not be in the same record.
+#[derive(Default)]
+struct NewestRecord {
+    epoch: u64,
+    sequence: u64,
+}
+
+impl NewestRecord {
+    fn include(&mut self, record: &SignedMemberRecord) {
+        self.epoch = self.epoch.max(record.grant.network_epoch);
+        self.sequence = self.sequence.max(record.sequence);
     }
 }
 
@@ -749,11 +774,7 @@ impl DocsMembership {
         self.inner.genesis.read().clone()
     }
 
-    fn issue_grant(&self, endpoint_id: &str, role: MemberRole) -> anyhow::Result<NetworkGrant> {
-        self.issue_grant_at_epoch(endpoint_id, role, self.network_epoch())
-    }
-
-    fn issue_grant_at_epoch(
+    fn issue_grant(
         &self,
         endpoint_id: &str,
         role: MemberRole,
@@ -858,6 +879,7 @@ impl DocsMembership {
             "{} was removed from the network",
             entry.endpoint_id
         );
+        let newest = self.newest_record(&entry.endpoint_id).await?;
         let grant = self.issue_grant(
             &entry.endpoint_id,
             if entry.coordinator {
@@ -865,14 +887,9 @@ impl DocsMembership {
             } else {
                 MemberRole::Member
             },
+            self.network_epoch().max(newest.epoch),
         )?;
-        let sequence = self
-            .inner
-            .applied
-            .lock()
-            .members
-            .get(&entry.endpoint_id)
-            .map_or(1, |m| m.record.sequence.saturating_add(1));
+        let sequence = next_sequence(newest.sequence);
         let record = self.build_record(entry, grant.clone(), sequence)?;
         self.write_member_record(&record).await?;
         self.change_membership(|applied| {
@@ -886,6 +903,31 @@ impl DocsMembership {
             applied.left_out.remove(&entry.endpoint_id);
         });
         Ok((grant, self.inner.content_key.clone(), record))
+    }
+
+    /// What a new record for `endpoint_id` has to be above, whoever filed the
+    /// ones it has. An interrupted removal leaves some above the network epoch.
+    async fn newest_record(&self, endpoint_id: &str) -> anyhow::Result<NewestRecord> {
+        let coordinator = verifying_key_from_hex(&self.inner.coordinator_verifying_key)
+            .context("coordinator verifying key")?;
+        let mut newest = NewestRecord::default();
+        if let Some(held) = self.current_record(endpoint_id) {
+            newest.include(&held);
+        }
+        self.inner
+            .reader
+            .visit_key(record_key(endpoint_id), |content| {
+                let record: SignedMemberRecord = parse_content(content)?;
+                if record.endpoint_id != endpoint_id {
+                    return Err(EntryRejection::NamesAnotherEndpoint);
+                }
+                verify_member_record(&coordinator, &record, 0)
+                    .map_err(EntryRejection::Unverified)?;
+                newest.include(&record);
+                Ok(())
+            })
+            .await?;
+        Ok(newest)
     }
 
     pub async fn publish_admission(
@@ -1119,11 +1161,11 @@ impl DocsMembership {
         let Some(sk) = &self.inner.coordinator_signing_key else {
             anyhow::bail!("coordinator signing key not configured");
         };
-        let grant = self.issue_grant_at_epoch(&record.endpoint_id, record.grant.role, epoch)?;
+        let grant = self.issue_grant(&record.endpoint_id, record.grant.role, epoch)?;
         let record = sign_member_record(
             sk,
             SignedMemberRecord {
-                sequence: record.sequence.saturating_add(1),
+                sequence: next_sequence(record.sequence),
                 grant,
                 ..record
             },
@@ -1472,13 +1514,7 @@ impl DocsMembership {
         let Some(sk) = &self.inner.coordinator_signing_key else {
             anyhow::bail!("coordinator signing key not configured");
         };
-        // Wall-clock floor: a coordinator restored from an older backup still
-        // publishes above what members already hold.
-        let now = u64::try_from(Timestamp::now().as_second()).unwrap_or_default();
-        let sequence = self
-            .relay_config()
-            .map_or(1, |current| current.sequence.saturating_add(1))
-            .max(now);
+        let sequence = next_sequence(self.relay_config().map_or(0, |current| current.sequence));
         let record = sign_relay_config(sk, self.inner.network_id, sequence, policy)?;
         set_json(
             &self.inner.doc,
