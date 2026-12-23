@@ -81,7 +81,7 @@ pub(crate) async fn start_mesh(
     args: &AgentConfig,
     handle: AgentHandle,
 ) -> anyhow::Result<MeshSession> {
-    let metrics = AgentMetrics::new().context("metrics")?;
+    let metrics = AgentMetrics::shared().context("metrics")?;
     #[cfg(feature = "local-api")]
     let started_at = Instant::now();
 

@@ -37,7 +37,18 @@ impl AgentMetrics {
         Self::default()
     }
 
-    pub fn new() -> anyhow::Result<Self> {
+    /// The metrics of this process, which can hold one recorder. A mesh that
+    /// starts later goes on with the same ones.
+    pub fn shared() -> anyhow::Result<Self> {
+        static SHARED: parking_lot::Mutex<Option<AgentMetrics>> = parking_lot::Mutex::new(None);
+        let mut shared = SHARED.lock();
+        if let Some(metrics) = &*shared {
+            return Ok(metrics.clone());
+        }
+        Ok(shared.insert(Self::install()?).clone())
+    }
+
+    fn install() -> anyhow::Result<Self> {
         #[cfg(feature = "metrics-serve")]
         {
             let handle = metrics_exporter_prometheus::PrometheusBuilder::new()
