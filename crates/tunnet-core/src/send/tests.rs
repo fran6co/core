@@ -438,3 +438,36 @@ async fn an_accepted_offer_with_an_invalid_hash_is_failed_on_both_sides() {
         Some("the offer has an invalid hash")
     );
 }
+
+#[tokio::test]
+async fn a_transfer_ends_even_if_the_caller_who_accepted_it_goes_away() {
+    let (sender, receiver) = Node::spawn_pair().await;
+    receiver.mgr.set_config(SendConfig {
+        consent: SendConsentMode::Prompt,
+        ..receiver.mgr.config()
+    });
+    let source = sender.tmp.path().join("photo.jpg");
+    std::fs::write(&source, "pixels").unwrap();
+    let sent = sender
+        .mgr
+        .send_file(&source, "receiver", None)
+        .await
+        .unwrap();
+    let id = &sent[0].transfer_id;
+    tokio::time::timeout(Duration::from_secs(20), async {
+        while !receiver.mgr.inner.pending.lock().contains_key(id) {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the offer arrives");
+
+    tokio::time::timeout(Duration::ZERO, receiver.mgr.accept_pending(id))
+        .await
+        .expect_err("the caller goes away before the download ends");
+
+    let received = receiver.finished_transfer().await;
+    assert_eq!(received.status, TransferStatus::Completed, "{received:?}");
+    let sent = sender.finished_transfer().await;
+    assert_eq!(sent.status, TransferStatus::Completed, "{sent:?}");
+}
