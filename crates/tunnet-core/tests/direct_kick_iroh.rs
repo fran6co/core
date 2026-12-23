@@ -1684,6 +1684,33 @@ async fn a_left_out_node_does_not_publish_its_record_again_when_it_restarts() {
 }
 
 #[tokio::test]
+async fn a_node_left_out_as_it_starts_publishes_its_ssh_host_key() {
+    let net = SharedDocument::new().await;
+    let second = net.start_node_on_bobs_address().await;
+
+    second
+        .docs
+        .set_ssh_host_key("ssh-ed25519 AAAA")
+        .await
+        .expect("a node left out by a clash is still admitted");
+
+    // Nothing publishes it again once the node has the address to itself.
+    net.coord
+        .docs
+        .kick_peer(&net.bob.endpoint_id)
+        .await
+        .unwrap();
+    wait_until("the SSH host key of the member that was left out", || {
+        net.coord.docs.snapshot_members().iter().any(|member| {
+            member.endpoint_id == second.self_id
+                && member.ssh_host_key.as_deref() == Some("ssh-ed25519 AAAA")
+        })
+    })
+    .await;
+    second.shutdown().await;
+}
+
+#[tokio::test]
 async fn a_damaged_record_of_a_left_out_member_still_counts() {
     let net = SharedDocument::new().await;
     let docs = &net.coord.docs;
