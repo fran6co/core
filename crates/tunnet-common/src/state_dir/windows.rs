@@ -95,9 +95,12 @@ pub fn protect_programs(dir: &Path) -> Result<Vec<SetAside>, ProtectError> {
 /// Whether the state directory `dir` is closed, and `name` in it is trusted or
 /// free. For use where [`protect`] may have failed.
 pub fn may_use(dir: &Path, name: &str) -> bool {
+    let Ok(dir) = std::path::absolute(dir) else {
+        return false;
+    };
     let nobody = Administrators::default();
     let look = |path: &Path| look_at(&open_itself(&exact(path), Default::default())?);
-    let Ok(state_dir) = look(dir) else {
+    let Ok(state_dir) = look(&dir) else {
         return false;
     };
     let protection = state_dir.protection(&nobody);

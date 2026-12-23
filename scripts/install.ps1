@@ -46,7 +46,10 @@ function Test-Protected([string]$Dir) {
     $sid = [Security.Principal.SecurityIdentifier]
     $acl = Get-Acl -LiteralPath $Dir
     $users = $acl.GetAccessRules($true, $false, $sid) |
-        Where-Object { $_.IdentityReference.Value -eq "S-1-5-32-545" }
+        Where-Object {
+            # Only then may they pass through it (0x20).
+            $_.IdentityReference.Value -eq "S-1-5-32-545" -and ([int]$_.FileSystemRights -band 0x20)
+        }
     return $acl.AreAccessRulesProtected -and $null -ne $users -and
         $acl.GetOwner($sid).Value -in @("S-1-5-18", "S-1-5-32-544")
 }
