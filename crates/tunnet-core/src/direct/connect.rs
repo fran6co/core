@@ -5,7 +5,7 @@ use std::collections::HashSet;
 #[cfg(feature = "local_api")]
 use anyhow::Context;
 #[cfg(feature = "local_api")]
-use iroh::EndpointId;
+use iroh::{EndpointId, endpoint::RecvStream};
 use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 
@@ -14,7 +14,7 @@ use crate::direct::CONNECT_ALPN;
 #[cfg(feature = "local_api")]
 use crate::direct::contact::{contact_id_from_endpoint, parse_contact_id};
 #[cfg(feature = "local_api")]
-use crate::direct::grants::NetworkGrant;
+use crate::direct::membership::DocsMembership;
 #[cfg(feature = "local_api")]
 use crate::identity::AgentIdentity;
 #[cfg(feature = "local_api")]
@@ -24,9 +24,9 @@ use tunnet_common::local_api::DirectConnectPendingInfo;
 use crate::local_api::LocalApiState;
 #[cfg(feature = "local_api")]
 use crate::routing::PeerInfo;
-#[cfg(feature = "local_api")]
-use crate::state::PersistedState;
 use crate::state::StatePaths;
+#[cfg(feature = "local_api")]
+use crate::state::{DirectState, PersistedState};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ConnectPending {
@@ -133,13 +133,54 @@ fn peer_hostname(peer: &crate::routing::PeerInfo) -> &str {
     }
 }
 
+/// Returns the network's membership if it has `peer` as a member.
 #[cfg(feature = "local_api")]
-fn require_grant(direct: &crate::state::DirectState) -> anyhow::Result<NetworkGrant> {
-    let raw = direct
-        .network_grant
-        .as_ref()
-        .context("missing network grant; join the network first")?;
-    serde_json::from_str(raw).context("invalid network grant")
+fn require_member<'a>(
+    state: &'a LocalApiState,
+    network: &DirectState,
+    peer: &EndpointId,
+) -> anyhow::Result<&'a DocsMembership> {
+    let docs = state
+        .node
+        .docs_for(network.network_id)
+        .context("the network is not running")?;
+    anyhow::ensure!(
+        docs.is_member(peer),
+        "contact not found among the members of '{}'",
+        network.network_name
+    );
+    Ok(docs)
+}
+
+/// Dials a member of the network and sends `message` with this node's network
+/// grant. Returns the stream for the answer.
+///
+/// The grant holds the network's content key. So nobody else is dialled, and
+/// someone removed before it is sent does not get it either.
+#[cfg(feature = "local_api")]
+async fn send_to_member(
+    state: &LocalApiState,
+    network: &DirectState,
+    peer: EndpointId,
+    mut message: serde_json::Value,
+) -> anyhow::Result<RecvStream> {
+    require_member(state, network, &peer)?;
+    let conn = state
+        .node
+        .endpoint
+        .connect(peer, CONNECT_ALPN)
+        .await
+        .context("dial contact")?;
+    let (mut send, recv) = conn.open_bi().await.context("open bi")?;
+
+    let docs = require_member(state, network, &peer)?;
+    let grant = docs.current_grant().context("missing network grant")?;
+    message["grant"] = serde_json::to_value(grant)?;
+    let bytes = serde_json::to_vec(&message)?;
+    send.write_all(&(bytes.len() as u32).to_be_bytes()).await?;
+    send.write_all(&bytes).await?;
+    send.finish()?;
+    Ok(recv)
 }
 
 /// Initiate a connect dial to a remote contact id.
@@ -147,36 +188,16 @@ fn require_grant(direct: &crate::state::DirectState) -> anyhow::Result<NetworkGr
 pub async fn request_connect(state: &LocalApiState, contact_id: &str) -> anyhow::Result<String> {
     let direct = state.node.persisted.require_direct_network(None)?;
     let peer = parse_contact_id(contact_id).context("parse contact id")?;
-    let grant = match state
-        .node
-        .docs_for(direct.network_id)
-        .and_then(|docs| docs.current_grant())
-    {
-        Some(grant) => grant,
-        None => require_grant(direct)?,
-    };
     let hostname = direct.hostname.clone();
     let self_hex = state.node.endpoint_id_hex();
 
-    let conn = state
-        .node
-        .endpoint
-        .connect(peer, CONNECT_ALPN)
-        .await
-        .context("dial contact")?;
-
-    let (mut send, mut recv) = conn.open_bi().await.context("open bi")?;
-    let req = serde_json::json!({
-        "grant": grant,
+    let request = serde_json::json!({
         "type": "connect_request",
         "contact_id": contact_id_from_endpoint(&state.node.endpoint.id()),
         "endpoint_id": self_hex,
         "hostname": hostname,
     });
-    let bytes = serde_json::to_vec(&req)?;
-    send.write_all(&(bytes.len() as u32).to_be_bytes()).await?;
-    send.write_all(&bytes).await?;
-    send.finish()?;
+    let mut recv = send_to_member(state, direct, peer, request).await?;
 
     let mut len_buf = [0u8; 4];
     recv.read_exact(&mut len_buf).await?;
@@ -193,8 +214,8 @@ pub async fn request_connect(state: &LocalApiState, contact_id: &str) -> anyhow:
             let verified = state
                 .node
                 .routes
-                .lookup_endpoint(&peer_hex)
-                .context("peer not in verified membership; join the network first")?;
+                .lookup_endpoint_in(direct.network_id, &peer_hex)
+                .context("the contact accepted, but there is no route to it")?;
             let peer_ip = verified.ip;
             let peer_host = resp
                 .get("hostname")
@@ -252,32 +273,23 @@ pub async fn accept_pending(state: &LocalApiState, contact_id: &str) -> anyhow::
         .endpoint_id
         .parse()
         .context("parse pending endpoint")?;
+    require_member(state, &direct, &peer)?;
     let verified = state
         .node
         .routes
-        .lookup_endpoint(&pending.endpoint_id)
-        .context("peer not in verified membership; join the network first")?;
+        .lookup_endpoint_in(direct.network_id, &peer.to_string())
+        .context("there is no route to the contact")?;
     let peer_ip = verified.ip;
     install_peer_route(state, peer, &pending.hostname, peer_ip)?;
 
     // Best-effort: dial back to notify acceptance.
-    if let Ok(conn) = state.node.endpoint.connect(peer, CONNECT_ALPN).await
-        && let Ok(grant) = require_grant(&direct)
-        && let Ok((mut send, _)) = conn.open_bi().await
-    {
-        let resp = serde_json::json!({
-            "grant": grant,
-            "type": "connect_accepted",
-            "status": "accepted",
-            "ipv4": state.node.self_ipv4.to_string(),
-            "hostname": direct.hostname,
-        });
-        if let Ok(bytes) = serde_json::to_vec(&resp) {
-            let _ = send.write_all(&(bytes.len() as u32).to_be_bytes()).await;
-            let _ = send.write_all(&bytes).await;
-            let _ = send.finish();
-        }
-    }
+    let notice = serde_json::json!({
+        "type": "connect_accepted",
+        "status": "accepted",
+        "ipv4": state.node.self_ipv4.to_string(),
+        "hostname": direct.hostname,
+    });
+    let _ = send_to_member(state, &direct, peer, notice).await;
 
     Ok(format!(
         "Accepted {contact_id}; peer route {} installed",
@@ -382,4 +394,307 @@ pub async fn handle_inbound_connect(
         "status": "pending",
     });
     Ok((false, serde_json::to_vec(&resp)?))
+}
+
+#[cfg(all(test, feature = "local_api"))]
+mod tests {
+    use axum::http::{Method, StatusCode};
+    use axum::response::Response;
+    use iroh::Endpoint;
+    use iroh::address_lookup::memory::MemoryLookup;
+    use iroh::endpoint::{Connection, Incoming, presets};
+    use rstest::rstest;
+    use serde_json::{Value, json};
+    use tunnet_common::local_api::permissions::SEND;
+    use tunnet_common::local_api::{ApiError, ApiErrorCode, OkResponse};
+
+    use super::*;
+    use crate::local_api::auth::PeerIdentity;
+    use crate::local_api::test_support::{
+        ApiFixture, ApiRouter, body_text, expect_denied, json_request,
+    };
+
+    /// Someone the node can reach, who watches who dials them on [`CONNECT_ALPN`].
+    struct Contact {
+        endpoint: Endpoint,
+    }
+
+    /// The content key in what a dialler sent, or `None` if it sent nothing.
+    type ReceivedKey = Option<String>;
+
+    impl Contact {
+        async fn reachable_from(api: &ApiFixture) -> Self {
+            let endpoint = Endpoint::builder(presets::Minimal)
+                .alpns(vec![CONNECT_ALPN.to_vec()])
+                .bind()
+                .await
+                .unwrap();
+            let lookup = MemoryLookup::new();
+            lookup.add_endpoint_info(endpoint.addr());
+            let node = &api.state.node.endpoint;
+            node.address_lookup().unwrap().add(lookup);
+            Self { endpoint }
+        }
+
+        fn contact_id(&self) -> String {
+            contact_id_from_endpoint(&self.endpoint.id())
+        }
+
+        /// The next dial, before its handshake. The node also dials members on
+        /// other protocols, by itself.
+        async fn next_dial(&self) -> Incoming {
+            loop {
+                let incoming = self.endpoint.accept().await.unwrap();
+                let hello = incoming.decrypt().unwrap();
+                let mut protocols = hello.alpns().unwrap().map(Result::unwrap);
+                if protocols.any(|protocol| protocol == CONNECT_ALPN) {
+                    return incoming;
+                }
+                incoming.refuse();
+            }
+        }
+
+        /// Runs `request` and returns what each dial up to its end brought.
+        /// Whoever dials gets `answer`.
+        async fn watch(
+            &self,
+            answer: &str,
+            request: impl Future<Output = Response>,
+        ) -> (Response, Vec<ReceivedKey>) {
+            let bystander = Endpoint::bind(presets::Minimal).await.unwrap();
+            let request = async {
+                let response = request.await;
+                // Dials arrive in order, so every one that the request made
+                // comes before this one.
+                let conn = bystander.connect(self.endpoint.addr(), CONNECT_ALPN);
+                conn.await.unwrap().closed().await;
+                response
+            };
+            let watch = async {
+                let mut received = Vec::new();
+                loop {
+                    let Ok(conn) = self.next_dial().await.await else {
+                        received.push(None);
+                        continue;
+                    };
+                    if conn.remote_id() == bystander.id() {
+                        return received;
+                    }
+                    received.push(receive(&conn, answer).await.ok());
+                }
+            };
+            tokio::join!(request, watch)
+        }
+    }
+
+    async fn receive(conn: &Connection, answer: &str) -> anyhow::Result<String> {
+        let (mut send, mut recv) = conn.accept_bi().await?;
+        let mut len = [0; 4];
+        recv.read_exact(&mut len).await?;
+        let mut message = vec![0; u32::from_be_bytes(len) as usize];
+        recv.read_exact(&mut message).await?;
+        let message: Value = serde_json::from_slice(&message)?;
+        let key = &message["grant"]["content_key"];
+        let key = key.as_str().context("no content key")?;
+
+        let answer = json!({ "status": answer }).to_string();
+        let answer = [&(answer.len() as u32).to_be_bytes(), answer.as_bytes()].concat();
+        // Not everyone who dials stays for the answer.
+        if send.write_all(&answer).await.is_ok() && send.finish().is_ok() {
+            conn.closed().await;
+        }
+        Ok(key.into())
+    }
+
+    fn content_key(api: &ApiFixture) -> ReceivedKey {
+        let network = api.state.node.persisted.require_direct_network(None);
+        network.unwrap().content_key.clone()
+    }
+
+    async fn ask_to_connect(api: &ApiFixture, caller: PeerIdentity, contact: &Contact) -> Response {
+        let body = json!({ "contact_id": contact.contact_id() });
+        let request = json_request(Method::POST, "/v1/direct/connect", body);
+        api.call(ApiRouter::Mesh, caller, request).await
+    }
+
+    async fn expect_not_a_member(response: Response) {
+        let status = response.status();
+        let body = body_text(response).await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "not refused: {body}");
+        let error: ApiError = serde_json::from_str(&body).unwrap();
+        assert_eq!(error.code, ApiErrorCode::NotFound);
+        assert_eq!(
+            error.message,
+            "contact not found among the members of 'home'"
+        );
+    }
+
+    #[derive(Debug, Clone, Copy)]
+    enum Outsider {
+        NeverAdmitted,
+        Removed,
+        MemberOfAnotherNetwork,
+        RemovedMemberOfAnotherNetwork,
+    }
+
+    impl Outsider {
+        async fn meet(self, api: &ApiFixture) -> Contact {
+            let contact = Contact::reachable_from(api).await;
+            let id = contact.endpoint.id();
+            if let Self::Removed | Self::RemovedMemberOfAnotherNetwork = self {
+                api.admit(id, api.address(1)).await;
+                api.remove(id).await;
+            }
+            if let Self::MemberOfAnotherNetwork | Self::RemovedMemberOfAnotherNetwork = self {
+                api.add_member_of_another_network(id, "outsider");
+            }
+            contact
+        }
+    }
+
+    #[rstest]
+    #[tokio::test]
+    async fn a_request_to_connect_to_an_outsider_is_refused_without_dialling_them(
+        #[values(
+            Outsider::NeverAdmitted,
+            Outsider::Removed,
+            Outsider::MemberOfAnotherNetwork,
+            Outsider::RemovedMemberOfAnotherNetwork
+        )]
+        outsider: Outsider,
+    ) {
+        let api = ApiFixture::new().await;
+        let contact = outsider.meet(&api).await;
+
+        let request = ask_to_connect(&api, PeerIdentity::OtherUser, &contact);
+        let (response, received) = contact.watch("pending", request).await;
+
+        assert_eq!(received, [], "the outsider was dialled");
+        expect_not_a_member(response).await;
+    }
+
+    #[tokio::test]
+    async fn a_member_removed_while_being_dialled_receives_nothing() {
+        let api = ApiFixture::new().await;
+        let contact = Contact::reachable_from(&api).await;
+        let id = contact.endpoint.id();
+        api.admit(id, api.address(1)).await;
+
+        let request = ask_to_connect(&api, PeerIdentity::OtherUser, &contact);
+        let remove = async {
+            let dial = contact.next_dial().await;
+            // The dial cannot end before it is taken.
+            api.remove(id).await;
+            // The node may hang up before the handshake is over here.
+            receive(&dial.await.ok()?, "pending").await.ok()
+        };
+        let (response, received) = tokio::join!(request, remove);
+
+        assert_eq!(received, None);
+        expect_not_a_member(response).await;
+    }
+
+    #[rstest]
+    #[case::accepted("accepted", "Connected to ")]
+    #[case::pending("pending", "Connection request sent to ")]
+    #[tokio::test]
+    async fn an_ordinary_account_asks_a_member_to_connect(
+        #[case] answer: &str,
+        #[case] outcome: &str,
+    ) {
+        let api = ApiFixture::new().await;
+        let contact = Contact::reachable_from(&api).await;
+        api.admit(contact.endpoint.id(), api.address(1)).await;
+
+        let request = ask_to_connect(&api, PeerIdentity::OtherUser, &contact);
+        let (response, received) = contact.watch(answer, request).await;
+
+        assert_eq!(received, [content_key(&api)]);
+        assert_eq!(response.status(), StatusCode::OK);
+        let done: OkResponse = serde_json::from_str(&body_text(response).await).unwrap();
+        let expected = format!("{outcome}{}", contact.contact_id());
+        assert!(done.message.starts_with(&expected), "{}", done.message);
+    }
+
+    #[tokio::test]
+    async fn asking_to_connect_is_refused_to_a_caller_without_the_right_to_send() {
+        let api = ApiFixture::new().await;
+        let contact = Contact::reachable_from(&api).await;
+        api.admit(contact.endpoint.id(), api.address(1)).await;
+
+        let request = ask_to_connect(&api, PeerIdentity::Unverified, &contact);
+        let (response, received) = contact.watch("accepted", request).await;
+
+        expect_denied(response, SEND).await;
+        assert_eq!(received, []);
+    }
+
+    #[tokio::test]
+    async fn a_member_left_out_by_an_address_clash_is_asked_to_connect() {
+        let api = ApiFixture::new().await;
+        let contact = Contact::reachable_from(&api).await;
+        api.admit(contact.endpoint.id(), api.address(0)).await;
+        let id = contact.endpoint.id().to_string();
+        assert!(api.state.node.routes.lookup_endpoint(&id).is_none());
+
+        let request = ask_to_connect(&api, PeerIdentity::OtherUser, &contact);
+        let (response, received) = contact.watch("pending", request).await;
+
+        assert_eq!(received, [content_key(&api)]);
+        assert_eq!(response.status(), StatusCode::OK);
+    }
+
+    /// Has the node accept a request that names `contact` as its sender.
+    async fn accept_request_from(api: &ApiFixture, contact: &Contact) -> Response {
+        let contact_id = contact.contact_id();
+        let pending = ConnectPending {
+            contact_id: contact_id.clone(),
+            endpoint_id: contact.endpoint.id().to_string(),
+            hostname: "contact".into(),
+            received_at: Timestamp::now(),
+        };
+        save_pending(&api.state.node.paths, &[pending]).unwrap();
+        let path = format!("/v1/direct/connect/pending/{contact_id}/accept");
+        let request = json_request(Method::POST, &path, json!({}));
+        api.call(ApiRouter::Mesh, PeerIdentity::AdminUser, request)
+            .await
+    }
+
+    #[rstest]
+    #[tokio::test]
+    async fn a_request_that_names_an_outsider_is_not_accepted(
+        #[values(
+            Outsider::NeverAdmitted,
+            Outsider::Removed,
+            Outsider::MemberOfAnotherNetwork,
+            Outsider::RemovedMemberOfAnotherNetwork
+        )]
+        outsider: Outsider,
+    ) {
+        let api = ApiFixture::new().await;
+        let contact = outsider.meet(&api).await;
+
+        let request = accept_request_from(&api, &contact);
+        let (response, received) = contact.watch("", request).await;
+
+        assert_eq!(received, [], "the outsider was dialled");
+        assert!(!response.status().is_success());
+        let node = &api.state.node;
+        let id = contact.endpoint.id().to_string();
+        assert!(!node.direct_auth.as_ref().unwrap().contains(&id));
+    }
+
+    #[tokio::test]
+    async fn the_request_of_a_member_is_accepted() {
+        let api = ApiFixture::new().await;
+        let contact = Contact::reachable_from(&api).await;
+        api.admit(contact.endpoint.id(), api.address(1)).await;
+
+        let request = accept_request_from(&api, &contact);
+        let (response, received) = contact.watch("", request).await;
+
+        // The node hangs up without waiting for the notice to arrive.
+        assert_eq!(received.len(), 1, "the member was not notified");
+        assert_eq!(response.status(), StatusCode::OK);
+    }
 }

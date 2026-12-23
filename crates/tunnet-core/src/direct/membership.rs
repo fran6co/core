@@ -555,6 +555,13 @@ impl DocsMembership {
         v
     }
 
+    /// Whether the endpoint is a member, on an address of its own or left out by
+    /// a clash. The routes lack the second, and follow a removal only later.
+    #[cfg(feature = "local_api")]
+    pub(crate) fn is_member(&self, endpoint: &EndpointId) -> bool {
+        self.current_record(&endpoint.to_string()).is_some()
+    }
+
     /// See [`AppliedMembership::record`].
     fn current_record(&self, endpoint_id: &str) -> Option<SignedMemberRecord> {
         self.inner.applied.lock().record(endpoint_id).cloned()
