@@ -1315,6 +1315,58 @@ mod tests {
 
     #[rstest]
     #[tokio::test]
+    async fn changing_the_send_settings_is_refused_without_the_administrator_role(
+        #[values(PeerIdentity::OtherUser, PeerIdentity::AdminUser)] caller: PeerIdentity,
+        #[values(
+            json!({ "consent": "auto_accept" }),
+            json!({ "inbox_path": "/dev/null/inbox" }),
+            json!({ "pin_blobs": true })
+        )]
+        change: serde_json::Value,
+    ) {
+        let api = ApiFixture::new().await;
+        let before = send_settings(&api).await;
+
+        let request = json_request(Method::PUT, "/v1/send/config", change);
+        let response = api.call(ApiRouter::Mesh, caller, request).await;
+
+        expect_denied(response, LIFECYCLE).await;
+        assert_eq!(send_settings(&api).await, before);
+    }
+
+    #[rstest]
+    #[tokio::test]
+    async fn an_administrator_changes_the_send_settings(
+        #[values(PeerIdentity::Elevated, PeerIdentity::Owner)] caller: PeerIdentity,
+    ) {
+        let api = ApiFixture::new().await;
+        let before = send_settings(&api).await;
+
+        let change = json!({ "consent": "deny", "pin_blobs": true });
+        let request = json_request(Method::PUT, "/v1/send/config", change);
+        let response = api.call(ApiRouter::Mesh, caller, request).await;
+
+        assert_eq!(response.status(), StatusCode::OK);
+        let changed = json!({
+            "consent": "deny",
+            "inbox_path": before["inbox_path"],
+            "pin_blobs": true,
+        });
+        assert_eq!(send_settings(&api).await, changed);
+    }
+
+    /// The send settings, as the API shows them to an ordinary account.
+    async fn send_settings(api: &ApiFixture) -> serde_json::Value {
+        let request = json_request(Method::GET, "/v1/send/config", json!(null));
+        let response = api
+            .call(ApiRouter::Mesh, PeerIdentity::OtherUser, request)
+            .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        serde_json::from_str(&body_text(response).await).unwrap()
+    }
+
+    #[rstest]
+    #[tokio::test]
     async fn preapproving_a_contact_is_refused_to_callers_who_may_not_accept_one(
         #[values(PeerIdentity::OtherUser, PeerIdentity::Unverified)] caller: PeerIdentity,
     ) {
