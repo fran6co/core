@@ -153,7 +153,7 @@ pub fn spawn_sftp(account: &LocalAccount) -> anyhow::Result<tokio::process::Chil
 }
 
 fn open_pty(cols: u16, rows: u16) -> anyhow::Result<(File, File)> {
-    let master_fd = unsafe { libc::posix_openpt(libc::O_RDWR | libc::O_NOCTTY) };
+    let master_fd = unsafe { libc::posix_openpt(libc::O_RDWR | libc::O_NOCTTY | libc::O_CLOEXEC) };
     if master_fd < 0 {
         bail!("posix_openpt failed: {}", std::io::Error::last_os_error());
     }
@@ -186,7 +186,12 @@ fn open_pty(cols: u16, rows: u16) -> anyhow::Result<(File, File)> {
     }
     let end = name.iter().position(|b| *b == 0).unwrap_or(name.len());
     let path = std::ffi::CString::new(&name[..end]).context("pty name")?;
-    let slave_fd = unsafe { libc::open(path.as_ptr(), libc::O_RDWR | libc::O_NOCTTY) };
+    let slave_fd = unsafe {
+        libc::open(
+            path.as_ptr(),
+            libc::O_RDWR | libc::O_NOCTTY | libc::O_CLOEXEC,
+        )
+    };
     if slave_fd < 0 {
         bail!("open pty slave failed: {}", std::io::Error::last_os_error());
     }
