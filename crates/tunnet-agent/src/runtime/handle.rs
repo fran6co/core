@@ -74,6 +74,10 @@ pub(crate) struct HandleInner {
     pub(crate) phase: tokio::sync::RwLock<Phase>,
     /// Held while a join goes on beside the running mesh.
     pub(crate) joining_again: Arc<tokio::sync::Mutex<()>>,
+    /// How many of the next starts find each network this node is a member of
+    /// damaged.
+    #[cfg(test)]
+    pub(crate) damaged_starts: std::sync::atomic::AtomicUsize,
     pub(crate) published: arc_swap::ArcSwap<AgentSnapshot>,
     pub(crate) watch: tokio::sync::watch::Sender<Arc<AgentSnapshot>>,
     #[cfg(feature = "local-api")]
@@ -599,6 +603,8 @@ pub(crate) fn new_inner(
         started_at,
         phase: tokio::sync::RwLock::new(Phase::Idle),
         joining_again: Arc::default(),
+        #[cfg(test)]
+        damaged_starts: Default::default(),
         published: arc_swap::ArcSwap::from(initial),
         watch,
         #[cfg(feature = "local-api")]
@@ -630,6 +636,8 @@ pub(super) async fn activate_locked(
     let policy = SealPolicy::from_env_and_flag(inner.config.no_encrypt_state);
     let (identity, persisted, _) = load_agent(&inner.paths, policy)
         .map_err(|e| AgentError::new(AgentErrorKind::ActivateFailed, format!("{e:#}")))?;
+    #[cfg(test)]
+    let persisted = damaged_if_due(&inner.damaged_starts, persisted);
     let mesh = start_mesh(
         identity,
         persisted,
@@ -647,6 +655,24 @@ pub(super) async fn activate_locked(
     *phase = Phase::Mesh(Box::new(mesh));
     handle.publish(snap);
     Ok(())
+}
+
+#[cfg(test)]
+fn damaged_if_due(
+    due: &std::sync::atomic::AtomicUsize,
+    mut state: PersistedState,
+) -> PersistedState {
+    use std::sync::atomic::Ordering::SeqCst;
+    if due
+        .fetch_update(SeqCst, SeqCst, |due| due.checked_sub(1))
+        .is_ok()
+        && let Some(networks) = state.direct_networks_mut()
+    {
+        for network in networks.iter_mut().filter(|network| !network.coordinator) {
+            network.doc_ticket = Some("damaged".into());
+        }
+    }
+    state
 }
 
 #[cfg(feature = "local-api")]

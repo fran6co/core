@@ -4,6 +4,7 @@
 use std::future::Future;
 use std::net::Ipv4Addr;
 use std::sync::Arc;
+use std::sync::atomic::Ordering::SeqCst;
 use std::time::Duration;
 
 use futures_util::poll;
@@ -864,6 +865,78 @@ async fn a_node_whose_mesh_is_down_joins_again_as_well() {
     assert_eq!(coordinator.address_of("home", &id).await, Some(saved.ipv4));
     let member = member.start().await;
     assert_eq!(member.dir.network("home").self_record.ipv4, saved.ipv4);
+    member.stop().await;
+    coordinator.stop().await;
+}
+
+impl Node {
+    fn damage_next_starts(&self, starts: usize) {
+        let handle = self.runtime.handle();
+        handle.inner.damaged_starts.store(starts, SeqCst);
+    }
+}
+
+/// With another network the mesh starts, but without the one joined again.
+#[rstest]
+#[case::the_only_network(false)]
+#[case::beside_another_network(true)]
+#[tokio::test(flavor = "multi_thread")]
+async fn the_mesh_goes_back_to_the_old_state_if_it_does_not_start_on_the_new_one(
+    #[case] beside_another: bool,
+) {
+    let coordinator = StateDir::new();
+    coordinator.create_network("home").await;
+    let coordinator = coordinator.start().await;
+    let old = relay("https://old.example.com", None);
+    let docs = coordinator.docs("home").await;
+    docs.publish_relay_config(old.clone()).await.unwrap();
+    let member = StateDir::new();
+    if beside_another {
+        member.create_network("mine").await;
+    }
+    let invite = coordinator.invite("home", Invite::OneTime).await;
+    member.join(Some("alice"), &invite).await.unwrap();
+    let member = member.start().await;
+    let before = member.dir.network("home");
+    let mut invite = coordinator.invite("home", Invite::OneTime).await;
+    let new = relay("https://new.example.com", None);
+    invite.relay_config = Some(newer_relays(&coordinator, new).await);
+    member.damage_next_starts(1);
+
+    let error = member.join_command(&invite).await.unwrap_err();
+
+    assert!(error.message.contains("what it had"), "{}", error.message);
+    let after = member.dir.network("home");
+    assert_eq!(after.created_at, before.created_at);
+    assert_eq!(after.doc_ticket, before.doc_ticket);
+    assert_eq!(member.dir.saved_relays("home"), Some(old));
+    let snapshot = member.runtime.handle().snapshot().await;
+    assert_eq!(snapshot.lifecycle, AgentLifecycle::Running);
+    let id = before.network_id;
+    assert!(member.mesh(|mesh| mesh.node.direct.contains_key(&id)).await);
+    member.stop().await;
+    coordinator.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_mesh_that_starts_on_neither_state_is_down_until_a_join_brings_it_back() {
+    let (coordinator, member) = network_of_two().await;
+    let before = member.dir.network("home");
+    let invite = coordinator.invite("home", Invite::OneTime).await;
+    member.damage_next_starts(2);
+
+    member.join_command(&invite).await.unwrap_err();
+
+    let snapshot = member.runtime.handle().snapshot().await;
+    assert_eq!(snapshot.lifecycle, AgentLifecycle::Failed);
+    let after = member.dir.network("home");
+    assert_eq!(after.created_at, before.created_at);
+    assert_eq!(after.doc_ticket, before.doc_ticket);
+
+    member.join_command(&invite).await.unwrap();
+
+    let snapshot = member.runtime.handle().snapshot().await;
+    assert_eq!(snapshot.lifecycle, AgentLifecycle::Running);
     member.stop().await;
     coordinator.stop().await;
 }
