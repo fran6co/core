@@ -1250,18 +1250,7 @@ impl SendManager {
         content: SendContent,
     ) -> Result<ImportedBlob, UploadError> {
         let content_key = self.content_key();
-        // With a key, an encrypted copy exists besides the one in the store.
-        let copies = if content_key.is_some() { 2 } else { 1 };
         let names = std::mem::take(&mut upload.names);
-        // Before the first import, because the store does not give anything back.
-        let largest = match content {
-            SendContent::File { size } => size,
-            SendContent::Directory { .. } => {
-                names.values().map(|file| file.size).max().unwrap_or(0)
-            }
-        };
-        upload.check_disk(largest.saturating_mul(copies))?;
-
         let import = async |index| -> Result<Hash, UploadError> {
             let path = upload.file_path(index);
             let store = &self.inner.store;

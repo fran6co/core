@@ -20,7 +20,7 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tunnet_common::upload::{MAX_UPLOAD_HEADER_BYTES, SendContent, SendFileRequest, UploadEntry};
 use uuid::Uuid;
 
-use super::disk::{DiskSpace, disk_space};
+use super::disk::{DiskClaim, DiskLedger, DiskSpace, NoRoom, disk_space};
 use super::inbox::{DaemonDir, InboxError, ProcessRights, Readers, prepare_private};
 use super::received_name::{NameRules, UnsafeName, check_received_name};
 use super::{SendManager, TransferRecord};
@@ -92,16 +92,11 @@ impl Default for Limits {
 }
 
 impl Limits {
-    /// Checks that `bytes` more fit on the disk of `dir`.
-    fn check_disk(&self, dir: &Path, bytes: u64) -> Result<(), UploadError> {
-        let space = (self.disk_space)(dir)
-            .context("read the free disk space")
-            .map_err(UploadError::Daemon)?;
+    /// The free space of the disk of `dir`, without the part to leave free.
+    fn usable_disk(&self, dir: &Path) -> std::io::Result<u64> {
+        let space = (self.disk_space)(dir)?;
         let spare = SPARE_DISK_BYTES.min(space.total / SPARE_DISK_FRACTION);
-        if space.available < bytes.saturating_add(spare) {
-            return Err(UploadError::DiskFull);
-        }
-        Ok(())
+        Ok(space.available.saturating_sub(spare))
     }
 }
 
@@ -110,6 +105,7 @@ pub struct UploadArea {
     rights: ProcessRights,
     pub(super) dir: DaemonDir,
     pub(super) slots: Arc<Semaphore>,
+    disk: Arc<DiskLedger>,
     pub(super) limits: Limits,
 }
 
@@ -130,6 +126,7 @@ impl UploadArea {
                 Readers::Administrators,
             ),
             slots: Arc::new(Semaphore::new(MAX_UPLOADS)),
+            disk: Arc::default(),
             limits: Limits::default(),
         }
     }
@@ -181,7 +178,16 @@ impl UploadArea {
         send.resolve_targets(&request.target)
             .map_err(UploadError::Target)?;
 
-        let mut upload = StagedUpload::create(&self.prepare_dir()?, self.limits, slot)?;
+        let (SendContent::File { size } | SendContent::Directory { size }) = request.content;
+        let needs = DiskNeeds {
+            arriving: size,
+            largest: 0,
+            // The one in the store, and in a Direct network the encrypted one.
+            copies: if send.content_key().is_some() { 2 } else { 1 },
+        };
+        let claim = DiskClaim::new(self.disk.clone());
+        let mut upload =
+            StagedUpload::create(&self.prepare_dir()?, self.limits, needs, claim, slot)?;
         match request.content {
             SendContent::File { size } => {
                 upload.receive_file(size, &mut body).await?;
@@ -201,6 +207,8 @@ impl UploadArea {
             }
         }
         body.expect_end().await?;
+        upload.needs.arriving = 0;
+        upload.claim_disk()?;
 
         // On its own task: an import that stops half-way leaves data in the store.
         let send = send.clone();
@@ -225,8 +233,29 @@ pub(super) struct StagedUpload {
     /// The files of a directory.
     pub(super) names: BTreeMap<EntryName, StagedFile>,
     names_bytes: usize,
+    needs: DiskNeeds,
+    /// Kept until the import has ended.
+    claim: DiskClaim,
     limits: Limits,
     slot: Option<OwnedSemaphorePermit>,
+}
+
+/// The disk space an upload has yet to use.
+#[derive(Debug, Clone, Copy)]
+struct DiskNeeds {
+    /// What is still to come, as announced.
+    arriving: u64,
+    /// The largest file. Files are imported one by one, and deleted here after.
+    largest: u64,
+    /// How often a file exists besides here while it is imported.
+    copies: u64,
+}
+
+impl DiskNeeds {
+    fn total(&self) -> u64 {
+        let importing = self.largest.saturating_mul(self.copies);
+        self.arriving.saturating_add(importing)
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -263,13 +292,17 @@ impl StagedUpload {
     fn create(
         uploads: &Path,
         limits: Limits,
+        needs: DiskNeeds,
+        claim: DiskClaim,
         slot: OwnedSemaphorePermit,
     ) -> Result<Self, UploadError> {
-        let upload = Self {
+        let mut upload = Self {
             dir: uploads.join(Uuid::new_v4().to_string()),
             file_count: 0,
             names: BTreeMap::new(),
             names_bytes: 0,
+            needs,
+            claim,
             limits,
             slot: Some(slot),
         };
@@ -277,6 +310,7 @@ impl StagedUpload {
         std::fs::create_dir(&upload.dir)
             .with_context(|| format!("create {}", upload.dir.display()))
             .map_err(UploadError::Daemon)?;
+        upload.claim_disk()?;
         Ok(upload)
     }
 
@@ -288,8 +322,13 @@ impl StagedUpload {
         self.dir.join(index.to_string())
     }
 
-    pub(super) fn check_disk(&self, bytes: u64) -> Result<(), UploadError> {
-        self.limits.check_disk(&self.dir, bytes)
+    /// Claims what is needed from now on, and checks that it still fits.
+    fn claim_disk(&mut self) -> Result<(), UploadError> {
+        self.claim
+            .change_to(self.needs.total(), || self.limits.usable_disk(&self.dir))
+            .context("read the free disk space")
+            .map_err(UploadError::Daemon)?
+            .map_err(|NoRoom| UploadError::DiskFull)
     }
 
     /// Names the next file.
@@ -321,7 +360,9 @@ impl StagedUpload {
         S: Stream<Item = Result<Bytes, E>> + Unpin,
         E: Display,
     {
-        self.check_disk(size)?;
+        self.needs.arriving = self.needs.arriving.max(size);
+        self.needs.largest = self.needs.largest.max(size);
+        self.claim_disk()?;
         let path = self.file_path(self.file_count);
         self.file_count += 1;
 
@@ -335,9 +376,11 @@ impl StagedUpload {
             let len = chunk.len() as u64;
             file.write_all(&chunk).await.map_err(UploadError::daemon)?;
             left -= len;
+            self.needs.arriving -= len;
+            self.claim.spend(len);
             unchecked += len;
             if unchecked >= DISK_CHECK_BYTES {
-                self.check_disk(left)?;
+                self.claim_disk()?;
                 unchecked = 0;
             }
         }
@@ -516,12 +559,12 @@ mod tests {
     #[test]
     fn a_small_disk_keeps_a_twentieth_and_a_large_one_a_gibibyte() {
         const GIB: u64 = 1 << 30;
-        let fits = |disk_space, bytes| {
+        let usable = |disk_space| {
             let limits = Limits {
                 disk_space,
                 ..Default::default()
             };
-            limits.check_disk(Path::new("/"), bytes).is_ok()
+            limits.usable_disk(Path::new("/")).unwrap()
         };
         let small = |_: &Path| {
             Ok(DiskSpace {
@@ -536,8 +579,7 @@ mod tests {
             })
         };
 
-        assert!(fits(small, 50) && !fits(small, 51));
-        assert!(fits(large, GIB) && !fits(large, GIB + 1));
-        assert!(!fits(large, u64::MAX));
+        assert_eq!(usable(small), 50);
+        assert_eq!(usable(large), GIB);
     }
 }
