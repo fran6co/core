@@ -141,7 +141,9 @@ fn revert_to_previous(host: &UpdateHost, pending: Option<&PendingUpdate>) -> Res
     #[cfg(windows)]
     let _ = tunnet_service::start(None);
     #[cfg(not(windows))]
-    let _ = host.restart_service(tunnet_service::RestartMode::Full);
+    if let Err(error) = host.restart_service() {
+        tracing::error!(?error, "could not restart into the restored version");
+    }
     Ok(())
 }
 

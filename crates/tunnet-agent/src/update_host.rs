@@ -7,7 +7,7 @@ use anyhow::Context;
 use anyhow::Result;
 use tunnet_core::StatePaths;
 #[cfg(not(windows))]
-use tunnet_service::{RestartMode, ServiceCommand, ServiceManager};
+use tunnet_service::{ServiceCommand, ServiceManager};
 
 pub(crate) struct UpdateHost {
     pub(crate) paths: StatePaths,
@@ -68,17 +68,13 @@ impl UpdateHost {
     }
 
     #[cfg(not(windows))]
-    pub(crate) fn restart_service(&self, mode: RestartMode) -> Result<()> {
+    pub(crate) fn restart_service(&self) -> Result<()> {
         let Some(manager) = self.service.manager() else {
             tracing::info!("service not installed; binaries updated in place");
             return Ok(());
         };
-        tracing::info!(?manager, ?mode, "restarting tunnet service");
-        let mut result = Ok(());
-        for command in tunnet_service::restart_commands(manager, mode) {
-            result = self.service.run(&command);
-        }
-        result
+        tracing::info!(?manager, "restarting tunnet service");
+        self.service.run(&tunnet_service::restart_command(manager))
     }
 }
 

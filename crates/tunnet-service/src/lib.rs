@@ -19,7 +19,7 @@ mod paths;
 mod win_service;
 
 pub use api_ready::wait_for_local_api;
-pub use manager::{RestartMode, ServiceCommand, ServiceManager, restart_commands};
+pub use manager::{ServiceCommand, ServiceManager, restart_command};
 pub use paths::{resolve_state_dir, system_state_dir, wipe_state_dir};
 
 #[cfg(windows)]
@@ -609,6 +609,7 @@ fn uninstall_systemd() -> anyhow::Result<()> {
     Ok(())
 }
 
+#[cfg(target_os = "macos")]
 fn launchd_plist_path() -> std::path::PathBuf {
     std::path::PathBuf::from(format!("/Library/LaunchDaemons/{LAUNCHD_LABEL}.plist"))
 }

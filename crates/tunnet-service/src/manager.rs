@@ -1,8 +1,13 @@
 //! Commands a running daemon gives the service manager that supervises it.
 
+use std::time::{Duration, Instant};
+
 use anyhow::Context;
 
-use crate::{LAUNCHD_LABEL, SERVICE_NAME, launchd_plist_path};
+use crate::{LAUNCHD_LABEL, SERVICE_NAME};
+
+/// How long a command may take before it is left to finish on its own.
+const COMMAND_WAIT: Duration = Duration::from_secs(5);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ServiceManager {
@@ -26,12 +31,6 @@ impl ServiceManager {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum RestartMode {
-    Graceful,
-    Full,
-}
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ServiceCommand {
     program: &'static str,
@@ -46,12 +45,24 @@ impl ServiceCommand {
         }
     }
 
+    /// Fails if the manager refuses the command.
+    ///
+    /// A restart may not return before the calling daemon has stopped, and the
+    /// daemon cannot stop while it waits here. So the wait is bounded, and a
+    /// command still running after it counts as accepted.
     pub fn run(&self) -> anyhow::Result<()> {
-        let status = std::process::Command::new(self.program)
+        let mut child = std::process::Command::new(self.program)
             .args(&self.args)
-            .status()
+            .spawn()
             .with_context(|| format!("run `{self}`"))?;
-        anyhow::ensure!(status.success(), "`{self}` failed ({status})");
+        let deadline = Instant::now() + COMMAND_WAIT;
+        while Instant::now() < deadline {
+            if let Some(status) = child.try_wait()? {
+                anyhow::ensure!(status.success(), "`{self}` failed ({status})");
+                return Ok(());
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
         Ok(())
     }
 }
@@ -62,22 +73,34 @@ impl std::fmt::Display for ServiceCommand {
     }
 }
 
-/// Commands that restart the service, to be run in order.
-pub fn restart_commands(manager: ServiceManager, mode: RestartMode) -> Vec<ServiceCommand> {
-    match (manager, mode) {
-        (ServiceManager::Systemd, RestartMode::Graceful) => {
-            vec![ServiceCommand::new("systemctl", ["reload", SERVICE_NAME])]
+/// The command that replaces the running daemon with the installed one.
+///
+/// It is a single command because the daemon gives it to its own manager: the
+/// stop can end the daemon before it could ask for the start.
+pub fn restart_command(manager: ServiceManager) -> ServiceCommand {
+    match manager {
+        ServiceManager::Systemd => {
+            ServiceCommand::new("systemctl", ["--no-block", "restart", SERVICE_NAME])
         }
-        (ServiceManager::Systemd, RestartMode::Full) => vec![
-            ServiceCommand::new("systemctl", ["stop", SERVICE_NAME]),
-            ServiceCommand::new("systemctl", ["start", SERVICE_NAME]),
-        ],
-        (ServiceManager::Launchd, _) => {
-            let plist = launchd_plist_path().display().to_string();
-            vec![
-                ServiceCommand::new("launchctl", ["bootout", &format!("system/{LAUNCHD_LABEL}")]),
-                ServiceCommand::new("launchctl", ["bootstrap", "system", &plist]),
-            ]
-        }
+        ServiceManager::Launchd => ServiceCommand::new(
+            "launchctl",
+            ["kickstart", "-k", &format!("system/{LAUNCHD_LABEL}")],
+        ),
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_refused_command_is_an_error() {
+        assert!(ServiceCommand::new("true", []).run().is_ok());
+        assert!(ServiceCommand::new("false", []).run().is_err());
+        assert!(
+            ServiceCommand::new("tunnet-no-such-program", [])
+                .run()
+                .is_err()
+        );
     }
 }

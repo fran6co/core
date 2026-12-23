@@ -358,7 +358,7 @@ fn activate_verified(host: &UpdateHost, manifest: &CoreManifest) -> anyhow::Resu
         }
         #[cfg(not(windows))]
         {
-            host.restart_service(tunnet_service::RestartMode::Graceful)
+            host.restart_service()
         }
     })();
     if let Err(error) = activate {
