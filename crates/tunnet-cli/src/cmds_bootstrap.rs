@@ -57,7 +57,6 @@ pub async fn run_reset(args: ResetArgs, state_dir: Option<&str>) -> anyhow::Resu
         if !dir.exists() {
             continue;
         }
-        // Preserve `bin/` (staged service binaries under %ProgramData%\tunnet\bin).
         tunnet_service::wipe_state_dir(dir).with_context(|| format!("wipe {}", dir.display()))?;
         println!("Wiped {}", dir.display());
         wiped_any = true;

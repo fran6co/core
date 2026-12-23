@@ -163,7 +163,8 @@ pub fn stage_daemon_exe(state_dir: Option<&str>) -> anyhow::Result<PathBuf> {
     Ok(dest)
 }
 
-/// Wipe enrollment/config state under `dir`, preserving `bin/` (staged service binaries).
+/// Wipe enrollment/config state under `dir`, preserving `bin/` (staged service
+/// binaries) and the default inbox of a privileged daemon.
 pub fn wipe_state_dir(dir: &Path) -> anyhow::Result<()> {
     if !dir.exists() {
         return Ok(());
@@ -173,7 +174,8 @@ pub fn wipe_state_dir(dir: &Path) -> anyhow::Result<()> {
     {
         let entry = entry.map_err(|e| anyhow::anyhow!("read {}: {e}", dir.display()))?;
         let path = entry.path();
-        if entry.file_name() == "bin" {
+        let name = entry.file_name();
+        if name == "bin" || name == tunnet_common::send::INBOX_DIR_NAME {
             continue;
         }
         if path.is_dir() {
