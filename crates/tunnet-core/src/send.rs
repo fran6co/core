@@ -144,13 +144,14 @@ impl SendManager {
         routes: RoutingTable,
         acl: AclEngine,
         self_endpoint_id: String,
+        config: SendConfig,
     ) -> anyhow::Result<Self> {
         std::fs::create_dir_all(&blobs_dir)
             .with_context(|| format!("mkdir blobs {}", blobs_dir.display()))?;
         let store = FsStore::load(&blobs_dir)
             .await
             .map_err(|e| anyhow::anyhow!("open FsStore: {e}"))?;
-        Self::from_store(store, pool, routes, acl, self_endpoint_id).await
+        Self::from_store(store, pool, routes, acl, self_endpoint_id, config).await
     }
 
     pub async fn from_store(
@@ -159,7 +160,9 @@ impl SendManager {
         routes: RoutingTable,
         acl: AclEngine,
         self_endpoint_id: String,
+        config: SendConfig,
     ) -> anyhow::Result<Self> {
+        std::fs::create_dir_all(&config.inbox_path).ok();
         let blobs = BlobsProtocol::new(store.as_ref(), None);
         let transport = TransportAuth::managed(&routes);
         let mgr = Self {
@@ -172,7 +175,7 @@ impl SendManager {
                 transport: Mutex::new(transport),
                 self_endpoint_id,
                 content_key: Mutex::new(None),
-                config: Mutex::new(SendConfig::default()),
+                config: Mutex::new(config),
                 transfers: Mutex::new(HashMap::new()),
                 retained_tags: Mutex::new(Vec::new()),
                 pending: Mutex::new(HashMap::new()),
@@ -180,8 +183,6 @@ impl SendManager {
                 events_tx: Mutex::new(None),
             }),
         };
-        let cfg = mgr.config();
-        std::fs::create_dir_all(&cfg.inbox_path).ok();
         let weak = mgr.clone();
         tokio::spawn(async move {
             loop {

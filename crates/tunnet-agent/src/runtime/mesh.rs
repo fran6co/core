@@ -15,7 +15,7 @@ use tunnet_core::direct::DiscoveryOptions;
 use tunnet_core::direct::build_auth_server_context;
 #[cfg(feature = "local-api")]
 use tunnet_core::local_api::LocalApiState;
-use tunnet_core::{CoreNode, CoreNodeConfig};
+use tunnet_core::{CoreNode, CoreNodeConfig, SendConfig};
 use uuid::Uuid;
 
 use crate::accept::AcceptDeps;
@@ -180,6 +180,7 @@ pub(crate) async fn start_mesh(
             } || args.keep_alive,
             effective_config: Some(config_store.clone()),
             direct_relay,
+            send: SendConfig::default(),
         },
     )
     .await?;

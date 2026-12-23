@@ -43,7 +43,7 @@ use crate::identity::AgentIdentity;
 use crate::iroh_pool::ConnPool;
 use crate::routing::RoutingTable;
 #[cfg(feature = "send")]
-use crate::send::SendManager;
+use crate::send::{SendConfig, SendManager};
 #[cfg(feature = "serve")]
 use crate::serve::ServeManager;
 #[cfg(feature = "direct")]
@@ -99,6 +99,8 @@ pub struct CoreNodeConfig {
     /// relay config at bootstrap.
     #[cfg(feature = "direct")]
     pub direct_relay: crate::direct::DirectRelayInput,
+    #[cfg(feature = "send")]
+    pub send: SendConfig,
 }
 
 impl Default for CoreNodeConfig {
@@ -117,6 +119,8 @@ impl Default for CoreNodeConfig {
             effective_config: None,
             #[cfg(feature = "direct")]
             direct_relay: Default::default(),
+            #[cfg(feature = "send")]
+            send: SendConfig::default(),
         }
     }
 }
@@ -462,6 +466,7 @@ impl CoreNode {
             routes.clone(),
             acl.clone(),
             my_id_hex.clone(),
+            cfg.send.clone(),
         )
         .await
         .context("open send manager")?;
@@ -690,6 +695,7 @@ impl CoreNode {
                 routes.clone(),
                 acl.clone(),
                 my_id_hex.clone(),
+                cfg.send.clone(),
             )
             .await
             .context("open send manager")?;

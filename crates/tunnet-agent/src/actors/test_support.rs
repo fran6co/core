@@ -42,6 +42,10 @@ pub async fn test_node() -> (tunnet_core::CoreNode, tempfile::TempDir) {
         routes.clone(),
         acl.clone(),
         identity.endpoint_id_hex(),
+        tunnet_core::SendConfig {
+            inbox_path: tmp.path().join("inbox"),
+            ..Default::default()
+        },
     )
     .await
     .expect("open send manager");
@@ -86,7 +90,11 @@ pub fn test_metrics() -> AgentMetrics {
 #[tokio::test]
 async fn test_node_leaves_the_real_inbox_alone() {
     let real_inbox = tunnet_core::SendConfig::default().inbox_path;
-    let modified = || std::fs::metadata(&real_inbox).and_then(|m| m.modified()).ok();
+    let modified = || {
+        std::fs::metadata(&real_inbox)
+            .and_then(|m| m.modified())
+            .ok()
+    };
     let before = modified();
 
     let (_node, _tmp) = test_node().await;
