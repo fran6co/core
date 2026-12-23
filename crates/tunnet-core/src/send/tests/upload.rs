@@ -589,13 +589,29 @@ async fn data_after_the_end_fails_the_upload() {
 async fn uploads_of_an_earlier_run_are_removed_at_start() {
     let tmp = tempfile::tempdir().unwrap();
     let paths = StatePaths::from_dir(tmp.path().to_path_buf());
-    let left = paths.uploads_dir().join("left");
+    let uuid = Uuid::new_v4();
+    let left = paths.uploads_dir().join(uuid.to_string());
     std::fs::create_dir_all(&left).unwrap();
     std::fs::write(left.join("0"), "secret").unwrap();
+    // None of these has a name that the daemon gives to an upload.
+    let kept = ["notes".to_string(), uuid.simple().to_string()];
+    for name in &kept {
+        std::fs::create_dir(paths.uploads_dir().join(name)).unwrap();
+    }
+    let file = Uuid::new_v4().to_string();
+    std::fs::write(paths.uploads_dir().join(&file), "mine").unwrap();
 
     UploadArea::open(&paths, ProcessRights::Ordinary);
 
-    assert!(names_in(&paths.uploads_dir()).is_empty());
+    let mut left = names_in(&paths.uploads_dir());
+    left.sort();
+    let mut kept: Vec<_> = kept
+        .into_iter()
+        .chain([file])
+        .map(std::ffi::OsString::from)
+        .collect();
+    kept.sort();
+    assert_eq!(left, kept);
 }
 
 /// Shows the uploads directory as alice's, and all else as root's.
@@ -618,7 +634,9 @@ async fn a_privileged_daemon_takes_uploads_in_a_directory_only_it_can_open() {
     let uploads = Uploads::spawn_with(|paths| {
         std::fs::create_dir(paths.uploads_dir()).unwrap();
         set_mode(&paths.uploads_dir(), 0o755);
-        std::fs::write(paths.uploads_dir().join("left"), "secret").unwrap();
+        let left = paths.uploads_dir().join(Uuid::new_v4().to_string());
+        std::fs::create_dir(&left).unwrap();
+        std::fs::write(left.join("0"), "secret").unwrap();
         UploadArea::open_as_root(paths, inbox::look_as_root)
     })
     .await;
