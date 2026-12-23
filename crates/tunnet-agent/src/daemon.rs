@@ -481,6 +481,10 @@ mod update_tests {
                 metrics_bind: "127.0.0.1:0".into(),
                 no_mdns: true,
                 no_encrypt_state: true,
+                send: tunnet_core::SendConfig {
+                    inbox_path: install.paths().root().join("inbox"),
+                    ..Default::default()
+                },
                 ..AgentConfig::new(install.paths().root())
                     .with_hostname("updated")
                     .with_data_plane(DataPlaneMode::Disabled)
