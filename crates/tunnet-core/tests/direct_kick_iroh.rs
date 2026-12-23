@@ -4,10 +4,12 @@
 
 use std::collections::{HashMap, HashSet};
 use std::net::Ipv4Addr;
+use std::pin::pin;
 use std::sync::Arc;
 use std::time::Duration;
 
 use ed25519_dalek::SigningKey;
+use futures_util::{StreamExt, poll};
 use iroh::Endpoint;
 use iroh::address_lookup::memory::MemoryLookup;
 use iroh::endpoint::Connection;
@@ -1424,6 +1426,59 @@ async fn records_left_behind_by_a_removal_do_not_crowd_out_hostile_entries() {
     assert!(!warnings.mentioning("key=revocations/x").is_empty());
 }
 
+/// The content of every record written by the coordinator.
+async fn signed_records(net: &SharedDocument) -> Vec<iroh_blobs::Hash> {
+    let docs = net.coord.docs.docs_protocol();
+    let author = docs.author_default().await.unwrap();
+    let entries = net
+        .doc
+        .get_many(Query::author(author).key_prefix("peers/"))
+        .await
+        .unwrap();
+    entries
+        .map(|entry| entry.unwrap().content_hash())
+        .collect()
+        .await
+}
+
+#[tokio::test]
+async fn an_admission_during_a_removal_is_valid_after_it() {
+    let net = SharedDocument::new().await;
+    let docs = &net.coord.docs;
+    let carol = member_at(&net.genesis, "carol", 3);
+
+    // Stopped once it has chosen whom to sign a new record for.
+    let before = signed_records(&net).await;
+    let mut removal = pin!(docs.kick_peer(&net.alice.endpoint_id));
+    while signed_records(&net).await == before {
+        assert!(poll!(&mut removal).is_pending());
+    }
+    assert_eq!(docs.network_epoch(), 0);
+    let mut admission = pin!(docs.publish_admission(carol.clone()));
+    assert!(poll!(&mut admission).is_pending());
+    let (removed, admission) = tokio::join!(removal, admission);
+    removed.unwrap();
+    let admission = admission.unwrap();
+
+    docs.rebuild_from_doc().await.unwrap();
+    assert_eq!(docs.network_epoch(), 1);
+    assert!(member_ids(&net.coord).contains(&carol.endpoint_id));
+    assert_eq!(admission.network_grant.network_epoch, 1);
+}
+
+#[tokio::test]
+async fn an_admission_does_not_bring_back_someone_removed() {
+    let net = SharedDocument::new().await;
+    let docs = &net.coord.docs;
+    docs.kick_peer(&net.alice.endpoint_id).await.unwrap();
+
+    // As one decided on before the removal would.
+    let admitted = docs.publish_admission(net.alice.clone()).await;
+
+    assert!(!member_ids(&net.coord).contains(&net.alice.endpoint_id));
+    assert!(admitted.is_err(), "a removed endpoint was given a grant");
+}
+
 /// What a node holds between learning of an entry and downloading its content.
 async fn announce_without_content(doc: &Doc, author: AuthorId, key: String) {
     let hash = iroh_blobs::Hash::new(format!("not arrived: {key}"));
@@ -1767,7 +1822,7 @@ async fn a_damaged_record_of_a_left_out_member_still_counts() {
 async fn a_node_that_stops_being_a_member_while_publishing_its_ssh_key_keeps_running() {
     let net = SharedDocument::new().await;
     let docs = &net.coord.docs;
-    let mut publishing = std::pin::pin!(docs.set_ssh_host_key("ssh-ed25519 AAAA"));
+    let mut publishing = pin!(docs.set_ssh_host_key("ssh-ed25519 AAAA"));
     tokio::select! {
         biased;
         _ = &mut publishing => panic!("published without waiting for the document"),
