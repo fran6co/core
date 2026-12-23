@@ -12,11 +12,11 @@ use windows::Win32::Storage::FileSystem::{
 };
 
 use super::{
-    Administrators, Before, CLIENT_DIRS, Distrust, Entry, Grant, Kind, Protection, Readers,
-    SET_ASIDE_DIR, SetAside, access, is_examined_inside, readers, sddl, state_dir_access,
+    Administrators, Before, CLIENT_DIRS, Distrust, Entry, GUARD_PREFIX, Grant, Kind, Protection,
+    Readers, SET_ASIDE_DIR, SetAside, access, is_examined_inside, readers, sddl, state_dir_access,
 };
 use crate::windows_security::{
-    BackupRights, SecurityDescriptor, administrators, look_at, open_itself,
+    BackupRights, SecurityDescriptor, administrators, look_at, open_itself, real_path,
 };
 
 /// Why the state directory cannot be used.
@@ -102,10 +102,15 @@ pub fn may_use(dir: &Path, name: &str) -> bool {
 /// A state directory that ordinary accounts cannot add to any more.
 ///
 /// From then on, a name in it can only be made to lead elsewhere by an
-/// administrator. That holds for accounts that have opened the directory before
-/// too: Windows checks the access list again whenever something is added. So
-/// what was looked at through a path is still what is moved through it. The
-/// owner of an entry could at most move it out of the state directory.
+/// administrator, so what was looked at through a path is still what is changed
+/// or moved through it. That holds for accounts that have opened a directory
+/// before, too:
+/// - Windows checks the access list again whenever something is added.
+/// - It does not when an open directory is turned into a junction, but that
+///   needs an empty one. So each directory gets a permanent entry before it is
+///   closed.
+///
+/// The owner of an entry could at most move it out of the state directory.
 struct StateDir {
     root: PathBuf,
     /// Nobody can rename the directory while this is open.
@@ -155,7 +160,18 @@ impl StateDir {
             return Err(ProtectError::NotADirectory(root));
         }
         let protection = entry.protection(&administrators);
-        close(&file, &entry, &state_dir_access(protection)).map_err(error())?;
+        if !close_dir(
+            &root,
+            &file,
+            &entry,
+            &state_dir_access(protection),
+            Readers::Administrators,
+        )
+        .map_err(error())?
+        {
+            let why = Distrust::Link;
+            return Err(ProtectError::Distrusted { dir: root, why });
+        }
         Ok(Self {
             root,
             file,
@@ -207,8 +223,18 @@ impl StateDir {
                 self.move_away(relative, why)?;
                 continue;
             }
-            close(&file, &entry, &access(readers(&relative), entry.kind))
-                .map_err(ProtectError::io(&path))?;
+            let readers = readers(&relative);
+            let wanted = access(readers, entry.kind);
+            let closed = if entry.kind == Kind::Directory {
+                close_dir(&path, &file, &entry, &wanted, readers)
+            } else {
+                close(&file, &entry, &wanted).map(|()| true)
+            };
+            if !closed.map_err(ProtectError::io(&path))? {
+                drop(file);
+                self.move_away(relative, Distrust::Link)?;
+                continue;
+            }
             if entry.kind == Kind::Directory && is_examined_inside(&relative) {
                 match names_in(&self.root, &relative) {
                     Err(error) if error.kind() == io::ErrorKind::NotFound => {}
@@ -276,6 +302,35 @@ fn names_in(root: &Path, relative: &Path) -> io::Result<Vec<PathBuf>> {
     std::fs::read_dir(root.join(relative))?
         .map(|entry| Ok(relative.join(entry?.file_name())))
         .collect()
+}
+
+/// Closes a directory, and makes sure that it always has an entry. `readers` may
+/// read that. Returns `false` if the directory leads elsewhere, or did just now.
+fn close_dir(
+    path: &Path,
+    file: &File,
+    entry: &Entry,
+    wanted: &[Grant],
+    readers: Readers,
+) -> io::Result<bool> {
+    // Whoever made it closed may have opened it, but nobody else has.
+    if entry.is_closed_with(wanted) {
+        return Ok(true);
+    }
+    let name = format!("{GUARD_PREFIX}{}", Uuid::new_v4());
+    let guard = path.join(&name);
+    let is_in_there = descriptor(&access(readers, Kind::Directory))?
+        .create_dir(&guard)
+        .and_then(|_| open_itself(&guard, Default::default()))
+        // Through a link, it was made elsewhere.
+        .and_then(|guard| Ok(real_path(&guard)? == real_path(file)?.join(&name)));
+    match is_in_there {
+        Ok(true) => close(file, entry, wanted).map(|()| true),
+        Ok(false) => Ok(false),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(_) if look_at(file)?.kind == Kind::Link => Ok(false),
+        Err(error) => Err(error),
+    }
 }
 
 fn close(file: &File, entry: &Entry, wanted: &[Grant]) -> io::Result<()> {

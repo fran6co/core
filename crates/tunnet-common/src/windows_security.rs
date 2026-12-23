@@ -1,12 +1,12 @@
 //! Owners and access lists of files and directories.
 
-use std::ffi::OsStr;
+use std::ffi::{OsStr, OsString};
 use std::fs::{File, OpenOptions};
 use std::io;
-use std::os::windows::ffi::OsStrExt;
+use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::os::windows::fs::OpenOptionsExt;
 use std::os::windows::io::{AsRawHandle, FromRawHandle};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use windows::Win32::Foundation::{
     ERROR_ALREADY_EXISTS, ERROR_NOT_ALL_ASSIGNED, GetLastError, HANDLE, HLOCAL,
@@ -29,8 +29,8 @@ use windows::Win32::Security::{
 use windows::Win32::Storage::FileSystem::{
     BY_HANDLE_FILE_INFORMATION, CreateDirectoryW, FILE_ACCESS_RIGHTS, FILE_FLAG_BACKUP_SEMANTICS,
     FILE_FLAG_OPEN_REPARSE_POINT, FILE_FLAGS_AND_ATTRIBUTES, FILE_READ_ATTRIBUTES,
-    FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, GetFileInformationByHandle, READ_CONTROL,
-    ReOpenFile, WRITE_DAC, WRITE_OWNER,
+    FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, GetFileInformationByHandle,
+    GetFinalPathNameByHandleW, READ_CONTROL, ReOpenFile, VOLUME_NAME_NT, WRITE_DAC, WRITE_OWNER,
 };
 use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
 use windows::core::{Error, Owned, PCWSTR, PWSTR};
@@ -141,6 +141,24 @@ unsafe fn grants(access_list: *const ACL) -> io::Result<Option<Vec<Grant>>> {
         }
     }
     Ok(Some(grants))
+}
+
+/// Where an open file or directory really is, whatever path led to it.
+pub fn real_path(file: &File) -> io::Result<PathBuf> {
+    let mut path = vec![0; 1024];
+    loop {
+        // SAFETY: the handle is open.
+        let length = unsafe {
+            GetFinalPathNameByHandleW(HANDLE(file.as_raw_handle()), &mut path, VOLUME_NAME_NT)
+        } as usize;
+        if length == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        if length < path.len() {
+            return Ok(OsString::from_wide(&path[..length]).into());
+        }
+        path.resize(length + 1, 0);
+    }
 }
 
 /// Lets everyone read an open file, and only administrators change it.
