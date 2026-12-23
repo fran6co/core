@@ -5,8 +5,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use kameo::actor::Spawn;
-use russh::ChannelMsg;
-use russh::client::{AuthResult, Handle};
+use rstest::rstest;
+use russh::client::{AuthResult, Handle, Msg};
+use russh::{Channel, ChannelMsg};
 use tokio::io::AsyncReadExt;
 use tunnet_common::policy::PolicyBundle;
 use tunnet_common::{DnsConfig, PeerEntry};
@@ -133,6 +134,62 @@ async fn a_server_started_after_another_on_its_address_serves_by_its_own_rules()
     }
 }
 
+/// Runs `command`, which prints its process id first. Returns that id.
+async fn run(client: &Handle<Client>, command: &str) -> (Channel<Msg>, String) {
+    let mut shell = client.channel_open_session().await.unwrap();
+    shell.exec(true, command).await.unwrap();
+    let mut output = Vec::new();
+    while !output.contains(&b'\n') {
+        match shell.wait().await.expect("the shell runs") {
+            ChannelMsg::Data { data } => output.extend_from_slice(&data),
+            _ => continue,
+        }
+    }
+    let output = String::from_utf8(output).unwrap();
+    let pid = output.lines().next().unwrap().trim().to_string();
+    assert!(is_there(&pid), "{pid:?}");
+    (shell, pid)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum End {
+    ClientLeaves,
+    ServerStops,
+}
+
+/// Nobody reads what it prints, so that its output waits for the client when
+/// the connection ends. It ignores that its terminal is gone, but ends with
+/// this test in case the server leaves it behind.
+#[rstest]
+#[case::the_client_leaves(Ipv4Addr::new(127, 0, 0, 4), End::ClientLeaves)]
+#[case::the_server_stops(Ipv4Addr::new(127, 0, 0, 5), End::ServerStops)]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_shell_that_is_printing_ends_with_its_connection(
+    #[case] address: Ipv4Addr,
+    #[case] end: End,
+) {
+    let mesh = Mesh::on(address).await;
+    let server = mesh.start(true, USER).await.unwrap();
+    let (client, _) = mesh.log_in().await;
+    let command = "trap '' HUP; echo $$; while kill -0 $PPID; do echo more; done";
+    let (_unread, pid) = run(&client, command).await;
+
+    if end == End::ClientLeaves {
+        drop((client, _unread));
+        let ended = async {
+            while is_there(&pid) {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        };
+        let ended = tokio::time::timeout(PATIENCE, ended).await;
+        ended.expect("the shell outlived its connection");
+        server.stop().await;
+    } else {
+        server.stop().await;
+        assert!(!is_there(&pid), "the shell outlived the server");
+    }
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn nobody_is_connected_to_a_server_that_has_stopped() {
     let mesh = Mesh::on(Ipv4Addr::new(127, 0, 0, 2)).await;
@@ -143,17 +200,7 @@ async fn nobody_is_connected_to_a_server_that_has_stopped() {
     let mut greeting = [0; 4];
     silent.read_exact(&mut greeting).await.unwrap();
     let (client, _) = mesh.log_in().await;
-    let mut shell = client.channel_open_session().await.unwrap();
-    shell.exec(true, "echo $$; read line").await.unwrap();
-    let mut output = Vec::new();
-    while !output.contains(&b'\n') {
-        match shell.wait().await.expect("the shell runs") {
-            ChannelMsg::Data { data } => output.extend_from_slice(&data),
-            _ => continue,
-        }
-    }
-    let pid = String::from_utf8(output).unwrap().trim().to_string();
-    assert!(is_there(&pid), "{pid:?}");
+    let (mut shell, pid) = run(&client, "echo $$; read line").await;
 
     server.stop().await;
 
