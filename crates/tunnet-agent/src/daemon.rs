@@ -1,9 +1,13 @@
 //! Daemon entry (`tunnetd`) - run args and agent lifecycle.
 
+use std::sync::Arc;
+
 use anyhow::Context;
 use clap::Parser;
-use tunnet_core::StatePaths;
+use tokio::sync::Notify;
+use tunnet_core::{PersistedState, StatePaths};
 
+use crate::auto_update::PendingCheck;
 use crate::runtime::{AgentConfig, AgentRuntime};
 use crate::update_host::UpdateHost;
 
@@ -151,14 +155,51 @@ pub async fn run_with_shutdown(
     run_daemon(config, UpdateHost::current(paths)?, shutdown, on_ready).await
 }
 
+/// Runs the agent, under the health check of a pending update if there is one.
 async fn run_daemon(
-    mut config: AgentConfig,
+    config: AgentConfig,
     host: UpdateHost,
     shutdown: Option<tokio_util::sync::CancellationToken>,
-    mut on_ready: Option<tokio::sync::oneshot::Sender<()>>,
+    on_ready: Option<tokio::sync::oneshot::Sender<()>>,
 ) -> anyhow::Result<()> {
-    let paths = host.paths.clone();
-    config.update_host = Some(std::sync::Arc::new(host));
+    let check = crate::auto_update::check_pending(&host).unwrap_or_else(|error| {
+        tracing::warn!(?error, "auto-update pending check failed");
+        PendingCheck::NothingPending
+    });
+    let paths = host.paths;
+    let loaded = Arc::new(Notify::new());
+    let agent = run_agent(config, paths.clone(), shutdown, on_ready, loaded.clone());
+    match check {
+        PendingCheck::NothingPending => agent.await,
+        PendingCheck::RolledBack => {
+            anyhow::bail!("this version of Tunnet was rolled back; the previous one is installed")
+        }
+        PendingCheck::OnTrial(trial) => {
+            // The runtime treats unreadable state as belonging to no network.
+            PersistedState::try_load(&paths).context("read network state")?;
+            // A task of its own, so that a load that blocks its thread cannot
+            // keep the trial from ending.
+            let mut agent = tokio::spawn(agent);
+            tokio::select! {
+                result = &mut agent => result.context("agent task")?,
+                failure = trial.failure(&loaded) => {
+                    agent.abort();
+                    Err(failure)
+                }
+            }
+        }
+    }
+}
+
+/// Notifies `loaded` once the Local API answers and the network, if this
+/// daemon belongs to one, is up.
+async fn run_agent(
+    config: AgentConfig,
+    paths: StatePaths,
+    shutdown: Option<tokio_util::sync::CancellationToken>,
+    mut on_ready: Option<tokio::sync::oneshot::Sender<()>>,
+    loaded: Arc<Notify>,
+) -> anyhow::Result<()> {
     let runtime = AgentRuntime::start(config, shutdown.clone()).await?;
     let handle = runtime.handle();
 
@@ -178,6 +219,7 @@ async fn run_daemon(
     )
     .await
     .context("start Local Management API")?;
+    loaded.notify_one();
     if let Some(tx) = on_ready.take() {
         let _ = tx.send(());
     }
@@ -212,7 +254,6 @@ fn agent_config(args: RunArgs, paths: &StatePaths) -> AgentConfig {
         keep_alive: args.keep_alive,
         no_encrypt_state: args.no_encrypt_state,
         data_plane: crate::runtime::DataPlaneMode::Enabled,
-        update_host: None,
     }
 }
 

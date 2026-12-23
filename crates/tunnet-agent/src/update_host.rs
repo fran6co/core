@@ -41,14 +41,6 @@ impl ServiceControl for InstalledService {
     }
 }
 
-impl std::fmt::Debug for UpdateHost {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("UpdateHost")
-            .field("install_dir", &self.install_dir)
-            .finish_non_exhaustive()
-    }
-}
-
 impl UpdateHost {
     /// The installation the running executable belongs to.
     pub(crate) fn current(paths: StatePaths) -> Result<Self> {
