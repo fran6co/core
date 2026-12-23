@@ -408,6 +408,54 @@ async fn opening_a_manager_uses_the_given_inbox_and_leaves_the_real_one_alone() 
     assert_eq!(modified(), before, "touched {}", real_inbox.display());
 }
 
+/// A place for the blob store of a node, where an interrupted import left files.
+fn blobs_with_leftovers() -> tempfile::TempDir {
+    let tmp = tempfile::tempdir().unwrap();
+    let temp = tmp.path().join("blobs/temp");
+    std::fs::create_dir_all(temp.join("directory")).unwrap();
+    std::fs::write(temp.join("1.temp"), "half").unwrap();
+    std::fs::write(temp.join("directory/kept"), "").unwrap();
+    tmp
+}
+
+#[tokio::test]
+async fn half_imported_files_are_removed_at_start() {
+    let tmp = blobs_with_leftovers();
+    let temp = tmp.path().join("blobs/temp");
+    let elsewhere = tmp.path().join("elsewhere");
+    std::fs::write(&elsewhere, "mine").unwrap();
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(&elsewhere, temp.join("2.temp")).unwrap();
+    let policy = ordinary(&StatePaths::from_dir(tmp.path().join("state")));
+    let inbox = Some(tmp.path().join("inbox"));
+
+    let node = Node::open(&MemoryLookup::new(), Serving::Normally, policy, tmp, inbox).await;
+
+    let mut left = std::fs::read_dir(&temp).unwrap();
+    assert_eq!(left.next().unwrap().unwrap().file_name(), "directory");
+    assert!(left.next().is_none());
+    assert!(temp.join("directory/kept").exists());
+    assert_eq!(std::fs::read_to_string(&elsewhere).unwrap(), "mine");
+    drop(node);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_link_in_place_of_the_temporary_files_is_not_followed() {
+    let tmp = blobs_with_leftovers();
+    let temp = tmp.path().join("blobs/temp");
+    let elsewhere = tmp.path().join("elsewhere");
+    std::fs::rename(&temp, &elsewhere).unwrap();
+    std::os::unix::fs::symlink(&elsewhere, &temp).unwrap();
+    let policy = ordinary(&StatePaths::from_dir(tmp.path().join("state")));
+    let inbox = Some(tmp.path().join("inbox"));
+
+    let node = Node::open(&MemoryLookup::new(), Serving::Normally, policy, tmp, inbox).await;
+
+    assert!(elsewhere.join("1.temp").exists());
+    drop(node);
+}
+
 #[tokio::test]
 async fn a_directory_with_a_parent_name_is_refused_before_anything_is_written() {
     let node = Node::spawn(&MemoryLookup::new()).await;

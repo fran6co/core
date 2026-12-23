@@ -352,3 +352,15 @@ async fn both_routers_see_the_chosen_caller(
 
     assert_eq!(lifecycle, [true, false]);
 }
+
+#[tokio::test]
+async fn a_direct_node_removes_half_imported_files_at_start() {
+    let dir = tempfile::tempdir().unwrap();
+    let temp = dir.path().join("state/blobs/temp");
+    std::fs::create_dir_all(&temp).unwrap();
+    std::fs::write(temp.join("1.temp"), "half").unwrap();
+
+    let _node = coordinator_node(&dir, ProcessRights::Ordinary).await;
+
+    assert!(!temp.join("1.temp").exists());
+}
