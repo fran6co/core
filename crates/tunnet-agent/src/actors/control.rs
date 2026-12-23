@@ -1079,4 +1079,160 @@ mod tests {
         control.stop_gracefully().await.unwrap();
         control.wait_for_shutdown().await;
     }
+
+    /// A member that offers files and never serves them.
+    struct SilentSender {
+        endpoint: iroh::Endpoint,
+        offers: Vec<(iroh::endpoint::SendStream, iroh::endpoint::RecvStream)>,
+        receiver: iroh::protocol::Router,
+        _silence: tokio_util::task::AbortOnDropHandle<()>,
+    }
+
+    impl SilentSender {
+        async fn join(node: &CoreNode) -> Self {
+            let endpoint = iroh::Endpoint::builder(iroh::endpoint::presets::Minimal)
+                .alpns(vec![iroh_blobs::ALPN.to_vec()])
+                .bind()
+                .await
+                .unwrap();
+            let listening = endpoint.clone();
+            let silence = tokio::spawn(async move {
+                let mut held = Vec::new();
+                while let Some(incoming) = listening.accept().await {
+                    held.push(incoming.await);
+                }
+            });
+            let known = iroh::address_lookup::memory::MemoryLookup::new();
+            known.add_endpoint_info(endpoint.addr());
+            node.endpoint.address_lookup().unwrap().add(known);
+            node.routes.replace_network(
+                Uuid::nil(),
+                &[tunnet_common::PeerEntry {
+                    ip: "10.9.0.2".parse().unwrap(),
+                    endpoint_id: endpoint.id().to_string(),
+                    hostname: "sender".into(),
+                    tags: vec![],
+                    ssh_host_key: None,
+                }],
+                &tunnet_common::DnsConfig::default(),
+                "test",
+                &node.endpoint_id_hex(),
+                1,
+            );
+            let offers = crate::accept::SendOfferHandler {
+                send: node.send.clone(),
+            };
+            Self {
+                endpoint,
+                offers: Vec::new(),
+                receiver: iroh::protocol::Router::builder(node.endpoint.clone())
+                    .accept(tunnet_common::SEND_ALPN, offers)
+                    .spawn(),
+                _silence: tokio_util::task::AbortOnDropHandle::new(silence),
+            }
+        }
+
+        async fn offer(&mut self, transfer_id: &str) {
+            use tunnet_common::send::{SendBlobFormat, SendWireMsg, TransferOffer};
+
+            let receiver = self.receiver.endpoint();
+            let sockets = receiver.bound_sockets();
+            let port = sockets.iter().find(|s| s.is_ipv4()).unwrap().port();
+            let address = iroh::EndpointAddr::new(receiver.id())
+                .with_ip_addr((std::net::Ipv4Addr::LOCALHOST, port).into());
+            let conn = self
+                .endpoint
+                .connect(address, tunnet_common::SEND_ALPN)
+                .await
+                .unwrap();
+            let (mut send, recv) = conn.open_bi().await.unwrap();
+            let offer = SendWireMsg::Offer(TransferOffer {
+                transfer_id: transfer_id.into(),
+                hash: "5a".repeat(32),
+                format: SendBlobFormat::Blob,
+                file_name: "photo.jpg".into(),
+                size: 6,
+                sender_endpoint_id: self.endpoint.id().to_string(),
+                message: None,
+                is_directory: false,
+            });
+            let offer = offer.encode().unwrap();
+            let len = u32::try_from(offer.len()).unwrap();
+            send.write_all(&len.to_be_bytes()).await.unwrap();
+            send.write_all(&offer).await.unwrap();
+            self.offers.push((send, recv));
+        }
+    }
+
+    async fn wait_for_offers(node: &CoreNode, count: usize) {
+        tokio::time::timeout(Duration::from_secs(20), async {
+            while node.send.list_pending().len() < count {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the offers arrive");
+    }
+
+    #[tokio::test]
+    async fn accepted_transfers_end_with_the_actor() {
+        let (node, _tmp) = test_node().await;
+        let mut sender = SilentSender::join(&node).await;
+        sender.offer("photo").await;
+        wait_for_offers(&node, 1).await;
+        let control = ControlPlaneActor::spawn_with_mailbox(
+            test_args(node.clone()).await,
+            kameo::mailbox::bounded(super::super::CONTROL_MAILBOX),
+        );
+        let accept = ServerMsg::AcceptTransfer {
+            transfer_id: "photo".into(),
+        };
+        control.ask(InboundServerMsg(accept)).await.unwrap();
+
+        control.stop_gracefully().await.unwrap();
+        control.wait_for_shutdown().await;
+
+        let ended = node.send.list_history().pop().expect("it has ended");
+        assert_eq!(ended.status, tunnet_core::TransferStatus::Failed);
+        assert_eq!(ended.error.as_deref(), Some("the transfer was interrupted"));
+    }
+
+    #[tokio::test]
+    async fn the_actor_takes_a_limited_number_of_transfers_at_once() {
+        const LIMIT: usize = 64;
+        let (node, _tmp) = test_node().await;
+        let mut sender = SilentSender::join(&node).await;
+        let ids: Vec<_> = (0..LIMIT + 3).map(|index| index.to_string()).collect();
+        for id in &ids {
+            sender.offer(id).await;
+        }
+        wait_for_offers(&node, ids.len()).await;
+        let control = ControlPlaneActor::spawn_with_mailbox(
+            test_args(node.clone()).await,
+            kameo::mailbox::bounded(super::super::CONTROL_MAILBOX),
+        );
+
+        for transfer_id in ids.clone() {
+            let accept = ServerMsg::AcceptTransfer { transfer_id };
+            control.ask(InboundServerMsg(accept)).await.unwrap();
+        }
+        assert_eq!(node.send.list_pending().len(), 3);
+
+        // Refusing still works, and ends them at once.
+        for transfer_id in ids {
+            let reason = None;
+            let reject = ServerMsg::RejectTransfer {
+                transfer_id,
+                reason,
+            };
+            control.ask(InboundServerMsg(reject)).await.unwrap();
+        }
+        let ended = node.send.list_history();
+        assert_eq!(ended.len(), 3);
+        for transfer in ended {
+            assert_eq!(transfer.status, tunnet_core::TransferStatus::Rejected);
+        }
+        control.stop_gracefully().await.unwrap();
+        control.wait_for_shutdown().await;
+    }
 }
