@@ -1065,3 +1065,38 @@ async fn only_root_can_write_to_what_a_privileged_daemon_receives(#[case] defaul
         ]
     );
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn under_windows_rules_a_daemon_can_start_with_the_default_inbox_named() {
+    let tmp = tempfile::tempdir().unwrap();
+    let policy = posing_as_root(&StatePaths::from_dir(tmp.path().join("area")));
+    let policy = policy.with_windows_rules();
+    let default = policy.default_inbox().to_path_buf();
+    assert!(default.starts_with(tmp.path()));
+    let lookup = MemoryLookup::new();
+    let node = Node::open(&lookup, Serving::Normally, policy, tmp, Some(default)).await;
+    let (offer, hash) = node.file_offer("photo.jpg", "pixels").await;
+
+    let saved = node.mgr.export_to_inbox(&offer, hash).await;
+
+    saved.map_err(anyhow::Error::from).unwrap();
+    assert_eq!(node.received(), [file("inbox/photo.jpg", "pixels")]);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_privileged_daemon_keeps_the_checked_path_of_the_inbox_it_starts_with() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    std::fs::create_dir(root.join("album")).unwrap();
+    set_mode(&root.join("album"), 0o755);
+    std::os::unix::fs::symlink("album", root.join("link")).unwrap();
+    let policy = posing_as_root(&StatePaths::from_dir(root.join("state")));
+    let lookup = MemoryLookup::new();
+
+    let link = Some(root.join("link"));
+    let node = Node::open(&lookup, Serving::Normally, policy, tmp, link).await;
+
+    assert_eq!(node.mgr.inbox_path(), root.join("album"));
+}

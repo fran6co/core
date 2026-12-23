@@ -177,6 +177,14 @@ impl InboxPolicy {
     pub(super) fn with_look(self, look: unix::Look) -> Self {
         Self { look, ..self }
     }
+
+    #[cfg(all(test, unix))]
+    pub(super) fn with_windows_rules(self) -> Self {
+        Self {
+            rules: InboxRules::Windows,
+            ..self
+        }
+    }
 }
 
 fn home_inbox() -> PathBuf {
