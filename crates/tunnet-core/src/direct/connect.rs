@@ -512,14 +512,17 @@ mod tests {
         recv.read_exact(&mut len).await?;
         let mut message = vec![0; u32::from_be_bytes(len) as usize];
         recv.read_exact(&mut message).await?;
-        let answer = json!({ "status": answer }).to_string();
-        send.write_all(&(answer.len() as u32).to_be_bytes()).await?;
-        send.write_all(answer.as_bytes()).await?;
-        send.finish()?;
-        conn.closed().await;
         let message: Value = serde_json::from_slice(&message)?;
         let key = &message["grant"]["content_key"];
-        Ok(key.as_str().context("no content key")?.into())
+        let key = key.as_str().context("no content key")?;
+
+        let answer = json!({ "status": answer }).to_string();
+        let answer = [&(answer.len() as u32).to_be_bytes(), answer.as_bytes()].concat();
+        // Not everyone who dials stays for the answer.
+        if send.write_all(&answer).await.is_ok() && send.finish().is_ok() {
+            conn.closed().await;
+        }
+        Ok(key.into())
     }
 
     fn content_key(api: &ApiFixture) -> ReceivedKey {
@@ -657,6 +660,60 @@ mod tests {
         let (response, received) = contact.watch("pending", request).await;
 
         assert_eq!(received, [content_key(&api)]);
+        assert_eq!(response.status(), StatusCode::OK);
+    }
+
+    /// Has the node accept a request that names `contact` as its sender.
+    async fn accept_request_from(api: &ApiFixture, contact: &Contact) -> Response {
+        let contact_id = contact.contact_id();
+        let pending = ConnectPending {
+            contact_id: contact_id.clone(),
+            endpoint_id: contact.endpoint.id().to_string(),
+            hostname: "contact".into(),
+            received_at: Timestamp::now(),
+        };
+        save_pending(&api.state.node.paths, &[pending]).unwrap();
+        let path = format!("/v1/direct/connect/pending/{contact_id}/accept");
+        let request = json_request(Method::POST, &path, json!({}));
+        api.call(ApiRouter::Mesh, PeerIdentity::AdminUser, request)
+            .await
+    }
+
+    #[rstest]
+    #[tokio::test]
+    async fn a_request_that_names_an_outsider_is_not_accepted(
+        #[values(
+            Outsider::NeverAdmitted,
+            Outsider::Removed,
+            Outsider::MemberOfAnotherNetwork,
+            Outsider::RemovedMemberOfAnotherNetwork
+        )]
+        outsider: Outsider,
+    ) {
+        let api = ApiFixture::new().await;
+        let contact = outsider.meet(&api).await;
+
+        let request = accept_request_from(&api, &contact);
+        let (response, received) = contact.watch("", request).await;
+
+        assert_eq!(received, [], "the outsider was dialled");
+        assert!(!response.status().is_success());
+        let node = &api.state.node;
+        let id = contact.endpoint.id().to_string();
+        assert!(!node.direct_auth.as_ref().unwrap().contains(&id));
+    }
+
+    #[tokio::test]
+    async fn the_request_of_a_member_is_accepted() {
+        let api = ApiFixture::new().await;
+        let contact = Contact::reachable_from(&api).await;
+        api.admit(contact.endpoint.id(), api.address(1)).await;
+
+        let request = accept_request_from(&api, &contact);
+        let (response, received) = contact.watch("", request).await;
+
+        // The node hangs up without waiting for the notice to arrive.
+        assert_eq!(received.len(), 1, "the member was not notified");
         assert_eq!(response.status(), StatusCode::OK);
     }
 }
