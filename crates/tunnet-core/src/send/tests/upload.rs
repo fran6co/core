@@ -355,6 +355,47 @@ async fn an_unsafe_name_fails_the_upload(#[case] name: &str) {
     }
 }
 
+#[rstest]
+#[case::twice(&["a.txt", "b.txt"], "a.txt")]
+#[case::file_then_directory(&["a", "a-b", "a.txt"], "a/b")]
+#[case::directory_then_file(&["a-b", "a/b", "a/c"], "a")]
+#[case::deep_directory_then_file(&["a/b/c/d", "a/b.txt"], "a/b")]
+#[case::file_then_deep_directory(&["a/b", "a/b-c/d"], "a/b/c/d")]
+#[tokio::test]
+async fn names_that_cannot_exist_together_fail_the_upload_at_once(
+    #[case] first: &[&str],
+    #[case] conflicting: &str,
+) {
+    let mut uploads = Uploads::spawn().await;
+    uploads.area.limits.stall = Duration::from_millis(500);
+    let mut upload = upload_of("photos", SendContent::Directory);
+    for name in first {
+        upload.extend(entry(name, 0));
+    }
+    upload.extend(entry(conflicting, 1));
+
+    // The content of the last file never comes.
+    let body = in_one_piece(upload).chain(stream::pending()).boxed();
+    let refused = uploads.refusal(body).await;
+
+    let reason = format!("{conflicting:?} is in the upload twice, or as a file and a directory");
+    assert_eq!(refused.to_string(), reason);
+}
+
+#[tokio::test]
+async fn similar_names_do_not_conflict() {
+    let uploads = Uploads::spawn().await;
+    let files = [
+        "a.txt", "a/b", "a-b", "A", "a/b.txt", "a/b-c/d", "ab", "a0/b",
+    ];
+    let files = files.map(|name| (name, "x"));
+
+    let upload = in_one_piece(directory_upload(&files));
+    let sent = uploads.receive(upload).await.unwrap();
+
+    assert_eq!(sent[0].size, files.len() as u64);
+}
+
 /// Repeats the last piece for ever.
 fn endless(first: Vec<u8>, then: Bytes, pause: Duration) -> Body {
     let more = stream::unfold((), move |()| {
