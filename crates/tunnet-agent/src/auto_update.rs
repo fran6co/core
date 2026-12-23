@@ -4,8 +4,7 @@ use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use tunnet_core::StatePaths;
 
-#[cfg(not(windows))]
-use crate::cmds_update::apply_service_reload;
+use crate::update_host::UpdateHost;
 
 const DEFAULT_HEALTH_SECS: u64 = 30;
 
@@ -20,7 +19,8 @@ struct PendingUpdate {
     boots: u32,
 }
 
-pub fn on_agent_start(paths: &StatePaths) -> Result<()> {
+pub fn on_agent_start(host: &UpdateHost) -> Result<()> {
+    let paths = &host.paths;
     let pending_path = paths.update_pending_file();
     if !pending_path.exists() {
         return Ok(());
@@ -34,7 +34,7 @@ pub fn on_agent_start(paths: &StatePaths) -> Result<()> {
         || pending.api_version != tunnet_common::local_api::API_VERSION
     {
         tracing::error!(expected = %pending.to_version, running = env!("CARGO_PKG_VERSION"), "activated Core unit failed version/API verification; rolling back");
-        rollback(paths, &pending)?;
+        rollback(host, &pending)?;
         return Ok(());
     }
 
@@ -56,7 +56,7 @@ pub fn on_agent_start(paths: &StatePaths) -> Result<()> {
             to = %pending.to_version,
             "new version unstable within health window; reverting"
         );
-        rollback(paths, &pending)?;
+        rollback(host, &pending)?;
         return Ok(());
     }
 
@@ -103,24 +103,25 @@ fn mark_update_success(paths: &StatePaths, pending: &PendingUpdate) -> Result<()
     Ok(())
 }
 
-fn rollback(paths: &StatePaths, pending: &PendingUpdate) -> Result<()> {
+fn rollback(host: &UpdateHost, pending: &PendingUpdate) -> Result<()> {
     #[cfg(windows)]
     {
         let _ = pending;
-        crate::core_update::schedule_rollback(paths)?;
+        crate::core_update::schedule_rollback(&host.paths)?;
         Ok(())
     }
     #[cfg(not(windows))]
     {
-        revert_to_previous(paths, Some(pending))
+        revert_to_previous(host, Some(pending))
     }
 }
 
-pub fn revert_to_previous_worker(paths: &StatePaths) -> Result<()> {
-    revert_to_previous(paths, None)
+pub fn revert_to_previous_worker(host: &UpdateHost) -> Result<()> {
+    revert_to_previous(host, None)
 }
 
-fn revert_to_previous(paths: &StatePaths, pending: Option<&PendingUpdate>) -> Result<()> {
+fn revert_to_previous(host: &UpdateHost, pending: Option<&PendingUpdate>) -> Result<()> {
+    let paths = &host.paths;
     let previous = paths.update_previous_dir();
     if !previous.exists() {
         tracing::error!("cannot roll back Core update: previous installation unit missing");
@@ -128,14 +129,7 @@ fn revert_to_previous(paths: &StatePaths, pending: Option<&PendingUpdate>) -> Re
         return Ok(());
     }
 
-    #[cfg(windows)]
-    let install = tunnet_service::installed_bin_dir(None);
-    #[cfg(not(windows))]
-    let install = std::env::current_exe()?
-        .parent()
-        .context("current_exe has no parent")?
-        .to_path_buf();
-    restore_unit(&previous, &install, core_unit_names())?;
+    restore_unit(&previous, &host.install_dir, core_unit_names())?;
     let _ = std::fs::remove_dir_all(&previous);
     let _ = std::fs::remove_file(paths.update_pending_file());
 
@@ -147,7 +141,7 @@ fn revert_to_previous(paths: &StatePaths, pending: Option<&PendingUpdate>) -> Re
     #[cfg(windows)]
     let _ = tunnet_service::start(None);
     #[cfg(not(windows))]
-    let _ = apply_service_reload(true);
+    let _ = host.restart_service(tunnet_service::RestartMode::Full);
     Ok(())
 }
 

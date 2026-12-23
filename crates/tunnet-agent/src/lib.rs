@@ -47,9 +47,9 @@ mod ssh;
 #[cfg(feature = "updater")]
 mod auto_update;
 #[cfg(feature = "updater")]
-mod cmds_update;
-#[cfg(feature = "updater")]
 mod core_update;
+#[cfg(feature = "updater")]
+mod update_host;
 
 #[cfg(feature = "local-api")]
 mod api_bootstrap;

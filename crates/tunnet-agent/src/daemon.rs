@@ -4,7 +4,8 @@ use anyhow::Context;
 use clap::Parser;
 use tunnet_core::StatePaths;
 
-use crate::runtime::AgentRuntime;
+use crate::runtime::{AgentConfig, AgentRuntime};
+use crate::update_host::UpdateHost;
 
 #[derive(Parser, Debug)]
 #[command(
@@ -141,12 +142,23 @@ pub async fn run_with_shutdown(
     args: RunArgs,
     state_dir: Option<&str>,
     shutdown: Option<tokio_util::sync::CancellationToken>,
-    mut on_ready: Option<tokio::sync::oneshot::Sender<()>>,
+    on_ready: Option<tokio::sync::oneshot::Sender<()>>,
 ) -> anyhow::Result<()> {
     let paths = paths(state_dir);
     paths.ensure()?;
 
     let config = agent_config(args, &paths);
+    run_daemon(config, UpdateHost::current(paths)?, shutdown, on_ready).await
+}
+
+async fn run_daemon(
+    mut config: AgentConfig,
+    host: UpdateHost,
+    shutdown: Option<tokio_util::sync::CancellationToken>,
+    mut on_ready: Option<tokio::sync::oneshot::Sender<()>>,
+) -> anyhow::Result<()> {
+    let paths = host.paths.clone();
+    config.update_host = Some(std::sync::Arc::new(host));
     let runtime = AgentRuntime::start(config, shutdown.clone()).await?;
     let handle = runtime.handle();
 
@@ -179,12 +191,12 @@ pub async fn run_with_shutdown(
     Ok(())
 }
 
-fn agent_config(args: RunArgs, paths: &StatePaths) -> crate::runtime::AgentConfig {
+fn agent_config(args: RunArgs, paths: &StatePaths) -> AgentConfig {
     let hostname = args
         .hostname
         .filter(|h| !h.trim().is_empty())
         .or_else(crate::runtime::default_hostname);
-    crate::runtime::AgentConfig {
+    AgentConfig {
         state_dir: paths.root().to_path_buf(),
         hostname,
         ifname: args.ifname,
@@ -200,6 +212,7 @@ fn agent_config(args: RunArgs, paths: &StatePaths) -> crate::runtime::AgentConfi
         keep_alive: args.keep_alive,
         no_encrypt_state: args.no_encrypt_state,
         data_plane: crate::runtime::DataPlaneMode::Enabled,
+        update_host: None,
     }
 }
 

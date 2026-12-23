@@ -207,8 +207,15 @@ pub(crate) async fn start_mesh(
     }
 
     #[cfg(feature = "updater")]
-    if let Err(e) = crate::auto_update::on_agent_start(&node.paths) {
-        tracing::warn!(?e, "auto-update pending check failed");
+    {
+        let checked = match &args.update_host {
+            Some(host) => crate::auto_update::on_agent_start(host),
+            None => crate::update_host::UpdateHost::current(node.paths.clone())
+                .and_then(|host| crate::auto_update::on_agent_start(&host)),
+        };
+        if let Err(e) = checked {
+            tracing::warn!(?e, "auto-update pending check failed");
+        }
     }
 
     // Request configured self tags from control plane (best-effort, one-shot).

@@ -60,6 +60,9 @@ pub struct AgentConfig {
     pub keep_alive: bool,
     pub no_encrypt_state: bool,
     pub data_plane: DataPlaneMode,
+    /// The installation a pending update is checked against.
+    #[cfg(feature = "updater")]
+    pub(crate) update_host: Option<Arc<crate::update_host::UpdateHost>>,
 }
 
 impl AgentConfig {
@@ -80,6 +83,8 @@ impl AgentConfig {
             keep_alive: false,
             no_encrypt_state: false,
             data_plane: DataPlaneMode::Enabled,
+            #[cfg(feature = "updater")]
+            update_host: None,
         }
     }
 

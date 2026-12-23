@@ -6,7 +6,9 @@ use futures_util::StreamExt;
 use tokio::io::AsyncWriteExt;
 use tunnet_common::local_api::{CoreUpdatePhase, CoreUpdateStatus, LocalEvent};
 use tunnet_core::StatePaths;
-use tunnet_update::{ArchiveFormat, CoreManifest};
+use tunnet_update::{ArchiveFormat, CoreArtifact, CoreManifest};
+
+use crate::update_host::UpdateHost;
 
 pub struct CoreUpdater {
     paths: StatePaths,
@@ -190,10 +192,10 @@ impl CoreUpdater {
         }
         #[cfg(unix)]
         {
-            let paths = self.paths.clone();
+            let host = UpdateHost::current(self.paths.clone())?;
             tokio::spawn(async move {
                 tokio::time::sleep(std::time::Duration::from_millis(500)).await;
-                if let Err(error) = activate_staged(&paths).await {
+                if let Err(error) = activate_staged(&host, verify_release).await {
                     tracing::error!(?error, "Core activation failed");
                 }
             });
@@ -255,19 +257,19 @@ pub fn maybe_run_activation_worker() -> anyhow::Result<bool> {
         .and_then(|v| v.to_str())
         .context("activation worker missing parent PID")?
         .parse()?;
-    let paths = StatePaths::resolve(Some(&state.to_string_lossy()));
+    let host = UpdateHost::current(StatePaths::resolve(Some(&state.to_string_lossy())))?;
     if mode == Some("--rollback-core-update") {
         #[cfg(windows)]
         stop_service_and_wait_for_parent(parent);
-        crate::auto_update::revert_to_previous_worker(&paths)?;
+        crate::auto_update::revert_to_previous_worker(&host)?;
     } else {
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()?;
-        let manifest = runtime.block_on(load_staged_and_verify(&paths))?;
+        let manifest = runtime.block_on(load_staged_and_verify(&host.paths, verify_release))?;
         #[cfg(windows)]
         stop_service_and_wait_for_parent(parent);
-        activate_verified(&paths, &manifest)?;
+        activate_verified(&host, &manifest)?;
     }
     Ok(true)
 }
@@ -287,31 +289,48 @@ pub fn schedule_rollback(paths: &StatePaths) -> anyhow::Result<()> {
 }
 
 #[cfg(not(windows))]
-pub async fn activate_staged(paths: &StatePaths) -> anyhow::Result<()> {
-    let manifest = load_staged_and_verify(paths).await?;
-    activate_verified(paths, &manifest)
+async fn activate_staged(
+    host: &UpdateHost,
+    verify: impl AsyncFnOnce(&Path, &CoreManifest, &CoreArtifact) -> anyhow::Result<()>,
+) -> anyhow::Result<()> {
+    let manifest = load_staged_and_verify(&host.paths, verify).await?;
+    activate_verified(host, &manifest)
 }
 
-async fn load_staged_and_verify(paths: &StatePaths) -> anyhow::Result<CoreManifest> {
+async fn verify_release(
+    archive: &Path,
+    manifest: &CoreManifest,
+    artifact: &CoreArtifact,
+) -> anyhow::Result<()> {
+    tunnet_update::verify_artifact(archive, manifest, artifact, "tunnetd-worker").await
+}
+
+async fn load_staged_and_verify(
+    paths: &StatePaths,
+    verify: impl AsyncFnOnce(&Path, &CoreManifest, &CoreArtifact) -> anyhow::Result<()>,
+) -> anyhow::Result<CoreManifest> {
     let stage = paths.update_staging_dir();
     let raw = std::fs::read(stage.join("core-manifest.json"))?;
     let manifest = tunnet_update::parse_manifest(&raw)?;
     let artifact = tunnet_update::current_artifact(&manifest)?;
-    let archive = stage.join("core.zip");
-    tunnet_update::verify_artifact(&archive, &manifest, artifact, "tunnetd-worker").await?;
+    verify_staged(&stage, &manifest, artifact, verify).await?;
     Ok(manifest)
 }
 
-fn activate_verified(paths: &StatePaths, manifest: &CoreManifest) -> anyhow::Result<()> {
+async fn verify_staged(
+    stage: &Path,
+    manifest: &CoreManifest,
+    artifact: &CoreArtifact,
+    verify: impl AsyncFnOnce(&Path, &CoreManifest, &CoreArtifact) -> anyhow::Result<()>,
+) -> anyhow::Result<()> {
+    verify(&stage.join("core.zip"), manifest, artifact).await
+}
+
+fn activate_verified(host: &UpdateHost, manifest: &CoreManifest) -> anyhow::Result<()> {
+    let paths = &host.paths;
+    let install = &host.install_dir;
     let stage = paths.update_staging_dir();
     let root = payload_root(&stage.join("payload"))?;
-    #[cfg(windows)]
-    let install = tunnet_service::installed_bin_dir(None);
-    #[cfg(not(windows))]
-    let install = std::env::current_exe()?
-        .parent()
-        .context("daemon executable has no parent")?
-        .to_path_buf();
     let previous = paths.update_previous_dir();
     if previous.exists() {
         std::fs::remove_dir_all(&previous)?;
@@ -340,11 +359,11 @@ fn activate_verified(paths: &StatePaths, manifest: &CoreManifest) -> anyhow::Res
         }
         #[cfg(not(windows))]
         {
-            crate::cmds_update::apply_service_reload(false)
+            host.restart_service(tunnet_service::RestartMode::Graceful)
         }
     })();
     if let Err(error) = activate {
-        let _ = restore_previous_unit(&previous, &install);
+        let _ = restore_previous_unit(&previous, install);
         let _ = std::fs::remove_file(paths.update_pending_file());
         #[cfg(windows)]
         let _ = tunnet_service::start(None);
