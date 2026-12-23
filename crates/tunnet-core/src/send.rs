@@ -39,6 +39,8 @@ use received_name::{NameRules, UnsafeName, check_received_name};
 const SENDER_TTL: Duration = Duration::from_secs(60 * 60);
 const PROGRESS_THROTTLE: Duration = Duration::from_secs(1);
 const WRITE_BUFFER_BYTES: usize = 1024 * 1024;
+/// How long a download may go without new data.
+const DOWNLOAD_STALL_LIMIT: Duration = Duration::from_secs(60);
 /// How long the receiver waits for the sender to take one of its answers.
 const ANSWER_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -148,6 +150,9 @@ struct SendInner {
     self_endpoint_id: String,
     content_key: Mutex<Option<String>>,
     config: Mutex<SendConfig>,
+    /// [`DOWNLOAD_STALL_LIMIT`], except in tests.
+    #[expect(dead_code)]
+    download_stall_limit: Mutex<Duration>,
     transfers: Mutex<HashMap<String, TransferRecord>>,
     /// Outbound sender tags kept until TTL after completion.
     retained_tags: Mutex<Vec<(String, Instant)>>,
@@ -203,6 +208,7 @@ impl SendManager {
                 self_endpoint_id,
                 content_key: Mutex::new(None),
                 config: Mutex::new(config),
+                download_stall_limit: Mutex::new(DOWNLOAD_STALL_LIMIT),
                 transfers: Mutex::new(HashMap::new()),
                 retained_tags: Mutex::new(Vec::new()),
                 pending: Mutex::new(HashMap::new()),
