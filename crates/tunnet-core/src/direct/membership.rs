@@ -1014,8 +1014,10 @@ impl DocsMembership {
                 }
             };
             let revocation: Revocation = serde_json::from_slice(&bytes)?;
-            if verify_revocation(&coord_vk, &revocation).is_ok() {
-                revoked.insert(endpoint_id.to_string());
+            if revocation.endpoint_id == endpoint_id
+                && verify_revocation(&coord_vk, &revocation).is_ok()
+            {
+                revoked.insert(revocation.endpoint_id);
             }
         }
 
