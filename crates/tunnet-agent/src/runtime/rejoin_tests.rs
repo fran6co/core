@@ -5,15 +5,17 @@ use std::future::Future;
 use std::net::Ipv4Addr;
 use std::sync::Arc;
 use std::sync::atomic::Ordering::SeqCst;
-use std::task::Poll;
 use std::time::Duration;
 
 use futures_util::poll;
+use iroh::EndpointId;
 #[cfg(unix)]
 use iroh_relay::server::{Access, AccessControl, ClientRequest};
 use jiff::{SignedDuration, Span, Timestamp};
+use parking_lot::Mutex;
 use rstest::rstest;
-use tokio::task::JoinHandle;
+use tokio::task::{JoinHandle, JoinSet};
+use tokio_util::task::AbortOnDropHandle;
 use tunnet_common::ConnectivityRelayConfig;
 use tunnet_common::local_api::{ApiError, NetworkJoinRequest};
 use tunnet_core::direct::{
@@ -489,8 +491,12 @@ async fn someone_removed_is_refused_and_keeps_running() {
     coordinator.stop().await;
 }
 
-/// An endpoint that would notice being asked to let someone in.
-struct Impostor(iroh::Endpoint);
+/// An endpoint that answers whoever connects, so that it knows who did.
+struct Impostor {
+    endpoint: iroh::Endpoint,
+    asked_by: Arc<Mutex<Vec<EndpointId>>>,
+    _answering: AbortOnDropHandle<()>,
+}
 
 impl Impostor {
     async fn new(identity: &AgentIdentity) -> Self {
@@ -500,7 +506,13 @@ impl Impostor {
             .bind()
             .await
             .unwrap();
-        Self(endpoint)
+        let asked_by = Arc::<Mutex<Vec<_>>>::default();
+        let answering = answer_everyone(endpoint.clone(), asked_by.clone());
+        Self {
+            endpoint,
+            asked_by,
+            _answering: AbortOnDropHandle::new(tokio::spawn(answering)),
+        }
     }
 
     fn invite(&self, genesis: Genesis) -> InviteCode {
@@ -508,20 +520,47 @@ impl Impostor {
             genesis,
             invite_secret: hex::encode([7; 32]),
             expires_at: Timestamp::now() + SignedDuration::from_hours(1),
-            coordinator_addr: Some(self.0.addr()),
+            coordinator_addr: Some(self.endpoint.addr()),
             admission: InviteAdmission::Immediate,
             relay_config: None,
         }
     }
 
-    /// Nobody has connected to it. Someone else may still look for an endpoint
-    /// that had its port before, and finds out that this is another one.
-    async fn assert_not_asked(&self) {
-        while let Poll::Ready(Some(incoming)) = poll!(std::pin::pin!(self.0.accept())) {
-            let from = incoming.remote_addr();
-            assert!(incoming.await.is_err(), "asked by {from:?}");
-        }
+    fn asked_by(&self) -> Vec<EndpointId> {
+        self.asked_by.lock().clone()
     }
+}
+
+/// Counts someone before they learn that they are turned away. A dial meant for
+/// an endpoint that had this port before ends in its handshake, uncounted.
+async fn answer_everyone(endpoint: iroh::Endpoint, asked_by: Arc<Mutex<Vec<EndpointId>>>) {
+    let mut handshakes = JoinSet::new();
+    while let Some(incoming) = endpoint.accept().await {
+        let asked_by = asked_by.clone();
+        handshakes.spawn(async move {
+            if let Ok(connection) = incoming.await {
+                asked_by.lock().push(connection.remote_id());
+                connection.close(0u32.into(), b"turned away");
+            }
+        });
+    }
+}
+
+/// What the tests below rely on when they say that nobody was asked.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_impostor_counts_only_those_who_mean_to_reach_it() {
+    let impostor = Impostor::new(&AgentIdentity::generate()).await;
+    let bind = || iroh::Endpoint::builder(iroh::endpoint::presets::Minimal).bind();
+    let (stray, caller) = (bind().await.unwrap(), bind().await.unwrap());
+    let mut had_its_port = impostor.endpoint.addr();
+    had_its_port.id = iroh::SecretKey::generate().public();
+
+    stray.connect(had_its_port, JOIN_ALPN).await.unwrap_err();
+    let address = impostor.endpoint.addr();
+    let connection = caller.connect(address, JOIN_ALPN).await.unwrap();
+    connection.closed().await;
+
+    assert_eq!(impostor.asked_by(), [caller.id()]);
 }
 
 /// Neither moves this node to another coordinator, nor asks it anything.
@@ -551,11 +590,24 @@ async fn an_invite_for_another_network_or_from_another_coordinator_is_refused() 
     stopped.join(Some("bob"), &genuine).await.unwrap();
     let saved_by_stopped = stopped.files("home");
 
-    for (impostor, invite) in [(same_name, same_name_invite), (same_id, same_id_invite)] {
-        member.join_command(&invite).await.unwrap_err();
-        stopped.join(None, &invite).await.unwrap_err();
+    for (impostor, invite, refusal) in [
+        (
+            same_name,
+            same_name_invite,
+            "already joined another Direct network named 'home'",
+        ),
+        (
+            same_id,
+            same_id_invite,
+            "the invite is not from the coordinator of 'home'",
+        ),
+    ] {
+        let from_running = member.join_command(&invite).await.unwrap_err();
+        let from_stopped = stopped.join(None, &invite).await.unwrap_err();
 
-        impostor.assert_not_asked().await;
+        assert_eq!(impostor.asked_by(), []);
+        assert_eq!(from_running.message, refusal);
+        assert_eq!(from_stopped.to_string(), refusal);
         member.assert_still_running_on(&endpoint).await;
         assert_eq!(member.dir.files("home"), saved);
         assert_eq!(stopped.files("home"), saved_by_stopped);
@@ -578,7 +630,7 @@ async fn a_running_node_does_not_join_another_network() {
     let error = node.join_command(&invite).await.unwrap_err();
 
     assert_eq!(error.message, "already joined to a network");
-    coordinator.assert_not_asked().await;
+    assert_eq!(coordinator.asked_by(), []);
     node.stop().await;
 }
 
