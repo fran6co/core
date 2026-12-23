@@ -4,6 +4,7 @@ use iroh::endpoint::{ConnectOptions, QuicTransportConfig};
 use iroh::protocol::{AcceptError, Router};
 use iroh_blobs::provider::events::{EventMask, EventSender, ProviderMessage, ThrottleMode};
 use rstest::rstest;
+use tokio::sync::Semaphore;
 use tunnet_common::policy::PolicyBundle;
 use tunnet_common::{DnsConfig, PeerEntry};
 
@@ -14,23 +15,37 @@ use crate::state::StatePaths;
 mod interrupted;
 mod names;
 mod refusals;
+mod removals;
 mod reports;
 #[cfg(all(unix, feature = "local_api"))]
 mod upload;
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 enum SendProtocol {
     Offers,
     Blobs(Serving),
 }
 
 /// How a node serves the files it offers.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 enum Serving {
     Normally,
     Never,
     /// Waits this long before each block of 16 KiB.
     Slowly(Duration),
+    /// Takes a permit for each block of 16 KiB.
+    WhenAllowed(Arc<Semaphore>),
+}
+
+impl Serving {
+    async fn wait_before_block(&self) {
+        match self {
+            Self::Normally => {}
+            Self::Never => std::future::pending().await,
+            Self::Slowly(delay) => tokio::time::sleep(*delay).await,
+            Self::WhenAllowed(blocks) => blocks.acquire().await.unwrap().forget(),
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -47,13 +62,13 @@ impl std::fmt::Debug for SendHandler {
 
 impl ProtocolHandler for SendHandler {
     async fn accept(&self, conn: Connection) -> Result<(), AcceptError> {
-        match self.protocol {
+        match &self.protocol {
             SendProtocol::Offers => self.mgr.handle_offer_connection(conn).await,
             SendProtocol::Blobs(Serving::Normally) => self.mgr.handle_blobs_connection(conn).await,
             SendProtocol::Blobs(Serving::Never) => {
                 conn.closed().await;
             }
-            SendProtocol::Blobs(Serving::Slowly(delay)) => {
+            SendProtocol::Blobs(serving @ (Serving::Slowly(_) | Serving::WhenAllowed(_))) => {
                 let mask = EventMask {
                     throttle: ThrottleMode::Intercept,
                     ..EventMask::DEFAULT
@@ -63,7 +78,7 @@ impl ProtocolHandler for SendHandler {
                 let throttle = async {
                     while let Some(request) = requests.recv().await {
                         if let ProviderMessage::Throttle(block) = request {
-                            tokio::time::sleep(delay).await;
+                            serving.wait_before_block().await;
                             block.tx.send(Ok(())).await.ok();
                         }
                     }
