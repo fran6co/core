@@ -5,7 +5,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
-use anyhow::{Context, bail};
+use anyhow::{Context, bail, ensure};
 use bytes::{Bytes, BytesMut};
 use http_body_util::channel::Sender;
 use serde::Serialize;
@@ -136,15 +136,20 @@ impl SourceFile {
             if read == 0 {
                 break;
             }
-            left = left.saturating_sub(read as u64);
+            left = left
+                .checked_sub(read as u64)
+                .with_context(|| self.changed())?;
             send(chunk.freeze(), body).await?;
+        }
+        if left > 0 {
+            return Err(anyhow::Error::msg(self.changed()).into());
         }
         Ok(self.check_unchanged(&file).await?)
     }
 
     async fn check_unchanged(&self, file: &tokio::fs::File) -> anyhow::Result<()> {
         let meta = file.metadata().await?;
-        let _ = Stamp::of(&meta) == self.stamp;
+        ensure!(Stamp::of(&meta) == self.stamp, self.changed());
         Ok(())
     }
 
