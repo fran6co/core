@@ -451,7 +451,29 @@ fn proxy_command_string(state_dir: Option<&str>) -> anyhow::Result<String> {
 
 /// The value of `UserKnownHostsFile` for a file.
 fn known_hosts_value(known_hosts: &std::path::Path) -> String {
-    known_hosts.display().to_string().replace('\\', "/")
+    // OpenSSH takes several files, separated by spaces.
+    format!("\"{}\"", known_hosts.display()).replace('\\', "/")
+}
+
+/// Whether the block that `tunnet ssh config` wrote names something in `dir`.
+#[cfg(any(windows, test))]
+fn config_names(config: &str, dir: &std::path::Path) -> bool {
+    let block = config.split(SSH_CONFIG_BEGIN).nth(1).unwrap_or_default();
+    let block = block.split(SSH_CONFIG_END).next().unwrap_or_default();
+    let dir = dir.display().to_string().replace('\\', "/") + "/bin/";
+    block
+        .to_ascii_lowercase()
+        .contains(&dir.to_ascii_lowercase())
+}
+
+/// Whether OpenSSH is told to use the client of an earlier version, which goes
+/// when this one works.
+#[cfg(windows)]
+pub fn config_is_outdated() -> bool {
+    let old_dir = tunnet_common::installation::Installation::system().old_dir;
+    default_ssh_config_path()
+        .and_then(|config| Ok(std::fs::read_to_string(config)?))
+        .is_ok_and(|config| config_names(&config, &old_dir))
 }
 
 /// Prefer `name.tunnet` so OpenSSH HostKeyChecking matches known_hosts FQDNs.
@@ -681,6 +703,25 @@ mod tests {
             block.contains(&format!("\tUserKnownHostsFile {quoted}\n")),
             "{block}"
         );
+    }
+
+    #[test]
+    fn a_block_of_an_earlier_version_is_recognized() {
+        let old_dir = std::path::Path::new(r"C:\ProgramData\tunnet");
+        let config = |client: &str| {
+            format!(
+                "Host x\n{SSH_CONFIG_BEGIN}\nHost *.tunnet\n\tProxyCommand \"{client}\" ssh-proxy %h %p\n\
+                 {SSH_CONFIG_END}\n# C:/ProgramData/tunnet/bin/\n"
+            )
+        };
+
+        assert!(config_names(
+            &config("C:/ProgramData/tunnet/bin/tunnet.exe"),
+            old_dir
+        ));
+        let new = config("C:/Program Files/Tunnet/bin/tunnet.exe");
+        assert!(!config_names(&new, old_dir));
+        assert!(!config_names("Host x\n", old_dir));
     }
 
     #[test]

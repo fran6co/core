@@ -434,6 +434,14 @@ fn print_daemon_lines(out: &Output, daemon_up: bool, service: &tunnet_service::S
             "  received   files from before the update are in {inbox}"
         ));
     }
+    #[cfg(windows)]
+    if crate::cmds_ssh::config_is_outdated() {
+        out.writeln("  ssh        run `tunnet ssh config` again, or `ssh` does not find Tunnet");
+    }
+    #[cfg(windows)]
+    if let Some(message) = tunnet_service::state_not_taken_over() {
+        out.writeln(message);
+    }
 }
 
 fn print_service_lines(out: &Output, service: &tunnet_service::ServiceProbe, agent_running: bool) {
