@@ -748,7 +748,7 @@ async fn send_set_config(
     State(state): State<ApiState>,
     Json(body): Json<SendSetConfigRequest>,
 ) -> ApiResult<Json<tunnet_common::local_api::SendConfigInfo>> {
-    peer.require_cap(SEND)?;
+    peer.require_elevated()?;
     let mut cfg = state.send.config();
     if let Some(c) = body.consent {
         match tunnet_common::send::SendConsentMode::parse(&c) {
