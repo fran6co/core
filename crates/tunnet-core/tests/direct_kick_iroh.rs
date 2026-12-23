@@ -30,9 +30,9 @@ use tunnet_core::direct::grants::{
 };
 use tunnet_core::direct::{
     AUTH_ALPN, AuthCache, DOCS_ALPN, DocsBootstrap, DocsMembership, GOSSIP_ALPN, Genesis,
-    KnownRelayConfig, MEMBER_SCHEMA_VERSION, MemberRole, MembershipEntry, NetworkGrant,
-    SharedAuthServerContext, SignedMemberRecord, build_auth_server_context, grant_expiry,
-    run_auth_client, run_auth_server,
+    JoinAdmission, KnownRelayConfig, MEMBER_SCHEMA_VERSION, MemberRole, MembershipEntry,
+    NetworkGrant, SharedAuthServerContext, SignedMemberRecord, build_auth_server_context,
+    grant_expiry, run_auth_client, run_auth_server,
 };
 use tunnet_core::identity::AgentIdentity;
 use tunnet_core::routing::RoutingTable;
@@ -791,4 +791,28 @@ async fn copied_revocation_removes_only_the_endpoint_it_names() {
         net.coord.docs.revoked_snapshot(),
         HashSet::from([net.bob.endpoint_id.clone()])
     );
+}
+
+#[tokio::test]
+async fn unparsable_revocations_leave_the_membership_unchanged() {
+    let net = SharedDocument::new().await;
+    let before = member_ids(&net.coord);
+    for (key, content) in [
+        ("revocations/x".to_string(), "garbage"),
+        (format!("revocations/{}", net.alice.endpoint_id), "{}"),
+    ] {
+        net.doc
+            .set_bytes(net.member_author, key, content)
+            .await
+            .unwrap();
+    }
+
+    net.coord
+        .docs
+        .rebuild_from_doc()
+        .await
+        .expect("an unparsable revocation must not stop the rebuild");
+
+    assert_eq!(member_ids(&net.coord), before);
+    assert!(net.coord.docs.revoked_snapshot().is_empty());
 }
