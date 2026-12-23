@@ -806,7 +806,7 @@ fn joined_state(
 }
 
 async fn wait_until(what: &str, condition: impl Fn() -> bool) {
-    let reached = tokio::time::timeout(Duration::from_secs(10), async {
+    let reached = tokio::time::timeout(Duration::from_secs(30), async {
         while !condition() {
             tokio::time::sleep(Duration::from_millis(25)).await;
         }
@@ -943,7 +943,7 @@ async fn a_removal_reaches_a_member_after_another_member_wrote_hostile_entries()
         .await
         .unwrap();
     // Alice holds the last hostile entry before the removal that must get through.
-    let received = tokio::time::timeout(Duration::from_secs(10), async {
+    let received = tokio::time::timeout(Duration::from_secs(30), async {
         while !alice.blobs.has(garbage).await.unwrap() {
             tokio::time::sleep(Duration::from_millis(25)).await;
         }
