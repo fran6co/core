@@ -225,3 +225,119 @@ mod tests {
         rollback_restarts_once(tunnet_service::ServiceManager::Launchd);
     }
 }
+
+#[cfg(all(test, not(windows)))]
+mod start_tests {
+    use tunnet_service::ServiceManager;
+
+    use super::*;
+    use crate::update_host::test_support::{TestInstall, write_program, write_unit};
+
+    const OLD: &str = "1.0.0";
+    const TRIAL: &str = "2.0.0";
+    const THIRD: &str = "5.0.0";
+
+    #[derive(Debug, Clone, Copy, PartialEq)]
+    enum Record {
+        Valid,
+        Missing,
+        Unreadable,
+    }
+
+    #[derive(Debug, PartialEq)]
+    enum Outcome {
+        Continues,
+        OnTrial,
+        RolledBack,
+        /// Continues, but the record could not be dealt with.
+        Stuck,
+    }
+
+    /// A node on which an update from `OLD` to `TRIAL` was installed, and then
+    /// possibly `running` by hand.
+    fn updated_install(running: &str, record: Record) -> TestInstall {
+        let install = TestInstall::new(ServiceManager::Systemd, running);
+        let paths = install.paths();
+        write_unit(&paths.update_staging_dir().join("payload"), TRIAL);
+        write_unit(&paths.update_previous_dir(), OLD);
+        let api_version = tunnet_common::local_api::API_VERSION;
+        write_pending(&paths, &PendingUpdate::new(OLD, TRIAL, api_version)).unwrap();
+        match record {
+            Record::Valid => {}
+            Record::Missing => std::fs::remove_file(paths.update_pending_file()).unwrap(),
+            Record::Unreadable => std::fs::write(paths.update_pending_file(), "{").unwrap(),
+        }
+        install
+    }
+
+    /// Starts the installed daemon.
+    fn start(install: &TestInstall) -> Outcome {
+        let [_, daemon] = install.installed();
+        match check_pending(&install.host_running(&daemon)) {
+            Ok(PendingCheck::NothingPending) => Outcome::Continues,
+            Ok(PendingCheck::OnTrial(_)) => Outcome::OnTrial,
+            Ok(PendingCheck::RolledBack) => Outcome::RolledBack,
+            Err(_) => Outcome::Stuck,
+        }
+    }
+
+    #[test]
+    fn a_start_treats_a_record_by_the_version_that_runs() {
+        use Outcome::*;
+        use Record::*;
+
+        let expected = [
+            (OLD, Valid, Continues, OLD),
+            (OLD, Missing, Continues, OLD),
+            (OLD, Unreadable, Continues, OLD),
+            (TRIAL, Valid, OnTrial, TRIAL),
+            (TRIAL, Missing, Continues, TRIAL),
+            (TRIAL, Unreadable, RolledBack, OLD),
+            (THIRD, Valid, Continues, THIRD),
+            (THIRD, Missing, Continues, THIRD),
+            (THIRD, Unreadable, Continues, THIRD),
+        ];
+        let mut wrong = Vec::new();
+        for (running, record, outcome, installed) in expected {
+            let install = updated_install(running, record);
+            let actual = start(&install);
+
+            let paths = install.paths();
+            let restarts = usize::from(outcome == RolledBack);
+            let kept = outcome == OnTrial;
+            if actual != outcome
+                || install.installed() != [installed, installed]
+                || install.service_calls().len() != restarts
+                || paths.update_pending_file().exists() != kept
+                || (record != Missing && paths.update_previous_dir().exists() != kept)
+            {
+                wrong.push((running, record, actual, install.installed()));
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
+    #[test]
+    fn the_old_version_finishes_an_interrupted_restore() {
+        for record in [Record::Valid, Record::Unreadable] {
+            let install = updated_install(OLD, record);
+            write_program(&install.install_dir(), "tunnet", "echo tunnet 2.0.0");
+
+            assert_eq!(start(&install), Outcome::RolledBack);
+
+            assert_eq!(install.installed(), [OLD, OLD], "{record:?}");
+            install.assert_restarted_once_into(OLD);
+            assert_eq!(start(&install), Outcome::Continues);
+        }
+    }
+
+    #[test]
+    fn a_version_with_another_api_than_recorded_is_rolled_back() {
+        let install = updated_install(TRIAL, Record::Valid);
+        let other_api = tunnet_common::local_api::API_VERSION + 1;
+        write_pending(&install.paths(), &PendingUpdate::new(OLD, TRIAL, other_api)).unwrap();
+
+        assert_eq!(start(&install), Outcome::RolledBack);
+        assert_eq!(install.installed(), [OLD, OLD]);
+    }
+}
