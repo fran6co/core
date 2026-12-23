@@ -441,26 +441,94 @@ async fn an_endless_list_of_names_is_dropped(#[case] len: usize) {
     assert!(matches!(refused, UploadError::TooManyNames), "{refused}");
 }
 
+/// A disk on which uploads may use 500 bytes.
+fn nearly_full_disk(_: &Path) -> std::io::Result<DiskSpace> {
+    Ok(DiskSpace {
+        available: 1000,
+        total: 10_000,
+    })
+}
+
+/// While it is imported, a file exists twice, and in a Direct network encrypted
+/// too. Whatever a directory announces, its largest file must fit like that.
+#[rstest]
+#[case::file(None, SendContent::File { size: 250 }, &[250])]
+#[case::encrypted_file(Some("5a".repeat(32)), SendContent::File { size: 166 }, &[166])]
+#[case::directory(None, SendContent::Directory { size: 300 }, &[200, 50, 50])]
+#[case::silent_directory(None, SendContent::Directory { size: 0 }, &[100, 200])]
 #[tokio::test]
-async fn an_upload_that_would_fill_the_disk_is_dropped() {
+async fn an_upload_must_leave_the_spare_disk_space_free(
+    #[case] content_key: Option<String>,
+    #[case] content: SendContent,
+    #[case] sizes: &[usize],
+) {
     let mut uploads = Uploads::spawn().await;
-    uploads.area.limits.disk_space = |_| {
-        Ok(DiskSpace {
-            available: 1000,
-            total: 10_000,
-        })
+    uploads.area.limits.disk_space = nearly_full_disk;
+    uploads.sender.mgr.set_content_key(content_key);
+    let upload = |grown| {
+        let mut content = content;
+        if let SendContent::File { size } = &mut content {
+            *size += grown;
+        }
+        let mut upload = upload_of("photos", content);
+        for (index, size) in sizes.iter().enumerate() {
+            let size = size + grown as usize;
+            if let SendContent::Directory { .. } = content {
+                upload.extend(entry(&index.to_string(), size as u64));
+            }
+            upload.extend(vec![b'x'; size]);
+        }
+        upload.extend(end());
+        in_one_piece(upload)
     };
 
-    let small = file_upload("a.jpg", &"x".repeat(500));
+    uploads.receive(upload(0)).await.unwrap();
+    let transfers = uploads.sender.mgr.inner.transfers.lock().len();
     let refused = uploads
-        .refusal(in_one_piece(directory_upload(&[
-            ("a", "fits"),
-            ("b", &"x".repeat(501)),
-        ])))
+        .receive(upload(if sizes.len() > 1 { 101 } else { 1 }))
         .await;
 
+    assert!(matches!(refused, Err(UploadError::DiskFull)), "{refused:?}");
+    assert_eq!(uploads.sender.mgr.inner.transfers.lock().len(), transfers);
+}
+
+#[tokio::test]
+async fn a_directory_too_large_for_the_disk_is_refused_before_it_arrives() {
+    let mut uploads = Uploads::spawn().await;
+    uploads.area.limits.disk_space = nearly_full_disk;
+    uploads.area.limits.stall = Duration::from_millis(500);
+    let announced = upload_of("photos", SendContent::Directory { size: 501 });
+
+    let body = in_one_piece(announced).chain(stream::pending()).boxed();
+    let refused = uploads.refusal(body).await;
+
     assert!(matches!(refused, UploadError::DiskFull), "{refused}");
-    uploads.receive(in_one_piece(small)).await.unwrap();
+}
+
+#[tokio::test]
+async fn uploads_that_run_together_share_the_free_disk_space() {
+    let mut uploads = Uploads::spawn().await;
+    uploads.area.limits.disk_space = nearly_full_disk;
+    let of_size = |size: usize| in_one_piece(file_upload("a.jpg", &"x".repeat(size)));
+    let begun = upload_of("a.jpg", SendContent::File { size: 200 });
+    {
+        let unfinished = in_one_piece(begun).chain(stream::pending()).boxed();
+        let mut unfinished = std::pin::pin!(uploads.receive(unfinished));
+        while staged_files(&uploads.area).is_empty() {
+            let pause = tokio::time::sleep(Duration::from_millis(1));
+            tokio::select! {
+                ended = &mut unfinished => panic!("{ended:?}"),
+                () = pause => {}
+            }
+        }
+
+        // The first still needs 400 bytes of the 500.
+        let refused = uploads.receive(of_size(51)).await;
+        assert!(matches!(refused, Err(UploadError::DiskFull)), "{refused:?}");
+        uploads.receive(of_size(50)).await.unwrap();
+    }
+
+    uploads.receive(of_size(250)).await.unwrap();
 }
 
 #[tokio::test]
