@@ -63,7 +63,7 @@ pub use routing::{PeerInfo, RoutingTable};
 #[cfg(feature = "send")]
 pub use send::{
     InboxError, InboxPolicy, ProcessRights, SendConfig, SendConfigChange, SendManager,
-    TransferDirection, TransferRecord, TransferStatus,
+    TransferDirection, TransferRecord, TransferStatus, UnsafeName, UploadArea, UploadError,
 };
 #[cfg(feature = "serve")]
 pub use serve::{ServeAcl, ServeManager};

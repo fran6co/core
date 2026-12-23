@@ -19,6 +19,7 @@ use tunnet_common::local_api::{
 use super::auth::PeerIdentity;
 use super::state::LocalApiState;
 use crate::node::CoreNode;
+use crate::send::UploadError;
 
 pub(crate) fn api_err(code: ApiErrorCode, message: impl Into<String>) -> ApiError {
     ApiError {
@@ -30,6 +31,24 @@ pub(crate) fn api_err(code: ApiErrorCode, message: impl Into<String>) -> ApiErro
 pub(crate) fn map_anyhow(e: impl std::fmt::Display) -> ApiError {
     let message = e.to_string();
     api_err(classify_error(&message), message)
+}
+
+pub(crate) fn upload_error(e: UploadError) -> ApiError {
+    let code = match &e {
+        UploadError::Target(e) => return map_anyhow(e),
+        UploadError::CutOff
+        | UploadError::Stalled
+        | UploadError::Malformed(_)
+        | UploadError::UnsafeName { .. }
+        | UploadError::ConflictingName(_)
+        | UploadError::TooManyNames => ApiErrorCode::InvalidRequest,
+        UploadError::Busy | UploadError::DiskFull | UploadError::Area(_) => ApiErrorCode::Internal,
+        UploadError::Daemon(cause) => {
+            tracing::warn!(?cause, "could not take in an upload");
+            ApiErrorCode::Internal
+        }
+    };
+    api_err(code, e.to_string())
 }
 
 pub(crate) fn classify_error(message: &str) -> ApiErrorCode {

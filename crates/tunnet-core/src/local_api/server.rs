@@ -85,6 +85,22 @@ where
     Ok(spawn_bound_listener(listener, path, admin_users, make_app))
 }
 
+/// Serves the full API at `socket`.
+#[cfg(all(test, unix))]
+pub(crate) fn spawn_at(
+    socket: std::path::PathBuf,
+    state: Arc<LocalApiState>,
+    admin_users: AdminUsers,
+) -> anyhow::Result<LocalApiServer> {
+    let (listener, path) = ApiListener::bind_test(socket)?;
+    Ok(spawn_bound_listener(
+        listener,
+        path,
+        admin_users,
+        move |peer| router::app(state.clone()).layer(Extension(peer)),
+    ))
+}
+
 fn spawn_bound_listener<F>(
     listener: ApiListener,
     path: std::path::PathBuf,

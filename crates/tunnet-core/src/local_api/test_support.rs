@@ -21,6 +21,7 @@ use tunnet_common::local_api::{
     DeviceLabelRequest, DeviceTagAddRequest, DeviceTagRemoveRequest, JsonPayload,
     LocalEnrollRequest, NetworkUpgradeRequest, PolicyOpRequest, PostureCheckRequest,
 };
+use tunnet_common::{DnsConfig, PeerEntry};
 
 use super::auth::PeerIdentity;
 use super::bootstrap::BootstrapOps;
@@ -42,7 +43,7 @@ use crate::direct::{
 use crate::identity::AgentIdentity;
 use crate::node::{CoreNode, CoreNodeConfig};
 use crate::secret_store::{SealPolicy, load_agent, persist_agent};
-use crate::send::{ProcessRights, SendConfig};
+use crate::send::{ProcessRights, SendConfig, UploadArea};
 use crate::state::{DirectState, PersistedState, StatePaths};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -82,6 +83,7 @@ impl ApiFixture {
             serves: node.serves.clone(),
             tunnels: node.tunnels.clone(),
             send: node.send.clone(),
+            uploads: UploadArea::open(&node.paths, rights),
             data_plane: Arc::new(NoDaemon),
             bootstrap: Arc::new(NoDaemon),
             events: tokio::sync::broadcast::channel(16).0,
@@ -89,6 +91,25 @@ impl ApiFixture {
             node,
         });
         Self { state, _dir: dir }
+    }
+
+    /// Adds a peer that is offline.
+    pub(super) fn add_peer(&self, hostname: &str) {
+        let node = &self.state.node;
+        node.routes.replace_network(
+            uuid::Uuid::nil(),
+            &[PeerEntry {
+                ip: "10.0.0.2".parse().unwrap(),
+                endpoint_id: iroh::SecretKey::generate().public().to_string(),
+                hostname: hostname.into(),
+                tags: vec![],
+                ssh_host_key: None,
+            }],
+            &DnsConfig::default(),
+            "test",
+            &node.identity.endpoint_id_hex(),
+            1,
+        );
     }
 
     /// Sends `request` to `router` on a connection from `caller`.
@@ -330,4 +351,28 @@ async fn both_routers_see_the_chosen_caller(
     }
 
     assert_eq!(lifecycle, [true, false]);
+}
+
+#[cfg(unix)]
+#[rstest::rstest]
+#[case::its_own(ProcessRights::Ordinary, 0o755, false)]
+#[case::open_to_others(ProcessRights::Privileged, 0o777, true)]
+#[tokio::test]
+async fn a_direct_node_removes_half_imported_files_only_from_a_store_of_its_own(
+    #[case] rights: ProcessRights,
+    #[case] mode: u32,
+    #[case] kept: bool,
+) {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = tempfile::tempdir().unwrap();
+    let blobs = dir.path().join("state/blobs");
+    let left = blobs.join("temp/1.temp");
+    std::fs::create_dir_all(blobs.join("temp")).unwrap();
+    std::fs::write(&left, "half").unwrap();
+    std::fs::set_permissions(&blobs, std::fs::Permissions::from_mode(mode)).unwrap();
+
+    let _node = coordinator_node(&dir, rights).await;
+
+    assert_eq!(left.exists(), kept);
 }

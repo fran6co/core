@@ -7,21 +7,21 @@ fn under_windows_rules_a_privileged_daemon_accepts_only_the_default_inbox() {
     let policy = InboxPolicy {
         rights: ProcessRights::Privileged,
         rules: InboxRules::Windows,
-        default: dir.path().join("default"),
-        #[cfg(unix)]
-        default_target: OnceLock::new(),
+        default: DaemonDir::new(dir.path().join("default"), Readers::Everyone),
         #[cfg(unix)]
         look: look_as_root,
     };
+    #[cfg(unix)]
+    let policy = policy.with_look(look_as_root);
 
     for other in [inside_the_default, dir.path().join("other")] {
         let refused = policy.choose(other.clone()).unwrap_err();
         assert!(matches!(refused, InboxError::NotTheDefault(_)), "{refused}");
-        policy.prepare(Some(&other)).unwrap_err();
+        policy.prepare(&other).unwrap_err();
         assert!(!other.exists());
     }
     #[cfg(unix)]
-    assert_eq!(policy.choose(policy.default.clone()).unwrap(), None);
+    assert_eq!(policy.choose(policy.default.path.clone()).unwrap(), None);
 }
 
 #[rstest::rstest]

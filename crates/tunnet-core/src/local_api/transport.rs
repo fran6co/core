@@ -198,6 +198,18 @@ impl ApiListener {
         }
     }
 
+    #[cfg(all(test, unix))]
+    pub(crate) fn bind_test(path: PathBuf) -> anyhow::Result<(Self, PathBuf)> {
+        let unix = tokio::net::UnixListener::bind(&path)?;
+        Ok((
+            Self {
+                unix,
+                path: path.clone(),
+            },
+            path,
+        ))
+    }
+
     #[cfg(all(test, windows))]
     pub(crate) fn bind_test(marker: PathBuf, name: &str) -> anyhow::Result<(Self, PathBuf)> {
         if let Some(parent) = marker.parent() {

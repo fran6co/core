@@ -11,6 +11,9 @@ use super::*;
 use crate::acl::SelfIdentity;
 use crate::state::StatePaths;
 
+#[cfg(all(unix, feature = "local_api"))]
+mod upload;
+
 #[derive(Debug, Clone, Copy)]
 enum SendProtocol {
     Offers,
@@ -206,6 +209,21 @@ impl Node {
         }
     }
 
+    /// Waits until the transfer `id` has ended on this node.
+    #[cfg(all(unix, feature = "local_api"))]
+    async fn finished(&self, id: &str) -> TransferRecord {
+        let finished = tokio::time::timeout(Duration::from_secs(20), async {
+            loop {
+                let ended = self.mgr.list_history();
+                if let Some(record) = ended.into_iter().find(|t| t.transfer_id == id) {
+                    return record;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        });
+        finished.await.expect("the transfer ends")
+    }
+
     /// Makes an offer as a peer that skips this crate's sending side would, and
     /// returns the final answer to it.
     async fn offer(&self, peer: &Self, offer: TransferOffer) -> TransferDone {
@@ -390,6 +408,113 @@ async fn opening_a_manager_uses_the_given_inbox_and_leaves_the_real_one_alone() 
     assert_eq!(modified(), before, "touched {}", real_inbox.display());
 }
 
+/// Opens a node whose blob store has files that interrupted imports left, and
+/// returns what is still there. `prepare` gets the path of those files.
+#[cfg(unix)]
+async fn left_after_start(
+    policy: fn(&StatePaths) -> InboxPolicy,
+    prepare: impl FnOnce(&Path),
+) -> Vec<String> {
+    let tmp = tempfile::tempdir().unwrap();
+    let temp = tmp.path().join("blobs/temp");
+    std::fs::create_dir_all(temp.join("directory.temp")).unwrap();
+    std::fs::write(temp.join("1.temp"), "half").unwrap();
+    std::fs::write(temp.join("mine.txt"), "mine").unwrap();
+    set_mode(&tmp.path().join("blobs"), 0o755);
+    set_mode(&temp, 0o755);
+    prepare(&temp);
+    let policy = policy(&StatePaths::from_dir(tmp.path().join("state")));
+    let inbox = Some(tmp.path().join("inbox"));
+
+    let _node = Node::open(&MemoryLookup::new(), Serving::Normally, policy, tmp, inbox).await;
+
+    let entries = std::fs::read_dir(&temp).unwrap();
+    let mut left: Vec<_> = entries
+        .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+        .collect();
+    left.sort();
+    left
+}
+
+#[cfg(unix)]
+#[rstest]
+#[case::ordinary(ordinary)]
+#[case::privileged(posing_as_root)]
+#[tokio::test]
+async fn half_imported_files_are_removed_at_start(#[case] policy: fn(&StatePaths) -> InboxPolicy) {
+    let left = left_after_start(policy, |_| {}).await;
+
+    assert_eq!(left, ["directory.temp", "mine.txt"]);
+}
+
+/// Judges like [`posing_as_root`], but the blob store belongs to alice.
+#[cfg(unix)]
+fn blobs_of_alice(paths: &StatePaths) -> InboxPolicy {
+    InboxPolicy::new(ProcessRights::Privileged, paths).with_look(|path| {
+        let mut entry = inbox::look_as_root(path)?;
+        if path.ends_with("blobs") {
+            entry.owner = 1000;
+        }
+        Ok(entry)
+    })
+}
+
+#[cfg(unix)]
+#[rstest]
+#[case::owned(blobs_of_alice, 0o755)]
+#[case::writable(posing_as_root, 0o777)]
+#[tokio::test]
+async fn a_privileged_daemon_deletes_nothing_in_a_blob_store_others_can_change(
+    #[case] policy: fn(&StatePaths) -> InboxPolicy,
+    #[case] mode: u32,
+) {
+    let prepare = |temp: &Path| set_mode(temp.parent().unwrap(), mode);
+
+    let left = left_after_start(policy, prepare).await;
+
+    assert_eq!(left, ["1.temp", "directory.temp", "mine.txt"]);
+}
+
+#[cfg(unix)]
+#[rstest]
+#[case::ordinary(ordinary)]
+#[case::privileged(posing_as_root)]
+#[tokio::test]
+async fn a_link_in_place_of_the_temporary_files_is_not_followed(
+    #[case] policy: fn(&StatePaths) -> InboxPolicy,
+) {
+    let replace_by_link = |temp: &Path| {
+        let elsewhere = temp.with_file_name("elsewhere");
+        std::fs::rename(temp, &elsewhere).unwrap();
+        std::os::unix::fs::symlink(&elsewhere, temp).unwrap();
+    };
+
+    let left = left_after_start(policy, replace_by_link).await;
+
+    assert_eq!(left, ["1.temp", "directory.temp", "mine.txt"]);
+}
+
+/// The library never returns from opening a store that is in use.
+#[cfg(unix)]
+#[tokio::test]
+async fn another_process_does_not_remove_files_that_are_being_imported() {
+    let first = Node::spawn(&MemoryLookup::new()).await;
+    let blobs = first.tmp.path().join("blobs");
+    let importing = blobs.join("temp/1.temp");
+    std::fs::write(&importing, "half").unwrap();
+    let tmp = tempfile::tempdir().unwrap();
+    std::os::unix::fs::symlink(&blobs, tmp.path().join("blobs")).unwrap();
+    let policy = ordinary(&StatePaths::from_dir(tmp.path().join("state")));
+    let inbox = Some(tmp.path().join("inbox"));
+
+    let lookup = MemoryLookup::new();
+    let second = Node::open(&lookup, Serving::Normally, policy, tmp, inbox);
+    let second = tokio::time::timeout(Duration::from_secs(2), second).await;
+
+    assert!(second.is_err(), "opened twice");
+    assert!(importing.exists());
+}
+
 #[tokio::test]
 async fn a_directory_with_a_parent_name_is_refused_before_anything_is_written() {
     let node = Node::spawn(&MemoryLookup::new()).await;
@@ -454,7 +579,17 @@ async fn a_directory_never_lands_in_one_that_exists() {
 /// Sends a directory holding `files` and returns what the receiver ends up with.
 #[cfg(unix)]
 async fn send_directory(files: &[(&str, &str)]) -> Vec<(String, Option<String>)> {
+    send_directory_with(None, files).await
+}
+
+#[cfg(unix)]
+async fn send_directory_with(
+    content_key: Option<String>,
+    files: &[(&str, &str)],
+) -> Vec<(String, Option<String>)> {
     let (sender, receiver) = Node::spawn_pair().await;
+    sender.mgr.set_content_key(content_key.clone());
+    receiver.mgr.set_content_key(content_key);
     let source = sender.tmp.path().join("photos");
     for (name, text) in files {
         let path = source.join(name);
@@ -510,6 +645,24 @@ async fn an_ordinary_directory_arrives_intact() {
             file("inbox/photos/2024/été/日本 🗻.txt", "non-ASCII"),
             file("inbox/photos/NUL", "a device on Windows only"),
             file("inbox/photos/top.txt", "top"),
+        ]
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn an_encrypted_directory_arrives_intact() {
+    let key = Some("5a".repeat(32));
+
+    let received = send_directory_with(key, &[("a/1.txt", "one"), ("2.txt", "two")]).await;
+
+    assert_eq!(
+        received,
+        [
+            directory("inbox/photos"),
+            file("inbox/photos/2.txt", "two"),
+            directory("inbox/photos/a"),
+            file("inbox/photos/a/1.txt", "one"),
         ]
     );
 }

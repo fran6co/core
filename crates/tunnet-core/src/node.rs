@@ -684,6 +684,10 @@ impl CoreNode {
         let blobs = iroh_blobs::store::fs::FsStore::load(&blobs_dir)
             .await
             .map_err(|e| anyhow::anyhow!("open shared FsStore: {e}"))?;
+        #[cfg(feature = "send")]
+        let inbox_policy = InboxPolicy::new(cfg.rights, &paths);
+        #[cfg(all(unix, feature = "send"))]
+        crate::send::remove_half_imported_files(&blobs, &blobs_dir, &inbox_policy);
 
         let gossip = iroh_gossip::net::Gossip::builder().spawn(endpoint.clone());
         let docs_dir = paths.docs_root_dir();
@@ -702,7 +706,7 @@ impl CoreNode {
                 acl.clone(),
                 my_id_hex.clone(),
                 cfg.send.clone(),
-                InboxPolicy::new(cfg.rights, &paths),
+                inbox_policy,
             )
             .await
             .context("open send manager")?;

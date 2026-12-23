@@ -1,11 +1,14 @@
 //! Typed HTTP client for the Tunnet Local Management API (`/v1/...`).
 
 use std::path::Path;
+use std::pin::pin;
 
-use anyhow::{Context, bail};
+use anyhow::{Context, bail, ensure};
 use bytes::Bytes;
+use http_body_util::channel::Channel;
 use http_body_util::{BodyExt, Full};
-use hyper::Request;
+use hyper::body::{Body, Incoming};
+use hyper::{Request, Response};
 use hyper_util::rt::TokioIo;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -19,13 +22,18 @@ use tunnet_common::local_api::{
     LocalEvent, MetaInfo, NetcheckInfo, NetworkCreateRequest, NetworkJoinRequest,
     NetworkLeaveRequest, NetworkSummary, NetworksResponse, NodeSummary, OkResponse, PeersResponse,
     PingEvent, ResetRequest, RouteAddRequest, RouteAddedResponse, RoutesInfo, SendAcceptRequest,
-    SendConfigInfo, SendFileRequest, SendRejectRequest, SendSetConfigRequest, ServeInfo,
-    ServeStartRequest, ServesResponse, SshAuthPollRequest, SshAuthPollResponse, SshCastResponse,
+    SendConfigInfo, SendRejectRequest, SendSetConfigRequest, ServeInfo, ServeStartRequest,
+    ServesResponse, SshAuthPollRequest, SshAuthPollResponse, SshCastResponse,
     SshRecordingsResponse, SshSessionsResponse, TransferInfo, TransfersResponse, TunnelInfo,
     TunnelStartRequest, TunnelsResponse, UpdateRequest, ValidateConfigRequest, format_api_error,
 };
 
+use tunnet_common::upload::{UPLOAD_API_VERSION, UPLOAD_CONTENT_TYPE};
+
 use crate::transport::{self, default_api_path};
+use crate::upload::{Interrupted, Upload};
+
+const UPLOAD_CHUNKS_IN_FLIGHT: usize = 4;
 
 #[derive(Serialize)]
 pub(crate) struct EmptyBody {}
@@ -291,11 +299,48 @@ impl TunnetClient {
     // File transfer (send)
     // -----------------------------------------------------------------------
 
+    /// Sends the file or directory at `path` to `target`: a hostname, a mesh
+    /// IP, an endpoint id or `tag:name`. This process opens the files, so it
+    /// can only send what its user may read. Links inside a directory are
+    /// skipped. A file that changes meanwhile fails the whole request.
     pub async fn transfers_send(
         &self,
-        body: &SendFileRequest,
+        path: &Path,
+        target: &str,
+        message: Option<String>,
     ) -> anyhow::Result<TransfersResponse> {
-        self.post_json("/v1/transfers/send", body).await
+        let path = path.to_path_buf();
+        let upload = tokio::task::spawn_blocking(move || Upload::open(&path))
+            .await
+            .context("open the files to send")??;
+        let daemon = self.meta().await?;
+        ensure!(
+            daemon.api_version >= UPLOAD_API_VERSION,
+            "tunnetd {} is too old to take files from this client: update tunnetd",
+            daemon.daemon_version
+        );
+        let (mut body, received_body) = Channel::new(UPLOAD_CHUNKS_IN_FLIGHT);
+        let uri = "/v1/transfers/send";
+        let request = Request::builder()
+            .method("POST")
+            .uri(uri)
+            .header("content-type", UPLOAD_CONTENT_TYPE)
+            .body(received_body)?;
+        let mut answer = pin!(async {
+            let response = self.send_request(request).await?;
+            decode_response("POST", uri, response).await
+        });
+        let streamed = tokio::select! {
+            // A daemon that refuses the upload answers before its end.
+            answer = &mut answer => return answer,
+            streamed = upload.stream(target, message, &mut body) => streamed,
+        };
+        if let Err(Interrupted::BySource(error)) = streamed {
+            body.abort(std::io::Error::other("the upload was interrupted"));
+            return Err(error);
+        }
+        drop(body);
+        answer.await
     }
 
     pub async fn transfers_list(&self) -> anyhow::Result<TransfersResponse> {
@@ -651,38 +696,8 @@ impl TunnetClient {
         uri: &str,
         body: Option<B>,
     ) -> anyhow::Result<T> {
-        let (status, bytes) = self.raw_request(method, uri, body.as_ref()).await?;
-        if !(200..300).contains(&status) {
-            if let Ok(err) = serde_json::from_slice::<ApiError>(&bytes) {
-                bail!("{}", format_api_error(&err.code, &err.message));
-            }
-            bail!(
-                "Local API {method} {uri} failed ({status}): {}",
-                String::from_utf8_lossy(&bytes)
-            );
-        }
-        serde_json::from_slice(&bytes).with_context(|| {
-            format!(
-                "decode Local API response for {method} {uri}: {}",
-                String::from_utf8_lossy(&bytes)
-            )
-        })
-    }
-
-    async fn raw_request<B: Serialize>(
-        &self,
-        method: &str,
-        uri: &str,
-        body: Option<&B>,
-    ) -> anyhow::Result<(u16, Bytes)> {
-        let res = self.send(method, uri, body).await?;
-        let status = res.status().as_u16();
-        let collected = res
-            .into_body()
-            .collect()
-            .await
-            .context("read Local API body")?;
-        Ok((status, collected.to_bytes()))
+        let response = self.send(method, uri, body.as_ref()).await?;
+        decode_response(method, uri, response).await
     }
 
     /// Consume a `text/event-stream` response, handing each event to
@@ -737,7 +752,23 @@ impl TunnetClient {
         method: &str,
         uri: &str,
         body: Option<&B>,
-    ) -> anyhow::Result<hyper::Response<hyper::body::Incoming>> {
+    ) -> anyhow::Result<Response<Incoming>> {
+        let mut builder = Request::builder().method(method).uri(uri);
+        let req = if let Some(b) = body {
+            builder = builder.header("content-type", "application/json");
+            let bytes = serde_json::to_vec(b)?;
+            builder.body(Full::new(Bytes::from(bytes)))?
+        } else {
+            builder.body(Full::new(Bytes::new()))?
+        };
+        self.send_request(req).await
+    }
+
+    async fn send_request<B>(&self, request: Request<B>) -> anyhow::Result<Response<Incoming>>
+    where
+        B: Body<Data = Bytes> + Send + 'static,
+        B::Error: Into<Box<dyn std::error::Error + Send + Sync>>,
+    {
         let stream = transport::connect(&self.path)
             .await
             .map_err(|_| anyhow::anyhow!(format_api_error(&ApiErrorCode::DaemonNotRunning, "")))?;
@@ -758,20 +789,41 @@ impl TunnetClient {
             }
         });
 
-        let mut builder = Request::builder().method(method).uri(uri);
-        let req = if let Some(b) = body {
-            builder = builder.header("content-type", "application/json");
-            let bytes = serde_json::to_vec(b)?;
-            builder.body(Full::new(Bytes::from(bytes)))?
-        } else {
-            builder.body(Full::new(Bytes::new()))?
-        };
-
         sender
-            .send_request(req)
+            .send_request(request)
             .await
             .context("send Local API request")
     }
+}
+
+async fn decode_response<T: DeserializeOwned>(
+    method: &str,
+    uri: &str,
+    response: Response<Incoming>,
+) -> anyhow::Result<T> {
+    let status = response.status();
+    let bytes = response
+        .into_body()
+        .collect()
+        .await
+        .context("read Local API body")?
+        .to_bytes();
+    if !status.is_success() {
+        if let Ok(err) = serde_json::from_slice::<ApiError>(&bytes) {
+            bail!("{}", format_api_error(&err.code, &err.message));
+        }
+        bail!(
+            "Local API {method} {uri} failed ({}): {}",
+            status.as_u16(),
+            String::from_utf8_lossy(&bytes)
+        );
+    }
+    serde_json::from_slice(&bytes).with_context(|| {
+        format!(
+            "decode Local API response for {method} {uri}: {}",
+            String::from_utf8_lossy(&bytes)
+        )
+    })
 }
 
 fn network_query(base: &str, network: Option<&str>) -> String {
@@ -913,5 +965,112 @@ mod tests {
         )
         .unwrap_err();
         assert!(err.to_string().contains("seq=1 timeout"), "{err}");
+    }
+
+    /// Asks to send `path`. Fails if that reaches for the daemon, and returns
+    /// why the client itself refused.
+    #[cfg(unix)]
+    async fn refusal_before_any_request(path: &Path) -> String {
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("api.sock");
+        let daemon = tokio::net::UnixListener::bind(&socket).unwrap();
+        let client = TunnetClient::with_path(&socket);
+        let error = tokio::select! {
+            biased;
+            _ = daemon.accept() => panic!("asked the daemon to send {}", path.display()),
+            sent = client.transfers_send(path, "receiver", None) => sent.unwrap_err(),
+        };
+        format!("{error:#}")
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_file_the_caller_cannot_read_is_refused_before_any_request() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let secret = dir.path().join("photos/2024/secret.jpg");
+        std::fs::create_dir_all(secret.parent().unwrap()).unwrap();
+        std::fs::write(&secret, "secret").unwrap();
+        std::fs::set_permissions(&secret, std::fs::Permissions::from_mode(0o000)).unwrap();
+        if std::fs::File::open(&secret).is_ok() {
+            return; // root reads everything
+        }
+
+        for path in [&secret, &dir.path().join("photos")] {
+            let refusal = refusal_before_any_request(path).await;
+            assert!(refusal.contains(secret.to_str().unwrap()), "{refusal}");
+            assert!(refusal.contains("Permission denied"), "{refusal}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn only_files_and_directories_that_exist_are_sent() {
+        let dir = tempfile::tempdir().unwrap();
+        let missing = dir.path().join("missing.jpg");
+        let special = dir.path().join("special");
+        let _special = std::os::unix::net::UnixListener::bind(&special).unwrap();
+
+        let refusal = refusal_before_any_request(&missing).await;
+        assert!(refusal.contains("No such file"), "{refusal}");
+        let refusal = refusal_before_any_request(&special).await;
+        assert!(
+            refusal.contains("neither a file nor a directory"),
+            "{refusal}"
+        );
+    }
+
+    /// Answers like a daemon from before uploads, until it is dropped.
+    #[cfg(unix)]
+    fn old_daemon(socket: &Path) -> tokio::task::JoinHandle<()> {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::UnixListener::bind(socket).unwrap();
+        let meta = MetaInfo {
+            api_version: 2,
+            daemon_version: "0.10.5".into(),
+            mode: tunnet_common::local_api::NodeModeApi::Direct,
+            features: vec![],
+            permissions: vec![],
+        };
+        let meta = serde_json::to_string(&meta).unwrap();
+        tokio::spawn(async move {
+            loop {
+                let (mut connection, _) = listener.accept().await.unwrap();
+                let mut request = vec![0; 4096];
+                let read = connection.read(&mut request).await.unwrap();
+                let (status, body) = if request[..read].starts_with(b"GET /v1/meta ") {
+                    ("200 OK", meta.as_str())
+                } else {
+                    (
+                        "415 Unsupported Media Type",
+                        "Expected request with `Content-Type`",
+                    )
+                };
+                let len = body.len();
+                let answer = format!("HTTP/1.1 {status}\r\ncontent-length: {len}\r\n\r\n{body}");
+                connection.write_all(answer.as_bytes()).await.unwrap();
+            }
+        })
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn an_old_daemon_has_to_be_updated_before_it_takes_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let photo = dir.path().join("photo.jpg");
+        std::fs::write(&photo, "pixels").unwrap();
+        let socket = dir.path().join("api.sock");
+        let daemon = old_daemon(&socket);
+
+        let client = TunnetClient::with_path(&socket);
+        let refused = client.transfers_send(&photo, "db", None).await.unwrap_err();
+
+        assert_eq!(
+            refused.to_string(),
+            "tunnetd 0.10.5 is too old to take files from this client: update tunnetd"
+        );
+        daemon.abort();
     }
 }

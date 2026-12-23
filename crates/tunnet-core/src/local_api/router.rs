@@ -2,9 +2,10 @@
 
 use std::convert::Infallible;
 use std::sync::Arc;
+use std::time::Duration;
 
-use axum::extract::{Extension, Path, Query, State};
-use axum::http::StatusCode;
+use axum::extract::{Extension, Path, Query, Request, State};
+use axum::http::{StatusCode, header};
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post};
@@ -25,12 +26,13 @@ use tunnet_common::local_api::{
     DirectRelayTokenRequest, DirectRelaysResponse, DirectRelaysSetRequest, MetaInfo,
     NetworkCreateRequest, NetworkJoinRequest, NetworkLeaveRequest, NetworksResponse, NodeSummary,
     OkResponse, PeersResponse, ResetRequest, RouteAddRequest, RouteAddedResponse,
-    SendAcceptRequest, SendFileRequest, SendRejectRequest, SendSetConfigRequest, ServeStartRequest,
-    ServesResponse, SshAuthPollRequest, SshAuthPollResponse, SshCastResponse, SshRecordingsParams,
+    SendAcceptRequest, SendRejectRequest, SendSetConfigRequest, ServeStartRequest, ServesResponse,
+    SshAuthPollRequest, SshAuthPollResponse, SshCastResponse, SshRecordingsParams,
     SshRecordingsResponse, SshSessionsParams, SshSessionsResponse, TransfersResponse,
     TunnelOffRequest, TunnelStartRequest, TunnelsResponse, UpdateRequest, ValidateConfigRequest,
 };
 use tunnet_common::send::SendConsentMode;
+use tunnet_common::upload::UPLOAD_CONTENT_TYPE;
 
 use super::auth::PeerIdentity;
 use super::handlers::{self, map_anyhow, result_ok};
@@ -38,6 +40,9 @@ use super::state::LocalApiState;
 use crate::send::SendConfigChange;
 
 type ApiState = Arc<LocalApiState>;
+
+/// How long a client whose upload was refused may go on writing.
+const REFUSAL_GRACE: Duration = Duration::from_secs(5);
 
 pub fn app(state: ApiState) -> Router {
     let router = Router::new()
@@ -677,17 +682,37 @@ async fn transfers_list(
 async fn transfers_send(
     Extension(peer): Extension<PeerIdentity>,
     State(state): State<ApiState>,
-    Json(body): Json<SendFileRequest>,
+    request: Request,
 ) -> ApiResult<Json<TransfersResponse>> {
-    peer.require_cap(SEND)?;
-    let records = state
-        .send
-        .send_file(std::path::Path::new(&body.path), &body.target, body.message)
-        .await
-        .map_err(map_anyhow)?;
-    Ok(Json(TransfersResponse {
-        transfers: records.into_iter().map(handlers::transfer_info).collect(),
-    }))
+    let content_type = request.headers().get(header::CONTENT_TYPE).cloned();
+    let mut body = request.into_body().into_data_stream();
+    let sent = async {
+        peer.require_cap(SEND)?;
+        if content_type.is_none_or(|t| t != UPLOAD_CONTENT_TYPE) {
+            return Err(handlers::api_err(
+                ApiErrorCode::InvalidRequest,
+                "this daemon only sends files whose contents the client uploads; update the client",
+            ));
+        }
+        state
+            .uploads
+            .receive(&state.send, &mut body)
+            .await
+            .map_err(handlers::upload_error)
+    }
+    .await;
+    match sent {
+        Ok(records) => Ok(Json(TransfersResponse {
+            transfers: records.into_iter().map(handlers::transfer_info).collect(),
+        })),
+        Err(refusal) => {
+            // Closing the connection while the client still writes could lose the answer.
+            tokio::spawn(tokio::time::timeout(REFUSAL_GRACE, async move {
+                while let Some(Ok(_)) = body.next().await {}
+            }));
+            Err(refusal.into())
+        }
+    }
 }
 
 async fn transfers_history(
@@ -1251,10 +1276,12 @@ mod managed_routes {
 
 #[cfg(test)]
 mod tests {
+    use axum::body::Body;
     use axum::http::Method;
     use rstest::rstest;
     use serde_json::json;
     use tunnet_common::local_api::permissions::LIFECYCLE;
+    use tunnet_common::upload::{SendContent, SendFileRequest, UploadEntry, encode_upload_header};
 
     use super::super::test_support::{
         ApiFixture, ApiRouter, body_text, expect_denied, json_request,
@@ -1342,6 +1369,118 @@ mod tests {
             "pin_blobs": true,
         });
         assert_eq!(send_settings(&api).await, changed);
+    }
+
+    #[tokio::test]
+    async fn a_request_to_send_a_path_is_refused_whatever_the_path_leads_to() {
+        let api = ApiFixture::new().await;
+        api.add_peer("receiver");
+        let dir = tempfile::tempdir().unwrap();
+        let secret = dir.path().join("secret.txt");
+        std::fs::write(&secret, "secret").unwrap();
+        let mut answers = Vec::new();
+
+        for path in [secret, dir.path().join("missing.txt")] {
+            let body = json!({ "path": path, "target": "receiver" });
+            let request = json_request(Method::POST, "/v1/transfers/send", body);
+            let response = api
+                .call(ApiRouter::Mesh, PeerIdentity::OtherUser, request)
+                .await;
+            answers.push((response.status(), body_text(response).await));
+        }
+
+        assert!(answers[0].0.is_client_error(), "not refused: {answers:?}");
+        assert_eq!(answers[0], answers[1], "the daemon looked at the path");
+        let send = &api.state.send;
+        let transfers = [send.list_active(), send.list_history()].concat();
+        assert!(transfers.is_empty(), "{transfers:?}");
+    }
+
+    /// An upload of one empty file.
+    fn upload_request(name: &str) -> Request<Body> {
+        let request = SendFileRequest {
+            target: "receiver".into(),
+            message: None,
+            name: name.into(),
+            content: SendContent::File { size: 0 },
+        };
+        let headers = [
+            encode_upload_header(&request).unwrap(),
+            encode_upload_header(&UploadEntry::End).unwrap(),
+        ];
+        Request::builder()
+            .method(Method::POST)
+            .uri("/v1/transfers/send")
+            .header(header::CONTENT_TYPE, UPLOAD_CONTENT_TYPE)
+            .body(Body::from(headers.concat()))
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn an_ordinary_account_uploads_a_file_to_send() {
+        let api = ApiFixture::new().await;
+        api.add_peer("receiver");
+
+        let request = upload_request("photo.jpg");
+        let response = api
+            .call(ApiRouter::Mesh, PeerIdentity::OtherUser, request)
+            .await;
+
+        assert_eq!(response.status(), StatusCode::OK);
+        let sent: TransfersResponse = serde_json::from_str(&body_text(response).await).unwrap();
+        assert_eq!(sent.transfers[0].file_name, "photo.jpg");
+    }
+
+    #[tokio::test]
+    async fn an_upload_with_an_unsafe_name_is_an_invalid_request() {
+        let api = ApiFixture::new().await;
+        api.add_peer("receiver");
+
+        let request = upload_request("../x");
+        let response = api
+            .call(ApiRouter::Mesh, PeerIdentity::OtherUser, request)
+            .await;
+
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        let error: ApiError = serde_json::from_str(&body_text(response).await).unwrap();
+        assert_eq!(error.code, ApiErrorCode::InvalidRequest);
+        let reason = r#"unsafe file name "../x": it has a `.` or `..` component"#;
+        assert_eq!(error.message, reason);
+    }
+
+    #[tokio::test]
+    async fn an_upload_is_refused_to_a_caller_without_the_right_to_send() {
+        let api = ApiFixture::new().await;
+        api.add_peer("receiver");
+
+        let request = upload_request("photo.jpg");
+        let response = api
+            .call(ApiRouter::Mesh, PeerIdentity::Unverified, request)
+            .await;
+
+        expect_denied(response, SEND).await;
+        assert!(api.state.send.list_active().is_empty());
+    }
+
+    #[rstest]
+    #[tokio::test]
+    async fn a_request_to_validate_a_path_is_refused(
+        #[values(ApiRouter::Mesh, ApiRouter::Bootstrap)] router: ApiRouter,
+        #[values(
+            json!({ "path": "/etc/shadow" }),
+            json!({ "path": "/etc/shadow", "contents": "" })
+        )]
+        body: serde_json::Value,
+    ) {
+        let api = ApiFixture::new().await;
+
+        let request = json_request(Method::POST, "/v1/config/validate", body);
+        let response = api.call(router, PeerIdentity::OtherUser, request).await;
+
+        let status = response.status();
+        let answer = body_text(response).await;
+        assert!(status.is_client_error(), "let through: {status} {answer}");
+        assert!(answer.contains("unknown field `path`"), "{answer}");
     }
 
     #[cfg(unix)]

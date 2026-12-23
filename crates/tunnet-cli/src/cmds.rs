@@ -7,7 +7,7 @@ use tunnet_client::{
     ApiErrorCode, NetworkSummary, NodeSummary, PeerSummary, PingEvent, PingLost, PingProbe,
     PingSummary, TunnetClient, format_api_error,
 };
-use tunnet_common::local_api::{ServeStartRequest, TunnelStartRequest};
+use tunnet_common::local_api::{ServeStartRequest, TunnelStartRequest, ValidateConfigRequest};
 
 use crate::output::{self, Output};
 
@@ -834,16 +834,18 @@ pub async fn run_dns_status(args: DnsStatusArgs) -> anyhow::Result<()> {
 }
 
 pub async fn run_validate(args: ValidateArgs) -> anyhow::Result<()> {
-    use tunnet_common::local_api::ValidateConfigRequest;
-
+    let body = validation_request(args.config)?;
     let client = ipc_or_err(args.state_dir.as_deref()).await?;
-    let body = ValidateConfigRequest {
-        path: args.config,
-        contents: None,
-    };
     let resp = client.validate_config(&body).await?;
     println!("{}", resp.message);
     Ok(())
+}
+
+fn validation_request(config: Option<String>) -> anyhow::Result<ValidateConfigRequest> {
+    let contents = config
+        .map(|path| std::fs::read_to_string(&path).with_context(|| format!("read {path}")))
+        .transpose()?;
+    Ok(ValidateConfigRequest { contents })
 }
 
 pub async fn run_reload(args: ReloadArgs) -> anyhow::Result<()> {
@@ -1455,4 +1457,42 @@ pub async fn run_down(state_dir: Option<&str>) -> anyhow::Result<()> {
     let resp = client.data_plane_down().await?;
     println!("{}", resp.message);
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn validating_a_file_sends_what_it_contains() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = dir.path().join("mine.toml");
+        std::fs::write(&config, "hostname = \"laptop\"\n").unwrap();
+
+        let request = validation_request(Some(config.display().to_string())).unwrap();
+
+        assert_eq!(
+            serde_json::to_value(request).unwrap(),
+            serde_json::json!({ "contents": "hostname = \"laptop\"\n" })
+        );
+    }
+
+    #[test]
+    fn validating_a_missing_file_fails_in_the_caller() {
+        let dir = tempfile::tempdir().unwrap();
+        let missing = dir.path().join("missing.toml").display().to_string();
+
+        let error = validation_request(Some(missing.clone())).unwrap_err();
+
+        assert!(error.to_string().contains(&missing), "{error}");
+    }
+
+    #[test]
+    fn without_a_file_the_daemon_validates_its_own_configuration() {
+        let request = validation_request(None).unwrap();
+        assert_eq!(
+            serde_json::to_value(request).unwrap(),
+            serde_json::json!({})
+        );
+    }
 }
