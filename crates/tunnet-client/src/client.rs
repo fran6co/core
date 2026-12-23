@@ -291,11 +291,20 @@ impl TunnetClient {
     // File transfer (send)
     // -----------------------------------------------------------------------
 
+    /// Sends the file or directory at `path` to `target`: a hostname, a mesh
+    /// IP, an endpoint id or `tag:name`.
     pub async fn transfers_send(
         &self,
-        body: &SendFileRequest,
+        path: &Path,
+        target: &str,
+        message: Option<String>,
     ) -> anyhow::Result<TransfersResponse> {
-        self.post_json("/v1/transfers/send", body).await
+        let body = SendFileRequest {
+            path: path.to_string_lossy().into_owned(),
+            target: target.into(),
+            message,
+        };
+        self.post_json("/v1/transfers/send", &body).await
     }
 
     pub async fn transfers_list(&self) -> anyhow::Result<TransfersResponse> {

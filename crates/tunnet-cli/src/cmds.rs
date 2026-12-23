@@ -7,7 +7,7 @@ use tunnet_client::{
     ApiErrorCode, NetworkSummary, NodeSummary, PeerSummary, PingEvent, PingLost, PingProbe,
     PingSummary, TunnetClient, format_api_error,
 };
-use tunnet_common::local_api::{ServeStartRequest, TunnelStartRequest};
+use tunnet_common::local_api::{ServeStartRequest, TunnelStartRequest, ValidateConfigRequest};
 
 use crate::output::{self, Output};
 
@@ -834,16 +834,18 @@ pub async fn run_dns_status(args: DnsStatusArgs) -> anyhow::Result<()> {
 }
 
 pub async fn run_validate(args: ValidateArgs) -> anyhow::Result<()> {
-    use tunnet_common::local_api::ValidateConfigRequest;
-
+    let body = validation_request(args.config)?;
     let client = ipc_or_err(args.state_dir.as_deref()).await?;
-    let body = ValidateConfigRequest {
-        path: args.config,
-        contents: None,
-    };
     let resp = client.validate_config(&body).await?;
     println!("{}", resp.message);
     Ok(())
+}
+
+fn validation_request(config: Option<String>) -> anyhow::Result<ValidateConfigRequest> {
+    Ok(ValidateConfigRequest {
+        path: config,
+        contents: None,
+    })
 }
 
 pub async fn run_reload(args: ReloadArgs) -> anyhow::Result<()> {

@@ -3,9 +3,7 @@
 use anyhow::Context;
 use clap::{Args, Subcommand};
 use tunnet_client::TunnetClient;
-use tunnet_common::local_api::{
-    SendConfigInfo, SendFileRequest, SendSetConfigRequest, TransferInfo,
-};
+use tunnet_common::local_api::{SendConfigInfo, SendSetConfigRequest, TransferInfo};
 
 use crate::output::Output;
 
@@ -131,12 +129,9 @@ pub async fn run(args: SendArgs) -> anyhow::Result<()> {
             let target = args.target.context("usage: tunnet send <path> <target>")?;
             let out = Output::new(args.json);
             let client = api_client(&args.state_dir).await?;
-            let body = SendFileRequest {
-                path,
-                target,
-                message: args.message,
-            };
-            let resp = client.transfers_send(&body).await?;
+            let resp = client
+                .transfers_send(path.as_ref(), &target, args.message)
+                .await?;
             print_transfers(&out, &resp.transfers)?;
         }
     }
