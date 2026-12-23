@@ -88,14 +88,19 @@ impl AuthorityDisk {
     ) -> Result<Ipv4Addr, AddressPlanError> {
         self.reservations
             .retain(|id, _| !snapshot.revoked.contains(id));
-        let members = snapshot.members.iter().map(|m| (&m.endpoint_id, m.ipv4));
-        let reserved = self.reservations.iter().map(|(id, ip)| (id, *ip));
-        let taken: HashSet<Ipv4Addr> = members
+        let reserved = self.reservations.iter().map(|(id, ip)| (id.as_str(), *ip));
+        let taken: HashSet<Ipv4Addr> = snapshot
+            .holders()
             .chain(reserved)
             .filter(|(id, _)| *id != endpoint_id)
             .map(|(_, ip)| ip)
             .collect();
-        let own = self.reservations.get(endpoint_id).copied();
+        let held = || snapshot.holders().find(|(id, _)| *id == endpoint_id);
+        let own = self
+            .reservations
+            .get(endpoint_id)
+            .copied()
+            .or_else(|| held().map(|(_, ip)| ip));
         let ip = match own.filter(|ip| !taken.contains(ip)) {
             Some(ip) => ip,
             None => allocate_peer_ip(
@@ -125,10 +130,53 @@ pub struct DirectAuthority {
     topic_hash: String,
 }
 
-#[derive(Debug, Clone)]
+/// What the coordinator knows of the membership as it decides on a join.
+#[derive(Debug, Clone, Default)]
 pub struct JoinSnapshot {
     pub members: Vec<MembershipEntry>,
+    /// The addresses of others who are admitted, and the coordinator's own.
+    pub also_held: Vec<(String, Ipv4Addr)>,
     pub revoked: HashSet<String>,
+}
+
+impl JoinSnapshot {
+    fn holders(&self) -> impl Iterator<Item = (&str, Ipv4Addr)> {
+        let members = self
+            .members
+            .iter()
+            .map(|m| (m.endpoint_id.as_str(), m.ipv4));
+        members.chain(self.also_held.iter().map(|(id, ip)| (id.as_str(), *ip)))
+    }
+
+    /// Whether an admission decided on earlier may still be published.
+    pub(super) fn check_still_valid(
+        &self,
+        entry: &MembershipEntry,
+    ) -> Result<(), OutdatedDecision> {
+        if self.revoked.contains(&entry.endpoint_id) {
+            return Err(OutdatedDecision::Removed(entry.endpoint_id.clone()));
+        }
+        let is_own =
+            |m: &MembershipEntry| m.endpoint_id == entry.endpoint_id && m.ipv4 == entry.ipv4;
+        if !self.members.iter().any(is_own)
+            && self
+                .holders()
+                .any(|(id, ip)| ip == entry.ipv4 && id != entry.endpoint_id)
+        {
+            return Err(OutdatedDecision::AddressTaken(entry.ipv4));
+        }
+        Ok(())
+    }
+}
+
+/// Why an admission is not published: the membership has changed since it was
+/// decided on, so it has to be decided on again.
+#[derive(Debug, thiserror::Error)]
+pub enum OutdatedDecision {
+    #[error("{0} was removed from the network")]
+    Removed(String),
+    #[error("another member holds {0}")]
+    AddressTaken(Ipv4Addr),
 }
 
 #[derive(Debug, Clone)]
@@ -552,10 +600,7 @@ mod tests {
     }
 
     fn empty_snap() -> JoinSnapshot {
-        JoinSnapshot {
-            members: vec![],
-            revoked: HashSet::new(),
-        }
+        JoinSnapshot::default()
     }
 
     async fn issue_now(
@@ -825,10 +870,7 @@ mod tests {
         assert!(!recover);
         auth.confirm("endpoint-a").await.unwrap();
 
-        let snap = JoinSnapshot {
-            members: vec![entry.clone()],
-            revoked: HashSet::new(),
-        };
+        let snap = members(&[&entry]);
         let d2 = auth
             .decide("endpoint-a", "a".into(), &inv.invite_secret, &snap)
             .await;
@@ -1051,8 +1093,8 @@ mod tests {
         let (_d, auth, _) = tmp_auth();
         let inv = issue_now(&auth, false, false).await;
         let snap = JoinSnapshot {
-            members: vec![],
             revoked: HashSet::from(["kicked-peer".into()]),
+            ..empty_snap()
         };
         let d = auth
             .decide("kicked-peer", "h".into(), &inv.invite_secret, &snap)
@@ -1075,8 +1117,8 @@ mod tests {
         };
         auth.confirm("endpoint-a").await.unwrap();
         let snap = JoinSnapshot {
-            members: vec![],
             revoked: HashSet::from(["endpoint".into()]),
+            ..empty_snap()
         };
 
         // The invite still holds the address reserved for them.
@@ -1099,7 +1141,7 @@ mod tests {
         // Someone who is a member was not removed.
         let member = JoinSnapshot {
             members: vec![entry],
-            revoked: snap.revoked.clone(),
+            ..snap.clone()
         };
         auth.confirm("endpoint-a").await.unwrap();
         let retry = auth.decide("endpoint-a", "a".into(), secret, &member).await;

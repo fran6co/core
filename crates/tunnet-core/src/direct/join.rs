@@ -15,7 +15,7 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use super::addrplan::validate_peer_cidr;
-use super::authority::{DirectAuthority, JoinDecision, JoinSnapshot};
+use super::authority::{DirectAuthority, JoinDecision, JoinSnapshot, OutdatedDecision};
 use super::grants::{
     Genesis, NetworkGrant, SignedMemberRecord, validate_member_against_genesis, verify_genesis,
     verify_member_record, verifying_key_from_hex,
@@ -233,6 +233,7 @@ pub fn verify_admission(
 
 pub trait JoinPublisher: Send + Sync {
     fn snapshot(&self) -> JoinSnapshot;
+    /// Fails with an [`OutdatedDecision`] if the entry has to be decided on again.
     fn publish(
         &self,
         entry: MembershipEntry,
@@ -430,19 +431,28 @@ pub(super) async fn resolve_once<P: JoinPublisher>(
     authority: &DirectAuthority,
     publisher: &P,
 ) -> JoinResponse {
-    let snap = publisher.snapshot();
-    let decision = authority
-        .decide(remote_id, hostname, invite_secret, &snap)
-        .await;
-    apply_decision(decision, authority, publisher).await
+    loop {
+        let decision = authority
+            .decide(
+                remote_id,
+                hostname.clone(),
+                invite_secret,
+                &publisher.snapshot(),
+            )
+            .await;
+        match apply_decision(decision, authority, publisher).await {
+            Ok(response) => return response,
+            Err(outdated) => tracing::debug!(peer = remote_id, %outdated, "deciding again"),
+        }
+    }
 }
 
 async fn apply_decision<P: JoinPublisher>(
     decision: JoinDecision,
     authority: &DirectAuthority,
     publisher: &P,
-) -> JoinResponse {
-    match decision {
+) -> Result<JoinResponse, OutdatedDecision> {
+    Ok(match decision {
         JoinDecision::Denied { reason } => response_from_denied(reason),
         JoinDecision::Pending => JoinResponse::pending(authority.network_id),
         JoinDecision::Admit { entry, recover } => {
@@ -462,10 +472,14 @@ async fn apply_decision<P: JoinPublisher>(
                     JoinResponse::admitted(admission)
                 }
                 Err(e) => {
+                    let e = match e.downcast::<OutdatedDecision>() {
+                        Ok(outdated) => return Err(outdated),
+                        Err(e) => e,
+                    };
                     tracing::warn!(?e, "join membership publish failed");
                     JoinResponse::denied("membership_failed")
                 }
             }
         }
-    }
+    })
 }

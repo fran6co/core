@@ -60,7 +60,7 @@ pub use auth::{
     SharedAuthServerContext, build_auth_server_context, run_auth_client, run_auth_server,
 };
 #[cfg(feature = "direct")]
-pub use authority::{DirectAuthority, JoinDecision, JoinSnapshot, PendingJoin};
+pub use authority::{DirectAuthority, JoinDecision, JoinSnapshot, OutdatedDecision, PendingJoin};
 #[cfg(any(feature = "direct", feature = "managed"))]
 pub use connectivity::{
     ConnectivityOptions, DiscoveryOptions, RelayFilteredLookup, RelayFilteredLookupBuilder,

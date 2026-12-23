@@ -40,6 +40,7 @@ use uuid::Uuid;
 use crate::acl::AclEngine;
 use crate::direct::admin::canonical_endpoint_id;
 use crate::direct::auth::AuthCache;
+use crate::direct::authority::JoinSnapshot;
 use crate::direct::document_reader::{DocumentReader, MAX_CONTENT_LEN};
 use crate::direct::effective_membership::{
     EPOCH_KEY, EffectiveMembership, EntryKey, EntryRejection, HeldMembership, LeftOutMember,
@@ -297,9 +298,23 @@ struct AppliedMembership {
     revoked: HashSet<String>,
     members: HashMap<String, StoredMember>,
     left_out: HashMap<String, LeftOutMember>,
+    /// See [`EffectiveMembership::left_behind`].
+    left_behind: HashMap<String, SignedMemberRecord>,
 }
 
 impl AppliedMembership {
+    /// The addresses of those admitted who are not members at the moment. A
+    /// left out member holds its address once whoever kept it is gone.
+    fn held_by_others(&self) -> Vec<(String, Ipv4Addr)> {
+        let members: HashSet<Ipv4Addr> = self.members.values().map(|m| m.record.ipv4).collect();
+        let left_out = self.left_out.values().map(|left_out| &left_out.record);
+        left_out
+            .filter(|record| !members.contains(&record.ipv4))
+            .chain(self.left_behind.values())
+            .map(|record| (record.endpoint_id.clone(), record.ipv4))
+            .collect()
+    }
+
     /// The record that counts for an endpoint, whether or not a clash left it out.
     fn record(&self, endpoint_id: &str) -> Option<&SignedMemberRecord> {
         let member = self.members.get(endpoint_id).map(|member| &member.record);
@@ -350,6 +365,7 @@ struct ReadMembership {
     revoked: HashSet<String>,
     members: HashMap<String, StoredMember>,
     left_out: HashMap<String, LeftOutMember>,
+    left_behind: HashMap<String, SignedMemberRecord>,
 }
 
 struct DocsInner {
@@ -868,17 +884,7 @@ impl DocsMembership {
         &self,
         entry: &MembershipEntry,
     ) -> anyhow::Result<(NetworkGrant, String, SignedMemberRecord)> {
-        // Whoever decided on this admission may not have known of a removal.
-        anyhow::ensure!(
-            !self
-                .inner
-                .applied
-                .lock()
-                .revoked
-                .contains(&entry.endpoint_id),
-            "{} was removed from the network",
-            entry.endpoint_id
-        );
+        self.join_snapshot().check_still_valid(entry)?;
         let newest = self.newest_record(&entry.endpoint_id).await?;
         let grant = self.issue_grant(
             &entry.endpoint_id,
@@ -901,6 +907,7 @@ impl DocsMembership {
                 },
             );
             applied.left_out.remove(&entry.endpoint_id);
+            applied.left_behind.remove(&entry.endpoint_id);
         });
         Ok((grant, self.inner.content_key.clone(), record))
     }
@@ -928,6 +935,18 @@ impl DocsMembership {
             })
             .await?;
         Ok(newest)
+    }
+
+    fn join_snapshot(&self) -> JoinSnapshot {
+        let own_address = self.inner.self_record.lock().ipv4;
+        let applied = self.inner.applied.lock();
+        let mut also_held = applied.held_by_others();
+        also_held.push((self.inner.self_endpoint_id.clone(), own_address));
+        JoinSnapshot {
+            members: applied.members.values().map(StoredMember::entry).collect(),
+            also_held,
+            revoked: applied.revoked.clone(),
+        }
     }
 
     pub async fn publish_admission(
@@ -1137,6 +1156,7 @@ impl DocsMembership {
             for endpoint_id in targets {
                 applied.members.remove(&endpoint_id);
                 applied.left_out.remove(&endpoint_id);
+                applied.left_behind.remove(&endpoint_id);
                 applied.revoked.insert(endpoint_id);
             }
             for record in reissued {
@@ -1289,6 +1309,7 @@ impl DocsMembership {
             revoked: applied.revoked.clone(),
             records: applied
                 .records()
+                .chain(applied.left_behind.values())
                 .map(|record| (record.endpoint_id.clone(), record.clone()))
                 .collect(),
         }
@@ -1357,6 +1378,7 @@ impl DocsMembership {
             revoked,
             records,
             left_out,
+            left_behind,
             outdated,
         } = derivation.finish();
         for endpoint_id in &outdated {
@@ -1409,6 +1431,7 @@ impl DocsMembership {
             revoked,
             members,
             left_out,
+            left_behind,
         })
     }
 
@@ -1422,6 +1445,7 @@ impl DocsMembership {
         applied.order.last_applied = read.rebuild;
         applied.members = read.members;
         applied.revoked = read.revoked;
+        applied.left_behind = read.left_behind;
         if read.epoch > 0 {
             applied.epoch = read.epoch;
         }
@@ -1843,12 +1867,8 @@ async fn set_content(
 }
 
 impl crate::direct::join::JoinPublisher for DocsMembership {
-    fn snapshot(&self) -> crate::direct::authority::JoinSnapshot {
-        let applied = self.inner.applied.lock();
-        crate::direct::authority::JoinSnapshot {
-            members: applied.members.values().map(StoredMember::entry).collect(),
-            revoked: applied.revoked.clone(),
-        }
+    fn snapshot(&self) -> JoinSnapshot {
+        self.join_snapshot()
     }
 
     async fn publish(
@@ -2392,7 +2412,7 @@ mod tests {
     }
 
     impl<C: Future<Output = ()> + Send> JoinPublisher for ChangedMeanwhile<'_, C> {
-        fn snapshot(&self) -> crate::direct::authority::JoinSnapshot {
+        fn snapshot(&self) -> JoinSnapshot {
             self.docs.snapshot()
         }
 
