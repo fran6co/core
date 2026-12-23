@@ -194,22 +194,35 @@ struct PendingOffer {
     recv: RecvStream,
 }
 
-/// A transfer that is being received. Dropping it ends the transfer as failed,
-/// unless it has ended before.
+/// A transfer that is being received. Dropping it ends the transfer as failed.
 struct RunningTransfer {
     mgr: SendManager,
     transfer_id: String,
+    disarmed: bool,
 }
 
 impl RunningTransfer {
     fn start(mgr: SendManager, transfer_id: String) -> Self {
         mgr.start_transferring(&transfer_id);
-        Self { mgr, transfer_id }
+        Self {
+            mgr,
+            transfer_id,
+            disarmed: false,
+        }
+    }
+
+    /// Call this right before recording the end: from then on, the id may belong
+    /// to another transfer.
+    fn disarm(mut self) {
+        self.disarmed = true;
     }
 }
 
 impl Drop for RunningTransfer {
     fn drop(&mut self) {
+        if self.disarmed {
+            return;
+        }
         let reason = ReceiveError::Interrupted.to_string();
         self.mgr.fail(&self.transfer_id, reason.clone(), reason);
     }
@@ -415,11 +428,13 @@ impl SendManager {
 
     /// Tells the control plane that a file it asked for was never offered.
     pub fn report_unsent(&self, transfer_id: String, error: String) {
-        self.inner.reports.send(ClientMsg::TransferFailed {
-            transfer_id,
-            error,
-            rejected: false,
-        });
+        self.inner
+            .reports
+            .send_unless_many(ClientMsg::TransferFailed {
+                transfer_id,
+                error,
+                rejected: false,
+            });
     }
 
     /// Records that a transfer completed. `reported` goes to the control plane.
@@ -875,13 +890,14 @@ impl SendManager {
     ) -> impl Future<Output = anyhow::Result<()>> + Send + use<> {
         let mgr = self.clone();
         let running = RunningTransfer::start(mgr.clone(), pending.offer.transfer_id.clone());
-        async move {
-            let _running = running;
-            mgr.receive_and_answer(pending).await
-        }
+        async move { mgr.receive_and_answer(pending, running).await }
     }
 
-    async fn receive_and_answer(&self, pending: PendingOffer) -> anyhow::Result<()> {
+    async fn receive_and_answer(
+        &self,
+        pending: PendingOffer,
+        running: RunningTransfer,
+    ) -> anyhow::Result<()> {
         let PendingOffer {
             offer,
             peer,
@@ -905,6 +921,7 @@ impl SendManager {
                     inbox_path: Some(inbox_str.clone()),
                     duration_ms: Some(started.elapsed().as_millis() as u64),
                 };
+                running.disarm();
                 self.complete(&transfer_id, Some(inbox_str.clone()), report);
                 self.emit_local(LocalEvent::TransferCompleted {
                     id: transfer_id.clone(),
@@ -924,6 +941,7 @@ impl SendManager {
                 let sender_listens = !matches!(e, ReceiveError::Answer(_) | ReceiveError::Removed);
                 let peer_reason = e.to_string();
                 let e = anyhow::Error::from(e);
+                running.disarm();
                 self.fail(&transfer_id, format!("{e:#}"), peer_reason.clone());
                 if sender_listens {
                     let done = TransferDone {

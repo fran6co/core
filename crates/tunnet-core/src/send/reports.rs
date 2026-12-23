@@ -7,6 +7,9 @@ use tokio::sync::mpsc::error::SendError;
 use tokio::sync::{mpsc, watch};
 use tunnet_common::ws::ClientMsg;
 
+/// How many reports may wait before those without a transfer are dropped.
+const MANY: usize = 1000;
+
 type ClientTx = mpsc::Sender<ClientMsg>;
 
 pub(super) struct Reports {
@@ -43,6 +46,13 @@ impl Reports {
         if self.client_tx.borrow().is_some() {
             self.queued.fetch_add(1, Ordering::Relaxed);
             let _ = self.queue.send(report);
+        }
+    }
+
+    /// Like [`Self::send`], for a report that no transfer limits the number of.
+    pub(super) fn send_unless_many(&self, report: ClientMsg) {
+        if self.queued.load(Ordering::Relaxed) < MANY {
+            self.send(report);
         }
     }
 
