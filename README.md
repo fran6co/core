@@ -56,6 +56,8 @@ sudo tunnet service install --operator "$USER"   # or: curl -fsSL https://get.tu
 
 This adds the account to `[local_api] admin_users` in `tunnet.toml`. Create, join, enroll, reset, replacing the node's identity and changing the send settings still need elevation.
 
+On Windows only administrators can change `%ProgramData%\tunnet`. When the service is installed or starts, it moves whatever other accounts put there into the `set-aside` directory in it, and logs each entry. Nothing there is used or deleted.
+
 See the [Direct quick start](https://docs.tunnet.io/guide/quickstart-direct) and the [CLI reference](https://docs.tunnet.io/cli/).
 
 ## Build from source
