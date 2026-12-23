@@ -23,11 +23,27 @@ impl SessionKill for ChildKiller {
     }
 }
 
-pub fn spawn_shell(req: &LaunchRequest) -> anyhow::Result<SessionProcess> {
-    let (master, slave) = open_pty(req.width, req.height)?;
+/// This program again, which becomes the user before it runs the shell.
+#[cfg(not(test))]
+fn session_command(_: &LaunchRequest) -> anyhow::Result<Command> {
     let exe = std::env::current_exe().context("resolve tunnetd for SSH session")?;
     let mut cmd = Command::new(exe);
     cmd.arg(child_argv());
+    Ok(cmd)
+}
+
+/// The shell alone: the test program is not `tunnetd`.
+#[cfg(test)]
+fn session_command(req: &LaunchRequest) -> anyhow::Result<Command> {
+    let mut cmd = Command::new("/bin/sh");
+    cmd.arg("-c")
+        .arg(req.command.as_deref().unwrap_or("read line"));
+    Ok(cmd)
+}
+
+pub fn spawn_shell(req: &LaunchRequest) -> anyhow::Result<SessionProcess> {
+    let (master, slave) = open_pty(req.width, req.height)?;
+    let mut cmd = session_command(req)?;
     apply_shell_env(&mut cmd, req);
     let slave_in = slave.try_clone().context("clone pty slave")?;
     let slave_err = slave.try_clone().context("clone pty slave")?;

@@ -12,6 +12,8 @@ mod exec;
 mod host_key;
 mod intercept;
 mod listener;
+#[cfg(all(test, unix))]
+mod listener_tests;
 mod server;
 mod session_child;
 mod sftp;
