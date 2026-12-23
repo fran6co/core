@@ -383,3 +383,212 @@ pub async fn handle_inbound_connect(
     });
     Ok((false, serde_json::to_vec(&resp)?))
 }
+
+#[cfg(all(test, feature = "local_api"))]
+mod tests {
+    use axum::http::{Method, StatusCode};
+    use axum::response::Response;
+    use iroh::Endpoint;
+    use iroh::address_lookup::memory::MemoryLookup;
+    use iroh::endpoint::{Incoming, presets};
+    use rstest::rstest;
+    use serde_json::{Value, json};
+    use tunnet_common::local_api::{ApiError, ApiErrorCode, OkResponse};
+
+    use super::*;
+    use crate::local_api::auth::PeerIdentity;
+    use crate::local_api::test_support::{ApiFixture, ApiRouter, body_text, json_request};
+
+    /// Someone the node can reach, who watches who dials them on [`CONNECT_ALPN`].
+    struct Contact {
+        endpoint: Endpoint,
+    }
+
+    /// The content key in what a dialler sent, or `None` if it sent nothing.
+    type ReceivedKey = Option<String>;
+
+    impl Contact {
+        async fn reachable_from(api: &ApiFixture) -> Self {
+            let endpoint = Endpoint::builder(presets::Minimal)
+                .alpns(vec![CONNECT_ALPN.to_vec()])
+                .bind()
+                .await
+                .unwrap();
+            let lookup = MemoryLookup::new();
+            lookup.add_endpoint_info(endpoint.addr());
+            let node = &api.state.node.endpoint;
+            node.address_lookup().unwrap().add(lookup);
+            Self { endpoint }
+        }
+
+        fn contact_id(&self) -> String {
+            contact_id_from_endpoint(&self.endpoint.id())
+        }
+
+        /// The next dial, before its handshake. The node also dials members on
+        /// other protocols, by itself.
+        async fn next_dial(&self) -> Incoming {
+            loop {
+                let incoming = self.endpoint.accept().await.unwrap();
+                let hello = incoming.decrypt().unwrap();
+                let mut protocols = hello.alpns().unwrap().map(Result::unwrap);
+                if protocols.any(|protocol| protocol == CONNECT_ALPN) {
+                    return incoming;
+                }
+                incoming.refuse();
+            }
+        }
+
+        /// Runs `request` and returns what each dial up to its end brought.
+        /// Whoever dials gets `answer`.
+        async fn watch(
+            &self,
+            answer: &str,
+            request: impl Future<Output = Response>,
+        ) -> (Response, Vec<ReceivedKey>) {
+            let bystander = Endpoint::bind(presets::Minimal).await.unwrap();
+            let request = async {
+                let response = request.await;
+                // Dials arrive in order, so every one that the request made
+                // comes before this one.
+                let conn = bystander.connect(self.endpoint.addr(), CONNECT_ALPN);
+                conn.await.unwrap().closed().await;
+                response
+            };
+            let watch = async {
+                let mut received = Vec::new();
+                loop {
+                    let Ok(conn) = self.next_dial().await.await else {
+                        received.push(None);
+                        continue;
+                    };
+                    if conn.remote_id() == bystander.id() {
+                        return received;
+                    }
+                    received.push(receive(&conn, answer).await.ok());
+                }
+            };
+            tokio::join!(request, watch)
+        }
+    }
+
+    async fn receive(conn: &iroh::endpoint::Connection, answer: &str) -> anyhow::Result<String> {
+        let (mut send, mut recv) = conn.accept_bi().await?;
+        let mut len = [0; 4];
+        recv.read_exact(&mut len).await?;
+        let mut message = vec![0; u32::from_be_bytes(len) as usize];
+        recv.read_exact(&mut message).await?;
+        let answer = json!({ "status": answer }).to_string();
+        send.write_all(&(answer.len() as u32).to_be_bytes()).await?;
+        send.write_all(answer.as_bytes()).await?;
+        send.finish()?;
+        conn.closed().await;
+        let message: Value = serde_json::from_slice(&message)?;
+        let key = &message["grant"]["content_key"];
+        Ok(key.as_str().context("no content key")?.into())
+    }
+
+    fn content_key(api: &ApiFixture) -> ReceivedKey {
+        let network = api.state.node.persisted.require_direct_network(None);
+        network.unwrap().content_key.clone()
+    }
+
+    async fn ask_to_connect(api: &ApiFixture, caller: PeerIdentity, contact: &Contact) -> Response {
+        let body = json!({ "contact_id": contact.contact_id() });
+        let request = json_request(Method::POST, "/v1/direct/connect", body);
+        api.call(ApiRouter::Mesh, caller, request).await
+    }
+
+    async fn expect_not_a_member(response: Response) {
+        let status = response.status();
+        let body = body_text(response).await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "not refused: {body}");
+        let error: ApiError = serde_json::from_str(&body).unwrap();
+        assert_eq!(error.code, ApiErrorCode::NotFound);
+        assert_eq!(
+            error.message,
+            "contact not found among the members of 'home'"
+        );
+    }
+
+    #[derive(Debug, Clone, Copy)]
+    enum Outsider {
+        NeverAdmitted,
+        Removed,
+        MemberOfAnotherNetwork,
+        RemovedMemberOfAnotherNetwork,
+    }
+
+    impl Outsider {
+        async fn meet(self, api: &ApiFixture) -> Contact {
+            let contact = Contact::reachable_from(api).await;
+            let id = contact.endpoint.id();
+            if let Self::Removed | Self::RemovedMemberOfAnotherNetwork = self {
+                api.admit(id, api.address(1)).await;
+                api.remove(id).await;
+            }
+            if let Self::MemberOfAnotherNetwork | Self::RemovedMemberOfAnotherNetwork = self {
+                api.add_member_of_another_network(id, "outsider");
+            }
+            contact
+        }
+    }
+
+    #[rstest]
+    #[tokio::test]
+    async fn a_request_to_connect_to_an_outsider_is_refused_without_dialling_them(
+        #[values(
+            Outsider::NeverAdmitted,
+            Outsider::Removed,
+            Outsider::MemberOfAnotherNetwork,
+            Outsider::RemovedMemberOfAnotherNetwork
+        )]
+        outsider: Outsider,
+    ) {
+        let api = ApiFixture::new().await;
+        let contact = outsider.meet(&api).await;
+
+        let request = ask_to_connect(&api, PeerIdentity::OtherUser, &contact);
+        let (response, received) = contact.watch("pending", request).await;
+
+        assert_eq!(received, [], "the outsider was dialled");
+        expect_not_a_member(response).await;
+    }
+
+    #[rstest]
+    #[case::accepted("accepted", "Connected to ")]
+    #[case::pending("pending", "Connection request sent to ")]
+    #[tokio::test]
+    async fn an_ordinary_account_asks_a_member_to_connect(
+        #[case] answer: &str,
+        #[case] outcome: &str,
+    ) {
+        let api = ApiFixture::new().await;
+        let contact = Contact::reachable_from(&api).await;
+        api.admit(contact.endpoint.id(), api.address(1)).await;
+
+        let request = ask_to_connect(&api, PeerIdentity::OtherUser, &contact);
+        let (response, received) = contact.watch(answer, request).await;
+
+        assert_eq!(received, [content_key(&api)]);
+        assert_eq!(response.status(), StatusCode::OK);
+        let done: OkResponse = serde_json::from_str(&body_text(response).await).unwrap();
+        let expected = format!("{outcome}{}", contact.contact_id());
+        assert!(done.message.starts_with(&expected), "{}", done.message);
+    }
+
+    #[tokio::test]
+    async fn a_member_left_out_by_an_address_clash_is_asked_to_connect() {
+        let api = ApiFixture::new().await;
+        let contact = Contact::reachable_from(&api).await;
+        api.admit(contact.endpoint.id(), api.address(0)).await;
+        let id = contact.endpoint.id().to_string();
+        assert!(api.state.node.routes.lookup_endpoint(&id).is_none());
+
+        let request = ask_to_connect(&api, PeerIdentity::OtherUser, &contact);
+        let (response, received) = contact.watch("pending", request).await;
+
+        assert_eq!(received, [content_key(&api)]);
+        assert_eq!(response.status(), StatusCode::OK);
+    }
+}
