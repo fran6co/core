@@ -135,7 +135,7 @@ fn run_service() -> anyhow::Result<()> {
     });
 
     if let Err(ref e) = exit {
-        append_service_log(&StatePaths::system_dir(), &format!("FATAL: {e:#}"));
+        let _ = append_service_log(&StatePaths::system_dir(), &format!("FATAL: {e:#}"));
     }
 
     let win32_exit = if exit.is_ok() { 0 } else { 1 };
@@ -163,7 +163,7 @@ async fn run_agent_service(
     // Parsing only daemon options avoids clap aborting before Local API binds.
     let cli = DaemonCli::parse_from(std::env::args().filter(|a| a != "--service"));
     // Own the log worker guard past daemon shutdown so the error below flushes.
-    let _log_guard = crate::daemon::init_logging(&cli);
+    let _log_guard = crate::daemon::prepare(&cli)?;
 
     let result = crate::daemon::run_with_shutdown(
         cli.run,
@@ -174,14 +174,12 @@ async fn run_agent_service(
     .await;
     if let Err(ref e) = result {
         tracing::error!(error = %e, "agent service exiting with error");
-        append_service_log(&StatePaths::system_dir(), &format!("FATAL: {e:#}"));
+        let _ = append_service_log(&StatePaths::system_dir(), &format!("FATAL: {e:#}"));
     }
     result
 }
 
-/// Writes to the log without the logger, which may not have started. That can be
-/// because the directory is not safe to use. `tunnet service start` then tells
-/// the person who runs it why.
-pub(crate) fn append_service_log(dir: &Path, line: &str) {
-    let _ = tunnet_common::windows_security::append_line(dir, "service.log", line);
+/// Writes to the log in `dir` without the logger, which may not have started.
+pub(crate) fn append_service_log(dir: &Path, line: &str) -> std::io::Result<()> {
+    tunnet_common::windows_security::append_line(dir, "service.log", line)
 }

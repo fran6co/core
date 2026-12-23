@@ -63,7 +63,33 @@ pub struct RunArgs {
     pub hostname: Option<String>,
 }
 
-pub fn init_logging(cli: &DaemonCli) -> Option<tracing_appender::non_blocking::WorkerGuard> {
+/// Starts logging, after making sure that only administrators can use what a
+/// privileged daemon uses. Comes before everything that reads or writes there.
+pub fn prepare(
+    cli: &DaemonCli,
+) -> anyhow::Result<Option<tracing_appender::non_blocking::WorkerGuard>> {
+    #[cfg(windows)]
+    if tunnet_core::ProcessRights::current() == tunnet_core::ProcessRights::Privileged {
+        use tunnet_common::installation::{Installation, require_closed};
+
+        let installation = Installation::system();
+        let paths = StatePaths::resolve(cli.state_dir.as_deref());
+        let service = tunnet_service::InstalledService::new(paths.root());
+        let earlier = installation.earlier_version(&service, paths.root())?;
+        anyhow::ensure!(
+            earlier.is_none(),
+            "an earlier version is installed. Install this one with `tunnet service install` \
+             first, which takes over its networks"
+        );
+        // The first one also has the log if the state is elsewhere.
+        for dir in [&installation.state_dir(), paths.root()] {
+            require_closed(dir)?;
+        }
+    }
+    Ok(init_logging(cli))
+}
+
+fn init_logging(cli: &DaemonCli) -> Option<tracing_appender::non_blocking::WorkerGuard> {
     let filter = tracing_subscriber::EnvFilter::try_from_default_env()
         .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info"));
 
@@ -170,11 +196,29 @@ async fn run_daemon(
             PendingCheck::NothingPending
         }
     };
+    #[cfg(windows)]
+    let installation = host.installation;
     let paths = host.paths;
     let loaded = Arc::new(Notify::new());
     let agent = run_agent(config, paths.clone(), shutdown, on_ready, loaded.clone());
     match check {
+        #[cfg(not(windows))]
         PendingCheck::NothingPending => agent.await,
+        // As long as an update would be on trial after one by hand.
+        #[cfg(windows)]
+        PendingCheck::NothingPending => {
+            let finish = async {
+                loaded.notified().await;
+                let window = crate::auto_update::HEALTH_WINDOW_SECS;
+                tokio::time::sleep(std::time::Duration::from_secs(window)).await;
+                crate::core_update::finish_move(installation).await;
+                std::future::pending().await
+            };
+            tokio::select! {
+                result = agent => result,
+                () = finish => unreachable!("it never ends"),
+            }
+        }
         PendingCheck::RolledBack => {
             anyhow::bail!("this version of Tunnet was rolled back; the previous one is installed")
         }

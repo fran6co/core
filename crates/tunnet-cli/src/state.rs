@@ -4,7 +4,7 @@ use std::net::Ipv4Addr;
 use std::path::{Path, PathBuf};
 
 use serde::Deserialize;
-use tunnet_service::system_state_dir;
+use tunnet_service::{resolve_state_dir, system_state_dir};
 use uuid::Uuid;
 
 #[derive(Debug, Clone)]
@@ -16,9 +16,9 @@ impl StatePaths {
     pub fn resolve(state_dir: Option<&str>) -> Self {
         Self {
             dir: if let Some(s) = state_dir {
-                PathBuf::from(s)
+                resolve_state_dir(Some(s))
             } else if let Ok(s) = std::env::var("TUNNET_STATE_DIR") {
-                PathBuf::from(s)
+                resolve_state_dir(Some(&s))
             } else {
                 system_state_dir()
             },

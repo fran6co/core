@@ -51,7 +51,7 @@ impl Step {
                 sync_directory(host.paths.root())?;
             }
             Self::SavePrevious(program) => {
-                let installed = host.install_dir.join(program);
+                let installed = host.programs_in_use()?.join(program);
                 if installed.is_file() {
                     atomic_copy(&installed, previous.join(program))?;
                 }
@@ -94,14 +94,21 @@ pub(crate) fn restoration() -> Vec<Step> {
 
 /// Installs `payload` and restarts the service into it, or leaves the previous
 /// version installed.
+#[cfg(not(windows))]
 pub(crate) fn activate(host: &UpdateHost, payload: &Path, pending: PendingUpdate) -> Result<()> {
-    let activated = activation(payload, pending)
-        .iter()
-        .try_for_each(|step| step.run(host))
-        .and_then(|()| host.restart_service());
-    let Err(error) = activated else {
-        return Ok(());
-    };
+    install(host, payload, pending)?;
+    host.restart_service().map_err(|error| undo(host, error))
+}
+
+/// Puts `payload` in place, or leaves the previous version there.
+pub(crate) fn install(host: &UpdateHost, payload: &Path, pending: PendingUpdate) -> Result<()> {
+    let steps = activation(payload, pending);
+    let installed = steps.iter().try_for_each(|step| step.run(host));
+    installed.map_err(|error| undo(host, error))
+}
+
+/// Puts the previous version back in place after an `error`.
+pub(crate) fn undo(host: &UpdateHost, error: anyhow::Error) -> anyhow::Error {
     let undone = if host.paths.update_pending_file().exists() {
         restoration().iter().try_for_each(|step| step.run(host))
     } else {
@@ -109,16 +116,13 @@ pub(crate) fn activate(host: &UpdateHost, payload: &Path, pending: PendingUpdate
         drop_previous(&host.paths);
         Ok(())
     };
-    // The update worker stopped the service before it called this.
-    #[cfg(windows)]
-    let _ = host.restart_service();
-    Err(match undone {
+    match undone {
         Ok(()) => error.context("Core activation failed; the previous version is still installed"),
         Err(undo_error) => error.context(format!(
             "Core activation failed, and so did undoing it, which the next start tries again: \
              {undo_error:#}"
         )),
-    })
+    }
 }
 
 pub(crate) fn has_saved_daemon(host: &UpdateHost) -> bool {
@@ -204,9 +208,8 @@ fn replace_program(src: &Path, dest: &Path) -> Result<()> {
 }
 
 /// Windows cannot rename over a running program, so the old one is moved out of
-/// the way first. A power cut between the two renames leaves nothing at `dest`,
-/// and one soon after them can leave an incomplete file there. No daemon starts
-/// then, so nothing restores the previous version.
+/// the way first. A power cut between the two renames leaves nothing at `dest`.
+/// No daemon starts then, so nothing restores the previous version.
 #[cfg(windows)]
 fn replace_program(src: &Path, dest: &Path) -> Result<()> {
     let staged = dest.with_extension("replacement");
@@ -214,6 +217,7 @@ fn replace_program(src: &Path, dest: &Path) -> Result<()> {
     let _ = std::fs::remove_file(&staged);
     let _ = std::fs::remove_file(&rejected);
     std::fs::copy(src, &staged)?;
+    File::options().write(true).open(&staged)?.sync_all()?;
     if dest.exists() {
         std::fs::rename(dest, &rejected)?;
     }

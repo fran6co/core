@@ -21,8 +21,7 @@ impl StatePaths {
         }
         #[cfg(windows)]
         {
-            let base = std::env::var("PROGRAMDATA").unwrap_or_else(|_| r"C:\ProgramData".into());
-            PathBuf::from(base).join("tunnet")
+            tunnet_common::installation::Installation::system().state_dir()
         }
         #[cfg(not(any(unix, windows)))]
         {
@@ -35,21 +34,17 @@ impl StatePaths {
     }
 
     pub fn resolve(explicit: Option<&str>) -> Self {
-        if let Some(p) = explicit {
-            return Self {
-                dir: PathBuf::from(p),
-            };
-        }
-        if let Ok(p) = std::env::var("TUNNET_STATE_DIR")
-            && !p.is_empty()
-        {
-            return Self {
-                dir: PathBuf::from(p),
-            };
-        }
-        Self {
-            dir: Self::system_dir(),
-        }
+        let from_env = || std::env::var("TUNNET_STATE_DIR").ok();
+        let chosen = explicit.map(String::from).or_else(from_env);
+        #[cfg(windows)]
+        let dir = tunnet_common::installation::Installation::system().choose(chosen.as_deref());
+        #[cfg(not(windows))]
+        let dir = match (explicit, chosen) {
+            (None, Some(from_env)) if from_env.is_empty() => Self::system_dir(),
+            (_, Some(chosen)) => chosen.into(),
+            (_, None) => Self::system_dir(),
+        };
+        Self { dir }
     }
 
     pub fn state_file(&self) -> PathBuf {

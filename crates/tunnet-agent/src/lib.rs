@@ -170,6 +170,6 @@ async fn async_main() -> anyhow::Result<()> {
     let _ = dotenvy::dotenv();
     let cli = daemon::DaemonCli::parse();
 
-    daemon::init_logging(&cli);
+    daemon::prepare(&cli)?;
     daemon::run(cli.state_dir.as_deref(), cli.run).await
 }

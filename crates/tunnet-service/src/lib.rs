@@ -1,7 +1,7 @@
 //! OS service install and control for Tunnet (`tunnetd`).
 //!
 //! This crate has no dependency on `tunnet-core` or `iroh`. State directories
-//! use fixed system paths (`/var/lib/tunnet`, `%ProgramData%\tunnet`).
+//! use fixed system paths (`/var/lib/tunnet`, `%ProgramFiles%\Tunnet`).
 
 // Targets with no service manager (Android embeds this crate) reach only the
 // "not supported on this OS" arm, which bails: everything after it is
@@ -23,7 +23,7 @@ pub use manager::{ServiceCommand, ServiceManager, restart_command};
 pub use paths::{resolve_state_dir, system_state_dir, wipe_state_dir};
 
 #[cfg(windows)]
-pub use paths::{installed_bin_dir, installed_daemon_exe, stage_daemon_exe};
+pub use win_service::InstalledService;
 
 #[cfg(windows)]
 pub use win_service::{args_for_clap, run_elevated, setup_elevation_capture};
@@ -97,18 +97,28 @@ pub fn install(state_dir: Option<&str>) -> anyhow::Result<()> {
 
 fn install_inner(state_dir: Option<&str>, announce: bool) -> anyhow::Result<()> {
     #[cfg(windows)]
-    let exe = {
+    {
+        use tunnet_common::installation::{Installation, Service, require_closed};
+
         win_service::ensure_elevated()?;
-        if paths::daemon_outdated(state_dir).unwrap_or(true) && win_service::probe().active {
-            win_service::stop_and_wait()?;
+        let installation = Installation::system();
+        let state_dir = resolve_state_dir(state_dir);
+        let service = InstalledService::new(&state_dir);
+        let is_current = service.program()? == Some(installation.daemon())
+            && !paths::daemon_outdated().unwrap_or(true);
+        if is_current {
+            require_closed(&state_dir)?;
+            service.use_program(&installation.daemon())?;
+        } else {
+            let put_programs = paths::stage_programs;
+            for (entry, why) in installation.change_over(&service, &state_dir, put_programs)? {
+                eprintln!(
+                    "warning: {} of the earlier version stays there and is not used: {why}",
+                    entry.display()
+                );
+            }
         }
-        let staged = paths::stage_daemon_exe(state_dir)?;
-        staged
-            .canonicalize()
-            .unwrap_or(staged)
-            .display()
-            .to_string()
-    };
+    }
     #[cfg(not(windows))]
     let exe = {
         let exe = paths::resolve_daemon_exe()?;
@@ -128,10 +138,6 @@ fn install_inner(state_dir: Option<&str>, announce: bool) -> anyhow::Result<()> 
             anyhow::bail!("service install needs root: sudo tunnet service install");
         }
         install_launchd(&exe, state_dir)?;
-    }
-    #[cfg(windows)]
-    {
-        win_service::install(&exe, state_dir)?;
     }
     #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
     {

@@ -56,6 +56,8 @@ sudo tunnet service install --operator "$USER"   # or: curl -fsSL https://get.tu
 
 This adds the account to `[local_api] admin_users` in `tunnet.toml`. Create, join, enroll, reset, replacing the node's identity and changing the send settings still need elevation.
 
+On Windows the programs and the state are in `%ProgramFiles%\Tunnet`. An update from a version that used `%ProgramData%\tunnet` takes over its networks and then deletes what it left there, except the files you received, which stay in `%ProgramData%\tunnet\inbox`. If the first start of the new version fails, the earlier one runs again with the state it had before the update. A state directory that you chose yourself stays where it is, but only administrators may have access to it. Otherwise Tunnet does not start or update, and prints the commands that change this.
+
 See the [Direct quick start](https://docs.tunnet.io/guide/quickstart-direct) and the [CLI reference](https://docs.tunnet.io/cli/).
 
 ## Build from source

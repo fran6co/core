@@ -1,6 +1,9 @@
 use std::path::{Path, PathBuf};
 
+#[cfg(windows)]
+use tunnet_common::installation::Installation;
 use tunnet_common::send::INBOX_DIR_NAME;
+use tunnet_common::state_dir::LEFT_BEHIND;
 
 /// System-wide state directory used by the Tunnet service.
 pub fn system_state_dir() -> PathBuf {
@@ -10,8 +13,7 @@ pub fn system_state_dir() -> PathBuf {
     }
     #[cfg(windows)]
     {
-        let base = std::env::var("PROGRAMDATA").unwrap_or_else(|_| r"C:\ProgramData".into());
-        PathBuf::from(base).join("tunnet")
+        Installation::system().state_dir()
     }
     #[cfg(not(any(unix, windows)))]
     {
@@ -20,6 +22,9 @@ pub fn system_state_dir() -> PathBuf {
 }
 
 pub fn resolve_state_dir(state_dir: Option<&str>) -> PathBuf {
+    #[cfg(windows)]
+    return Installation::system().choose(state_dir);
+    #[cfg(not(windows))]
     state_dir
         .map(PathBuf::from)
         .unwrap_or_else(system_state_dir)
@@ -36,23 +41,6 @@ fn daemon_name() -> &'static str {
 #[cfg(windows)]
 fn cli_name() -> &'static str {
     "tunnet.exe"
-}
-
-/// Canonical directory for service/daemon binaries on Windows.
-///
-/// Layout (Windows): `%ProgramData%\tunnet\bin\` holds the *active* copies of
-/// `tunnet.exe` and `tunnetd.exe`. SCM always points at `tunnetd.exe` here.
-/// The desktop app may live under Program Files / NSIS `$INSTDIR`;
-/// install/update paths must stage into this directory via [`stage_daemon_exe`]
-/// so users never have competing "active" daemon copies.
-#[cfg(windows)]
-pub fn installed_bin_dir(state_dir: Option<&str>) -> PathBuf {
-    resolve_state_dir(state_dir).join("bin")
-}
-
-#[cfg(windows)]
-pub fn installed_daemon_exe(state_dir: Option<&str>) -> PathBuf {
-    installed_bin_dir(state_dir).join(daemon_name())
 }
 
 fn path_is_release(path: &Path) -> bool {
@@ -115,7 +103,7 @@ pub fn resolve_daemon_exe() -> anyhow::Result<PathBuf> {
     }
     #[cfg(windows)]
     {
-        let staged = installed_daemon_exe(None);
+        let staged = Installation::system().daemon();
         if staged.is_file() {
             return Ok(staged);
         }
@@ -124,10 +112,10 @@ pub fn resolve_daemon_exe() -> anyhow::Result<PathBuf> {
 }
 
 #[cfg(windows)]
-pub fn daemon_outdated(state_dir: Option<&str>) -> anyhow::Result<bool> {
+pub fn daemon_outdated() -> anyhow::Result<bool> {
     let source = resolve_daemon_exe()?;
-    let dest = installed_daemon_exe(state_dir);
-    // Source may already *be* the staged binary (e.g. running from ProgramData).
+    let dest = Installation::system().daemon();
+    // Source may already *be* the staged binary.
     let source_canon = source.canonicalize().unwrap_or_else(|_| source.clone());
     let dest_canon = dest.canonicalize().unwrap_or_else(|_| dest.clone());
     if source_canon == dest_canon {
@@ -139,46 +127,47 @@ pub fn daemon_outdated(state_dir: Option<&str>) -> anyhow::Result<bool> {
     Ok(!same_artifact(&source, &dest))
 }
 
-/// Stage daemon and CLI into [`installed_bin_dir`] and return the
-/// staged `tunnetd` path. This is the only path SCM should run.
+/// Copies the daemon and the client to where the service and people run them. The
+/// desktop app may be elsewhere, but only these are the active ones.
 #[cfg(windows)]
-pub fn stage_daemon_exe(state_dir: Option<&str>) -> anyhow::Result<PathBuf> {
+pub(crate) fn stage_programs() -> anyhow::Result<()> {
     let source = resolve_daemon_exe()?;
     let source = source.canonicalize().unwrap_or(source);
-    let dest_dir = installed_bin_dir(state_dir);
-    std::fs::create_dir_all(&dest_dir)
-        .map_err(|e| anyhow::anyhow!("create {}: {e}", dest_dir.display()))?;
-    let dest = installed_daemon_exe(state_dir);
-
-    let source_is_dest = source
+    let installation = Installation::system();
+    let bin = installation.programs();
+    let is_installed = installation
+        .daemon()
         .canonicalize()
-        .ok()
-        .zip(dest.canonicalize().ok())
-        .is_some_and(|(a, b)| a == b);
-    if !source_is_dest {
-        tunnet_common::persistence::atomic_copy(&source, &dest).map_err(|error| {
-            anyhow::anyhow!("copy {} to {}: {error}", source.display(), dest.display())
+        .is_ok_and(|installed| installed == source);
+    if is_installed {
+        return Ok(());
+    }
+    let client = source.with_file_name(cli_name());
+    for program in [source, client] {
+        let Some(name) = program.file_name().filter(|_| program.is_file()) else {
+            continue;
+        };
+        let to = bin.join(name);
+        tunnet_common::persistence::atomic_copy(&program, &to).map_err(|error| {
+            anyhow::anyhow!("copy {} to {}: {error}", program.display(), to.display())
         })?;
     }
-
-    if let Some(dir) = source.parent() {
-        let cli = dir.join(cli_name());
-        if cli.is_file() {
-            let cli_dest = dest_dir.join(cli_name());
-            tunnet_common::persistence::atomic_copy(&cli, &cli_dest).map_err(|error| {
-                anyhow::anyhow!("copy {} to {}: {error}", cli.display(), cli_dest.display())
-            })?;
-        }
-    }
-
-    Ok(dest)
+    Ok(())
 }
 
 /// Wipe enrollment/config state under `dir`, preserving `bin/` (staged service
-/// binaries) and the default inbox of a privileged daemon.
+/// binaries), the default inbox of a privileged daemon, and the note that an
+/// earlier version still has to be cleaned up.
 pub fn wipe_state_dir(dir: &Path) -> anyhow::Result<()> {
     if !dir.exists() {
         return Ok(());
+    }
+    // The state of an earlier version is wiped too.
+    #[cfg(windows)]
+    if dir == system_state_dir()
+        && let Err(error) = Installation::system().finish()
+    {
+        eprintln!("warning: {error:#}");
     }
     for entry in
         std::fs::read_dir(dir).map_err(|e| anyhow::anyhow!("read {}: {e}", dir.display()))?
@@ -186,7 +175,10 @@ pub fn wipe_state_dir(dir: &Path) -> anyhow::Result<()> {
         let entry = entry.map_err(|e| anyhow::anyhow!("read {}: {e}", dir.display()))?;
         let path = entry.path();
         let name = entry.file_name();
-        if name == "bin" || name == INBOX_DIR_NAME {
+        if ["bin", INBOX_DIR_NAME, LEFT_BEHIND]
+            .iter()
+            .any(|kept| name == *kept)
+        {
             continue;
         }
         if path.is_dir() {
@@ -356,7 +348,7 @@ mod tests {
         #[cfg(windows)]
         {
             let dir = system_state_dir();
-            assert!(dir.ends_with("tunnet"), "got {}", dir.display());
+            assert!(dir.ends_with("Tunnet\\state"), "got {}", dir.display());
         }
     }
 }

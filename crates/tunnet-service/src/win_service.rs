@@ -3,17 +3,23 @@
 #![cfg(windows)]
 
 use std::ffi::OsString;
-use std::path::PathBuf;
+use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use anyhow::Context;
+use tunnet_common::installation::Service;
 use tunnet_common::windows_security::system_program;
 use windows_service::service::{
     ServiceAccess, ServiceErrorControl, ServiceInfo, ServiceStartType, ServiceState, ServiceType,
 };
 use windows_service::service_manager::{ServiceManager, ServiceManagerAccess};
+use windows_sys::Win32::Foundation::{ERROR_SERVICE_DOES_NOT_EXIST, WAIT_OBJECT_0};
+use windows_sys::Win32::System::Threading::{
+    OpenProcess, PROCESS_SYNCHRONIZE, WaitForSingleObject,
+};
 
-use crate::paths::{resolve_state_dir, system_state_dir};
+use crate::paths::system_state_dir;
 use crate::{ServiceProbe, ServiceProbe as Probe};
 
 pub const SERVICE_NAME: &str = "tunnet";
@@ -24,17 +30,121 @@ pub fn service_log_path() -> PathBuf {
     system_state_dir().join("service.log")
 }
 
-pub fn install(exe: &str, state_dir: Option<&str>) -> anyhow::Result<()> {
-    let manager =
-        open_scm_admin(ServiceManagerAccess::CONNECT | ServiceManagerAccess::CREATE_SERVICE)?;
+/// The service of this machine.
+pub struct InstalledService {
+    state_dir: PathBuf,
+    /// A process that has to end too when it stops.
+    daemon: Option<u32>,
+}
 
-    let dir = resolve_state_dir(state_dir).display().to_string();
-    unsafe { std::env::set_var("TUNNET_STATE_DIR", &dir) };
-    let _ = std::process::Command::new(system_program("setx.exe"))
-        .args(["TUNNET_STATE_DIR", &dir, "/M"])
+impl InstalledService {
+    pub fn new(state_dir: &Path) -> Self {
+        Self {
+            state_dir: state_dir.into(),
+            daemon: None,
+        }
+    }
+
+    pub fn with_daemon(self, daemon: u32) -> Self {
+        Self {
+            daemon: Some(daemon),
+            ..self
+        }
+    }
+}
+
+impl Service for InstalledService {
+    fn program(&self) -> anyhow::Result<Option<PathBuf>> {
+        let config = match open_service(ServiceAccess::QUERY_CONFIG).and_then(|s| s.query_config())
+        {
+            Err(windows_service::Error::Winapi(error))
+                if error.raw_os_error() == Some(ERROR_SERVICE_DOES_NOT_EXIST as i32) =>
+            {
+                return Ok(None);
+            }
+            config => config.context("ask for the program of the tunnet service")?,
+        };
+        let command = config.executable_path.to_string_lossy();
+        let program = tunnet_common::state_dir::program_of_service(&command);
+        Ok(program.map(PathBuf::from))
+    }
+
+    fn stop(&self) -> anyhow::Result<bool> {
+        let status = open_service(ServiceAccess::QUERY_STATUS).and_then(|s| s.query_status());
+        let status = status.ok();
+        let running = status.as_ref().and_then(|status| status.process_id);
+        let process = self.daemon.or(running).map(RunningProcess::open);
+        stop_and_wait()?;
+        if let Some(process) = process {
+            process.wait_until_it_ends()?;
+        }
+        Ok(status.is_some_and(|status| status.current_state != ServiceState::Stopped))
+    }
+
+    fn use_program(&self, program: &Path) -> anyhow::Result<()> {
+        install(program, &self.state_dir)
+    }
+
+    /// Returns once it answers.
+    fn start(&self) -> anyhow::Result<()> {
+        start_and_wait()?;
+        crate::wait_for_local_api(Duration::from_secs(60))
+    }
+}
+
+/// `None` in it if the process has already ended.
+struct RunningProcess(Option<OwnedHandle>);
+
+impl RunningProcess {
+    fn open(id: u32) -> Self {
+        // SAFETY: a handle that is not null is new, and `OwnedHandle` closes it.
+        unsafe {
+            let handle = OpenProcess(PROCESS_SYNCHRONIZE, 0, id);
+            Self((!handle.is_null()).then(|| OwnedHandle::from_raw_handle(handle)))
+        }
+    }
+
+    fn wait_until_it_ends(self) -> anyhow::Result<()> {
+        let Some(process) = self.0 else {
+            return Ok(());
+        };
+        // SAFETY: the handle is open.
+        let waited = unsafe { WaitForSingleObject(process.as_raw_handle(), 30_000) };
+        anyhow::ensure!(waited == WAIT_OBJECT_0, "tunnetd does not end");
+        Ok(())
+    }
+}
+
+/// Sets or removes the variable that tells clients which state directory was
+/// chosen.
+fn set_state_dir_variable(state_dir: &Path) {
+    const ENVIRONMENT: &str = r"HKLM\SYSTEM\CurrentControlSet\Control\Session Manager\Environment";
+
+    let is_chosen = state_dir != system_state_dir();
+    let mut command;
+    // SAFETY: no other thread of this process reads the environment yet.
+    unsafe {
+        if is_chosen {
+            std::env::set_var("TUNNET_STATE_DIR", state_dir);
+            command = std::process::Command::new(system_program("setx.exe"));
+            command.arg("TUNNET_STATE_DIR").arg(state_dir).arg("/M");
+        } else {
+            std::env::remove_var("TUNNET_STATE_DIR");
+            command = std::process::Command::new(system_program("reg.exe"));
+            command.args(["delete", ENVIRONMENT, "/v", "TUNNET_STATE_DIR", "/f"]);
+        }
+    }
+    let _ = command
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
         .status();
+}
+
+fn install(exe: &Path, state_dir: &Path) -> anyhow::Result<()> {
+    let manager =
+        open_scm_admin(ServiceManagerAccess::CONNECT | ServiceManagerAccess::CREATE_SERVICE)?;
+
+    set_state_dir_variable(state_dir);
 
     let service_info = ServiceInfo {
         name: OsString::from(SERVICE_NAME),
@@ -42,7 +152,7 @@ pub fn install(exe: &str, state_dir: Option<&str>) -> anyhow::Result<()> {
         service_type: SERVICE_TYPE,
         start_type: ServiceStartType::AutoStart,
         error_control: ServiceErrorControl::Normal,
-        executable_path: PathBuf::from(exe),
+        executable_path: exe.into(),
         launch_arguments: vec![OsString::from("--service")],
         dependencies: vec![],
         account_name: None,

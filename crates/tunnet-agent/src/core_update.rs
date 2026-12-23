@@ -304,11 +304,18 @@ pub fn maybe_run_activation_worker() -> anyhow::Result<bool> {
         .and_then(|v| v.to_str())
         .context("activation worker missing parent PID")?
         .parse()?;
-    let host = UpdateHost::current(StatePaths::resolve(Some(&state.to_string_lossy())))?;
+    let paths = StatePaths::resolve(Some(&state.to_string_lossy()));
+    let service = tunnet_service::InstalledService::new(paths.root()).with_daemon(parent);
+    let host = UpdateHost {
+        service: Box::new(service),
+        ..UpdateHost::current(paths)?
+    };
+    // An earlier version has it in its own state directory.
+    let staged = StatePaths::from_dir(state.into()).update_staging_dir();
     tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?
-        .block_on(run_worker(&host, task, parent, verify_release))?;
+        .block_on(run_worker(&host, task, &staged, verify_release))?;
     Ok(true)
 }
 
@@ -318,17 +325,23 @@ enum WorkerTask {
     RollBack,
 }
 
-/// Replaces the programs of the service that the process `daemon` runs. Nobody
-/// reads what the worker writes to its error stream, so the log says why it
-/// failed.
+/// Replaces the programs of the service. Nobody reads what the worker writes to
+/// its error stream, so the log says why it failed.
 #[cfg(windows)]
 async fn run_worker(
     host: &UpdateHost,
     task: WorkerTask,
-    daemon: u32,
+    staged: &Path,
     verify: impl AsyncFnOnce(&Path, &CoreManifest, &CoreArtifact) -> anyhow::Result<()>,
 ) -> anyhow::Result<()> {
-    let done = replace_programs(host, task, daemon, verify).await;
+    let done = match task {
+        WorkerTask::Activate => replace_programs(host, staged, verify).await,
+        WorkerTask::RollBack if host.can_go_back() => host.installation.go_back(&*host.service),
+        WorkerTask::RollBack => {
+            let stopped = host.service.stop();
+            stopped.and_then(|_| crate::auto_update::revert_to_previous(host))
+        }
+    };
     if let Err(error) = &done {
         log(host, &format!("the update worker failed: {error:#}"));
     }
@@ -338,25 +351,49 @@ async fn run_worker(
 #[cfg(windows)]
 async fn replace_programs(
     host: &UpdateHost,
-    task: WorkerTask,
-    daemon: u32,
+    staged: &Path,
     verify: impl AsyncFnOnce(&Path, &CoreManifest, &CoreArtifact) -> anyhow::Result<()>,
 ) -> anyhow::Result<()> {
-    let update = match task {
-        // While the service still runs, because it may need the network.
-        WorkerTask::Activate => Some(VerifiedUpdate::load(&host.paths, verify).await?),
-        WorkerTask::RollBack => None,
-    };
-    host.service.stop(daemon);
-    match update {
-        Some(update) => activate_verified(host, &update.manifest),
-        None => crate::auto_update::revert_to_previous(host),
+    let state_dir = host.paths.root();
+    let earlier = host
+        .installation
+        .earlier_version(&*host.service, state_dir)?;
+    if earlier.is_none() {
+        ensure_nothing_pending(&host.paths)?;
     }
+    // While the service still runs, because this may need the network.
+    let update = VerifiedUpdate::load(staged, verify).await?;
+    let pending = PendingUpdate::new(
+        &host.version,
+        target_version(&update.manifest),
+        update.manifest.api_version,
+    );
+    let put_programs = || unit_swap::install(host, &update.payload()?, pending);
+    let not_used = host
+        .installation
+        .change_over(&*host.service, state_dir, put_programs)?;
+    for (entry, why) in not_used {
+        let entry = entry.display();
+        log(
+            host,
+            &format!("{entry} of the earlier version stays there and is not used: {why}"),
+        );
+    }
+    let Err(error) = host.service.start() else {
+        return Ok(());
+    };
+    if host.can_go_back() {
+        host.installation.go_back(&*host.service)?;
+        return Err(error.context("the new version does not start; the earlier one runs again"));
+    }
+    let _ = host.service.stop();
+    let error = unit_swap::undo(host, error);
+    let _ = host.service.start();
+    Err(error)
 }
 
-/// A staged update in a directory that only administrators can use. The daemon
-/// that staged it may be older than the protection of its own directory, so
-/// others may have put files there or have them open.
+/// A staged update, verified and unpacked in a directory that only administrators
+/// can use. An earlier version staged it where others can change it.
 #[cfg(windows)]
 struct VerifiedUpdate {
     dir: PathBuf,
@@ -366,10 +403,10 @@ struct VerifiedUpdate {
 #[cfg(windows)]
 impl VerifiedUpdate {
     async fn load(
-        paths: &StatePaths,
+        staged: &Path,
         verify: impl AsyncFnOnce(&Path, &CoreManifest, &CoreArtifact) -> anyhow::Result<()>,
     ) -> anyhow::Result<Self> {
-        let raw = std::fs::read(paths.update_staging_dir().join("core-manifest.json"))?;
+        let raw = std::fs::read(staged.join("core-manifest.json"))?;
         let dir = std::env::temp_dir().join(format!("tunnet-update-{}", uuid::Uuid::new_v4()));
         tunnet_common::windows_security::create_private_dir(&dir)?;
         let update = Self {
@@ -378,12 +415,17 @@ impl VerifiedUpdate {
         };
         let artifact = tunnet_update::current_artifact(&update.manifest)?;
         let archive = artifact.staged_file_name();
-        std::fs::copy(
-            paths.update_staging_dir().join(&archive),
-            update.dir.join(&archive),
-        )?;
+        std::fs::copy(staged.join(&archive), update.dir.join(&archive))?;
         verify_staged(&update.dir, &update.manifest, artifact, verify).await?;
+        let payload = update.dir.join("payload");
+        std::fs::create_dir(&payload)?;
+        let archive = update.dir.join(archive);
+        extract_archive(artifact.archive_format(), &archive, &payload)?;
         Ok(update)
+    }
+
+    fn payload(&self) -> anyhow::Result<PathBuf> {
+        payload_root(&self.dir.join("payload"))
     }
 }
 
@@ -394,16 +436,26 @@ impl Drop for VerifiedUpdate {
     }
 }
 
+/// Writes to the log of the version that is installed.
 #[cfg(windows)]
 fn log(host: &UpdateHost, line: &str) {
-    crate::win_service::append_service_log(&host.system_dir(), line);
+    use crate::win_service::append_service_log;
+
+    append_service_log(&host.installation.state_dir(), line)
+        .or_else(|_| append_service_log(&host.installation.old_dir, line))
+        .ok();
 }
 
 #[cfg(windows)]
-pub fn schedule_rollback(paths: &StatePaths) -> anyhow::Result<()> {
+pub fn schedule_saved_rollback(paths: &StatePaths) -> anyhow::Result<()> {
     let previous = paths.update_previous_dir();
     let worker = paths.update_dir().join("tunnet-rollback-worker.exe");
     std::fs::copy(previous.join("tunnetd.exe"), &worker)?;
+    schedule_rollback(&worker, paths)
+}
+
+#[cfg(windows)]
+pub fn schedule_rollback(worker: &Path, paths: &StatePaths) -> anyhow::Result<()> {
     std::process::Command::new(worker)
         .arg("--rollback-core-update")
         .arg(paths.root())
@@ -411,6 +463,20 @@ pub fn schedule_rollback(paths: &StatePaths) -> anyhow::Result<()> {
         .creation_flags(0x08000000)
         .spawn()?;
     Ok(())
+}
+
+/// Deletes what an earlier version left where every account can read it.
+#[cfg(windows)]
+pub async fn finish_move(installation: tunnet_common::installation::Installation) {
+    let finished = tokio::task::spawn_blocking(move || installation.finish()).await;
+    match finished.map_err(anyhow::Error::from).flatten() {
+        Ok(None) => {}
+        Ok(Some(inbox)) => tracing::info!(
+            "the files that were received before the update are in {}",
+            inbox.display()
+        ),
+        Err(error) => tracing::warn!("{error:#}. The next start tries again"),
+    }
 }
 
 #[cfg(not(windows))]
@@ -499,6 +565,7 @@ async fn verify_staged(
     verify(&stage.join(artifact.staged_file_name()), manifest, artifact).await
 }
 
+#[cfg(not(windows))]
 fn activate_verified(host: &UpdateHost, manifest: &CoreManifest) -> anyhow::Result<()> {
     let payload = staged_payload(&host.paths)?;
     let pending = PendingUpdate::new(
@@ -542,31 +609,6 @@ fn payload_root(root: &Path) -> anyhow::Result<PathBuf> {
         }
     }
     anyhow::bail!("Core archive has no payload directory")
-}
-
-#[cfg(windows)]
-fn process_is_running(pid: u32) -> bool {
-    use windows_sys::Win32::Foundation::CloseHandle;
-    use windows_sys::Win32::System::Threading::{OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION};
-    unsafe {
-        let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
-        if handle.is_null() {
-            return false;
-        }
-        CloseHandle(handle);
-        true
-    }
-}
-
-#[cfg(windows)]
-pub(crate) fn stop_service_and_wait_for(daemon: u32) {
-    let _ = tunnet_service::stop(None);
-    for _ in 0..100 {
-        if !process_is_running(daemon) {
-            break;
-        }
-        std::thread::sleep(Duration::from_millis(100));
-    }
 }
 
 #[cfg(test)]
@@ -1043,5 +1085,283 @@ mod activation_tests {
 
         assert_eq!(status.phase, CoreUpdatePhase::Error);
         assert_eq!(status.error.as_deref(), Some("cannot be undone"));
+    }
+}
+
+#[cfg(all(test, windows))]
+mod worker_tests {
+    use std::fs::File;
+    use std::io::Write;
+
+    use parking_lot::Mutex;
+    use tunnet_common::installation::{Installation, Service};
+    use tunnet_common::windows_test::{OrdinaryAccount, create_dir, program_data, program_files};
+
+    use super::*;
+
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    enum Call {
+        Stop,
+        Use(PathBuf),
+        Start,
+    }
+
+    /// The service of an earlier version, whose new program may not start.
+    struct FakeService {
+        program: Mutex<PathBuf>,
+        calls: Arc<Mutex<Vec<Call>>>,
+        broken: Option<PathBuf>,
+    }
+
+    impl Service for FakeService {
+        fn program(&self) -> anyhow::Result<Option<PathBuf>> {
+            Ok(Some(self.program.lock().clone()))
+        }
+
+        fn stop(&self) -> anyhow::Result<bool> {
+            self.calls.lock().push(Call::Stop);
+            Ok(true)
+        }
+
+        fn use_program(&self, program: &Path) -> anyhow::Result<()> {
+            self.calls.lock().push(Call::Use(program.into()));
+            *self.program.lock() = program.into();
+            Ok(())
+        }
+
+        fn start(&self) -> anyhow::Result<()> {
+            self.calls.lock().push(Call::Start);
+            let program = self.program.lock().clone();
+            ensure!(self.broken != Some(program), "it does not start");
+            Ok(())
+        }
+    }
+
+    /// An installation of an earlier version, whose daemon has staged an update.
+    struct Machine {
+        host: UpdateHost,
+        calls: Arc<Mutex<Vec<Call>>>,
+        /// The state directory of the earlier version.
+        earlier: PathBuf,
+        _user: OrdinaryAccount,
+        _dir: tempfile::TempDir,
+    }
+
+    impl Machine {
+        fn new(new_version_starts: bool) -> Option<Self> {
+            Self::with_state_in(new_version_starts, |installation| {
+                std::fs::create_dir(&installation.old_dir).unwrap();
+                installation.old_dir.clone()
+            })
+        }
+
+        fn with_state_in(
+            new_version_starts: bool,
+            state_dir: impl FnOnce(&Installation) -> PathBuf,
+        ) -> Option<Self> {
+            let user = OrdinaryAccount::create()?;
+            let dir = tempfile::tempdir().unwrap();
+            let installation = Installation {
+                dir: program_files(dir.path()).join("Tunnet"),
+                old_dir: program_data(dir.path()).join("tunnet"),
+            };
+            let earlier = state_dir(&installation);
+            std::fs::create_dir(earlier.join("bin")).unwrap();
+            for program in PROGRAMS {
+                std::fs::write(earlier.join("bin").join(program), "old").unwrap();
+            }
+            std::fs::write(earlier.join("state.json"), "networks").unwrap();
+            stage(&StatePaths::from_dir(earlier.clone()).update_staging_dir());
+
+            let calls = Arc::default();
+            let service = FakeService {
+                // As v0.10.5 registers it.
+                program: Mutex::new(earlier.join("bin/tunnetd.exe").canonicalize().unwrap()),
+                calls: Arc::clone(&calls),
+                broken: (!new_version_starts).then(|| installation.daemon()),
+            };
+            let host = UpdateHost {
+                version: "99.0.0".into(),
+                paths: StatePaths::from_dir(installation.choose(earlier.to_str())),
+                install_dir: installation.programs(),
+                program_wait: Duration::from_secs(1),
+                service: Box::new(service),
+                installation,
+            };
+            Some(Self {
+                host,
+                calls,
+                earlier,
+                _user: user,
+                _dir: dir,
+            })
+        }
+
+        async fn activate(&self, is_genuine: bool) -> anyhow::Result<()> {
+            let verify = async |_: &Path, _: &_, _: &_| {
+                ensure!(is_genuine, "no valid attestation");
+                Ok(())
+            };
+            let staged = StatePaths::from_dir(self.earlier.clone()).update_staging_dir();
+            run_worker(&self.host, WorkerTask::Activate, &staged, verify).await
+        }
+
+        fn calls(&self) -> Vec<Call> {
+            self.calls.lock().clone()
+        }
+
+        fn new_program(&self) -> Call {
+            Call::Use(self.host.installation.daemon())
+        }
+
+        fn read(&self, path: impl AsRef<Path>) -> String {
+            let path = path.as_ref();
+            std::fs::read_to_string(path).unwrap_or_else(|e| format!("{}: {e}", path.display()))
+        }
+    }
+
+    fn stage(stage: &Path) {
+        std::fs::create_dir_all(stage).unwrap();
+        let mut zip = zip::ZipWriter::new(File::create(stage.join("core.zip")).unwrap());
+        for program in PROGRAMS {
+            let options = zip::write::SimpleFileOptions::default();
+            zip.start_file(format!("release/{program}"), options)
+                .unwrap();
+            zip.write_all(b"new").unwrap();
+        }
+        zip.finish().unwrap();
+        let arch = std::env::consts::ARCH;
+        let manifest = CoreManifest {
+            schema_version: 1,
+            version: "99.0.0".into(),
+            api_version: tunnet_common::local_api::API_VERSION,
+            artifacts: vec![CoreArtifact {
+                platform: "windows".into(),
+                arch: arch.into(),
+                environment: Some("msvc".into()),
+                url: format!(
+                    "https://github.com/tunnetio/core/releases/download/v99.0.0/tunnet-headless-99.0.0-{arch}-pc-windows-msvc.zip"
+                ),
+                sha256: "0".repeat(64),
+            }],
+        };
+        let manifest = serde_json::to_vec(&manifest).unwrap();
+        std::fs::write(stage.join("core-manifest.json"), manifest).unwrap();
+    }
+
+    #[tokio::test]
+    async fn an_update_moves_the_installation_and_can_be_taken_back() {
+        let Some(machine) = Machine::new(true) else {
+            return;
+        };
+        let host = &machine.host;
+
+        machine.activate(true).await.unwrap();
+
+        assert_eq!(
+            machine.calls(),
+            [Call::Stop, machine.new_program(), Call::Start]
+        );
+        for program in PROGRAMS {
+            assert_eq!(machine.read(host.install_dir.join(program)), "new");
+            assert_eq!(
+                machine.read(machine.earlier.join("bin").join(program)),
+                "old"
+            );
+        }
+        assert_eq!(machine.read(host.paths.state_file()), "networks");
+        assert!(host.paths.update_pending_file().exists());
+
+        let staged = host.paths.update_staging_dir();
+        let unused = async |_: &Path, _: &_, _: &_| anyhow::bail!("nothing to verify");
+        run_worker(host, WorkerTask::RollBack, &staged, unused)
+            .await
+            .unwrap();
+
+        let program = host.service.program().unwrap().unwrap();
+        assert_eq!(
+            program,
+            machine
+                .earlier
+                .join("bin/tunnetd.exe")
+                .canonicalize()
+                .unwrap()
+        );
+        assert_eq!(machine.calls().last(), Some(&Call::Start));
+        assert!(!host.paths.root().exists());
+        assert_eq!(machine.read(machine.earlier.join("state.json")), "networks");
+    }
+
+    #[tokio::test]
+    async fn a_new_version_that_does_not_start_is_taken_back_at_once() {
+        let Some(machine) = Machine::new(false) else {
+            return;
+        };
+
+        let error = machine.activate(true).await.unwrap_err();
+
+        let program = machine.host.service.program().unwrap().unwrap();
+        assert!(
+            program.ends_with(r"ProgramData\tunnet\bin\tunnetd.exe"),
+            "{error:#}"
+        );
+        assert_eq!(machine.calls().last(), Some(&Call::Start), "{error:#}");
+        let log = machine.read(machine.earlier.join("service.log"));
+        assert!(log.contains("the earlier one runs again"), "{log}");
+    }
+
+    #[tokio::test]
+    async fn an_update_that_is_not_genuine_does_not_stop_the_service() {
+        let Some(machine) = Machine::new(true) else {
+            return;
+        };
+
+        machine.activate(false).await.unwrap_err();
+
+        assert_eq!(machine.calls(), []);
+        let log = machine.read(machine.earlier.join("service.log"));
+        assert!(log.contains("no valid attestation"), "{log}");
+    }
+
+    #[tokio::test]
+    async fn an_open_state_directory_that_was_chosen_does_not_stop_the_service() {
+        let chosen = |installation: &Installation| {
+            let chosen = installation.old_dir.with_file_name("chosen");
+            std::fs::create_dir(&chosen).unwrap();
+            chosen
+        };
+        let Some(machine) = Machine::with_state_in(true, chosen) else {
+            return;
+        };
+
+        let error = machine.activate(true).await.unwrap_err().to_string();
+
+        assert_eq!(machine.calls(), [], "{error}");
+        assert!(error.contains("icacls"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn a_chosen_state_directory_keeps_the_programs_to_go_back_to() {
+        let chosen = |installation: &Installation| {
+            let chosen = installation.old_dir.with_file_name("chosen");
+            create_dir(&chosen, "O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)");
+            chosen
+        };
+        let Some(machine) = Machine::with_state_in(false, chosen) else {
+            return;
+        };
+        let host = &machine.host;
+
+        // The new one does not start here either, but another program would.
+        let error = machine.activate(true).await.unwrap_err();
+
+        for program in PROGRAMS {
+            let installed = machine.read(host.install_dir.join(program));
+            assert_eq!(installed, "old", "{error:#}");
+        }
+        assert_eq!(host.paths.root(), machine.earlier);
+        assert_eq!(machine.read(host.paths.state_file()), "networks");
+        assert!(!host.paths.update_pending_file().exists());
+        assert_eq!(machine.calls().last(), Some(&Call::Start));
     }
 }

@@ -81,7 +81,12 @@ if (-not $InstallDir) {
         $InstallDir = $env:TUNNET_INSTALL_DIR
     }
     else {
-        $InstallDir = Join-Path $env:ProgramData "tunnet\bin"
+        # A 32-bit PowerShell has another directory in ProgramFiles.
+        $programFiles = if ($env:ProgramW6432) { $env:ProgramW6432 } else { $env:ProgramFiles }
+        $InstallDir = Join-Path $programFiles "Tunnet\bin"
+        if (-not (Test-IsAdmin)) {
+            Die "only an administrator can install into $InstallDir; run this in an elevated PowerShell"
+        }
     }
 }
 
@@ -208,7 +213,8 @@ try {
     }
 
     $SERVICE_NAME = "tunnet"
-    if (Get-Service -Name $SERVICE_NAME -ErrorAction SilentlyContinue | Where-Object { $_.Status -eq 'Running' }) {
+    $wasRunning = [bool](Get-Service -Name $SERVICE_NAME -ErrorAction SilentlyContinue | Where-Object { $_.Status -eq 'Running' })
+    if ($wasRunning) {
         Write-Info "Stopping running service before update…"
         Stop-Service -Name $SERVICE_NAME -Force -ErrorAction SilentlyContinue
     }
@@ -248,8 +254,7 @@ try {
     $tunnet = Join-Path $InstallDir "tunnet.exe"
     if (-not $NoService -and (Test-Path $tunnet)) {
         if (Test-IsAdmin) {
-            # Always re-run service install so binaries are staged into
-            # %ProgramData%\tunnet\bin and SCM PathName stays current.
+            # Also takes over the networks of a version in %ProgramData%\tunnet.
             Write-Info "Installing / updating Windows service…"
             $serviceArgs = @("service", "install")
             foreach ($op in $Operator) {
@@ -271,6 +276,11 @@ try {
         else {
             Write-Warn "administrator required to install/manage the Windows service"
         }
+    }
+
+    if ($wasRunning -and (Get-Service -Name $SERVICE_NAME).Status -ne 'Running') {
+        Write-Warn "starting the service again as it was"
+        Start-Service -Name $SERVICE_NAME
     }
 
     Write-Info ""

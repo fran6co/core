@@ -427,6 +427,13 @@ fn print_daemon_lines(out: &Output, daemon_up: bool, service: &tunnet_service::S
         out.dim("not installed")
     };
     out.writeln(format!("  autostart  {autostart}"));
+    #[cfg(windows)]
+    if let Some(inbox) = tunnet_common::installation::Installation::system().earlier_inbox() {
+        let inbox = inbox.display();
+        out.writeln(format!(
+            "  received   files from before the update are in {inbox}"
+        ));
+    }
 }
 
 fn print_service_lines(out: &Output, service: &tunnet_service::ServiceProbe, agent_running: bool) {
