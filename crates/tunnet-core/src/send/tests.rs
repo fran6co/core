@@ -408,52 +408,111 @@ async fn opening_a_manager_uses_the_given_inbox_and_leaves_the_real_one_alone() 
     assert_eq!(modified(), before, "touched {}", real_inbox.display());
 }
 
-/// A place for the blob store of a node, where an interrupted import left files.
-fn blobs_with_leftovers() -> tempfile::TempDir {
+/// Opens a node whose blob store has files that interrupted imports left, and
+/// returns what is still there. `prepare` gets the path of those files.
+#[cfg(unix)]
+async fn left_after_start(
+    policy: fn(&StatePaths) -> InboxPolicy,
+    prepare: impl FnOnce(&Path),
+) -> Vec<String> {
     let tmp = tempfile::tempdir().unwrap();
     let temp = tmp.path().join("blobs/temp");
-    std::fs::create_dir_all(temp.join("directory")).unwrap();
+    std::fs::create_dir_all(temp.join("directory.temp")).unwrap();
     std::fs::write(temp.join("1.temp"), "half").unwrap();
-    std::fs::write(temp.join("directory/kept"), "").unwrap();
-    tmp
-}
-
-#[tokio::test]
-async fn half_imported_files_are_removed_at_start() {
-    let tmp = blobs_with_leftovers();
-    let temp = tmp.path().join("blobs/temp");
-    let elsewhere = tmp.path().join("elsewhere");
-    std::fs::write(&elsewhere, "mine").unwrap();
-    #[cfg(unix)]
-    std::os::unix::fs::symlink(&elsewhere, temp.join("2.temp")).unwrap();
-    let policy = ordinary(&StatePaths::from_dir(tmp.path().join("state")));
+    std::fs::write(temp.join("mine.txt"), "mine").unwrap();
+    set_mode(&tmp.path().join("blobs"), 0o755);
+    set_mode(&temp, 0o755);
+    prepare(&temp);
+    let policy = policy(&StatePaths::from_dir(tmp.path().join("state")));
     let inbox = Some(tmp.path().join("inbox"));
 
-    let node = Node::open(&MemoryLookup::new(), Serving::Normally, policy, tmp, inbox).await;
+    let _node = Node::open(&MemoryLookup::new(), Serving::Normally, policy, tmp, inbox).await;
 
-    let mut left = std::fs::read_dir(&temp).unwrap();
-    assert_eq!(left.next().unwrap().unwrap().file_name(), "directory");
-    assert!(left.next().is_none());
-    assert!(temp.join("directory/kept").exists());
-    assert_eq!(std::fs::read_to_string(&elsewhere).unwrap(), "mine");
-    drop(node);
+    let entries = std::fs::read_dir(&temp).unwrap();
+    let mut left: Vec<_> = entries
+        .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+        .collect();
+    left.sort();
+    left
 }
 
 #[cfg(unix)]
+#[rstest]
+#[case::ordinary(ordinary)]
+#[case::privileged(posing_as_root)]
 #[tokio::test]
-async fn a_link_in_place_of_the_temporary_files_is_not_followed() {
-    let tmp = blobs_with_leftovers();
-    let temp = tmp.path().join("blobs/temp");
-    let elsewhere = tmp.path().join("elsewhere");
-    std::fs::rename(&temp, &elsewhere).unwrap();
-    std::os::unix::fs::symlink(&elsewhere, &temp).unwrap();
+async fn half_imported_files_are_removed_at_start(#[case] policy: fn(&StatePaths) -> InboxPolicy) {
+    let left = left_after_start(policy, |_| {}).await;
+
+    assert_eq!(left, ["directory.temp", "mine.txt"]);
+}
+
+/// Judges like [`posing_as_root`], but the blob store belongs to alice.
+#[cfg(unix)]
+fn blobs_of_alice(paths: &StatePaths) -> InboxPolicy {
+    InboxPolicy::new(ProcessRights::Privileged, paths).with_look(|path| {
+        let mut entry = inbox::look_as_root(path)?;
+        if path.ends_with("blobs") {
+            entry.owner = 1000;
+        }
+        Ok(entry)
+    })
+}
+
+#[cfg(unix)]
+#[rstest]
+#[case::owned(blobs_of_alice, 0o755)]
+#[case::writable(posing_as_root, 0o777)]
+#[tokio::test]
+async fn a_privileged_daemon_deletes_nothing_in_a_blob_store_others_can_change(
+    #[case] policy: fn(&StatePaths) -> InboxPolicy,
+    #[case] mode: u32,
+) {
+    let prepare = |temp: &Path| set_mode(temp.parent().unwrap(), mode);
+
+    let left = left_after_start(policy, prepare).await;
+
+    assert_eq!(left, ["1.temp", "directory.temp", "mine.txt"]);
+}
+
+#[cfg(unix)]
+#[rstest]
+#[case::ordinary(ordinary)]
+#[case::privileged(posing_as_root)]
+#[tokio::test]
+async fn a_link_in_place_of_the_temporary_files_is_not_followed(
+    #[case] policy: fn(&StatePaths) -> InboxPolicy,
+) {
+    let replace_by_link = |temp: &Path| {
+        let elsewhere = temp.with_file_name("elsewhere");
+        std::fs::rename(temp, &elsewhere).unwrap();
+        std::os::unix::fs::symlink(&elsewhere, temp).unwrap();
+    };
+
+    let left = left_after_start(policy, replace_by_link).await;
+
+    assert_eq!(left, ["1.temp", "directory.temp", "mine.txt"]);
+}
+
+/// The library never returns from opening a store that is in use.
+#[cfg(unix)]
+#[tokio::test]
+async fn another_process_does_not_remove_files_that_are_being_imported() {
+    let first = Node::spawn(&MemoryLookup::new()).await;
+    let blobs = first.tmp.path().join("blobs");
+    let importing = blobs.join("temp/1.temp");
+    std::fs::write(&importing, "half").unwrap();
+    let tmp = tempfile::tempdir().unwrap();
+    std::os::unix::fs::symlink(&blobs, tmp.path().join("blobs")).unwrap();
     let policy = ordinary(&StatePaths::from_dir(tmp.path().join("state")));
     let inbox = Some(tmp.path().join("inbox"));
 
-    let node = Node::open(&MemoryLookup::new(), Serving::Normally, policy, tmp, inbox).await;
+    let lookup = MemoryLookup::new();
+    let second = Node::open(&lookup, Serving::Normally, policy, tmp, inbox);
+    let second = tokio::time::timeout(Duration::from_secs(2), second).await;
 
-    assert!(elsewhere.join("1.temp").exists());
-    drop(node);
+    assert!(second.is_err(), "opened twice");
+    assert!(importing.exists());
 }
 
 #[tokio::test]
