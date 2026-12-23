@@ -35,6 +35,15 @@ impl TaskGroup {
         self.stopping.clone()
     }
 
+    /// Fails once the group stops, after which [`Self::spawn`] runs nothing.
+    pub fn ensure_running(&self) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            !self.stopping.is_cancelled(),
+            "this node was stopped or restarted meanwhile; try again"
+        );
+        Ok(())
+    }
+
     /// Returns once no task is left.
     pub async fn stop(&self) {
         self.stopping.cancel();

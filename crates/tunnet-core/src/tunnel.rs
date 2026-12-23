@@ -75,6 +75,7 @@ impl TunnelManager {
         inspect_addr: Option<&str>,
         mesh_ip: Ipv4Addr,
     ) -> anyhow::Result<TunnelInfo> {
+        self.tasks.ensure_running()?;
         {
             let guard = self.inner.lock();
             if let Some(active) = guard.tunnels.values().find(|t| t.info.port == local_port) {
@@ -104,14 +105,11 @@ impl TunnelManager {
             inspector_url: Some(inspector_url),
         };
 
-        self.inner.lock().tunnels.insert(
-            tunnel_id,
-            ActiveTunnel {
-                info: info.clone(),
-                inspect: true,
-                stop: Some(stop_tx),
-            },
-        );
+        self.add(ActiveTunnel {
+            info: info.clone(),
+            inspect: true,
+            stop: Some(stop_tx),
+        })?;
 
         tracing::info!(url = %info.public_url, local_port, "mesh inspect proxy active");
         Ok(info)
@@ -133,6 +131,7 @@ impl TunnelManager {
         inspect: bool,
         inspect_addr: Option<&str>,
     ) -> anyhow::Result<TunnelInfo> {
+        self.tasks.ensure_running()?;
         {
             let guard = self.inner.lock();
             if let Some(active) = guard.tunnels.get(&tunnel_id) {
@@ -238,17 +237,22 @@ impl TunnelManager {
             mgr.inner.lock().tunnels.remove(&tid);
         });
 
-        self.inner.lock().tunnels.insert(
-            tunnel_id,
-            ActiveTunnel {
-                info: info.clone(),
-                inspect,
-                stop: Some(stop_tx),
-            },
-        );
+        self.add(ActiveTunnel {
+            info: info.clone(),
+            inspect,
+            stop: Some(stop_tx),
+        })?;
 
         tracing::info!(%public_url, local_port, inspect, "tunnel active");
         Ok(info)
+    }
+
+    /// Fails if everything was stopped while the tunnel started.
+    fn add(&self, tunnel: ActiveTunnel) -> anyhow::Result<()> {
+        let mut inner = self.inner.lock();
+        self.tasks.ensure_running()?;
+        inner.tunnels.insert(tunnel.info.id.clone(), tunnel);
+        Ok(())
     }
 
     pub fn stop(&self, id: &str) -> anyhow::Result<TunnelInfo> {
@@ -279,7 +283,8 @@ impl TunnelManager {
         self.stop(&id)
     }
 
-    /// Stops every tunnel and the inspector, and ends their connections.
+    /// Stops every tunnel and the inspector, and ends their connections. None
+    /// can start any more.
     pub async fn shutdown(&self) {
         for tunnel in self.list() {
             self.stop(&tunnel.id).ok();

@@ -60,7 +60,7 @@ pub async fn spawn_switching(
     Ok(handle)
 }
 
-/// Decides for each connection as it is made.
+/// Decides for each request as it arrives.
 fn switching_app(
     idle: BootstrapApiState,
     mesh: tokio::sync::watch::Receiver<Option<Arc<LocalApiState>>>,
@@ -75,7 +75,7 @@ fn switching_app(
     }
 }
 
-/// Tells a connection when others get another API than it did.
+/// Tells a request when later ones get another API than it did.
 #[derive(Clone)]
 pub(super) struct Successor(tokio::sync::watch::Receiver<Option<Arc<LocalApiState>>>);
 
@@ -200,8 +200,6 @@ where
         ApiStream::Windows(p) => super::auth::peer_identity_from_windows(p, admin_users),
     };
 
-    let app = make_app(peer);
-
     match stream {
         #[cfg(unix)]
         ApiStream::Unix(unix) => {
@@ -210,7 +208,7 @@ where
                 .serve_connection(
                     io,
                     hyper::service::service_fn(move |req: axum::http::Request<Incoming>| {
-                        let mut svc = app.clone();
+                        let mut svc = make_app(peer);
                         async move {
                             Ok::<_, InfallibleWrap>(
                                 Service::call(&mut svc, req)
@@ -230,7 +228,7 @@ where
                 .serve_connection(
                     io,
                     hyper::service::service_fn(move |req: axum::http::Request<Incoming>| {
-                        let mut svc = app.clone();
+                        let mut svc = make_app(peer);
                         async move {
                             Ok::<_, InfallibleWrap>(
                                 Service::call(&mut svc, req)

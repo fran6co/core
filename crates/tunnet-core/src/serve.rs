@@ -48,8 +48,9 @@ pub struct ServeManager {
     /// Optional WS client channel for ServePeerJoined / ServePeerLeft.
     client_tx: Arc<Mutex<Option<mpsc::Sender<ClientMsg>>>>,
     next_generation: Arc<AtomicU64>,
-    /// Connections go on when their serve is stopped, but not without the node.
-    connections: TaskGroup,
+    /// Serves and their connections. A connection outlives its serve, but not
+    /// the node.
+    tasks: TaskGroup,
 }
 
 struct Inner {
@@ -81,7 +82,7 @@ impl ServeManager {
             routes,
             client_tx: Arc::new(Mutex::new(None)),
             next_generation: Arc::new(AtomicU64::new(1)),
-            connections: TaskGroup::default(),
+            tasks: TaskGroup::default(),
         }
     }
 
@@ -118,6 +119,7 @@ impl ServeManager {
         // When true, this serve is owned by the control plane and subject to reconcile.
         managed: bool,
     ) -> anyhow::Result<ServeInfo> {
+        self.tasks.ensure_running()?;
         let local = target_addr.unwrap_or_else(|| SocketAddr::from((Ipv4Addr::LOCALHOST, port)));
 
         // Access-control-only updates must not rebind: on Windows, stopping and
@@ -182,12 +184,12 @@ impl ServeManager {
         let client_tx = self.client_tx.clone();
         let serve_id = id.clone();
         let generation = self.next_generation.fetch_add(1, Ordering::Relaxed);
-        let connections = self.connections.clone();
+        let connections = self.tasks.clone();
         let mgr = self.clone();
         let port_c = port;
 
         if protocol == "tcp" {
-            tokio::spawn(async move {
+            self.tasks.spawn(async move {
                 let result = run_tcp_proxy(
                     bind,
                     local,
@@ -210,7 +212,7 @@ impl ServeManager {
             let cert_pem = certificate_pem.context("HTTPS serve requires certificate_pem")?;
             let key_pem = private_key_pem.context("HTTPS serve requires private_key_pem")?;
             let acceptor = build_tls_acceptor(cert_pem, key_pem)?;
-            tokio::spawn(async move {
+            self.tasks.spawn(async move {
                 let result = run_tls_proxy(
                     bind,
                     local,
@@ -241,24 +243,29 @@ impl ServeManager {
             }
             Err(_) => {
                 let _ = finished_rx.await;
+                self.tasks.ensure_running()?;
                 bail!("serve task exited before bind completed");
             }
         }
 
-        self.inner.lock().serves.insert(
-            port,
-            ActiveServe {
-                info: info.clone(),
-                protocol: protocol.to_string(),
-                target_addr: local,
-                internal_hostname: internal_hostname.to_string(),
-                managed,
-                acl: acl_slot,
-                generation,
-                stop: Some(stop_tx),
-                finished: Some(finished_rx),
-            },
-        );
+        {
+            let mut inner = self.inner.lock();
+            self.tasks.ensure_running()?;
+            inner.serves.insert(
+                port,
+                ActiveServe {
+                    info: info.clone(),
+                    protocol: protocol.to_string(),
+                    target_addr: local,
+                    internal_hostname: internal_hostname.to_string(),
+                    managed,
+                    acl: acl_slot,
+                    generation,
+                    stop: Some(stop_tx),
+                    finished: Some(finished_rx),
+                },
+            );
+        }
 
         tracing::info!(%url, port, protocol, managed, "serve active");
         Ok(info)
@@ -321,12 +328,10 @@ impl ServeManager {
         Ok(info)
     }
 
-    /// Stops every serve and ends its connections.
+    /// Stops every serve and ends its connections. None can start any more.
     pub async fn shutdown(&self) {
-        for serve in self.list() {
-            self.stop(serve.port).await.ok();
-        }
-        self.connections.stop().await;
+        self.tasks.stop().await;
+        self.inner.lock().serves.clear();
     }
 }
 
