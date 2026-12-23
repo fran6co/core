@@ -224,15 +224,17 @@ pub fn administrators() -> io::Result<Administrators> {
 pub fn program_owners() -> io::Result<Administrators> {
     let mut owners = administrators()?;
     if !process_is_elevated()? {
-        // SAFETY: `token` receives a handle that `Owned` closes.
-        let token = unsafe {
-            let mut token = Owned::new(HANDLE::default());
-            OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut *token)?;
-            token
-        };
-        owners.members.push(account_of(&token)?);
+        owners.members.push(own_account()?);
     }
     Ok(owners)
+}
+
+/// The SID of the account that this process runs as.
+pub fn own_account() -> io::Result<String> {
+    let mut token = Owned::<HANDLE>::default();
+    // SAFETY: `token` receives a handle that `Owned` closes.
+    unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut *token) }?;
+    account_of(&token)
 }
 
 /// The SID of the account that an open token is for.
@@ -409,15 +411,21 @@ impl SecurityDescriptor {
         Ok(access_list)
     }
 
+    /// For a call that creates something with this descriptor, which has to
+    /// outlive the result.
+    pub fn attributes(&self) -> SECURITY_ATTRIBUTES {
+        SECURITY_ATTRIBUTES {
+            nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
+            lpSecurityDescriptor: self.0.0,
+            bInheritHandle: false.into(),
+        }
+    }
+
     /// Creates the directory `dir`. Returns whether it did: something else may
     /// already have that name.
     pub fn create_dir(&self, dir: &Path) -> io::Result<bool> {
         let path = wide(dir.as_os_str());
-        let attributes = SECURITY_ATTRIBUTES {
-            nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
-            lpSecurityDescriptor: self.0.0,
-            bInheritHandle: false.into(),
-        };
+        let attributes = self.attributes();
         // SAFETY: `path` is NUL-terminated, and it and the descriptor outlive the call.
         match unsafe { CreateDirectoryW(PCWSTR(path.as_ptr()), Some(&attributes)) } {
             Err(e) if e.code() == ERROR_ALREADY_EXISTS.to_hresult() => Ok(false),

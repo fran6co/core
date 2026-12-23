@@ -3,7 +3,7 @@ use std::path::{Path, PathBuf};
 use tunnet_common::send::INBOX_DIR_NAME;
 use tunnet_common::state_dir::SET_ASIDE_DIR;
 #[cfg(windows)]
-use tunnet_common::state_dir::{SetAside, protect, report};
+use tunnet_common::state_dir::{SetAside, protect, protect_new, report};
 
 /// System-wide state directory used by the Tunnet service.
 pub fn system_state_dir() -> PathBuf {
@@ -147,13 +147,17 @@ pub fn daemon_outdated(state_dir: Option<&str>) -> anyhow::Result<bool> {
 #[cfg(windows)]
 pub fn stage_daemon_exe(state_dir: Option<&str>) -> anyhow::Result<PathBuf> {
     let source = resolve_daemon_exe()?;
-    stage_from(&source.canonicalize().unwrap_or(source), state_dir)
+    let is_first = !crate::win_service::probe().installed;
+    stage_from(
+        &source.canonicalize().unwrap_or(source),
+        state_dir,
+        is_first,
+    )
 }
 
 #[cfg(windows)]
-fn stage_from(source: &Path, state_dir: Option<&str>) -> anyhow::Result<PathBuf> {
-    // The service will run what is in there.
-    print_moved(&protect(&resolve_state_dir(state_dir))?);
+fn stage_from(source: &Path, state_dir: Option<&str>, is_first: bool) -> anyhow::Result<PathBuf> {
+    protect_for_programs(&resolve_state_dir(state_dir), is_first)?;
     let dest_dir = installed_bin_dir(state_dir);
     std::fs::create_dir_all(&dest_dir)
         .map_err(|e| anyhow::anyhow!("create {}: {e}", dest_dir.display()))?;
@@ -181,6 +185,18 @@ fn stage_from(source: &Path, state_dir: Option<&str>) -> anyhow::Result<PathBuf>
     }
 
     Ok(dest)
+}
+
+/// Makes the state directory safe for the programs that the service will run. At
+/// the first installation, nothing in there can be from an update.
+#[cfg(windows)]
+pub(crate) fn protect_for_programs(state_dir: &Path, is_first: bool) -> anyhow::Result<()> {
+    print_moved(&if is_first {
+        protect_new(state_dir)?
+    } else {
+        protect(state_dir)?
+    });
+    Ok(())
 }
 
 /// Tells the person who runs a command what it moved in the state directory.
@@ -418,7 +434,7 @@ mod windows_tests {
         }
 
         fn install(&self) -> anyhow::Result<PathBuf> {
-            stage_from(&self.source, self.state_dir.to_str())
+            stage_from(&self.source, self.state_dir.to_str(), true)
         }
     }
 

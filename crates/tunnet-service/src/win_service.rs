@@ -219,37 +219,11 @@ pub fn ensure_elevated() -> anyhow::Result<()> {
 /// Relaunch via UAC when this process is not elevated.
 /// Used for Local API lifecycle commands (reset / enroll / create).
 pub fn ensure_process_elevated() -> anyhow::Result<()> {
-    if process_token_elevated() {
+    if crate::is_admin() {
         return Ok(());
     }
     relaunch_elevated()?;
     unreachable!("relaunch_elevated exits on success")
-}
-
-pub(crate) fn process_token_elevated() -> bool {
-    use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
-    use windows_sys::Win32::Security::{
-        GetTokenInformation, TOKEN_ELEVATION, TOKEN_QUERY, TokenElevation,
-    };
-    use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
-
-    unsafe {
-        let mut token: HANDLE = std::ptr::null_mut();
-        if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) == 0 {
-            return false;
-        }
-        let mut elevation = TOKEN_ELEVATION { TokenIsElevated: 0 };
-        let mut size = 0u32;
-        let ok = GetTokenInformation(
-            token,
-            TokenElevation,
-            &raw mut elevation as *mut _,
-            std::mem::size_of::<TOKEN_ELEVATION>() as u32,
-            &mut size,
-        );
-        CloseHandle(token);
-        ok != 0 && elevation.TokenIsElevated != 0
-    }
 }
 
 fn open_service(

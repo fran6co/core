@@ -65,17 +65,15 @@ fn open_owned_by_administrators(path: &Path) -> Result<File, InboxError> {
 mod tests {
     use std::os::windows::io::AsRawHandle;
 
-    use tunnet_common::windows_security::process_is_elevated;
+    use tunnet_common::windows_security::{own_account, process_is_elevated};
     use windows::Win32::Foundation::{HANDLE, HLOCAL};
     use windows::Win32::Security::Authorization::{
-        ConvertSecurityDescriptorToStringSecurityDescriptorW, ConvertSidToStringSidW,
-        GetSecurityInfo, SDDL_REVISION_1, SE_FILE_OBJECT,
+        ConvertSecurityDescriptorToStringSecurityDescriptorW, GetSecurityInfo, SDDL_REVISION_1,
+        SE_FILE_OBJECT,
     };
     use windows::Win32::Security::{
-        DACL_SECURITY_INFORMATION, GetTokenInformation, OWNER_SECURITY_INFORMATION,
-        PSECURITY_DESCRIPTOR, TOKEN_QUERY, TOKEN_USER, TokenUser,
+        DACL_SECURITY_INFORMATION, OWNER_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR,
     };
-    use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
     use windows::core::{Owned, PWSTR};
 
     use super::*;
@@ -133,31 +131,6 @@ mod tests {
         }
     }
 
-    /// The SID of the account that runs the tests.
-    fn own_sid() -> String {
-        let mut user = [0u64; 32];
-        let mut returned = 0;
-        let mut sid = PWSTR::null();
-        // SAFETY: `user` is aligned for a TOKEN_USER, and larger than one with the
-        // longest SID; `sid` is a new allocation that `Owned` frees.
-        unsafe {
-            let mut token = Owned::new(HANDLE::default());
-            OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut *token).unwrap();
-            GetTokenInformation(
-                *token,
-                TokenUser,
-                Some(user.as_mut_ptr().cast()),
-                size_of_val(&user) as u32,
-                &mut returned,
-            )
-            .unwrap();
-            let user = &*user.as_ptr().cast::<TOKEN_USER>();
-            ConvertSidToStringSidW(user.User.Sid, &mut sid).unwrap();
-            let _sid = Owned::new(HLOCAL(sid.0.cast()));
-            sid.to_string().unwrap()
-        }
-    }
-
     #[test]
     fn the_default_inbox_is_created_and_accepted_again() {
         let Some((_tmp, state_dir)) = state_dir() else {
@@ -195,7 +168,7 @@ mod tests {
         let Some((tmp, state_dir)) = state_dir() else {
             return;
         };
-        let own_sid = own_sid();
+        let own_sid = own_account().unwrap();
         // SYSTEM would be trusted, so it cannot plant anything.
         assert_ne!(own_sid, "S-1-5-18", "run the tests as an administrator");
         let sddl = format!("O:{own_sid}D:(A;OICI;FA;;;{own_sid})(A;OICI;FA;;;BA)");

@@ -68,7 +68,7 @@ pub fn protect_state_dir(state_dir: &std::path::Path) -> anyhow::Result<()> {
 pub fn is_admin() -> bool {
     #[cfg(windows)]
     {
-        win_service::process_token_elevated()
+        tunnet_common::windows_security::process_is_elevated().unwrap_or(false)
     }
     #[cfg(unix)]
     {
@@ -109,14 +109,8 @@ pub fn install(state_dir: Option<&str>) -> anyhow::Result<()> {
 #[cfg(windows)]
 pub fn protect_for_installation(state_dir: Option<&str>) -> anyhow::Result<()> {
     win_service::ensure_elevated()?;
-    let dir = resolve_state_dir(state_dir);
-    let set_aside = if win_service::probe().installed {
-        tunnet_common::state_dir::protect(&dir)?
-    } else {
-        tunnet_common::state_dir::protect_new(&dir)?
-    };
-    paths::print_moved(&set_aside);
-    Ok(())
+    let is_first = !win_service::probe().installed;
+    paths::protect_for_programs(&resolve_state_dir(state_dir), is_first)
 }
 
 fn install_inner(state_dir: Option<&str>, announce: bool) -> anyhow::Result<()> {
@@ -126,7 +120,6 @@ fn install_inner(state_dir: Option<&str>, announce: bool) -> anyhow::Result<()> 
         if paths::daemon_outdated(state_dir).unwrap_or(true) && win_service::probe().active {
             win_service::stop_and_wait()?;
         }
-        protect_for_installation(state_dir)?;
         let staged = paths::stage_daemon_exe(state_dir)?;
         staged
             .canonicalize()

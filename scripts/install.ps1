@@ -99,7 +99,7 @@ if (-not $InstallDir) {
         $InstallDir = $serviceBin
     }
 }
-$intoStateDir = [IO.Path]::GetFullPath($InstallDir).TrimEnd('\') -eq $serviceBin
+$intoStateDir = [IO.Path]::GetFullPath($InstallDir).TrimEnd('\') -eq [IO.Path]::GetFullPath($serviceBin)
 if ($intoStateDir -and -not (Test-IsAdmin)) {
     Die "only an administrator can install into $InstallDir; run this in an elevated PowerShell"
 }

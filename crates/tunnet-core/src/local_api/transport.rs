@@ -282,42 +282,19 @@ fn create_server_pipe(
     first_instance: bool,
 ) -> io::Result<tokio::net::windows::named_pipe::NamedPipeServer> {
     use tokio::net::windows::named_pipe::ServerOptions;
-    use windows::Win32::Foundation::{HLOCAL, LocalFree};
-    use windows::Win32::Security::Authorization::{
-        ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
-    };
-    use windows::Win32::Security::{PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES};
-    use windows::core::w;
+    use tunnet_common::windows_security::SecurityDescriptor;
 
     // SYSTEM + Administrators + Authenticated Users: full access.
     // GRGW alone is not enough for CreateFile(GENERIC_READ|GENERIC_WRITE) on
     // named pipes under Local System - user CLIs get Access Denied.
-    let sddl = w!("D:(A;;GA;;;SY)(A;;GA;;;BA)(A;;GA;;;IU)");
-    let mut sd = PSECURITY_DESCRIPTOR::default();
-    unsafe {
-        ConvertStringSecurityDescriptorToSecurityDescriptorW(sddl, SDDL_REVISION_1, &mut sd, None)
-            .map_err(|e| io::Error::other(format!("pipe SDDL: {e}")))?;
+    let security = SecurityDescriptor::parse("D:(A;;GA;;;SY)(A;;GA;;;BA)(A;;GA;;;IU)")?;
+    let mut attributes = security.attributes();
+    let mut options = ServerOptions::new();
+    if first_instance {
+        options.first_pipe_instance(true);
     }
-
-    let mut attrs = SECURITY_ATTRIBUTES {
-        nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
-        lpSecurityDescriptor: sd.0,
-        bInheritHandle: false.into(),
-    };
-
-    let result = unsafe {
-        let mut opts = ServerOptions::new();
-        if first_instance {
-            opts.first_pipe_instance(true);
-        }
-        opts.create_with_security_attributes_raw(name, (&raw mut attrs).cast())
-    };
-
-    unsafe {
-        let _ = LocalFree(Some(HLOCAL(sd.0 as _)));
-    }
-
-    result
+    // SAFETY: the attributes are valid, and the descriptor outlives the call.
+    unsafe { options.create_with_security_attributes_raw(name, (&raw mut attributes).cast()) }
 }
 
 impl Drop for ApiListener {
