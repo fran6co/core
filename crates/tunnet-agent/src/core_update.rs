@@ -23,12 +23,6 @@ pub struct CoreUpdater {
 
 static GLOBAL: OnceLock<Arc<CoreUpdater>> = OnceLock::new();
 
-fn http_client() -> anyhow::Result<reqwest::Client> {
-    Ok(reqwest::Client::builder()
-        .user_agent(concat!("tunnetd/", env!("CARGO_PKG_VERSION")))
-        .build()?)
-}
-
 impl CoreUpdater {
     pub fn shared(
         paths: StatePaths,
@@ -166,11 +160,12 @@ impl CoreUpdater {
             s.available_version = Some(manifest.version.clone())
         })
         .await;
-        let response = http_client()?
-            .get(&artifact.url)
-            .send()
-            .await?
-            .error_for_status()?;
+        let response =
+            tunnet_update::download_client(concat!("tunnetd/", env!("CARGO_PKG_VERSION")))?
+                .get(&artifact.url)
+                .send()
+                .await?
+                .error_for_status()?;
         let total = response.content_length();
         let archive = stage.join(artifact.staged_file_name());
         let mut file = tokio::fs::File::create(&archive).await?;
