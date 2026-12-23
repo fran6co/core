@@ -1062,7 +1062,7 @@ async fn direct_connect(
     State(state): State<ApiState>,
     Json(body): Json<DirectConnectRequest>,
 ) -> ApiResult<Json<OkResponse>> {
-    peer.require_cap(STATUS_READ)?;
+    peer.require_cap(SEND)?;
     let message = crate::direct::connect::request_connect(&state, &body.contact_id)
         .await
         .map_err(map_anyhow)?;

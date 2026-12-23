@@ -1,5 +1,6 @@
 //! Drives the Local API routers as a chosen caller, without a socket.
 
+use std::net::Ipv4Addr;
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -8,6 +9,7 @@ use axum::Extension;
 use axum::body::Body;
 use axum::http::{Method, Request, StatusCode, header};
 use axum::response::Response;
+use iroh::EndpointId;
 use jiff::Timestamp;
 use tower::ServiceExt;
 use tunnet_common::local_api::permissions::LIFECYCLE;
@@ -36,9 +38,9 @@ use crate::direct::grants::{
     sign_member_record,
 };
 use crate::direct::{
-    DirectRelayInput, DirectRelayMode, DiscoveryOptions, Genesis, MEMBER_SCHEMA_VERSION,
-    MemberRole, NetworkGrant, SignedMemberRecord, network_id_from_topic, select_peer_cidr,
-    topic_from_name_secret,
+    DirectRelayInput, DirectRelayMode, DiscoveryOptions, DocsMembership, Genesis,
+    MEMBER_SCHEMA_VERSION, MemberRole, NetworkGrant, SignedMemberRecord, network_id_from_topic,
+    select_peer_cidr, signing_key_from_hex, topic_from_name_secret,
 };
 use crate::identity::AgentIdentity;
 use crate::node::{CoreNode, CoreNodeConfig};
@@ -47,7 +49,7 @@ use crate::send::{ProcessRights, SendConfig, UploadArea};
 use crate::state::{DirectState, PersistedState, StatePaths};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum ApiRouter {
+pub(crate) enum ApiRouter {
     /// Served once the node runs.
     Mesh,
     /// Served while the daemon has no network.
@@ -62,7 +64,7 @@ pub(crate) struct ApiFixture {
 }
 
 impl ApiFixture {
-    pub(super) async fn new() -> Self {
+    pub(crate) async fn new() -> Self {
         Self::with_rights(ProcessRights::Ordinary).await
     }
 
@@ -95,12 +97,18 @@ impl ApiFixture {
 
     /// Adds a peer that is offline.
     pub(super) fn add_peer(&self, hostname: &str) {
+        self.add_member_of_another_network(iroh::SecretKey::generate().public(), hostname);
+    }
+
+    /// Gives the node a route to `endpoint` in a network other than the one it
+    /// coordinates.
+    pub(crate) fn add_member_of_another_network(&self, endpoint: EndpointId, hostname: &str) {
         let node = &self.state.node;
         node.routes.replace_network(
             uuid::Uuid::nil(),
             &[PeerEntry {
                 ip: "10.0.0.2".parse().unwrap(),
-                endpoint_id: iroh::SecretKey::generate().public().to_string(),
+                endpoint_id: endpoint.to_string(),
                 hostname: hostname.into(),
                 tags: vec![],
                 ssh_host_key: None,
@@ -112,8 +120,65 @@ impl ApiFixture {
         );
     }
 
+    pub(crate) fn docs(&self) -> &DocsMembership {
+        let node = &self.state.node;
+        let network_id = node.persisted.primary_network_id().unwrap();
+        node.docs_for(network_id).unwrap()
+    }
+
+    /// The network's `host`th address, from zero, which is this node's own.
+    pub(crate) fn address(&self, host: usize) -> Ipv4Addr {
+        let genesis = self.docs().genesis().unwrap();
+        genesis.address_plan.peer_cidr.hosts().nth(host).unwrap()
+    }
+
+    /// Files a member record signed by the coordinator, whoever holds `address`.
+    pub(crate) async fn admit(&self, endpoint: EndpointId, address: Ipv4Addr) {
+        let node = &self.state.node;
+        let docs = self.docs();
+        let network = node.persisted.require_direct_network(None).unwrap();
+        let signing_key =
+            signing_key_from_hex(network.coordinator_signing_key.as_deref().unwrap()).unwrap();
+        let grant = NetworkGrant {
+            endpoint_id: endpoint.to_string(),
+            role: MemberRole::Member,
+            network_epoch: docs.network_epoch(),
+            ..network.self_record.grant.clone()
+        };
+        let record = SignedMemberRecord {
+            endpoint_id: endpoint.to_string(),
+            hostname: "member".into(),
+            ipv4: address,
+            grant: sign_grant(&signing_key, grant).unwrap(),
+            coordinator: false,
+            ..network.self_record.clone()
+        };
+        let record = sign_member_record(&signing_key, record).unwrap();
+        let engine = docs.docs_protocol();
+        let doc = engine.open(docs.namespace_id()).await.unwrap().unwrap();
+        let author = engine.author_default().await.unwrap();
+        let content = serde_json::to_vec(&record).unwrap();
+        doc.set_bytes(author, format!("peers/{endpoint}/record"), content)
+            .await
+            .unwrap();
+        docs.rebuild_from_doc().await.unwrap();
+        self.project_membership();
+    }
+
+    pub(crate) async fn remove(&self, endpoint: EndpointId) {
+        self.docs().kick_peer(&endpoint.to_string()).await.unwrap();
+        self.project_membership();
+    }
+
+    fn project_membership(&self) {
+        let node = &self.state.node;
+        let auth = node.direct_auth.as_ref().unwrap();
+        self.docs()
+            .project_runtime(auth, &node.routes, &node.acl, &Default::default());
+    }
+
     /// Sends `request` to `router` on a connection from `caller`.
-    pub(super) async fn call(
+    pub(crate) async fn call(
         &self,
         router: ApiRouter,
         caller: PeerIdentity,
@@ -141,7 +206,7 @@ impl ApiFixture {
     }
 }
 
-pub(super) fn json_request(method: Method, path: &str, body: serde_json::Value) -> Request<Body> {
+pub(crate) fn json_request(method: Method, path: &str, body: serde_json::Value) -> Request<Body> {
     Request::builder()
         .method(method)
         .uri(path)
@@ -150,7 +215,7 @@ pub(super) fn json_request(method: Method, path: &str, body: serde_json::Value) 
         .unwrap()
 }
 
-pub(super) async fn body_text(response: Response) -> String {
+pub(crate) async fn body_text(response: Response) -> String {
     let body = axum::body::to_bytes(response.into_body(), 1 << 20)
         .await
         .unwrap();
@@ -159,7 +224,7 @@ pub(super) async fn body_text(response: Response) -> String {
 
 /// Asserts that the API refused the caller for lacking `permission`, and returns
 /// the error it gave. The code alone also covers an operating system's refusal.
-pub(super) async fn expect_denied(response: Response, permission: &str) -> ApiError {
+pub(crate) async fn expect_denied(response: Response, permission: &str) -> ApiError {
     let status = response.status();
     let body = body_text(response).await;
     assert_eq!(status, StatusCode::FORBIDDEN, "not refused: {body}");
