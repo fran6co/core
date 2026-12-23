@@ -535,22 +535,40 @@ async fn an_invite_for_another_network_or_from_another_coordinator_is_refused() 
     };
     let same_id_invite = same_id.invite(sign_genesis(&key, genesis).unwrap());
 
+    let stopped = StateDir::new();
+    let genuine = coordinator.invite("home", Invite::OneTime).await;
+    stopped.join(Some("bob"), &genuine).await.unwrap();
+    let saved_by_stopped = stopped.files("home");
+
     for (impostor, invite) in [(same_name, same_name_invite), (same_id, same_id_invite)] {
         member.join_command(&invite).await.unwrap_err();
+        stopped.join(None, &invite).await.unwrap_err();
+
         impostor.assert_not_asked().await;
         member.assert_still_running_on(&endpoint).await;
         assert_eq!(member.dir.files("home"), saved);
-
-        let stopped = StateDir::new();
-        let genuine = coordinator.invite("home", Invite::OneTime).await;
-        stopped.join(Some("bob"), &genuine).await.unwrap();
-        let saved = stopped.files("home");
-        stopped.join(None, &invite).await.unwrap_err();
-        impostor.assert_not_asked().await;
-        assert_eq!(stopped.files("home"), saved);
+        assert_eq!(stopped.files("home"), saved_by_stopped);
     }
     member.stop().await;
     coordinator.stop().await;
+}
+
+/// The mesh would have to stop for a network that this node does not have.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_running_node_does_not_join_another_network() {
+    let node = StateDir::new();
+    node.create_network("home").await;
+    let node = node.start().await;
+    let elsewhere = StateDir::new();
+    elsewhere.create_network("elsewhere").await;
+    let coordinator = Impostor::new(&elsewhere.load().0).await;
+    let invite = coordinator.invite(elsewhere.network("elsewhere").genesis);
+
+    let error = node.join_command(&invite).await.unwrap_err();
+
+    assert_eq!(error.message, "already joined to a network");
+    coordinator.assert_not_asked().await;
+    node.stop().await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -562,12 +580,15 @@ async fn the_coordinator_cannot_join_its_own_network() {
     let saved = coordinator.dir.files("home");
     let invite = coordinator.invite("home", Invite::OneTime).await;
 
-    coordinator.join_command(&invite).await.unwrap_err();
+    let error = coordinator.join_command(&invite).await.unwrap_err();
 
+    let refusal = "this node is the coordinator of 'home'";
+    assert!(error.message.contains(refusal), "{}", error.message);
     coordinator.assert_still_running_on(&endpoint).await;
     assert_eq!(coordinator.dir.files("home"), saved);
     let stopped = coordinator.stop().await;
-    stopped.join(None, &invite).await.unwrap_err();
+    let error = stopped.join(None, &invite).await.unwrap_err();
+    assert!(error.to_string().contains(refusal), "{error:#}");
     assert_eq!(stopped.files("home"), saved);
 }
 
