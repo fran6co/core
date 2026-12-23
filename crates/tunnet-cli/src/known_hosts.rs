@@ -79,6 +79,19 @@ pub fn upsert_known_hosts_entry(
 mod tests {
     use super::*;
 
+    /// The service refuses a state directory that belongs to someone else.
+    #[cfg(windows)]
+    #[test]
+    fn a_client_does_not_make_the_state_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        let state_dir = dir.path().join("tunnet");
+
+        let written = upsert_known_hosts_entry(&state_dir, &["db"], "ssh-ed25519 AAAA");
+
+        assert!(!state_dir.exists());
+        assert!(written.is_err());
+    }
+
     #[test]
     fn formats_known_hosts_line() {
         let line = known_hosts_line(

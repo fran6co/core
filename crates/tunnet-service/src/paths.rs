@@ -281,12 +281,13 @@ mod tests {
     }
 
     #[test]
-    fn a_reset_keeps_only_the_installed_programs_and_the_received_files() {
+    fn a_reset_keeps_the_programs_the_received_files_and_what_was_set_aside() {
         let state = test_root();
         for file in [
             "bin/tunnetd",
             "inbox/photo.jpg",
             "inbox/album/1.jpg",
+            "set-aside/1/state.json",
             "state.json",
             "blobs/blobs.db",
         ] {
@@ -300,10 +301,12 @@ mod tests {
         let kept = |file: &str| std::fs::read_to_string(state.join(file)).ok();
         let received = [kept("inbox/photo.jpg"), kept("inbox/album/1.jpg")];
         let program = kept("bin/tunnetd");
+        let set_aside = kept("set-aside/1/state.json");
         let state_left = [state.join("state.json"), state.join("blobs")].map(|path| path.exists());
         std::fs::remove_dir_all(&state).unwrap();
         wiped.unwrap();
         assert_eq!(program.as_deref(), Some("bin/tunnetd"));
+        assert_eq!(set_aside.as_deref(), Some("set-aside/1/state.json"));
         assert_eq!(state_left, [false, false]);
         assert_eq!(
             received.each_ref().map(Option::as_deref),
@@ -410,5 +413,21 @@ mod windows_tests {
 
         assert!(!planted.exists(), "the daemon could load it");
         assert_eq!(std::fs::read_to_string(installed).unwrap(), "daemon");
+    }
+    #[test]
+    fn a_reset_does_not_empty_the_directory_that_a_link_leads_to() {
+        let Some(machine) = Machine::new() else {
+            return;
+        };
+        let elsewhere = machine.source.with_file_name("elsewhere");
+        std::fs::create_dir(&elsewhere).unwrap();
+        let document = elsewhere.join("document");
+        std::fs::write(&document, "document").unwrap();
+        std::os::windows::fs::symlink_dir(&elsewhere, &machine.state_dir).unwrap();
+
+        let wiped = wipe_state_dir(&machine.state_dir);
+
+        assert!(document.exists(), "deleted through the link");
+        assert!(wiped.is_err());
     }
 }

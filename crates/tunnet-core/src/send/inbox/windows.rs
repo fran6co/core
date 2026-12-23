@@ -8,10 +8,9 @@ use std::fs::File;
 use std::os::windows::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
-use tunnet_common::windows_security::{
-    ADMINISTRATORS, SYSTEM, SecurityDescriptor, open_itself, owner_of,
-};
-use windows::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
+use tunnet_common::state_dir::{ADMINISTRATORS, SYSTEM};
+use tunnet_common::windows_security::{SecurityDescriptor, look_at, open_itself};
+use windows::Win32::Storage::FileSystem::{FILE_ATTRIBUTE_REPARSE_POINT, WRITE_DAC};
 
 use super::{InboxError, Readers};
 
@@ -57,7 +56,7 @@ pub(super) fn create_private_dir(dir: &Path) -> std::io::Result<()> {
 
 /// Opens a directory that is not a link and that an administrator owns.
 fn open_owned_by_administrators(path: &Path) -> Result<File, InboxError> {
-    let dir = open_itself(path).map_err(InboxError::io(path))?;
+    let dir = open_itself(path, WRITE_DAC).map_err(InboxError::io(path))?;
     let meta = dir.metadata().map_err(InboxError::io(path))?;
     if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT.0 != 0 {
         return Err(InboxError::Link(path.to_path_buf()));
@@ -65,7 +64,7 @@ fn open_owned_by_administrators(path: &Path) -> Result<File, InboxError> {
     if !meta.is_dir() {
         return Err(InboxError::NotADirectory(path.to_path_buf()));
     }
-    let owner = owner_of(&dir).map_err(InboxError::io(path))?;
+    let owner = look_at(&dir).map_err(InboxError::io(path))?.owner;
     if ![SYSTEM, ADMINISTRATORS].contains(&owner.as_str()) {
         return Err(InboxError::NotOwnedByAdministrators(path.to_path_buf()));
     }
