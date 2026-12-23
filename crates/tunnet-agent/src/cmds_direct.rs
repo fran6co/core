@@ -1067,4 +1067,54 @@ mod join_relays {
         assert_eq!(plan.connectivity.relay, EffectiveRelayPolicy::Disabled);
         assert_eq!(plan.dial.relay_urls().count(), 0);
     }
+
+    async fn created_home() -> (tempfile::TempDir, StatePaths, PersistedState) {
+        let (dir, paths) = tmp();
+        persist_direct_create(
+            CreateArgs {
+                hostname: Some("me".into()),
+                open: false,
+                network_name: Some("home".into()),
+                secret: None,
+                cidr: None,
+                no_encrypt_state: true,
+            },
+            dir.path().to_str(),
+        )
+        .await
+        .unwrap();
+        let (_, state, _) = load_agent(&paths, SealPolicy::from_env_and_flag(true)).unwrap();
+        (dir, paths, state)
+    }
+
+    /// Whoever passes an old invite on, or takes the relays out of a new one,
+    /// must not get a node to use relays that its coordinator has given up.
+    #[tokio::test]
+    async fn the_newer_relay_config_counts_in_a_network_this_node_has() {
+        let (_dir, paths, state) = created_home().await;
+        let home = &state.direct_networks()[0];
+        let sk = signing_key_from_hex(home.coordinator_signing_key.as_deref().unwrap()).unwrap();
+        let signed = |sequence, policy| {
+            Some(sign_relay_config(&sk, home.network_id, sequence, policy).unwrap())
+        };
+        let saved = custom("https://saved.example.com", None);
+        persist_relay_config(&paths, &signed(2, saved.clone()).unwrap()).unwrap();
+        let ours = custom(OURS, None);
+
+        for (relay_config, expected) in [
+            (signed(3, ours.clone()), ours.clone()),
+            (signed(1, ours), saved.clone()),
+            (None, saved),
+        ] {
+            let inv = InviteCode {
+                genesis: home.genesis.clone(),
+                coordinator_addr: None,
+                relay_config,
+                ..invite(None)
+            };
+            let networks = state.direct_networks();
+            let plan = plan(&paths, DirectRelayInput::default(), &inv, networks).unwrap();
+            assert_eq!(plan.connectivity.relay, expected);
+        }
+    }
 }
