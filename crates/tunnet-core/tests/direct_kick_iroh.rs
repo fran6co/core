@@ -448,27 +448,7 @@ async fn remaining_member_syncs_after_kick_adopts_grant_and_passes_auth() {
     assert_eq!(coord.docs.network_epoch(), 1);
 
     // Boot Alice with her pre-kick (epoch 0) admission state and ticket.
-    let alice_state = DirectState {
-        network_name: genesis.network_name.clone(),
-        join_secret: String::new(),
-        topic_hash: alice_admission.topic_hash.clone(),
-        network_id: genesis.network_id,
-        coordinator: false,
-        open: false,
-        hostname: "alice".into(),
-        coordinator_endpoint_id: Some(coord.self_id.clone()),
-        coordinator_verifying_key: Some(coord_vk_hex.clone()),
-        network_epoch: 0,
-        genesis: genesis.clone(),
-        self_record: alice_admission.member_record.clone(),
-        doc_ticket: Some(alice_admission.doc_ticket.clone()),
-        namespace_id: None,
-        coordinator_signing_key: None,
-        network_grant: Some(serde_json::to_string(&alice_old_grant).unwrap()),
-        content_key: Some(alice_admission.content_key.clone()),
-        auto_accept_firewall: false,
-        created_at: Timestamp::now(),
-    };
+    let alice_state = joined_state(&coord.self_id, &coord_vk_hex, "alice", &alice_admission);
     let alice = spawn_node(alice_id.clone(), &disco, alice_state, None, false).await;
 
     // Wait for Alice to sync the doc and adopt her re-issued epoch 1 grant
@@ -793,6 +773,49 @@ async fn copied_revocation_removes_only_the_endpoint_it_names() {
     );
 }
 
+/// Above the 256 KiB a node accepts for one entry's content.
+const OVERSIZED: usize = 256 * 1024 + 1;
+
+fn joined_state(
+    coordinator_id: &str,
+    coordinator_vk_hex: &str,
+    hostname: &str,
+    admission: &JoinAdmission,
+) -> DirectState {
+    DirectState {
+        network_name: admission.genesis.network_name.clone(),
+        join_secret: String::new(),
+        topic_hash: admission.topic_hash.clone(),
+        network_id: admission.genesis.network_id,
+        coordinator: false,
+        open: false,
+        hostname: hostname.into(),
+        coordinator_endpoint_id: Some(coordinator_id.into()),
+        coordinator_verifying_key: Some(coordinator_vk_hex.into()),
+        network_epoch: 0,
+        genesis: admission.genesis.clone(),
+        self_record: admission.member_record.clone(),
+        doc_ticket: Some(admission.doc_ticket.clone()),
+        namespace_id: None,
+        coordinator_signing_key: None,
+        network_grant: Some(serde_json::to_string(&admission.network_grant).unwrap()),
+        content_key: Some(admission.content_key.clone()),
+        auto_accept_firewall: false,
+        created_at: Timestamp::now(),
+    }
+}
+
+async fn wait_until(what: &str, condition: impl Fn() -> bool) {
+    let reached = tokio::time::timeout(Duration::from_secs(10), async {
+        while !condition() {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    });
+    if reached.await.is_err() {
+        panic!("timed out waiting for {what}");
+    }
+}
+
 #[tokio::test]
 async fn unparsable_revocations_leave_the_membership_unchanged() {
     let net = SharedDocument::new().await;
@@ -857,4 +880,93 @@ async fn copied_member_record_counts_only_for_the_endpoint_it_names() {
     assert_eq!(addresses(&net.coord), before);
     assert_eq!(net.coord.docs.self_record().endpoint_id, net.coord.self_id);
     assert_eq!(net.coord.docs.current_grant().unwrap().sig, own_grant.sig);
+}
+
+#[tokio::test]
+async fn a_removal_reaches_a_member_after_another_member_wrote_hostile_entries() {
+    let disco = MemoryLookup::new();
+    let coord_id = AgentIdentity::generate();
+    let (coord_sk, coord_vk) = generate_coordinator_keypair();
+    let coord_vk_hex = hex::encode(coord_vk.to_bytes());
+    let (genesis, coord_state) = coord_direct_state(
+        &coord_id,
+        &coord_sk,
+        &coord_vk_hex,
+        &hex::encode([0x44u8; 32]),
+    );
+    let coord = spawn_node(coord_id, &disco, coord_state, Some(coord_sk), false).await;
+    let bob = member_at(&genesis, "bob", 1);
+    let carol = member_at(&genesis, "carol", 2);
+    coord.docs.admit_peer(&bob).await.unwrap();
+    coord.docs.admit_peer(&carol).await.unwrap();
+    let mut nodes = Vec::new();
+    for (hostname, offset) in [("alice", 3), ("mallory", 4)] {
+        let identity = AgentIdentity::generate();
+        let mut entry = member_at(&genesis, hostname, offset);
+        entry.endpoint_id = identity.endpoint_id_hex();
+        let admission = coord.docs.publish_admission(entry).await.unwrap();
+        let state = joined_state(&coord.self_id, &coord_vk_hex, hostname, &admission);
+        nodes.push(spawn_node(identity, &disco, state, None, false).await);
+    }
+    let [alice, mallory] = nodes.try_into().ok().unwrap();
+    coord.docs.kick_peer(&bob.endpoint_id).await.unwrap();
+    for node in [&alice, &mallory] {
+        wait_until("bob's removal", || {
+            node.docs.revoked_snapshot().contains(&bob.endpoint_id)
+                && member_ids(node).contains(&alice.self_id)
+        })
+        .await;
+    }
+
+    let (doc, author) = open_as_member(&mallory).await;
+    let revocation = format!("revocations/{}", bob.endpoint_id);
+    for victim in [&alice.self_id, &coord.self_id] {
+        copy_entry(&doc, author, &revocation, &format!("revocations/{victim}")).await;
+    }
+    copy_entry(
+        &doc,
+        author,
+        &format!("peers/{}/record", mallory.self_id),
+        &format!("peers/{}/record", alice.self_id),
+    )
+    .await;
+    let oversized = mallory
+        .blobs
+        .add_bytes(vec![b'x'; OVERSIZED])
+        .await
+        .unwrap();
+    doc.set_hash(author, "peers/x/record", oversized.hash, 10)
+        .await
+        .unwrap();
+    let garbage = doc
+        .set_bytes(author, "revocations/x", "garbage")
+        .await
+        .unwrap();
+    // Alice holds the last hostile entry before the removal that must get through.
+    let received = tokio::time::timeout(Duration::from_secs(10), async {
+        while !alice.blobs.has(garbage).await.unwrap() {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    });
+    received.await.expect("alice must receive the entries");
+
+    coord.docs.kick_peer(&carol.endpoint_id).await.unwrap();
+
+    wait_until("carol's removal", || {
+        alice.docs.revoked_snapshot().contains(&carol.endpoint_id)
+    })
+    .await;
+    let mut survivors = vec![
+        coord.self_id.clone(),
+        alice.self_id.clone(),
+        mallory.self_id.clone(),
+    ];
+    survivors.sort();
+    wait_until("the surviving members", || member_ids(&alice) == survivors).await;
+    coord.docs.rebuild_from_doc().await.unwrap();
+    assert_eq!(member_ids(&coord), survivors);
+
+    for node in [alice, mallory, coord] {
+        node.shutdown().await;
+    }
 }
