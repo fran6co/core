@@ -548,7 +548,6 @@ async fn kick_reissues_grants_and_keeps_coordinator_and_remaining_member_verifie
     coord.shutdown().await;
 }
 
-#[tokio::test]
 async fn remaining_member_syncs_after_kick_adopts_grant_and_passes_auth() {
     let disco = MemoryLookup::new();
     let coord_id = AgentIdentity::generate();
@@ -1148,7 +1147,6 @@ async fn copied_member_record_counts_only_for_the_endpoint_it_names() {
     assert_eq!(net.coord.docs.current_grant().unwrap().sig, own_grant.sig);
 }
 
-#[tokio::test]
 async fn a_removal_reaches_a_member_after_another_member_wrote_hostile_entries() {
     let disco = MemoryLookup::new();
     let coord_id = AgentIdentity::generate();
@@ -2074,7 +2072,6 @@ async fn a_second_start_signs_nothing_new() {
     second.shutdown().await;
 }
 
-#[tokio::test]
 async fn a_restarted_coordinator_delivers_a_repair_and_then_a_removal() {
     let net = SharedDocument::between(Transport::Authenticated).await;
     let alice = net.alice.endpoint_id.clone();
@@ -2105,7 +2102,6 @@ async fn a_restarted_coordinator_delivers_a_repair_and_then_a_removal() {
     coord.shutdown().await;
 }
 
-#[tokio::test]
 async fn a_removal_reaches_a_member_once_the_restarted_coordinator_can() {
     let net = SharedDocument::between(Transport::Authenticated).await;
     let alice = net.alice.endpoint_id.clone();
@@ -2142,7 +2138,6 @@ async fn holds_entries(node: &NodeFixture, entries: &[(String, iroh_blobs::Hash)
     true
 }
 
-#[tokio::test]
 async fn a_removal_takes_effect_where_the_removed_person_withheld_its_content() {
     let net = SharedDocument::between(Transport::Authenticated).await;
     let mallory = member_at(&net.genesis, "mallory", 3);
@@ -2224,7 +2219,6 @@ async fn signed_by_coordinator(coord: &NodeFixture, key: &str) -> iroh_blobs::Ha
     entry.expect("an entry of the coordinator").content_hash()
 }
 
-#[tokio::test]
 async fn a_revocation_the_coordinator_cannot_read_is_fetched_and_no_longer_blocks_a_repair() {
     let net = SharedDocument::between(Transport::Authenticated).await;
     let (alice, bob) = (net.alice.endpoint_id.clone(), net.bob.endpoint_id.clone());
@@ -2266,7 +2260,6 @@ async fn a_revocation_the_coordinator_cannot_read_is_fetched_and_no_longer_block
     coord.shutdown().await;
 }
 
-#[tokio::test]
 async fn a_coordinator_restored_from_a_backup_catches_up_with_its_members() {
     let net = SharedDocument::between(Transport::Authenticated).await;
     let bob = net.bob.endpoint_id.clone();
@@ -2312,7 +2305,6 @@ async fn a_coordinator_restored_from_a_backup_catches_up_with_its_members() {
     restored.shutdown().await;
 }
 
-#[tokio::test]
 async fn someone_removed_cannot_sync_with_the_coordinator() {
     let net = SharedDocument::between(Transport::Authenticated).await;
     let mallory = net
@@ -2349,7 +2341,6 @@ async fn someone_removed_cannot_sync_with_the_coordinator() {
     coord.shutdown().await;
 }
 
-#[tokio::test]
 async fn a_coordinator_reaches_a_member_left_out_by_a_clash_and_again_after_a_restart() {
     let net = SharedDocument::between(Transport::Authenticated).await;
     let alice = net.alice.endpoint_id.clone();
@@ -2464,7 +2455,6 @@ async fn an_address_clash_is_logged_once_with_both_endpoints() {
     assert!(logged[0].contains(&net.bob.ipv4.to_string()), "{logged:?}");
 }
 
-#[tokio::test]
 async fn a_removal_after_an_address_clash_reaches_the_other_nodes() {
     let disco = MemoryLookup::new();
     let coord_id = AgentIdentity::generate();
@@ -2591,7 +2581,6 @@ async fn a_left_out_member_can_be_removed() {
     assert!(!member_ids(&net.coord).contains(&second));
 }
 
-#[tokio::test]
 async fn a_left_out_node_adopts_its_grant_after_a_removal() {
     let net = SharedDocument::between(Transport::Authenticated).await;
     let second = net.start_node_on_bobs_address().await;
@@ -2613,7 +2602,6 @@ async fn a_left_out_node_adopts_its_grant_after_a_removal() {
     second.shutdown().await;
 }
 
-#[tokio::test]
 async fn a_left_out_node_does_not_publish_its_record_again_when_it_restarts() {
     async fn own_entry_written_at(node: &NodeFixture) -> Option<u64> {
         let docs = node.docs.docs_protocol();
@@ -2637,7 +2625,6 @@ async fn a_left_out_node_does_not_publish_its_record_again_when_it_restarts() {
     restarted.shutdown().await;
 }
 
-#[tokio::test]
 async fn a_node_left_out_as_it_starts_publishes_its_ssh_host_key() {
     let net = SharedDocument::between(Transport::Authenticated).await;
     let second = net.start_node_on_bobs_address().await;
@@ -2732,4 +2719,44 @@ async fn a_node_that_stops_being_a_member_while_publishing_its_ssh_key_keeps_run
     assert!(!member_ids(&net.coord).contains(&net.coord.self_id));
 
     publishing.await.unwrap();
+}
+
+/// Runs each test on one thread, where the order of events is easier to follow,
+/// and on many, as the product does.
+macro_rules! on_both_runtimes {
+    ($($test:ident,)*) => {
+        mod on_one_thread {
+            $(
+                #[tokio::test]
+                async fn $test() {
+                    super::$test().await;
+                }
+            )*
+        }
+
+        mod on_many_threads {
+            $(
+                #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+                async fn $test() {
+                    super::$test().await;
+                }
+            )*
+        }
+    };
+}
+
+on_both_runtimes! {
+    remaining_member_syncs_after_kick_adopts_grant_and_passes_auth,
+    a_removal_reaches_a_member_after_another_member_wrote_hostile_entries,
+    a_restarted_coordinator_delivers_a_repair_and_then_a_removal,
+    a_removal_reaches_a_member_once_the_restarted_coordinator_can,
+    a_removal_takes_effect_where_the_removed_person_withheld_its_content,
+    a_revocation_the_coordinator_cannot_read_is_fetched_and_no_longer_blocks_a_repair,
+    a_coordinator_restored_from_a_backup_catches_up_with_its_members,
+    someone_removed_cannot_sync_with_the_coordinator,
+    a_coordinator_reaches_a_member_left_out_by_a_clash_and_again_after_a_restart,
+    a_removal_after_an_address_clash_reaches_the_other_nodes,
+    a_left_out_node_adopts_its_grant_after_a_removal,
+    a_left_out_node_does_not_publish_its_record_again_when_it_restarts,
+    a_node_left_out_as_it_starts_publishes_its_ssh_host_key,
 }
