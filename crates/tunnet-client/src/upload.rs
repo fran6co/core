@@ -62,13 +62,11 @@ impl Place {
     }
 }
 
-/// Tells whether a file is still the one that was listed.
+/// Tells whether a file is still as it was when it was listed.
 #[derive(PartialEq, Eq)]
 struct Stamp {
     len: u64,
     modified: Option<SystemTime>,
-    #[cfg(unix)]
-    file_id: (u64, u64),
 }
 
 /// Why an upload ended early.
@@ -194,13 +192,9 @@ impl SourceFile {
 
 impl Stamp {
     fn of(meta: &Metadata) -> Self {
-        #[cfg(unix)]
-        use std::os::unix::fs::MetadataExt;
         Self {
             len: meta.len(),
             modified: meta.modified().ok(),
-            #[cfg(unix)]
-            file_id: (meta.dev(), meta.ino()),
         }
     }
 }
