@@ -1158,6 +1158,7 @@ pub(crate) async fn direct_requests(
         .map(|p| DirectPendingInfo {
             endpoint_id: p.endpoint_id,
             hostname: p.hostname,
+            doubt: None,
         })
         .collect())
 }

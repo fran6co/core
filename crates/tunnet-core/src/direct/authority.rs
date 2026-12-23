@@ -13,6 +13,7 @@ use anyhow::Context;
 use jiff::{Span, Timestamp};
 use serde::{Deserialize, Serialize};
 use tokio::sync::Mutex;
+use tunnet_common::local_api::JoinDoubt;
 use uuid::Uuid;
 
 use super::addrplan::{AddressPlan, AddressPlanError, allocate_peer_ip};
@@ -46,6 +47,8 @@ pub struct PendingJoin {
     pub endpoint_id: String,
     pub hostname: String,
     pub invite_hash: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub doubt: Option<JoinDoubt>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -550,6 +553,7 @@ fn wait_for_approval(
         endpoint_id: endpoint_id.to_string(),
         hostname,
         invite_hash,
+        doubt: None,
     });
     persist(inner).map_err(|_| "persist_failed")?;
     Ok(JoinDecision::Pending)
@@ -1148,6 +1152,25 @@ mod tests {
         auth.confirm("endpoint-a").await.unwrap();
         let retry = auth.decide("endpoint-a", "a".into(), secret, &member).await;
         assert!(matches!(retry, JoinDecision::Admit { recover: true, .. }));
+    }
+
+    /// The network may not run by the time someone looks at the list.
+    #[tokio::test]
+    async fn someone_who_may_have_been_removed_stays_marked_after_a_restart() {
+        let (dir, auth, g) = tmp_auth();
+        let inv = issue_now(&auth, true, true).await;
+        let snap = JoinSnapshot {
+            revoked: HashSet::from(["endpoint".into()]),
+            ..empty_snap()
+        };
+        for id in ["endpoint-a", "newcomer"] {
+            auth.decide(id, "h".into(), &inv.invite_secret, &snap).await;
+        }
+
+        let pending = load(&dir, &g).pending().await;
+
+        let doubts: Vec<_> = pending.iter().map(|p| p.doubt).collect();
+        assert_eq!(doubts, [Some(JoinDoubt::MayHaveBeenRemoved), None]);
     }
 
     #[tokio::test]

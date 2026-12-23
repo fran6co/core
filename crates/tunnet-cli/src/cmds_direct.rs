@@ -4,9 +4,9 @@ use anyhow::Context;
 use clap::{Args, Subcommand};
 use tunnet_common::invite::{InviteAdmission, InviteSummary, decode_invite_payload};
 use tunnet_common::local_api::{
-    DirectFirewallAddRequest, DirectInviteRequest, DirectKeepAliveRequest, DirectPolicySetRequest,
-    DirectRelayTokenRequest, DirectRelaysSetRequest, NetworkCreateRequest, NetworkJoinRequest,
-    NetworkLeaveRequest, RelayStatusInfo,
+    DirectFirewallAddRequest, DirectInviteRequest, DirectKeepAliveRequest, DirectPendingInfo,
+    DirectPolicySetRequest, DirectRelayTokenRequest, DirectRelaysSetRequest, NetworkCreateRequest,
+    NetworkJoinRequest, NetworkLeaveRequest, RelayStatusInfo,
 };
 
 use crate::cmds::ipc_or_err;
@@ -239,9 +239,13 @@ pub async fn run_requests(args: RequestsArgs, state_dir: Option<&str>) -> anyhow
         return Ok(());
     }
     for (i, p) in resp.requests.iter().enumerate() {
-        println!("{i}: {} {}", p.endpoint_id, p.hostname);
+        println!("{}", pending_line(i, p));
     }
     Ok(())
+}
+
+fn pending_line(index: usize, pending: &DirectPendingInfo) -> String {
+    format!("{index}: {} {}", pending.endpoint_id, pending.hostname)
 }
 
 pub async fn run_accept(args: AcceptArgs, state_dir: Option<&str>) -> anyhow::Result<()> {
@@ -552,5 +556,34 @@ pub async fn run_leave(args: LeaveArgs, state_dir: Option<&str>) -> anyhow::Resu
             }
             Ok(())
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use tunnet_common::local_api::JoinDoubt;
+
+    use super::*;
+
+    #[test]
+    fn a_doubtful_join_request_says_why() {
+        let mut pending = DirectPendingInfo {
+            endpoint_id: "8a88e3".into(),
+            hostname: "nas".into(),
+            doubt: None,
+        };
+        assert_eq!(pending_line(0, &pending), "0: 8a88e3 nas");
+
+        pending.doubt = Some(JoinDoubt::MayHaveBeenRemoved);
+        assert_eq!(
+            pending_line(0, &pending),
+            "0: 8a88e3 nas\n   Warning: may have been removed from this network: an earlier \
+             removal names only the start of this endpoint id"
+        );
+
+        // The hostname is the joiner's choice, and must not hide the warning.
+        pending.hostname = "nas\u{1b}[8m\r\n".into();
+        let line = pending_line(0, &pending);
+        assert!(line.starts_with("0: 8a88e3 nas\u{fffd}[8m\u{fffd}\u{fffd}\n   Warning: "));
     }
 }
