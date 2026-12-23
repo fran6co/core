@@ -38,6 +38,7 @@ mod disk;
 mod half_imported;
 mod inbox;
 mod received_name;
+mod reports;
 mod upload;
 
 #[cfg(unix)]
@@ -45,6 +46,7 @@ pub(crate) use half_imported::remove_half_imported_files;
 pub use inbox::{InboxError, InboxPolicy, ProcessRights};
 pub use received_name::UnsafeName;
 use received_name::{NameRules, check_received_name, shortened};
+use reports::Reports;
 use upload::StagedUpload;
 pub use upload::{UploadArea, UploadError};
 
@@ -85,6 +87,13 @@ pub enum TransferStatus {
 }
 
 impl TransferStatus {
+    pub fn is_final(self) -> bool {
+        match self {
+            Self::Offered | Self::Pending | Self::Transferring => false,
+            Self::Completed | Self::Failed | Self::Rejected => true,
+        }
+    }
+
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Offered => "offered",
@@ -164,7 +173,7 @@ struct SendInner {
     retained_tags: Mutex<Vec<(String, Instant)>>,
     /// Pending inbound offers waiting for prompt consent.
     pending: Mutex<HashMap<String, PendingOffer>>,
-    client_tx: Mutex<Option<mpsc::Sender<ClientMsg>>>,
+    reports: Reports,
     events_tx: Mutex<Option<tokio::sync::broadcast::Sender<LocalEvent>>>,
 }
 
@@ -238,7 +247,7 @@ impl SendManager {
                 transfers: Mutex::new(HashMap::new()),
                 retained_tags: Mutex::new(Vec::new()),
                 pending: Mutex::new(HashMap::new()),
-                client_tx: Mutex::new(None),
+                reports: Reports::start(),
                 events_tx: Mutex::new(None),
             }),
         };
@@ -253,7 +262,7 @@ impl SendManager {
     }
 
     pub fn set_client_tx(&self, tx: mpsc::Sender<ClientMsg>) {
-        *self.inner.client_tx.lock() = Some(tx);
+        self.inner.reports.set_client_tx(tx);
     }
 
     pub fn set_transport_auth(&self, transport: TransportAuth) {
@@ -311,14 +320,7 @@ impl SendManager {
             .transfers
             .lock()
             .values()
-            .filter(|t| {
-                matches!(
-                    t.status,
-                    TransferStatus::Offered
-                        | TransferStatus::Pending
-                        | TransferStatus::Transferring
-                )
-            })
+            .filter(|t| !t.status.is_final())
             .cloned()
             .collect()
     }
@@ -329,12 +331,7 @@ impl SendManager {
             .transfers
             .lock()
             .values()
-            .filter(|t| {
-                matches!(
-                    t.status,
-                    TransferStatus::Completed | TransferStatus::Failed | TransferStatus::Rejected
-                )
-            })
+            .filter(|t| t.status.is_final())
             .cloned()
             .collect();
         v.sort_by_key(|transfer| std::cmp::Reverse(transfer.started_at));
@@ -351,13 +348,6 @@ impl SendManager {
             .collect()
     }
 
-    async fn emit(&self, msg: ClientMsg) {
-        let tx = self.inner.client_tx.lock().clone();
-        if let Some(tx) = tx {
-            let _ = tx.send(msg).await;
-        }
-    }
-
     fn emit_local(&self, event: LocalEvent) {
         if let Some(tx) = self.inner.events_tx.lock().as_ref() {
             let _ = tx.send(event);
@@ -371,37 +361,69 @@ impl SendManager {
             .insert(record.transfer_id.clone(), record);
     }
 
-    fn update_status(
+    fn start_transferring(&self, id: &str) {
+        let mut transfers = self.inner.transfers.lock();
+        if let Some(t) = transfers.get_mut(id)
+            && !t.status.is_final()
+        {
+            t.status = TransferStatus::Transferring;
+        }
+    }
+
+    /// Records that a transfer completed. `reported` goes to the control plane.
+    fn complete(&self, id: &str, inbox_path: Option<String>, reported: ClientMsg) {
+        self.end(id, TransferStatus::Completed, None, inbox_path, reported);
+    }
+
+    /// Records why a transfer failed. The control plane only gets `reported`.
+    fn fail(&self, id: &str, error: String, reported: String) {
+        let report = ClientMsg::TransferFailed {
+            transfer_id: id.into(),
+            error: reported,
+            rejected: false,
+        };
+        self.end(id, TransferStatus::Failed, Some(error), None, report);
+    }
+
+    /// Records why a transfer was refused. The control plane only gets `reported`.
+    fn reject(&self, id: &str, error: Option<String>, reported: String) {
+        let report = ClientMsg::TransferFailed {
+            transfer_id: id.into(),
+            error: reported,
+            rejected: true,
+        };
+        self.end(id, TransferStatus::Rejected, error, None, report);
+    }
+
+    /// Records how a transfer ended, and reports it. Only its first end counts.
+    fn end(
         &self,
         id: &str,
         status: TransferStatus,
         error: Option<String>,
-        inbox: Option<String>,
+        inbox_path: Option<String>,
+        report: ClientMsg,
     ) {
-        let mut guard = self.inner.transfers.lock();
-        if let Some(t) = guard.get_mut(id) {
+        {
+            let mut transfers = self.inner.transfers.lock();
+            let Some(t) = transfers.get_mut(id).filter(|t| !t.status.is_final()) else {
+                return;
+            };
             t.status = status;
             t.error = error;
-            if inbox.is_some() {
-                t.inbox_path = inbox;
-            }
-            if matches!(
-                status,
-                TransferStatus::Completed | TransferStatus::Failed | TransferStatus::Rejected
-            ) {
-                t.completed_at = Some(jiff::Timestamp::now());
-                if status == TransferStatus::Completed {
-                    t.percent = 100.0;
-                }
+            t.inbox_path = inbox_path;
+            t.completed_at = Some(jiff::Timestamp::now());
+            if status == TransferStatus::Completed {
+                t.percent = 100.0;
             }
         }
+        self.inner.reports.send(report);
     }
 
     fn update_progress(&self, id: &str, bytes: u64, total: u64) {
         let mut guard = self.inner.transfers.lock();
         if let Some(t) = guard.get_mut(id) {
             t.bytes_transferred = bytes;
-            t.status = TransferStatus::Transferring;
             if total > 0 {
                 t.percent = (bytes as f32 / total as f32) * 100.0;
             }
@@ -506,7 +528,7 @@ impl SendManager {
             self.emit_local(LocalEvent::TransferCreated {
                 id: transfer_id.clone(),
             });
-            self.emit(ClientMsg::TransferOffer {
+            self.inner.reports.send(ClientMsg::TransferOffer {
                 transfer_id: transfer_id.clone(),
                 sender_endpoint_id: self.inner.self_endpoint_id.clone(),
                 receiver_endpoint_id: Some(peer.endpoint_hex.clone()),
@@ -515,8 +537,7 @@ impl SendManager {
                 blake3_hash: imported.hash.to_hex(),
                 status: "offered".into(),
                 message: message.clone(),
-            })
-            .await;
+            });
 
             let mgr = self.clone();
             let peer_id: EndpointId = peer
@@ -543,13 +564,7 @@ impl SendManager {
                     .await
                 {
                     tracing::warn!(?e, "outbound transfer failed");
-                    mgr.update_status(&tid, TransferStatus::Failed, Some(e.to_string()), None);
-                    mgr.emit(ClientMsg::TransferFailed {
-                        transfer_id: tid,
-                        error: e.to_string(),
-                        rejected: false,
-                    })
-                    .await;
+                    mgr.fail(&tid, e.to_string(), e.to_string());
                 }
             });
             records.push(record);
@@ -589,75 +604,37 @@ impl SendManager {
             _ => bail!("the receiver did not answer with a decision"),
         };
         if !decision.accepted {
-            self.update_status(
-                &transfer_id,
-                TransferStatus::Rejected,
-                decision.reason.clone(),
-                None,
-            );
+            let reason = decision.reason;
+            let reported = reason.clone().unwrap_or_else(|| "rejected".into());
+            self.reject(&transfer_id, reason, reported);
             let _ = self.inner.store.tags().delete(tag_name.as_bytes()).await;
-            self.emit(ClientMsg::TransferFailed {
-                transfer_id: transfer_id.clone(),
-                error: decision.reason.unwrap_or_else(|| "rejected".into()),
-                rejected: true,
-            })
-            .await;
             return Ok(());
         }
 
-        self.update_status(&transfer_id, TransferStatus::Transferring, None, None);
+        self.start_transferring(&transfer_id);
         // Wait for Done from receiver.
         match read_wire(&mut recv).await {
             Ok(SendWireMsg::Done(done)) => {
                 if done.status == "completed" {
-                    self.update_status(
-                        &transfer_id,
-                        TransferStatus::Completed,
-                        None,
-                        done.inbox_path,
-                    );
+                    let report = ClientMsg::TransferComplete {
+                        transfer_id: transfer_id.clone(),
+                        inbox_path: None,
+                        duration_ms: None,
+                    };
+                    self.complete(&transfer_id, done.inbox_path, report);
                     self.inner
                         .retained_tags
                         .lock()
                         .push((tag_name, Instant::now() + SENDER_TTL));
-                    self.emit(ClientMsg::TransferComplete {
-                        transfer_id: transfer_id.clone(),
-                        inbox_path: None,
-                        duration_ms: None,
-                    })
-                    .await;
                     self.emit_local(LocalEvent::TransferCompleted { id: transfer_id });
                 } else {
-                    self.update_status(
-                        &transfer_id,
-                        TransferStatus::Failed,
-                        done.error.clone(),
-                        None,
-                    );
+                    let error = done.error.unwrap_or_else(|| "failed".into());
+                    self.fail(&transfer_id, error.clone(), error);
                     let _ = self.inner.store.tags().delete(tag_name.as_bytes()).await;
-                    self.emit(ClientMsg::TransferFailed {
-                        transfer_id,
-                        error: done.error.unwrap_or_else(|| "failed".into()),
-                        rejected: false,
-                    })
-                    .await;
                 }
             }
             Ok(_) => bail!("the receiver did not say how the transfer ended"),
-            Err(e) => {
-                self.update_status(
-                    &transfer_id,
-                    TransferStatus::Failed,
-                    Some(e.to_string()),
-                    None,
-                );
-                self.emit(ClientMsg::TransferFailed {
-                    transfer_id,
-                    error: e.to_string(),
-                    rejected: false,
-                })
-                .await;
-            }
+            Err(e) => self.fail(&transfer_id, e.to_string(), e.to_string()),
         }
         Ok(())
     }
@@ -722,7 +699,7 @@ impl SendManager {
         self.emit_local(LocalEvent::TransferCreated {
             id: offer.transfer_id.clone(),
         });
-        self.emit(ClientMsg::TransferOffer {
+        self.inner.reports.send(ClientMsg::TransferOffer {
             transfer_id: offer.transfer_id.clone(),
             sender_endpoint_id: offer.sender_endpoint_id.clone(),
             receiver_endpoint_id: Some(self.inner.self_endpoint_id.clone()),
@@ -731,8 +708,7 @@ impl SendManager {
             blake3_hash: offer.hash.clone(),
             status: "pending".into(),
             message: offer.message.clone(),
-        })
-        .await;
+        });
 
         let consent = self.decide_consent(&peer_hex);
         match consent {
@@ -752,13 +728,11 @@ impl SendManager {
                     }),
                 )
                 .await;
-                self.update_status(&id, TransferStatus::Rejected, Some("denied".into()), None);
-                self.emit(ClientMsg::TransferFailed {
-                    transfer_id: id,
-                    error: "denied by consent policy".into(),
-                    rejected: true,
-                })
-                .await;
+                self.reject(
+                    &id,
+                    Some("denied".into()),
+                    "denied by consent policy".into(),
+                );
             }
             ConsentDecision::Prompt => {
                 self.inner.pending.lock().insert(
@@ -835,18 +809,7 @@ impl SendManager {
             }),
         )
         .await?;
-        self.update_status(
-            transfer_id,
-            TransferStatus::Rejected,
-            Some(reason.clone()),
-            None,
-        );
-        self.emit(ClientMsg::TransferFailed {
-            transfer_id: transfer_id.to_string(),
-            error: reason,
-            rejected: true,
-        })
-        .await;
+        self.reject(transfer_id, Some(reason.clone()), reason);
         Ok(())
     }
 
@@ -862,31 +825,24 @@ impl SendManager {
         match self.receive_transfer(&offer, peer, &mut send).await {
             Ok(inbox) => {
                 let inbox_str = inbox.display().to_string();
-                self.update_status(
-                    &transfer_id,
-                    TransferStatus::Completed,
-                    None,
-                    Some(inbox_str.clone()),
-                );
+                let report = ClientMsg::TransferComplete {
+                    transfer_id: transfer_id.clone(),
+                    inbox_path: Some(inbox_str.clone()),
+                    duration_ms: Some(started.elapsed().as_millis() as u64),
+                };
+                self.complete(&transfer_id, Some(inbox_str.clone()), report);
                 self.emit_local(LocalEvent::TransferCompleted {
                     id: transfer_id.clone(),
                 });
-                let duration_ms = started.elapsed().as_millis() as u64;
                 deliver_done(
                     send,
                     TransferDone {
-                        transfer_id: transfer_id.clone(),
+                        transfer_id,
                         status: "completed".into(),
                         error: None,
-                        inbox_path: Some(inbox_str.clone()),
+                        inbox_path: Some(inbox_str),
                     },
                 )
-                .await;
-                self.emit(ClientMsg::TransferComplete {
-                    transfer_id,
-                    inbox_path: Some(inbox_str),
-                    duration_ms: Some(duration_ms),
-                })
                 .await;
                 Ok(())
             }
@@ -895,30 +851,19 @@ impl SendManager {
                 let sender_listens = !matches!(e, ReceiveError::Answer(_));
                 let peer_reason = e.to_string();
                 let e = anyhow::Error::from(e);
-                self.update_status(
-                    &transfer_id,
-                    TransferStatus::Failed,
-                    Some(format!("{e:#}")),
-                    None,
-                );
+                self.fail(&transfer_id, format!("{e:#}"), peer_reason.clone());
                 if sender_listens {
                     deliver_done(
                         send,
                         TransferDone {
-                            transfer_id: transfer_id.clone(),
+                            transfer_id,
                             status: "failed".into(),
-                            error: Some(peer_reason.clone()),
+                            error: Some(peer_reason),
                             inbox_path: None,
                         },
                     )
                     .await;
                 }
-                self.emit(ClientMsg::TransferFailed {
-                    transfer_id,
-                    error: peer_reason,
-                    rejected: false,
-                })
-                .await;
                 Err(e)
             }
         }
@@ -932,7 +877,7 @@ impl SendManager {
         send: &mut SendStream,
     ) -> Result<PathBuf, ReceiveError> {
         let transfer_id = &offer.transfer_id;
-        self.update_status(transfer_id, TransferStatus::Transferring, None, None);
+        self.start_transferring(transfer_id);
         let accepted = SendWireMsg::Decision(TransferDecision {
             transfer_id: transfer_id.clone(),
             accepted: true,
@@ -1020,13 +965,14 @@ impl SendManager {
                             id: transfer_id.to_string(),
                             bytes,
                         });
-                        self.emit(ClientMsg::TransferProgress {
-                            transfer_id: transfer_id.to_string(),
-                            percent: pct,
-                            bytes_transferred: bytes,
-                            bytes_total: Some(total),
-                        })
-                        .await;
+                        self.inner
+                            .reports
+                            .send_if_room(ClientMsg::TransferProgress {
+                                transfer_id: transfer_id.to_string(),
+                                percent: pct,
+                                bytes_transferred: bytes,
+                                bytes_total: Some(total),
+                            });
                     }
                     if bytes > received {
                         received = bytes;
