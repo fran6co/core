@@ -13,7 +13,9 @@ use tunnet_core::direct::{
     sign_genesis, sign_grant, sign_member_record, topic_from_name_secret, validate_peer_cidr,
     verify_admission, verifying_key_from_hex,
 };
-use tunnet_core::rejoin::{ReplacedNetwork, check_replaceable, replace_direct_network};
+use tunnet_core::rejoin::{
+    ReplaceError, ReplacedNetwork, check_replaceable, replace_direct_network,
+};
 use tunnet_core::{
     AgentIdentity, DirectState, PersistedState, SealPolicy, StatePaths, TunnetConfig, load_agent,
     persist_agent,
@@ -532,7 +534,13 @@ impl PreparedJoin {
                     }
                     None => connecting.await,
                 }
-                .map_err(|e| anyhow::anyhow!("connect to coordinator: {e:#}"))?;
+                .map_err(|e| {
+                    let advice = relays.and_then(|relays| self.relay_advice(relays));
+                    anyhow::anyhow!(
+                        "connect to coordinator: {e:#}{}",
+                        advice.unwrap_or_default()
+                    )
+                })?;
                 log_join_paths(&conn);
                 let pending_flag = saw_pending.clone();
                 let on_pending_hook = args.on_pending.clone();
@@ -595,6 +603,22 @@ impl PreparedJoin {
             tokio::time::sleep(delay).await;
             delay = (delay * 2).min(std::time::Duration::from_secs(5));
         }
+    }
+
+    /// What to do if the coordinator is only on relays, and the endpoint cannot
+    /// use any. That is settled as the endpoint is built.
+    fn relay_advice(&self, relays: &DirectRelayRuntime) -> Option<String> {
+        let address = self.invite.coordinator_addr.as_ref()?;
+        let urls: Vec<_> = address.relay_urls().map(ToString::to_string).collect();
+        (!relays.has_relay_transport() && !urls.is_empty()).then(|| {
+            format!(
+                ". This node was started without relays, so it cannot reach the coordinator \
+                 through {}. Restart it with relays enabled (`network.relay-mode` in tunnet.toml, \
+                 and `network.allow-relay-divergence` if one of its networks disables relays), \
+                 then join again",
+                urls.join(", ")
+            )
+        })
     }
 
     /// What this node saves of the network it was let into.
@@ -707,7 +731,13 @@ pub async fn persist_direct_join(
     let joined = join.joined(admission?)?;
 
     if join.saved.is_some() {
-        let replaced = replace_direct_network(&paths, joined, join.invite.relay_config.as_ref())?;
+        let relay_config = join.invite.relay_config.as_ref();
+        let replaced = replace_direct_network(&paths, joined, relay_config).map_err(|error| {
+            match &error.not_restored {
+                Some(not_restored) => anyhow::anyhow!("{error}; {not_restored}"),
+                None => error.error,
+            }
+        })?;
         return Ok(DirectJoinOutcome::of(replaced.current()));
     }
     let outcome = DirectJoinOutcome::of(&joined);
@@ -775,13 +805,17 @@ pub(crate) async fn join_again(
 }
 
 impl JoinedAgain {
+    pub fn network_id(&self) -> uuid::Uuid {
+        self.network.network_id
+    }
+
     /// Whether [`Self::save`] would work now.
     pub fn check(&self) -> anyhow::Result<()> {
         check_replaceable(&self.paths, &self.network)
     }
 
     /// The mesh must be stopped.
-    pub fn save(self) -> anyhow::Result<ReplacedNetwork> {
+    pub fn save(self) -> Result<ReplacedNetwork, ReplaceError> {
         replace_direct_network(&self.paths, self.network, self.relay_config.as_ref())
     }
 }

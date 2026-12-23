@@ -1,5 +1,8 @@
 //! Joining a network again while the mesh is running on what it has.
 
+use tunnet_core::rejoin::RestoreError;
+use uuid::Uuid;
+
 use super::handle::{
     AgentError, AgentErrorKind, AgentHandle, AgentLifecycle, JoinOutcome, Phase, activate_locked,
     install_mesh, start_on_saved_state,
@@ -69,38 +72,59 @@ impl AgentHandle {
         if let Phase::Mesh(mesh) = std::mem::replace(&mut *phase, Phase::Activating) {
             mesh.drain().await;
         }
-        let failure = match self.start_on(joined).await {
+        let NotSwitched {
+            network_id,
+            error,
+            not_restored,
+        } = match self.start_on(joined).await {
             Ok((mesh, outcome)) => {
                 install_mesh(self, &mut phase, mesh);
                 return Ok(outcome);
             }
-            Err(error) => error,
+            Err(not_switched) => not_switched,
         };
-        tracing::error!(%failure, "joined a network again, but cannot run on it");
-        if let Err(error) = activate_locked(self, &mut phase).await {
+        tracing::error!(%error, "joined a network again, but cannot run on it");
+        let (on_disk, these) = match not_restored {
+            None => (String::new(), "what it had before"),
+            Some(not_restored) => (format!("; {not_restored}"), "these"),
+        };
+        if let Err(cause) = activate_locked(self, &mut phase).await {
             let error = AgentError::new(
                 AgentErrorKind::ActivateFailed,
-                format!("{failure}; the mesh does not start on what it had either: {error}"),
+                format!("{error}{on_disk}; the mesh does not start on {these} either: {cause}"),
             );
             self.fail_locked(&mut phase, error.clone());
             return Err(error);
         }
+        let runs_on_it = match &*phase {
+            Phase::Mesh(mesh) => mesh.node.direct.contains_key(&network_id),
+            _ => false,
+        };
+        let without = if runs_on_it {
+            ""
+        } else {
+            ", but without this network, which does not start"
+        };
         Err(AgentError::new(
             AgentErrorKind::JoinFailed,
-            format!("{failure}; the mesh is running on what it had before"),
+            format!("{error}{on_disk}; the mesh is running on {these}{without}"),
         ))
     }
 
-    /// Saves nothing if it fails.
     async fn start_on(
         &self,
         joined: JoinedAgain,
-    ) -> Result<(MeshSession, JoinOutcome), AgentError> {
-        let replaced = joined.save().map_err(|error| join_failed(&error))?;
+    ) -> Result<(MeshSession, JoinOutcome), NotSwitched> {
+        let network_id = joined.network_id();
+        let replaced = joined.save().map_err(|error| NotSwitched {
+            network_id,
+            error: join_failed(&error.error),
+            not_restored: error.not_restored,
+        })?;
         let network = replaced.current();
-        let failure = match start_on_saved_state(self).await {
+        let error = match start_on_saved_state(self).await {
             // A mesh with other networks starts without one that fails.
-            Ok(mesh) if !mesh.node.direct.contains_key(&network.network_id) => {
+            Ok(mesh) if !mesh.node.direct.contains_key(&network_id) => {
                 mesh.drain().await;
                 AgentError::new(
                     AgentErrorKind::ActivateFailed,
@@ -109,7 +133,7 @@ impl AgentHandle {
             }
             Ok(mesh) => {
                 let outcome = JoinOutcome {
-                    network_id: network.network_id.to_string(),
+                    network_id: network_id.to_string(),
                     network_name: network.network_name.clone(),
                     ipv4: network.self_record.ipv4.to_string(),
                     endpoint_id: network.self_record.endpoint_id.clone(),
@@ -118,14 +142,20 @@ impl AgentHandle {
             }
             Err(error) => error,
         };
-        replaced.restore().map_err(|error| {
-            AgentError::new(
-                AgentErrorKind::Internal,
-                format!("{failure}; what was saved before cannot be restored: {error:#}"),
-            )
-        })?;
-        Err(failure)
+        Err(NotSwitched {
+            network_id,
+            error,
+            not_restored: replaced.restore().err(),
+        })
     }
+}
+
+/// The mesh is down, and what was saved before is on disk unless
+/// `not_restored` says otherwise.
+struct NotSwitched {
+    network_id: Uuid,
+    error: AgentError,
+    not_restored: Option<RestoreError>,
 }
 
 fn join_failed(error: &anyhow::Error) -> AgentError {

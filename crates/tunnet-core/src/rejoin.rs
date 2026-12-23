@@ -49,24 +49,31 @@ fn keep_seal() -> SealPolicy {
     SealPolicy::from_env_and_flag(false)
 }
 
-/// Whether [`replace_direct_network`] would still find the network to replace.
+/// The document that `joined` was given a ticket for.
+fn document_of(joined: &DirectState) -> anyhow::Result<String> {
+    document_of_ticket(joined.doc_ticket.as_deref().context("missing doc_ticket")?)
+}
+
+/// Whether `joined` can be used and [`replace_direct_network`] would still find
+/// the network to replace.
 pub fn check_replaceable(paths: &StatePaths, joined: &DirectState) -> anyhow::Result<()> {
+    document_of(joined)?;
     let _saved_state = SAVED_STATE.lock();
     load_network(paths, joined).map(|_| ())
 }
 
 /// Saves `joined` in the place of what is saved of the same network, and
 /// `relay_config` unless a newer one is saved. Everything else stays as it is
-/// at this moment. Saves nothing if it fails.
+/// at this moment. If that fails, it saves again what was there before.
 ///
 /// The network must not be running, or it would undo part of this.
 pub fn replace_direct_network(
     paths: &StatePaths,
     mut joined: DirectState,
     relay_config: Option<&SignedRelayConfig>,
-) -> anyhow::Result<ReplacedNetwork> {
+) -> Result<ReplacedNetwork, ReplaceError> {
     let coordinator = verifying_key_from_hex(&joined.genesis.coordinator_verifying_key)?;
-    let document = document_of_ticket(joined.doc_ticket.as_deref().context("missing doc_ticket")?)?;
+    let document = document_of(&joined)?;
     joined.namespace_id = Some(document.clone());
 
     let _saved_state = SAVED_STATE.lock();
@@ -101,13 +108,73 @@ pub fn replace_direct_network(
             persist_relay_config(paths, relay_config)
         })
         .and_then(|()| persist_joined_again(paths, &identity, state, keep_seal()));
-    if let Err(error) = saved {
-        if let Err(error) = replaced.restore_locked() {
-            tracing::error!(?error, "undo a half saved join");
-        }
-        return Err(error);
+    match saved {
+        Ok(()) => Ok(replaced),
+        Err(error) => Err(ReplaceError {
+            error,
+            not_restored: replaced.restore_locked().err(),
+        }),
     }
-    Ok(replaced)
+}
+
+/// Why a network was not replaced.
+#[derive(Debug, thiserror::Error)]
+#[error("{error:#}")]
+pub struct ReplaceError {
+    pub error: anyhow::Error,
+    /// `None` if all that is on disk is what was there before.
+    pub not_restored: Option<RestoreError>,
+}
+
+impl From<anyhow::Error> for ReplaceError {
+    fn from(error: anyhow::Error) -> Self {
+        Self {
+            error,
+            not_restored: None,
+        }
+    }
+}
+
+/// What is on disk after an attempt to restore what was there before.
+#[derive(Debug, thiserror::Error)]
+#[error(
+    "what was saved before could not be restored ({error:#}): on disk are {record} record, \
+     {secrets} ticket and grant, and {relay_config} relay config"
+)]
+pub struct RestoreError {
+    error: anyhow::Error,
+    record: Version,
+    secrets: Version,
+    relay_config: Version,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Version {
+    Previous,
+    New,
+    Missing,
+    Unreadable,
+}
+
+impl std::fmt::Display for Version {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Previous => "the previous",
+            Self::New => "the new",
+            Self::Missing => "no",
+            Self::Unreadable => "an unreadable",
+        })
+    }
+}
+
+impl Version {
+    fn previous_if(is_previous: bool) -> Self {
+        if is_previous {
+            Self::Previous
+        } else {
+            Self::New
+        }
+    }
 }
 
 impl ReplacedNetwork {
@@ -117,12 +184,32 @@ impl ReplacedNetwork {
     }
 
     /// Saves again what was there before, if the network has not been left.
-    pub fn restore(&self) -> anyhow::Result<()> {
+    pub fn restore(&self) -> Result<(), RestoreError> {
         let _saved_state = SAVED_STATE.lock();
         self.restore_locked()
     }
 
-    fn restore_locked(&self) -> anyhow::Result<()> {
+    fn restore_locked(&self) -> Result<(), RestoreError> {
+        // One may work where the other does not.
+        let state = self.restore_state();
+        let relay_config = self.restore_relay_config();
+        state.and(relay_config).map_err(|error| {
+            let (record, secrets) = self.saved_versions();
+            let relay_config = match std::fs::read(self.relay_config_file()) {
+                Ok(bytes) => Version::previous_if(Some(bytes) == self.previous_relay_config),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => Version::Missing,
+                Err(_) => Version::Unreadable,
+            };
+            RestoreError {
+                error,
+                record,
+                secrets,
+                relay_config,
+            }
+        })
+    }
+
+    fn restore_state(&self) -> anyhow::Result<()> {
         let SavedNetwork {
             identity,
             mut state,
@@ -130,8 +217,15 @@ impl ReplacedNetwork {
         } = load_network(&self.paths, &self.previous)?;
         let networks = state.direct_networks_mut().context("not in Direct mode")?;
         networks[index] = self.previous.clone();
-        persist_agent(&self.paths, &identity, state, keep_seal())?;
-        let relay_config = self.paths.relay_config_file(self.previous.network_id);
+        persist_agent(&self.paths, &identity, state, keep_seal()).map(|_| ())
+    }
+
+    fn relay_config_file(&self) -> std::path::PathBuf {
+        self.paths.relay_config_file(self.previous.network_id)
+    }
+
+    fn restore_relay_config(&self) -> anyhow::Result<()> {
+        let relay_config = self.relay_config_file();
         match &self.previous_relay_config {
             Some(bytes) => {
                 tunnet_common::persistence::atomic_write_private(&relay_config, bytes)?;
@@ -142,6 +236,24 @@ impl ReplacedNetwork {
             },
         }
         Ok(())
+    }
+
+    /// Which record, and which ticket and grant, are on disk.
+    fn saved_versions(&self) -> (Version, Version) {
+        let Ok((_, state, _)) = load_agent(&self.paths, keep_seal()) else {
+            return (Version::Unreadable, Version::Unreadable);
+        };
+        let Some(saved) = state.direct_by_id(self.previous.network_id) else {
+            return (Version::Missing, Version::Missing);
+        };
+        let previous = &self.previous;
+        (
+            Version::previous_if(saved.created_at == previous.created_at),
+            Version::previous_if(
+                saved.doc_ticket == previous.doc_ticket
+                    && saved.network_grant == previous.network_grant,
+            ),
+        )
     }
 }
 
@@ -215,6 +327,7 @@ mod tests {
             joined.network_grant = Some(format!("grant {sequence}"));
             joined.doc_ticket = ticket(document);
             joined.namespace_id = None;
+            joined.created_at += jiff::SignedDuration::from_secs(1);
             joined
         }
     }
@@ -348,8 +461,7 @@ mod tests {
 
         let error = format!("{:#}", replaced.restore().unwrap_err());
 
-        let on_disk = "on disk are the new record, the new ticket and grant, and the previous \
-                       relay config";
+        let on_disk = "on disk are the new record, the new ticket and grant, and no relay config";
         assert!(error.contains(on_disk), "{error}");
     }
 }
