@@ -1060,7 +1060,7 @@ async fn direct_connect_allow(
     State(state): State<ApiState>,
     Json(body): Json<DirectConnectContactRequest>,
 ) -> ApiResult<Json<OkResponse>> {
-    peer.require_cap(STATUS_READ)?;
+    peer.require_cap(NETWORK_ADMIT)?;
     let message =
         crate::direct::connect::allow_contact(&state, &body.contact_id).map_err(map_anyhow)?;
     Ok(Json(result_ok(message)))
