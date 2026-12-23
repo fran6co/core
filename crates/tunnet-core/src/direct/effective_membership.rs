@@ -313,6 +313,7 @@ mod tests {
         ipv4: Ipv4Addr,
         epoch: u64,
         sequence: u64,
+        joined_at: Timestamp,
         expires_at: Timestamp,
         status: &'static str,
     }
@@ -353,6 +354,7 @@ mod tests {
                 ipv4: Ipv4Addr::new(10, 31, 0, host),
                 epoch: EPOCH,
                 sequence: 5,
+                joined_at: self.now,
                 expires_at: self.now + SignedDuration::from_hours(1),
                 status: "active",
             }
@@ -394,7 +396,7 @@ mod tests {
                 tags: vec![],
                 status: spec.status.into(),
                 sequence: spec.sequence,
-                joined_at: self.now,
+                joined_at: spec.joined_at,
                 grant,
                 endpoint_sig: String::new(),
                 coordinator,
@@ -877,5 +879,128 @@ mod tests {
         newer.push((EPOCH_KEY.into(), net.epoch(&net.sk, EPOCH + 2)));
         let newer = net.derive_holding(held, &newer, &[EPOCH_KEY.into()]);
         assert_eq!(newer.epoch, EPOCH + 2);
+    }
+
+    /// Two members on one address. Only the join time tells them apart in
+    /// favour of the first: bob's endpoint id is higher and his record older.
+    fn clashing(net: &Network) -> [RecordSpec; 2] {
+        let mut bob = net.spec(BOB, 2);
+        bob.joined_at = net.now - SignedDuration::from_secs(1);
+        let mut alice = net.spec(ALICE, 2);
+        alice.sequence = 9;
+        [bob, alice]
+    }
+
+    fn signed<const N: usize>(net: &Network, specs: [RecordSpec; N]) -> [Entry; N] {
+        specs.map(|spec| (record_of(spec.endpoint_id), net.record(&net.sk, spec)))
+    }
+
+    /// Derives from the entries in every order, which must give the same
+    /// members. Rotations and their reversals are every order of up to three.
+    fn members_in_every_order<const N: usize>(
+        net: &Network,
+        specs: [RecordSpec; N],
+    ) -> Vec<String> {
+        const { assert!(N <= 3) };
+        let mut entries = signed(net, specs);
+        let mut derived: Vec<Vec<String>> = Vec::new();
+        for _ in 0..2 {
+            entries.reverse();
+            for _ in 0..N {
+                entries.rotate_left(1);
+                let (membership, rejected) = net.derive(&entries);
+                assert_eq!(rejected, 0);
+                derived.push(members(&membership).into_iter().map(String::from).collect());
+            }
+        }
+        let first = derived[0].clone();
+        assert!(derived.iter().all(|other| *other == first), "{derived:?}");
+        first
+    }
+
+    #[test]
+    fn the_coordinator_keeps_its_address_over_an_earlier_join() {
+        let net = Network::new();
+        let mut alice = net.spec(ALICE, 1);
+        alice.joined_at = net.now - SignedDuration::from_secs(1);
+        assert!(ALICE < COORDINATOR);
+        assert_eq!(
+            members_in_every_order(&net, [net.spec(COORDINATOR, 1), alice]),
+            [COORDINATOR]
+        );
+    }
+
+    #[test]
+    fn the_earlier_join_keeps_the_address_over_a_lower_endpoint_id() {
+        let net = Network::new();
+        assert_eq!(members_in_every_order(&net, clashing(&net)), [BOB]);
+    }
+
+    #[test]
+    fn the_lower_endpoint_id_keeps_the_address_when_both_joined_at_once() {
+        let net = Network::new();
+        let mut bob = net.spec(BOB, 2);
+        bob.sequence = 9;
+        assert_eq!(
+            members_in_every_order(&net, [net.spec(ALICE, 2), bob]),
+            [ALICE]
+        );
+    }
+
+    #[test]
+    fn three_members_on_one_address_leave_one() {
+        let net = Network::new();
+        let [bob, alice] = clashing(&net);
+        assert_eq!(
+            members_in_every_order(&net, [alice, net.spec(OUTSIDER, 2), bob]),
+            [BOB]
+        );
+    }
+
+    #[test]
+    fn someone_who_is_no_longer_a_member_holds_no_address() {
+        let net = Network::new();
+        let mut entries = signed(&net, clashing(&net)).to_vec();
+        entries.push((revocation_of(BOB), net.revocation(&net.sk, BOB)));
+        assert_eq!(members(&net.derive(&entries).0), [ALICE]);
+
+        let [mut bob, alice] = clashing(&net);
+        bob.epoch = 0;
+        let mut entries = signed(&net, [bob, alice]).to_vec();
+        entries.push((EPOCH_KEY.into(), net.epoch(&net.sk, EPOCH)));
+        assert_eq!(members(&net.derive(&entries).0), [ALICE]);
+    }
+
+    /// What a node held must not change who keeps an address.
+    #[test]
+    fn an_unreadable_record_does_not_change_who_keeps_the_address() {
+        let net = Network::new();
+        let entries = signed(&net, clashing(&net));
+        let [bob, alice] = &entries;
+        let held_bob = || net.held(EPOCH, &[], Vec::from(clashing(&net)).drain(..1).collect());
+        let held_alice = || net.held(EPOCH, &[], Vec::from(clashing(&net)).drain(1..).collect());
+        let held_both = || net.held(EPOCH, &[], clashing(&net).into());
+        let bob = std::slice::from_ref(bob);
+        let alice = std::slice::from_ref(alice);
+        for (case, membership) in [
+            (
+                "the one who keeps it is unreadable",
+                net.derive_holding(held_bob, alice, &[record_of(BOB)]),
+            ),
+            (
+                "the other is unreadable",
+                net.derive_holding(held_alice, bob, &[record_of(ALICE)]),
+            ),
+            (
+                "both are unreadable",
+                net.derive_holding(held_both, &[], &[record_of(ALICE), record_of(BOB)]),
+            ),
+            (
+                "only the other was held, and both are readable",
+                net.derive_holding(held_alice, &entries, &[]),
+            ),
+        ] {
+            assert_eq!(members(&membership), [BOB], "{case}");
+        }
     }
 }

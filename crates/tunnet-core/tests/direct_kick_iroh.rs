@@ -18,7 +18,7 @@ use iroh_docs::protocol::Docs;
 use iroh_docs::store::Query;
 use iroh_docs::{AuthorId, api::Doc};
 use iroh_gossip::net::Gossip;
-use jiff::Timestamp;
+use jiff::{SignedDuration, Timestamp};
 use parking_lot::Mutex;
 use tunnet_common::DnsConfig;
 use tunnet_common::policy::PolicyBundle;
@@ -1378,4 +1378,131 @@ async fn records_left_behind_by_a_removal_do_not_crowd_out_hostile_entries() {
 
     assert_eq!(warnings.mentioning(&own_record), Vec::<String>::new());
     assert!(!warnings.mentioning("key=revocations/x").is_empty());
+}
+
+/// Admits another member on bob's address, who joined after him.
+async fn admit_on_bobs_address(net: &SharedDocument) -> String {
+    let mut second = member_at(&net.genesis, "second", 2);
+    assert_eq!(second.ipv4, net.bob.ipv4);
+    second.joined_at = net.bob.joined_at + SignedDuration::from_secs(1);
+    net.coord.docs.admit_peer(&second).await.unwrap();
+    second.endpoint_id
+}
+
+#[tokio::test]
+async fn two_members_on_one_address_leave_one() {
+    let net = SharedDocument::new().await;
+    let before = member_ids(&net.coord);
+    admit_on_bobs_address(&net).await;
+
+    net.coord
+        .docs
+        .rebuild_from_doc()
+        .await
+        .expect("a duplicate address must not stop the rebuild");
+
+    assert_eq!(member_ids(&net.coord), before);
+}
+
+#[tokio::test]
+async fn a_node_starts_on_a_document_with_a_duplicate_address() {
+    let net = SharedDocument::new().await;
+    let before = member_ids(&net.coord);
+    admit_on_bobs_address(&net).await;
+
+    let restarted = net.restart(|_| {}).await;
+
+    assert_eq!(member_ids(&restarted), before);
+    restarted.shutdown().await;
+}
+
+#[tokio::test]
+async fn an_address_clash_is_logged_once_with_both_endpoints() {
+    let warnings = Warnings::default();
+    let _guard = warnings.capture();
+    let net = SharedDocument::new().await;
+    let second = admit_on_bobs_address(&net).await;
+
+    for _ in 0..3 {
+        // Its result is the subject of other tests.
+        let _ = net.coord.docs.rebuild_from_doc().await;
+    }
+
+    let logged = warnings.mentioning(&second);
+    assert_eq!(logged.len(), 1, "{logged:?}");
+    assert!(logged[0].contains(&net.bob.endpoint_id), "{logged:?}");
+    assert!(logged[0].contains(&net.bob.ipv4.to_string()), "{logged:?}");
+}
+
+#[tokio::test]
+async fn a_removal_after_an_address_clash_reaches_the_other_nodes() {
+    let disco = MemoryLookup::new();
+    let coord_id = AgentIdentity::generate();
+    let (coord_sk, coord_vk) = generate_coordinator_keypair();
+    let coord_vk_hex = hex::encode(coord_vk.to_bytes());
+    let (genesis, coord_state) = coord_direct_state(
+        &coord_id,
+        &coord_sk,
+        &coord_vk_hex,
+        &hex::encode([0x44u8; 32]),
+    );
+    let coord = spawn_node(coord_id, &disco, coord_state, Some(coord_sk), false).await;
+    let carol = member_at(&genesis, "carol", 1);
+    coord.docs.admit_peer(&carol).await.unwrap();
+    let mut nodes = Vec::new();
+    for (hostname, offset) in [("alice", 2), ("second", 3)] {
+        let identity = AgentIdentity::generate();
+        let mut entry = member_at(&genesis, hostname, offset);
+        entry.endpoint_id = identity.endpoint_id_hex();
+        let admission = coord.docs.publish_admission(entry).await.unwrap();
+        let state = joined_state(&coord.self_id, &coord_vk_hex, hostname, &admission);
+        nodes.push(spawn_node(identity, &disco, state, None, false).await);
+    }
+    let [alice, second] = nodes.try_into().ok().unwrap();
+    for node in [&alice, &second] {
+        wait_until("the first four members", || member_ids(node).len() == 4).await;
+    }
+
+    // Joined before the second node, whose address it was given too.
+    let mut bob = member_at(&genesis, "bob", 3);
+    bob.joined_at = second.docs.self_record().joined_at - SignedDuration::from_secs(1);
+    coord.docs.admit_peer(&bob).await.unwrap();
+    // One that began before the admission could still drop bob from the
+    // members that a removal re-signs. The result is for other tests.
+    let _ = coord.docs.rebuild_from_doc().await;
+    let (doc, _) = open_as_member(&coord).await;
+    let key = format!("peers/{}/record", bob.endpoint_id);
+    let entry = doc.get_one(Query::all().key_exact(key)).await.unwrap();
+    let record = entry.unwrap().content_hash();
+    // Both nodes hold the clash before the removal that must get through.
+    for node in [&alice, &second] {
+        let received = tokio::time::timeout(Duration::from_secs(30), async {
+            while !node.blobs.has(record).await.unwrap() {
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        });
+        received.await.expect("the clash must reach both nodes");
+    }
+
+    coord.docs.kick_peer(&carol.endpoint_id).await.unwrap();
+
+    let mut survivors = vec![
+        coord.self_id.clone(),
+        alice.self_id.clone(),
+        bob.endpoint_id,
+    ];
+    survivors.sort();
+    for (name, node) in [("alice", &alice), ("the one left out", &second)] {
+        wait_until(&format!("carol's removal to take effect at {name}"), || {
+            node.docs.revoked_snapshot().contains(&carol.endpoint_id)
+                && member_ids(node) == survivors
+        })
+        .await;
+    }
+    coord.docs.rebuild_from_doc().await.unwrap();
+    assert_eq!(member_ids(&coord), survivors);
+
+    for node in [alice, second, coord] {
+        node.shutdown().await;
+    }
 }
