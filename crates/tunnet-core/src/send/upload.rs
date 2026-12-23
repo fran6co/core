@@ -406,4 +406,32 @@ mod tests {
             assert_eq!(patience.left(), LIMIT);
         }
     }
+
+    #[test]
+    fn a_small_disk_keeps_a_twentieth_and_a_large_one_a_gibibyte() {
+        const GIB: u64 = 1 << 30;
+        let fits = |disk_space, bytes| {
+            let limits = Limits {
+                disk_space,
+                ..Default::default()
+            };
+            limits.check_disk(Path::new("/"), bytes).is_ok()
+        };
+        let small = |_: &Path| {
+            Ok(DiskSpace {
+                available: 100,
+                total: 1000,
+            })
+        };
+        let large = |_: &Path| {
+            Ok(DiskSpace {
+                available: 2 * GIB,
+                total: 1000 * GIB,
+            })
+        };
+
+        assert!(fits(small, 50) && !fits(small, 51));
+        assert!(fits(large, GIB) && !fits(large, GIB + 1));
+        assert!(!fits(large, u64::MAX));
+    }
 }

@@ -10,6 +10,7 @@ use tunnet_common::upload::{
     MAX_UPLOAD_HEADER_BYTES, SendContent, UPLOAD_CONTENT_TYPE, UploadEntry, encode_upload_header,
 };
 
+use super::super::disk::DiskSpace;
 use super::super::upload::MAX_UPLOADS;
 use super::*;
 use crate::local_api::test_support::ApiFixture;
@@ -343,6 +344,92 @@ async fn an_unsafe_name_fails_the_upload(#[case] name: &str) {
             "{refused}"
         );
     }
+}
+
+/// Repeats the last piece for ever.
+fn endless(first: Vec<u8>, then: Bytes, pause: Duration) -> Body {
+    let more = stream::unfold((), move |()| {
+        let then = then.clone();
+        async move {
+            tokio::time::sleep(pause).await;
+            Some((Ok(then), ()))
+        }
+    });
+    in_one_piece(first).chain(more).boxed()
+}
+
+#[rstest]
+#[case::silent(Duration::MAX)]
+#[case::dripping(Duration::from_millis(1))]
+#[tokio::test]
+async fn an_upload_that_stalls_is_dropped(#[case] pause: Duration) {
+    let mut uploads = Uploads::spawn().await;
+    uploads.area.limits.stall = Duration::from_millis(200);
+    let start = upload_of("a.jpg", SendContent::File { size: 1 << 20 });
+
+    // At a byte per millisecond, the next 16 KiB take far longer than the limit.
+    let body = endless(start, Bytes::from_static(b"x"), pause);
+    let refused = uploads.refusal(body).await;
+
+    assert!(matches!(refused, UploadError::Stalled), "{refused}");
+}
+
+#[rstest]
+#[case::many("a")]
+#[case::long(&"long name ".repeat(1000))]
+#[tokio::test]
+async fn an_endless_list_of_names_is_dropped(#[case] name: &str) {
+    let mut uploads = Uploads::spawn().await;
+    uploads.area.limits.names = 100_000;
+    let start = upload_of("photos", SendContent::Directory);
+
+    let body = endless(start, entry(name, 0), Duration::ZERO);
+    let refused = uploads.refusal(body).await;
+
+    assert!(matches!(refused, UploadError::TooManyNames), "{refused}");
+}
+
+#[tokio::test]
+async fn an_upload_that_would_fill_the_disk_is_dropped() {
+    let mut uploads = Uploads::spawn().await;
+    uploads.area.limits.disk_space = |_| {
+        Ok(DiskSpace {
+            available: 1000,
+            total: 10_000,
+        })
+    };
+
+    let small = file_upload("a.jpg", &"x".repeat(500));
+    let refused = uploads
+        .refusal(in_one_piece(directory_upload(&[
+            ("a", "fits"),
+            ("b", &"x".repeat(501)),
+        ])))
+        .await;
+
+    assert!(matches!(refused, UploadError::DiskFull), "{refused}");
+    uploads.receive(in_one_piece(small)).await.unwrap();
+}
+
+#[tokio::test]
+async fn only_so_many_uploads_run_at_once() {
+    let mut uploads = Uploads::spawn().await;
+    uploads.area.limits.stall = Duration::from_millis(50);
+    let others = uploads.area.slots.clone();
+    let others = others.acquire_many_owned(MAX_UPLOADS as u32).await.unwrap();
+
+    let one_more = uploads.receive(in_one_piece(file_upload("a.jpg", "pixels")));
+    let refused = tokio::time::timeout(Duration::from_secs(20), one_more)
+        .await
+        .expect("an answer")
+        .unwrap_err();
+
+    assert!(matches!(refused, UploadError::Busy), "{refused}");
+    drop(others);
+    uploads
+        .receive(in_one_piece(file_upload("a.jpg", "pixels")))
+        .await
+        .unwrap();
 }
 
 #[rstest]
