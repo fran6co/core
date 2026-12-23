@@ -842,10 +842,10 @@ pub async fn run_validate(args: ValidateArgs) -> anyhow::Result<()> {
 }
 
 fn validation_request(config: Option<String>) -> anyhow::Result<ValidateConfigRequest> {
-    Ok(ValidateConfigRequest {
-        path: config,
-        contents: None,
-    })
+    let contents = config
+        .map(|path| std::fs::read_to_string(&path).with_context(|| format!("read {path}")))
+        .transpose()?;
+    Ok(ValidateConfigRequest { contents })
 }
 
 pub async fn run_reload(args: ReloadArgs) -> anyhow::Result<()> {

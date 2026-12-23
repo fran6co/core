@@ -99,14 +99,11 @@ impl BootstrapOps for AgentBootstrapOps {
     }
 
     async fn validate_config(&self, req: ValidateConfigRequest) -> Result<OkResponse, ApiError> {
-        use std::path::Path;
         use tunnet_core::TunnetConfig;
 
         let cfg = if let Some(contents) = &req.contents {
             tunnet_core::agent_config::parse_toml(contents)
                 .map_err(|e| map_error(format!("parse config: {e}")))?
-        } else if let Some(path) = &req.path {
-            TunnetConfig::load_path(Path::new(path)).map_err(map_error)?
         } else {
             TunnetConfig::ensure(&self.paths).map_err(map_error)?
         };
