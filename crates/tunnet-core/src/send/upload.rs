@@ -87,7 +87,13 @@ impl Default for Limits {
 impl Limits {
     /// Checks that `bytes` more fit on the disk of `dir`.
     fn check_disk(&self, dir: &Path, bytes: u64) -> Result<(), UploadError> {
-        let _ = (self.disk_space, dir, bytes);
+        let space = (self.disk_space)(dir)
+            .context("read the free disk space")
+            .map_err(UploadError::Daemon)?;
+        let spare = SPARE_DISK_BYTES.min(space.total / SPARE_DISK_FRACTION);
+        if space.available < bytes.saturating_add(spare) {
+            return Err(UploadError::DiskFull);
+        }
         Ok(())
     }
 }
@@ -124,11 +130,9 @@ impl UploadArea {
         S: Stream<Item = Result<Bytes, E>> + Unpin,
         E: Display,
     {
-        let slot = self
-            .slots
-            .clone()
-            .acquire_owned()
+        let slot = tokio::time::timeout(self.limits.stall, self.slots.clone().acquire_owned())
             .await
+            .map_err(|_| UploadError::Busy)?
             .map_err(UploadError::daemon)?;
         let mut body = UploadReader::new(body, self.limits.stall);
         let request: SendFileRequest = body.header().await?;
@@ -230,6 +234,9 @@ impl StagedUpload {
         E: Display,
     {
         self.names_bytes += ENTRY_BYTES + name.as_ref().map_or(0, String::len);
+        if self.names_bytes > self.limits.names {
+            return Err(UploadError::TooManyNames);
+        }
         self.check_disk(size)?;
         let path = self.file_path(self.files.len());
         self.files.push(StagedFile { name, size });
@@ -336,10 +343,14 @@ where
 
     async fn next_chunk(&mut self) -> Result<Option<Bytes>, UploadError> {
         let asked = Instant::now();
-        let chunk = self.body.next().await.transpose().map_err(|error| {
-            tracing::debug!(%error, "an upload was cut off");
-            UploadError::CutOff
-        })?;
+        let chunk = tokio::time::timeout(self.patience.left(), self.body.next())
+            .await
+            .map_err(|_| UploadError::Stalled)?
+            .transpose()
+            .map_err(|error| {
+                tracing::debug!(%error, "an upload was cut off");
+                UploadError::CutOff
+            })?;
         let received = chunk.as_ref().map_or(0, Bytes::len);
         self.patience.record(asked.elapsed(), received);
         Ok(chunk)
