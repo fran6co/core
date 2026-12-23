@@ -41,14 +41,17 @@ pub struct SpawnConfig {
 /// Start the service-relay subsystem. Returns a join handle for the orchestrator.
 pub fn spawn(cfg: SpawnConfig) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
-        if let Err(e) = run(cfg).await {
+        let ended = match ServiceDaemon::new() {
+            Ok(daemon) => run(cfg, daemon).await,
+            Err(e) => Err(anyhow::anyhow!("ServiceDaemon: {e}")),
+        };
+        if let Err(e) = ended {
             tracing::error!(?e, "mDNS service relay exited");
         }
     })
 }
 
-async fn run(cfg: SpawnConfig) -> anyhow::Result<()> {
-    let daemon = ServiceDaemon::new().map_err(|e| anyhow::anyhow!("ServiceDaemon: {e}"))?;
+async fn run(cfg: SpawnConfig, daemon: ServiceDaemon) -> anyhow::Result<()> {
     tracing::info!(mesh = %cfg.mesh_ip, "mDNS service relay starting");
 
     let advertised: AdvertisedSet = Arc::new(Mutex::new(HashSet::new()));

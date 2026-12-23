@@ -899,13 +899,9 @@ impl CoreNode {
         }
         // They listen on an address that the next start may need.
         #[cfg(feature = "serve")]
-        for serve in self.serves.list() {
-            self.serves.stop(serve.port).await.ok();
-        }
+        self.serves.shutdown().await;
         #[cfg(feature = "tunnel")]
-        for tunnel in self.tunnels.list() {
-            self.tunnels.stop(&tunnel.id).ok();
-        }
+        self.tunnels.shutdown().await;
         #[cfg(feature = "direct")]
         for net in self.direct.values() {
             net.docs.stop();

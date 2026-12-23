@@ -313,6 +313,13 @@ impl ServeManager {
         info.status = "stopped".into();
         Ok(info)
     }
+
+    /// Stops every serve.
+    pub async fn shutdown(&self) {
+        for serve in self.list() {
+            self.stop(serve.port).await.ok();
+        }
+    }
 }
 
 fn remove_if_generation(mgr: &ServeManager, port: u16, generation: u64) {

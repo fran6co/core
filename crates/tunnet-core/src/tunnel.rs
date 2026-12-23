@@ -271,6 +271,13 @@ impl TunnelManager {
         };
         self.stop(&id)
     }
+
+    /// Stops every tunnel.
+    pub async fn shutdown(&self) {
+        for tunnel in self.list() {
+            self.stop(&tunnel.id).ok();
+        }
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
