@@ -5,6 +5,7 @@ use std::future::Future;
 use std::net::Ipv4Addr;
 use std::sync::Arc;
 use std::sync::atomic::Ordering::SeqCst;
+use std::task::Poll;
 use std::time::Duration;
 
 use futures_util::poll;
@@ -513,9 +514,13 @@ impl Impostor {
         }
     }
 
-    /// Nobody has tried to connect.
+    /// Nobody has connected to it. Someone else may still look for an endpoint
+    /// that had its port before, and finds out that this is another one.
     async fn assert_not_asked(&self) {
-        assert!(poll!(std::pin::pin!(self.0.accept())).is_pending());
+        while let Poll::Ready(Some(incoming)) = poll!(std::pin::pin!(self.0.accept())) {
+            let from = incoming.remote_addr();
+            assert!(incoming.await.is_err(), "asked by {from:?}");
+        }
     }
 }
 
