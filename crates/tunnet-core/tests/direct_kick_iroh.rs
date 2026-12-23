@@ -79,6 +79,36 @@ impl NodeFixture {
         self.router.shutdown().await.ok();
         self.endpoint.close().await;
     }
+
+    /// Stops the node and bootstraps it from its saved state, after `change`.
+    async fn restart(
+        self,
+        coord_sk: Option<SigningKey>,
+        change: impl FnOnce(&mut DirectState),
+    ) -> Self {
+        let Self {
+            _tmp: tmp,
+            paths,
+            endpoint,
+            docs,
+            router,
+            ..
+        } = self;
+        router.shutdown().await.unwrap();
+        endpoint.close().await;
+        let (identity, persisted, _tier) = load_agent(
+            &paths,
+            SealPolicy {
+                allow_encrypt: false,
+            },
+        )
+        .unwrap();
+        let mut direct = persisted.direct_networks().first().unwrap().clone();
+        direct.namespace_id = Some(docs.namespace_id().to_string());
+        change(&mut direct);
+        let disco = MemoryLookup::new();
+        start_node(tmp, identity, &disco, direct, coord_sk, false).await
+    }
 }
 
 fn make_member_entry(
@@ -658,6 +688,7 @@ async fn apply_pending_kicks_batches_into_single_epoch_bump() {
 /// Coordinator node with two admitted members, plus a second author on its
 /// replica: what any member can write with the ticket it was given.
 struct SharedDocument {
+    disco: MemoryLookup,
     coord: NodeFixture,
     coord_sk: SigningKey,
     genesis: Genesis,
@@ -686,6 +717,7 @@ impl SharedDocument {
         coord.docs.rebuild_from_doc().await.unwrap();
         let (doc, member_author) = open_as_member(&coord).await;
         Self {
+            disco,
             coord,
             coord_sk,
             genesis,
@@ -696,30 +728,42 @@ impl SharedDocument {
         }
     }
 
-    /// Stops the coordinator and bootstraps it from its saved state, after `change`.
+    /// Restarts the coordinator, after `change` to its saved state.
     async fn restart(self, change: impl FnOnce(&mut DirectState)) -> NodeFixture {
-        let NodeFixture {
-            _tmp: tmp,
-            paths,
-            endpoint,
-            docs,
-            router,
-            ..
-        } = self.coord;
-        router.shutdown().await.unwrap();
-        endpoint.close().await;
-        let (identity, persisted, _tier) = load_agent(
-            &paths,
-            SealPolicy {
-                allow_encrypt: false,
-            },
-        )
-        .unwrap();
-        let mut direct = persisted.direct_networks().first().unwrap().clone();
-        direct.namespace_id = Some(docs.namespace_id().to_string());
-        change(&mut direct);
-        let disco = MemoryLookup::new();
-        start_node(tmp, identity, &disco, direct, Some(self.coord_sk), false).await
+        self.coord.restart(Some(self.coord_sk), change).await
+    }
+
+    /// Starts a node admitted on bob's address after him, up to the point
+    /// where it knows that it was left out.
+    async fn start_node_on_bobs_address(&self) -> NodeFixture {
+        let identity = AgentIdentity::generate();
+        let mut entry = self.member_on_bobs_address();
+        entry.endpoint_id = identity.endpoint_id_hex();
+        let admission = self.coord.docs.publish_admission(entry).await.unwrap();
+        self.coord.docs.rebuild_from_doc().await.unwrap();
+        let state = joined_state(
+            &self.coord.self_id,
+            &self.genesis.coordinator_verifying_key,
+            "second",
+            &admission,
+        );
+        let node = spawn_node(identity, &self.disco, state, None, false).await;
+        let mut members = vec![
+            self.coord.self_id.clone(),
+            self.alice.endpoint_id.clone(),
+            self.bob.endpoint_id.clone(),
+        ];
+        members.sort();
+        wait_until("the other members", || member_ids(&node) == members).await;
+        node
+    }
+
+    /// Joins after bob, so he keeps the address.
+    fn member_on_bobs_address(&self) -> MembershipEntry {
+        let mut second = member_at(&self.genesis, "second", 2);
+        assert_eq!(second.ipv4, self.bob.ipv4);
+        second.joined_at = self.bob.joined_at + SignedDuration::from_secs(1);
+        second
     }
 }
 
@@ -1380,11 +1424,8 @@ async fn records_left_behind_by_a_removal_do_not_crowd_out_hostile_entries() {
     assert!(!warnings.mentioning("key=revocations/x").is_empty());
 }
 
-/// Admits another member on bob's address, who joined after him.
 async fn admit_on_bobs_address(net: &SharedDocument) -> String {
-    let mut second = member_at(&net.genesis, "second", 2);
-    assert_eq!(second.ipv4, net.bob.ipv4);
-    second.joined_at = net.bob.joined_at + SignedDuration::from_secs(1);
+    let second = net.member_on_bobs_address();
     net.coord.docs.admit_peer(&second).await.unwrap();
     second.endpoint_id
 }
@@ -1505,4 +1546,149 @@ async fn a_removal_after_an_address_clash_reaches_the_other_nodes() {
     for node in [alice, second, coord] {
         node.shutdown().await;
     }
+}
+
+#[tokio::test]
+async fn a_removal_keeps_a_left_out_member_admitted() {
+    let net = SharedDocument::new().await;
+    let docs = &net.coord.docs;
+    let second = admit_on_bobs_address(&net).await;
+    docs.rebuild_from_doc().await.unwrap();
+
+    docs.kick_peer(&net.alice.endpoint_id).await.unwrap();
+    docs.rebuild_from_doc().await.unwrap();
+    let mut expected = vec![net.coord.self_id.clone(), net.bob.endpoint_id.clone()];
+    expected.sort();
+    assert_eq!(member_ids(&net.coord), expected);
+
+    // Nobody else holds the address any more.
+    docs.kick_peer(&net.bob.endpoint_id).await.unwrap();
+    docs.rebuild_from_doc().await.unwrap();
+    let mut expected = vec![net.coord.self_id.clone(), second.clone()];
+    expected.sort();
+    assert_eq!(member_ids(&net.coord), expected);
+
+    docs.kick_peer(&second).await.unwrap();
+    docs.rebuild_from_doc().await.unwrap();
+    assert_eq!(
+        member_ids(&net.coord),
+        std::slice::from_ref(&net.coord.self_id)
+    );
+}
+
+#[tokio::test]
+async fn a_left_out_member_can_be_removed() {
+    let net = SharedDocument::new().await;
+    let docs = &net.coord.docs;
+    let before = member_ids(&net.coord);
+    let second = admit_on_bobs_address(&net).await;
+    docs.rebuild_from_doc().await.unwrap();
+
+    docs.kick_peer(&second).await.unwrap();
+    docs.rebuild_from_doc().await.unwrap();
+    assert_eq!(member_ids(&net.coord), before);
+    assert_eq!(docs.revoked_snapshot(), HashSet::from([second.clone()]));
+
+    docs.kick_peer(&net.bob.endpoint_id).await.unwrap();
+    docs.rebuild_from_doc().await.unwrap();
+    assert!(!member_ids(&net.coord).contains(&second));
+}
+
+#[tokio::test]
+async fn a_left_out_node_adopts_its_grant_after_a_removal() {
+    let net = SharedDocument::new().await;
+    let second = net.start_node_on_bobs_address().await;
+
+    net.coord
+        .docs
+        .kick_peer(&net.alice.endpoint_id)
+        .await
+        .unwrap();
+
+    // Without it, no other node would let this one back in after a restart.
+    wait_until("the re-issued grant", || {
+        second
+            .docs
+            .current_grant()
+            .is_some_and(|grant| grant.network_epoch == 1)
+    })
+    .await;
+    second.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_left_out_node_does_not_publish_its_record_again_when_it_restarts() {
+    async fn own_entry_written_at(node: &NodeFixture) -> Option<u64> {
+        let docs = node.docs.docs_protocol();
+        let doc = docs.open(node.docs.namespace_id()).await.unwrap().unwrap();
+        let own = Query::author(docs.author_default().await.unwrap())
+            .key_exact(format!("peers/{}/record", node.self_id));
+        doc.get_one(own)
+            .await
+            .unwrap()
+            .map(|entry| entry.timestamp())
+    }
+    let net = SharedDocument::new().await;
+    let second = net.start_node_on_bobs_address().await;
+    let before = own_entry_written_at(&second).await;
+    let members = member_ids(&second);
+
+    let restarted = second.restart(None, |_| {}).await;
+
+    assert_eq!(own_entry_written_at(&restarted).await, before);
+    assert_eq!(member_ids(&restarted), members);
+    restarted.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_damaged_record_of_a_left_out_member_still_counts() {
+    let net = SharedDocument::new().await;
+    let docs = &net.coord.docs;
+    let before = member_ids(&net.coord);
+    let second = net.member_on_bobs_address();
+    let (_, record) = sign_self_record(
+        &net.coord_sk,
+        net.genesis.network_id,
+        &second.endpoint_id,
+        &second.hostname,
+        second.ipv4,
+        false,
+        &hex::encode([0x5Au8; 32]),
+    );
+    // Spaces after the JSON push the content into a data file.
+    let mut content = serde_json::to_vec(&record).unwrap();
+    content.resize(content.len() + 20 * 1024, b' ');
+    let key = format!("peers/{}/record", second.endpoint_id);
+    let hash = net
+        .doc
+        .set_bytes(net.member_author, key, content)
+        .await
+        .unwrap();
+    docs.rebuild_from_doc().await.unwrap();
+    assert_eq!(member_ids(&net.coord), before);
+    damage_blob(&net.coord, hash);
+    assert!(net.coord.blobs.get_bytes(hash).await.is_err());
+    docs.rebuild_from_doc().await.unwrap();
+    assert_eq!(member_ids(&net.coord), before);
+
+    let removal = Revocation {
+        endpoint_id: net.bob.endpoint_id.clone(),
+        network_epoch: 1,
+        reason: "kicked".into(),
+        sig: String::new(),
+    };
+    let removal = sign_revocation(&net.coord_sk, removal).unwrap();
+    net.doc
+        .set_bytes(
+            net.member_author,
+            format!("revocations/{}", net.bob.endpoint_id),
+            serde_json::to_vec(&removal).unwrap(),
+        )
+        .await
+        .unwrap();
+    docs.rebuild_from_doc().await.unwrap();
+
+    let members = member_ids(&net.coord);
+    assert!(!members.contains(&net.bob.endpoint_id));
+    assert!(members.contains(&second.endpoint_id));
 }
