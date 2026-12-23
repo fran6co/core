@@ -144,3 +144,46 @@ async fn run(cfg: SpawnConfig, daemon: ServiceDaemon) -> anyhow::Result<()> {
     let _ = daemon.shutdown();
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use iroh::Endpoint;
+    use iroh::endpoint::presets;
+    use mdns_sd::{DaemonStatus, IfKind};
+
+    use super::*;
+
+    #[tokio::test]
+    async fn the_mdns_daemon_does_not_outlive_the_relay() {
+        let endpoint = Endpoint::bind(presets::Minimal).await.unwrap();
+        let daemon = ServiceDaemon::new().unwrap();
+        // Nothing of this test reaches the LAN.
+        daemon.disable_interface(IfKind::All).unwrap();
+        let config = SpawnConfig {
+            gossip: Gossip::builder().spawn(endpoint.clone()),
+            topic_hex: hex::encode([1; 32]),
+            bootstrap: vec![],
+            mesh_ip: Ipv4Addr::LOCALHOST,
+            endpoint_id: endpoint.id().to_string(),
+            routes: RoutingTable::new(),
+        };
+        let relay = tokio::spawn(run(config, daemon.clone()));
+        tokio::task::yield_now().await;
+
+        relay.abort();
+        relay.await.unwrap_err();
+
+        let is_down = async {
+            loop {
+                let status = daemon.status().map(|status| status.recv());
+                if !matches!(status, Ok(Ok(DaemonStatus::Running))) {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        };
+        let is_down = tokio::time::timeout(Duration::from_secs(10), is_down).await;
+        is_down.expect("the mDNS daemon still runs");
+        endpoint.close().await;
+    }
+}

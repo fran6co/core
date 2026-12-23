@@ -496,3 +496,49 @@ fn parse_http_path(buf: &[u8]) -> Option<String> {
     let target = parts.next()?;
     Some(target.split('?').next().unwrap_or(target).to_string())
 }
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use tokio::io::AsyncReadExt;
+    use tokio::net::TcpListener;
+
+    use super::*;
+    use crate::stream::TUNNEL_STREAM_ALPN;
+
+    #[tokio::test]
+    async fn an_inspected_connection_does_not_outlive_the_tunnels_of_a_node() {
+        let endpoint = iroh::Endpoint::builder(iroh::endpoint::presets::Minimal);
+        let pool = ConnPool::new(endpoint.bind().await.unwrap(), TUNNEL_STREAM_ALPN);
+        let tunnels = TunnelManager::new(pool);
+        let mesh_ip = Ipv4Addr::new(127, 0, 0, 3);
+        let app = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let port = app.local_addr().unwrap().port();
+        let inspector = TcpListener::bind((mesh_ip, 0)).await.unwrap();
+        let inspector_addr = inspector.local_addr().unwrap();
+        drop(inspector);
+        tunnels
+            .start_local_inspect(port, Some(&inspector_addr.to_string()), mesh_ip)
+            .await
+            .unwrap();
+        let mut client = TcpStream::connect((mesh_ip, port)).await.unwrap();
+        let _served = app.accept().await.unwrap();
+        let mut viewer = TcpStream::connect(inspector_addr).await.unwrap();
+        viewer
+            .write_all(b"GET /api/requests HTTP/1.1\r\nHost: inspector\r\n\r\n")
+            .await
+            .unwrap();
+        viewer.read_exact(&mut [0; 4]).await.unwrap();
+
+        tunnels.shutdown().await;
+
+        TcpListener::bind((mesh_ip, port)).await.unwrap();
+        TcpListener::bind(inspector_addr).await.unwrap();
+        let mut rest = Vec::new();
+        let ended = async {
+            client.read_to_end(&mut rest).await.ok();
+            viewer.read_to_end(&mut rest).await.ok();
+        };
+        let ended = tokio::time::timeout(Duration::from_secs(10), ended).await;
+        ended.expect("a connection is still served");
+    }
+}

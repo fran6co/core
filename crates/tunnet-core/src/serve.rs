@@ -805,4 +805,51 @@ mod tests {
 
         mgr.stop(port).await.unwrap();
     }
+
+    /// Reads until the server ends the connection.
+    async fn is_ended(mut client: tokio::net::TcpStream) -> bool {
+        use tokio::io::AsyncReadExt;
+        let mut rest = Vec::new();
+        let read = client.read_to_end(&mut rest);
+        tokio::time::timeout(std::time::Duration::from_secs(10), read)
+            .await
+            .is_ok()
+    }
+
+    #[tokio::test]
+    async fn a_connection_does_not_outlive_the_serves_of_a_node() {
+        let app = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let mesh = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let port = mesh.local_addr().unwrap().port();
+        drop(mesh);
+        let routes = routes_with(&[peer_entry(&"aa".repeat(32), "127.0.0.1")]);
+        let manager = ServeManager::new(Ipv4Addr::LOCALHOST, routes);
+        let acl = ServeAcl {
+            access_mode: "all_peers".into(),
+            ..Default::default()
+        };
+        let target = Some(app.local_addr().unwrap());
+        manager
+            .start(
+                "app".into(),
+                port,
+                "tcp",
+                "host",
+                None,
+                None,
+                acl,
+                target,
+                false,
+            )
+            .await
+            .unwrap();
+        let client = tokio::net::TcpStream::connect((Ipv4Addr::LOCALHOST, port))
+            .await
+            .unwrap();
+        let _served = app.accept().await.unwrap();
+
+        manager.shutdown().await;
+
+        assert!(is_ended(client).await, "the connection is still served");
+    }
 }

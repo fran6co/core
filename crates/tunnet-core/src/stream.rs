@@ -184,3 +184,51 @@ where
     b?;
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use iroh::Endpoint;
+    use iroh::endpoint::presets;
+    use iroh::protocol::Router;
+    use tokio::sync::mpsc;
+
+    use super::*;
+
+    /// As one that waits for a machine on the LAN, which says nothing.
+    #[tokio::test]
+    async fn a_stream_does_not_outlive_the_router() {
+        let (started, mut streams) = mpsc::channel(1);
+        let (held, mut released) = mpsc::channel::<()>(1);
+        let handler: StreamHandler = Arc::new(move |_stream| {
+            let (started, held) = (started.clone(), held.clone());
+            Box::pin(async move {
+                let _held = held;
+                started.send(()).await.unwrap();
+                std::future::pending().await
+            })
+        });
+        let node = Endpoint::bind(presets::Minimal).await.unwrap();
+        let address = node.addr();
+        let router = Router::builder(node)
+            .accept(TUNNEL_STREAM_ALPN, StreamProtocolHandler::new(handler))
+            .spawn();
+        let client = Endpoint::bind(presets::Minimal).await.unwrap();
+        let connection = client.connect(address, TUNNEL_STREAM_ALPN).await.unwrap();
+        let (mut send, _recv) = connection.open_bi().await.unwrap();
+        let header = StreamHeader {
+            dst_port: 80,
+            host: "machine".into(),
+        };
+        header.write_to(&mut send).await.unwrap();
+        streams.recv().await.unwrap();
+
+        router.shutdown().await.unwrap();
+        drop(router);
+
+        let released = tokio::time::timeout(Duration::from_secs(10), released.recv()).await;
+        assert_eq!(released.expect("the stream is still served"), None);
+        client.close().await;
+    }
+}
