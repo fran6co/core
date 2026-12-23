@@ -37,6 +37,7 @@ mod disk;
 #[cfg(unix)]
 mod half_imported;
 mod inbox;
+mod partial;
 mod received_name;
 mod reports;
 mod upload;
@@ -44,6 +45,7 @@ mod upload;
 #[cfg(unix)]
 pub(crate) use half_imported::remove_half_imported_files;
 pub use inbox::{InboxError, InboxPolicy, ProcessRights};
+use partial::Partial;
 pub use received_name::UnsafeName;
 use received_name::{NameRules, check_received_name, shortened};
 use reports::Reports;
@@ -360,6 +362,18 @@ impl SendManager {
             .transfers
             .lock()
             .insert(record.transfer_id.clone(), record);
+    }
+
+    /// Files an offer, unless its id belongs to a transfer that has not ended:
+    /// the sender chose the id.
+    fn register_offer(&self, record: TransferRecord) -> bool {
+        let mut transfers = self.inner.transfers.lock();
+        let id = &record.transfer_id;
+        if transfers.get(id).is_some_and(|t| !t.status.is_final()) {
+            return false;
+        }
+        transfers.insert(id.clone(), record);
+        true
     }
 
     fn start_transferring(&self, id: &str) {
@@ -696,7 +710,11 @@ impl SendManager {
             started_at: jiff::Timestamp::now(),
             completed_at: None,
         };
-        self.upsert(record);
+        if !self.register_offer(record) {
+            let reason = "a transfer with this id is still in progress";
+            deliver(send, refusal(offer.transfer_id, reason.into())).await;
+            return;
+        }
         self.emit_local(LocalEvent::TransferCreated {
             id: offer.transfer_id.clone(),
         });
@@ -1013,13 +1031,9 @@ impl SendManager {
             self.inner.inbox_policy.create_dir(dir)
         })
         .with_context(|| format!("create {:?} in {}", shortened(safe_name), inbox.display()))?;
-        if let Err(e) = self.write_collection(collection, &dest_dir).await {
-            if let Err(e) = std::fs::remove_dir_all(&dest_dir) {
-                tracing::warn!(?e, dir = %dest_dir.display(), "remove partial transfer");
-            }
-            return Err(e);
-        }
-        Ok(dest_dir)
+        let partial = Partial::directory(dest_dir);
+        self.write_collection(collection, partial.path()).await?;
+        Ok(partial.keep())
     }
 
     async fn save_blob(
@@ -1032,13 +1046,9 @@ impl SendManager {
             self.inner.inbox_policy.create_file(file)
         })
         .with_context(|| format!("create {:?} in {}", shortened(safe_name), inbox.display()))?;
-        if let Err(e) = self.write_blob(hash, file).await {
-            if let Err(e) = std::fs::remove_file(&target) {
-                tracing::warn!(?e, file = %target.display(), "remove partial transfer");
-            }
-            return Err(e);
-        }
-        Ok(target)
+        let partial = Partial::file(target);
+        self.write_blob(hash, file).await?;
+        Ok(partial.keep())
     }
 
     async fn write_collection(
