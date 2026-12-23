@@ -77,14 +77,14 @@ impl ContentRequests {
         });
     }
 
-    /// Takes the requests that are due and may start next to those `under_way`.
+    /// Takes the requests due at `now` that may start next to those `under_way`.
     /// The coordinator always may, so that no other peer can hold it up.
     fn take_due(
         &self,
+        now: Instant,
         under_way: &HashSet<EndpointId>,
         coordinator: Option<EndpointId>,
     ) -> Vec<(EndpointId, Request)> {
-        let now = Instant::now();
         let mut free = MAX_PEERS_AT_ONCE.saturating_sub(under_way.len());
         self.waiting
             .lock()
@@ -102,9 +102,8 @@ impl ContentRequests {
             .collect()
     }
 
-    /// When the next request that waits only for its time is due.
-    fn next_due(&self) -> Option<Instant> {
-        let now = Instant::now();
+    /// When the first request that is not due at `now` will be.
+    fn next_due(&self, now: Instant) -> Option<Instant> {
         let waiting = self.waiting.lock();
         waiting
             .values()
@@ -116,7 +115,8 @@ impl ContentRequests {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Answer {
-    /// The peer gave, or said it does not have, everything it was asked for.
+    /// The peer gave everything it was asked for, or let it be known that it
+    /// will not. A failure from the coordinator is no such answer.
     Complete,
     Interrupted,
 }
@@ -138,13 +138,16 @@ pub(super) async fn fetch_missing_content(endpoint: Endpoint, docs: WeakDocsMemb
     let mut under_way = HashSet::new();
     let mut asking = FuturesUnordered::new();
     loop {
-        for (peer, request) in requests.take_due(&under_way, coordinator) {
+        // One reading for both, so that no request falls between them.
+        let now = Instant::now();
+        for (peer, request) in requests.take_due(now, &under_way, coordinator) {
             under_way.insert(peer);
-            let answer = ask_peer(&endpoint, &docs, peer, &requests.fetched);
+            let from_coordinator = Some(peer) == coordinator;
+            let answer = ask_peer(&endpoint, &docs, peer, from_coordinator, &requests.fetched);
             asking.push(answer.map(move |answer| (peer, request.retry_after, answer)));
         }
         let next_due = async {
-            match requests.next_due() {
+            match requests.next_due(now) {
                 Some(at) => tokio::time::sleep_until(at.into()).await,
                 None => std::future::pending().await,
             }
@@ -174,6 +177,7 @@ async fn ask_peer(
     endpoint: &Endpoint,
     docs: &WeakDocsMembership,
     peer: EndpointId,
+    from_coordinator: bool,
     fetched: &Notify,
 ) -> anyhow::Result<Answer> {
     let Some(docs) = docs.upgrade() else {
@@ -199,7 +203,7 @@ async fn ask_peer(
     let ask_for_all = async {
         let mut answers = std::pin::pin!(
             futures_util::stream::iter(missing)
-                .map(|hash| ask_for(&conn, hash, &blobs, fetched))
+                .map(|hash| ask_for(&conn, hash, from_coordinator, &blobs, fetched))
                 .buffer_unordered(MAX_DOWNLOADS_PER_PEER)
         );
         let mut all = Answer::Complete;
@@ -221,16 +225,22 @@ async fn ask_peer(
 async fn ask_for(
     conn: &Connection,
     hash: Hash,
+    from_coordinator: bool,
     blobs: &FsStore,
     fetched: &Notify,
 ) -> anyhow::Result<Answer> {
     let content = match tokio::time::timeout(DOWNLOAD_LIMIT, download(conn, hash)).await {
-        Ok(Ok(content)) => content,
+        Ok(Ok(Some(content))) => content,
+        // Too large to be genuine, so nobody is asked for it again.
+        Ok(Ok(None)) => return Ok(Answer::Complete),
         Ok(Err(error)) => {
             tracing::debug!(%hash, %error, peer = %conn.remote_id(), "membership content not given");
-            return Ok(match conn.close_reason() {
-                Some(_) => Answer::Interrupted,
-                None => Answer::Complete,
+            // iroh-blobs fails a request in the same way when it is busy as
+            // when it lacks the content, and the coordinator should have it.
+            return Ok(if from_coordinator || conn.close_reason().is_some() {
+                Answer::Interrupted
+            } else {
+                Answer::Complete
             });
         }
         Err(_) => return Ok(Answer::Interrupted),
@@ -243,18 +253,20 @@ async fn ask_for(
     Ok(Answer::Complete)
 }
 
-/// Downloads content of at most [`MAX_CONTENT_LEN`] bytes. The peer states the
+/// Downloads content, unless it is above [`MAX_CONTENT_LEN`]. The peer states the
 /// size first, and what follows is checked against the hash for that size, so
 /// it cannot send more.
-async fn download(conn: &Connection, hash: Hash) -> anyhow::Result<Vec<u8>> {
+async fn download(conn: &Connection, hash: Hash) -> anyhow::Result<Option<Vec<u8>>> {
     let request = fsm::start(conn.clone(), GetRequest::blob(hash), Default::default());
     let ConnectedNext::StartRoot(start) = request.next().await?.next().await? else {
         anyhow::bail!("the request covers no content");
     };
     let (content, size) = start.next().next().await?;
-    anyhow::ensure!(size <= MAX_CONTENT_LEN, "{size} bytes is above the limit");
+    if size > MAX_CONTENT_LEN {
+        return Ok(None);
+    }
     let (_, content) = content.concatenate_into_vec().await?;
-    Ok(content)
+    Ok(Some(content))
 }
 
 #[cfg(test)]
@@ -292,9 +304,11 @@ mod tests {
             .await
             .unwrap();
 
-        assert_eq!(download(&conn, largest).await.unwrap(), vec![1; limit]);
-        let refused = download(&conn, larger).await.unwrap_err();
-        assert!(refused.to_string().contains("above the limit"), "{refused}");
+        assert_eq!(
+            download(&conn, largest).await.unwrap(),
+            Some(vec![1; limit])
+        );
+        assert_eq!(download(&conn, larger).await.unwrap(), None);
         assert!(download(&conn, Hash::new("nobody has it")).await.is_err());
         assert!(conn.close_reason().is_none());
         router.shutdown().await.unwrap();
@@ -309,7 +323,12 @@ mod tests {
         for peer in &others {
             requests.ask(*peer);
         }
-        assert!(requests.take_due(&HashSet::new(), None).is_empty(), "grace");
+        assert!(
+            requests
+                .take_due(Instant::now(), &HashSet::new(), None)
+                .is_empty(),
+            "grace"
+        );
         let due_now = || {
             for request in requests.waiting.lock().values_mut() {
                 request.at = Instant::now();
@@ -317,7 +336,7 @@ mod tests {
         };
         due_now();
         let under_way: HashSet<EndpointId> = requests
-            .take_due(&HashSet::new(), Some(coordinator))
+            .take_due(Instant::now(), &HashSet::new(), Some(coordinator))
             .into_iter()
             .map(|(peer, _)| peer)
             .collect();
@@ -325,9 +344,23 @@ mod tests {
 
         requests.ask(coordinator);
         due_now();
-        let due = requests.take_due(&under_way, Some(coordinator));
+        let due = requests.take_due(Instant::now(), &under_way, Some(coordinator));
         assert_eq!(due.len(), 1);
         assert_eq!(due[0].0, coordinator);
+    }
+
+    #[test]
+    fn a_request_is_either_due_or_waited_for() {
+        let peer = iroh::SecretKey::generate().public();
+        let requests = ContentRequests::default();
+        requests.ask(peer);
+        let at = requests.waiting.lock()[&peer].at;
+        let just_before = at - Duration::from_nanos(1);
+        let none = HashSet::new();
+        assert!(requests.take_due(just_before, &none, None).is_empty());
+        assert_eq!(requests.next_due(just_before), Some(at));
+        assert_eq!(requests.next_due(at), None);
+        assert_eq!(requests.take_due(at, &none, None).len(), 1);
     }
 
     #[test]
@@ -344,6 +377,6 @@ mod tests {
         // A new sync does not wait for the retry.
         requests.retry(peer, wait);
         requests.ask(peer);
-        assert!(requests.next_due().unwrap() <= Instant::now() + GRACE);
+        assert!(requests.next_due(Instant::now()).unwrap() <= Instant::now() + GRACE);
     }
 }
