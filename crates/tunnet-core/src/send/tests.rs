@@ -137,6 +137,25 @@ impl Node {
         }
     }
 
+    /// Makes an offer as a peer that skips this crate's sending side would, and
+    /// returns the final answer to it.
+    async fn offer(&self, peer: &Self, offer: TransferOffer) -> TransferDone {
+        let peer = peer.mgr.inner.self_endpoint_id.parse().unwrap();
+        let conn = self.mgr.inner.pool.get_alpn(peer, SEND_ALPN).await.unwrap();
+        let (mut send, mut recv) = conn.open_bi().await.unwrap();
+        write_wire(&mut send, &SendWireMsg::Offer(offer))
+            .await
+            .unwrap();
+        match read_wire(&mut recv).await.unwrap() {
+            SendWireMsg::Decision(decision) => assert!(decision.accepted),
+            other => panic!("expected a decision, got {other:?}"),
+        }
+        match read_wire(&mut recv).await.expect("a final answer") {
+            SendWireMsg::Done(done) => done,
+            other => panic!("expected the final answer, got {other:?}"),
+        }
+    }
+
     /// Everything under `area`, with file contents, except `area/inbox` itself.
     fn received(&self) -> Vec<(String, Option<String>)> {
         fn walk(root: &Path, dir: &Path, found: &mut Vec<(String, Option<String>)>) {
@@ -335,5 +354,87 @@ async fn an_ordinary_directory_arrives_intact() {
             file("inbox/photos/NUL", "a device on Windows only"),
             file("inbox/photos/top.txt", "top"),
         ]
+    );
+}
+
+#[tokio::test]
+async fn a_saved_transfer_is_completed_on_both_sides() {
+    let (sender, receiver) = Node::spawn_pair().await;
+    let source = sender.tmp.path().join("photo.jpg");
+    std::fs::write(&source, "pixels").unwrap();
+
+    sender
+        .mgr
+        .send_file(&source, "receiver", None)
+        .await
+        .unwrap();
+
+    let received = receiver.finished_transfer().await;
+    assert_eq!(received.status, TransferStatus::Completed, "{received:?}");
+    let sent = sender.finished_transfer().await;
+    assert_eq!(sent.status, TransferStatus::Completed, "{sent:?}");
+    assert_eq!(receiver.received(), [file("inbox/photo.jpg", "pixels")]);
+}
+
+#[tokio::test]
+async fn a_transfer_that_cannot_be_saved_is_failed_on_both_sides() {
+    let (sender, receiver) = Node::spawn_pair().await;
+    let inbox = receiver.tmp.path().join("area/inbox");
+    std::fs::remove_dir(&inbox).unwrap();
+    std::fs::write(&inbox, "in the way").unwrap();
+    let source = sender.tmp.path().join("photo.jpg");
+    std::fs::write(&source, "pixels").unwrap();
+
+    sender
+        .mgr
+        .send_file(&source, "receiver", None)
+        .await
+        .unwrap();
+
+    let received = receiver.finished_transfer().await;
+    assert_eq!(received.status, TransferStatus::Failed);
+    let reason = received.error.expect("a reason");
+    assert!(
+        reason.starts_with("could not save the transfer: "),
+        "{reason}"
+    );
+    let sent = sender.finished_transfer().await;
+    assert_eq!(sent.status, TransferStatus::Failed);
+    assert_eq!(sent.error.as_deref(), Some("could not save the transfer"));
+}
+
+#[tokio::test]
+async fn an_unsafe_name_fails_the_transfer_on_both_sides() {
+    let (sender, receiver) = Node::spawn_pair().await;
+    let (offer, _) = sender
+        .directory_offer(&[("good.txt", "good"), ("../../x", "bad")])
+        .await;
+
+    let done = sender.offer(&receiver, offer).await;
+
+    let reason = r#"unsafe file name "../../x": it has a `.` or `..` component"#;
+    assert_eq!(done.status, "failed");
+    assert_eq!(done.error.as_deref(), Some(reason));
+    let received = receiver.finished_transfer().await;
+    assert_eq!(received.status, TransferStatus::Failed);
+    assert_eq!(received.error.as_deref(), Some(reason));
+    assert_eq!(receiver.received(), []);
+}
+
+#[tokio::test]
+async fn an_accepted_offer_with_an_invalid_hash_is_failed_on_both_sides() {
+    let (sender, receiver) = Node::spawn_pair().await;
+    let (mut offer, _) = sender.directory_offer(&[]).await;
+    offer.hash = "not a hash".into();
+
+    let done = sender.offer(&receiver, offer).await;
+
+    assert_eq!(done.status, "failed");
+    assert_eq!(done.error.as_deref(), Some("the offer has an invalid hash"));
+    let received = receiver.finished_transfer().await;
+    assert_eq!(received.status, TransferStatus::Failed);
+    assert_eq!(
+        received.error.as_deref(),
+        Some("the offer has an invalid hash")
     );
 }
