@@ -55,6 +55,8 @@ impl<'a> EntryKey<'a> {
 pub(super) enum EntryRejection {
     #[error("unrecognized key")]
     UnrecognizedKey,
+    #[error("content is above the size limit")]
+    Oversized,
     #[error("content does not parse")]
     Malformed,
     #[error("names another endpoint than its key")]

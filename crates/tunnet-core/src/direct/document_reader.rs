@@ -5,6 +5,7 @@ use std::time::{Duration, Instant};
 use anyhow::Context;
 use bytes::Bytes;
 use futures_util::StreamExt;
+use iroh_blobs::api::blobs::BlobStatus;
 use iroh_blobs::store::fs::FsStore;
 use iroh_docs::api::Doc;
 use iroh_docs::store::Query;
@@ -12,6 +13,14 @@ use iroh_docs::sync::Entry;
 use parking_lot::Mutex;
 
 use super::effective_membership::EntryRejection;
+
+/// Largest content of one entry that a node publishes or reads.
+pub(super) const MAX_CONTENT_LEN: u64 = 256 * 1024;
+
+enum Content {
+    Loaded(Bytes),
+    Oversized,
+}
 
 pub(super) struct DocumentReader {
     doc: Doc,
@@ -47,7 +56,8 @@ impl DocumentReader {
             let entry = entry.context("read membership document entry")?;
             let outcome = match select(entry.key()) {
                 Ok(true) => match self.content(&entry).await? {
-                    Some(content) => visit(entry.key(), &content),
+                    Some(Content::Loaded(content)) => visit(entry.key(), &content),
+                    Some(Content::Oversized) => Err(EntryRejection::Oversized),
                     None => continue,
                 },
                 Ok(false) => continue,
@@ -74,12 +84,28 @@ impl DocumentReader {
         .await
     }
 
-    async fn content(&self, entry: &Entry) -> anyhow::Result<Option<Bytes>> {
+    /// `None` while the content has not fully arrived; the docs event for its
+    /// arrival triggers another read. The length claimed by the entry is its
+    /// writer's choice, so only the size known to the blob store counts.
+    async fn content(&self, entry: &Entry) -> anyhow::Result<Option<Content>> {
         let hash = entry.content_hash();
-        match self.blobs.get_bytes(hash).await {
-            Ok(content) => Ok(Some(content)),
-            Err(error) => {
-                tracing::warn!(%hash, %error, "skipping unread membership entry");
+        let status = self
+            .blobs
+            .status(hash)
+            .await
+            .context("query membership entry content")?;
+        match status {
+            BlobStatus::Complete { size } if size > MAX_CONTENT_LEN => Ok(Some(Content::Oversized)),
+            BlobStatus::Complete { .. } => {
+                let content = self
+                    .blobs
+                    .get_bytes(hash)
+                    .await
+                    .context("read membership entry content")?;
+                Ok(Some(Content::Loaded(content)))
+            }
+            BlobStatus::NotFound | BlobStatus::Partial { .. } => {
+                tracing::debug!(%hash, "membership entry content has not arrived yet");
                 Ok(None)
             }
         }
