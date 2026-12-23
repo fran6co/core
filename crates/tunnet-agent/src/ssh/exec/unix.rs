@@ -367,6 +367,17 @@ mod tests {
         (size.ws_col, size.ws_row)
     }
 
+    /// It would keep its own terminal from hanging up, and could read others'.
+    #[test]
+    fn a_child_gets_no_open_terminal_but_its_stdio() {
+        let (master, slave) = open_pty(80, 24).unwrap();
+        for end in [master.as_raw_fd(), slave.as_raw_fd()] {
+            let is_open = format!("test -e /dev/fd/{end}");
+            let child = Command::new("/bin/sh").arg("-c").arg(is_open).status();
+            assert!(!child.unwrap().success(), "the child has {end}");
+        }
+    }
+
     #[test]
     fn resize_survives_dropping_the_writer_master() {
         let (master, slave) = open_pty(80, 24).unwrap();
