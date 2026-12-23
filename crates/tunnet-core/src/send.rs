@@ -44,7 +44,7 @@ mod upload;
 pub(crate) use half_imported::remove_half_imported_files;
 pub use inbox::{InboxError, InboxPolicy, ProcessRights};
 pub use received_name::UnsafeName;
-use received_name::{NameRules, check_received_name};
+use received_name::{NameRules, check_received_name, shortened};
 use upload::StagedUpload;
 pub use upload::{UploadArea, UploadError};
 
@@ -586,7 +586,7 @@ impl SendManager {
         write_wire(&mut send, &SendWireMsg::Offer(offer)).await?;
         let decision = match read_wire(&mut recv).await? {
             SendWireMsg::Decision(d) => d,
-            other => bail!("expected Decision, got {other:?}"),
+            _ => bail!("the receiver did not answer with a decision"),
         };
         if !decision.accepted {
             self.update_status(
@@ -643,7 +643,7 @@ impl SendManager {
                     .await;
                 }
             }
-            Ok(other) => bail!("expected Done, got {other:?}"),
+            Ok(_) => bail!("the receiver did not say how the transfer ended"),
             Err(e) => {
                 self.update_status(
                     &transfer_id,
@@ -679,8 +679,8 @@ impl SendManager {
         };
         let offer = match read_wire(&mut recv).await {
             Ok(SendWireMsg::Offer(o)) => o,
-            Ok(other) => {
-                tracing::warn!(?other, "unexpected first send msg");
+            Ok(_) => {
+                tracing::warn!("the first message of a sender was not an offer");
                 return;
             }
             Err(e) => {
@@ -1089,7 +1089,7 @@ impl SendManager {
         let (dest_dir, ()) = create_unique(&inbox.join(safe_name), |dir| {
             self.inner.inbox_policy.create_dir(dir)
         })
-        .with_context(|| format!("create {safe_name:?} in {}", inbox.display()))?;
+        .with_context(|| format!("create {:?} in {}", shortened(safe_name), inbox.display()))?;
         if let Err(e) = self.write_collection(collection, &dest_dir).await {
             if let Err(e) = std::fs::remove_dir_all(&dest_dir) {
                 tracing::warn!(?e, dir = %dest_dir.display(), "remove partial transfer");
@@ -1108,7 +1108,7 @@ impl SendManager {
         let (target, file) = create_unique(&inbox.join(safe_name), |file| {
             self.inner.inbox_policy.create_file(file)
         })
-        .with_context(|| format!("create {safe_name:?} in {}", inbox.display()))?;
+        .with_context(|| format!("create {:?} in {}", shortened(safe_name), inbox.display()))?;
         if let Err(e) = self.write_blob(hash, file).await {
             if let Err(e) = std::fs::remove_file(&target) {
                 tracing::warn!(?e, file = %target.display(), "remove partial transfer");
@@ -1131,15 +1131,17 @@ impl SendManager {
                 dir.push(parent);
                 match policy.create_dir(&dir) {
                     Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
-                    created => created.with_context(|| format!("create {}", dir.display()))?,
+                    created => {
+                        created.with_context(|| format!("create {:?}", shortened(parents)))?
+                    }
                 }
             }
             let file = policy
                 .create_file(&dir.join(file_name))
-                .with_context(|| format!("create {name:?}"))?;
+                .with_context(|| format!("create {:?}", shortened(name)))?;
             self.write_blob(*hash, file)
                 .await
-                .with_context(|| format!("write {name:?}"))?;
+                .with_context(|| format!("write {:?}", shortened(name)))?;
         }
         Ok(())
     }
@@ -1414,7 +1416,7 @@ fn sanitize_file_name(name: &str) -> String {
 
 fn ensure_safe_name(name: &str) -> Result<(), ReceiveError> {
     check_received_name(name, NameRules::LOCAL).map_err(|reason| ReceiveError::UnsafeName {
-        name: name.to_string(),
+        name: shortened(name),
         reason,
     })
 }
