@@ -424,11 +424,14 @@ mod tests {
     use iroh::endpoint::{Connection, Incoming, presets};
     use rstest::rstest;
     use serde_json::{Value, json};
+    use tunnet_common::local_api::permissions::SEND;
     use tunnet_common::local_api::{ApiError, ApiErrorCode, OkResponse};
 
     use super::*;
     use crate::local_api::auth::PeerIdentity;
-    use crate::local_api::test_support::{ApiFixture, ApiRouter, body_text, json_request};
+    use crate::local_api::test_support::{
+        ApiFixture, ApiRouter, body_text, expect_denied, json_request,
+    };
 
     /// Someone the node can reach, who watches who dials them on [`CONNECT_ALPN`].
     struct Contact {
@@ -627,6 +630,19 @@ mod tests {
         let done: OkResponse = serde_json::from_str(&body_text(response).await).unwrap();
         let expected = format!("{outcome}{}", contact.contact_id());
         assert!(done.message.starts_with(&expected), "{}", done.message);
+    }
+
+    #[tokio::test]
+    async fn asking_to_connect_is_refused_to_a_caller_without_the_right_to_send() {
+        let api = ApiFixture::new().await;
+        let contact = Contact::reachable_from(&api).await;
+        api.admit(contact.endpoint.id(), api.address(1)).await;
+
+        let request = ask_to_connect(&api, PeerIdentity::Unverified, &contact);
+        let (response, received) = contact.watch("accepted", request).await;
+
+        expect_denied(response, SEND).await;
+        assert_eq!(received, []);
     }
 
     #[tokio::test]
