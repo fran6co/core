@@ -1,6 +1,6 @@
 # TunnetKit (iOS)
 
-> **Status: groundwork, not yet run on a device.** CI builds the XCFramework and runs the unit tests in the iOS Simulator. Signing, Network Extension and Keychain entitlements, the live packet tunnel and the extension's memory use (iOS caps packet-tunnel extensions at about 50 MB) are untested until a signed build runs on an iPhone.
+> **Status: the mesh works on a real iPhone, the VPN is not yet tested on a device.** The [mesh-only example app](Example/README.md) ran on an iPhone 13 (iOS 18.3): it joined a Direct network and pinged peers over both direct and relay paths, using about 30 MB of memory (35 MB peak while joining), SwiftUI app included. Still untested on a device: the packet tunnel, the Network Extension and shared Keychain group entitlements it needs, and the extension's memory use (iOS caps packet-tunnel extensions at about 50 MB). CI builds the XCFramework and runs the unit tests in the iOS Simulator.
 
 The iOS host for `tunnet-mobile`: a Swift package (`TunnetKit`) bundling the Rust static library as `TunnetMobileFFI.xcframework`, a Swift wrapper (`TunnetNative`), Keychain DEK sealing (`TunnetKeychain`), WireGuard-style `utun` descriptor discovery (`UtunFileDescriptor`), and a base `NEPacketTunnelProvider` subclass (`TunnetPacketTunnelProvider`). An iOS app supplies only its UI and Network Extension target wiring.
 

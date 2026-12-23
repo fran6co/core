@@ -16,6 +16,7 @@ This repository holds:
 | `tunnet-node-napi`, `packages/tunnet` | the Node.js SDK (`@tunnet/sdk` and its `tunnet` alias on npm) |
 | `tunnet-mobile` | the native library used by the mobile apps |
 | `android/` | the Android library hosting `tunnet-mobile` (VpnService, JNI, Keystore); see [android/README.md](android/README.md) |
+| `ios/` | `TunnetKit`, the Swift package hosting `tunnet-mobile` (packet tunnel provider, C ABI wrapper, Keychain), and a mesh-only example app; the VPN is not yet tested on a device, see [ios/README.md](ios/README.md) |
 | `tunnet-common`, `tunnet-client` | wire types and the Local API client |
 | `tunnet-service`, `tunnet-update` | OS service integration and self-update |
 | `tunnet-posture`, `tunnet-policy-engine`, `tunnet-policy-napi` | used by Managed mode (see below) |
@@ -72,4 +73,4 @@ cargo build --release -p tunnet-cli --no-default-features
 
 ## License
 
-Each crate declares its license in its `Cargo.toml`: MPL-2.0 for the runtime, agent, SDKs, mobile crates and the Android library, Apache-2.0 for `tunnet-common`, `tunnet-client`, `tunnet-cli`, `tunnet-policy-engine`, `tunnet-policy-napi` and the install scripts. The license texts are in [`licenses/`](licenses/). See [LICENSE](LICENSE) and [TRADEMARKS.md](TRADEMARKS.md).
+Each crate declares its license in its `Cargo.toml`: MPL-2.0 for the runtime, agent, SDKs, mobile crates, the Android library and the iOS package, Apache-2.0 for `tunnet-common`, `tunnet-client`, `tunnet-cli`, `tunnet-policy-engine`, `tunnet-policy-napi` and the install scripts. The license texts are in [`licenses/`](licenses/). See [LICENSE](LICENSE) and [TRADEMARKS.md](TRADEMARKS.md).
