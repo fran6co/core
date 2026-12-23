@@ -1344,6 +1344,27 @@ mod tests {
         assert_eq!(send_settings(&api).await, changed);
     }
 
+    #[rstest]
+    #[tokio::test]
+    async fn a_request_to_validate_a_path_is_refused(
+        #[values(ApiRouter::Mesh, ApiRouter::Bootstrap)] router: ApiRouter,
+        #[values(
+            json!({ "path": "/etc/shadow" }),
+            json!({ "path": "/etc/shadow", "contents": "" })
+        )]
+        body: serde_json::Value,
+    ) {
+        let api = ApiFixture::new().await;
+
+        let request = json_request(Method::POST, "/v1/config/validate", body);
+        let response = api.call(router, PeerIdentity::OtherUser, request).await;
+
+        let status = response.status();
+        let answer = body_text(response).await;
+        assert!(status.is_client_error(), "let through: {status} {answer}");
+        assert!(answer.contains("unknown field `path`"), "{answer}");
+    }
+
     #[cfg(unix)]
     #[tokio::test]
     async fn a_privileged_daemon_refuses_an_unsafe_inbox_and_keeps_its_settings() {
