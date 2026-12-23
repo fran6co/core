@@ -628,8 +628,10 @@ mod update_tests {
         let started = Instant::now();
         let mut daemon = Daemon::start(install);
         let pending = install.paths().update_pending_file();
+        let saved = install.paths().update_previous_dir();
 
-        let decided = wait_until(window + loading, || !pending.exists()).await;
+        // The saved programs go last, just after the record.
+        let decided = wait_until(window + loading, || !pending.exists() && !saved.exists()).await;
         let elapsed = started.elapsed();
 
         assert!(decided, "the update was never marked healthy");
