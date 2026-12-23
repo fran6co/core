@@ -54,6 +54,8 @@ enum ReceiveError {
     InvalidHash,
     #[error("could not download the transfer")]
     Download(#[source] anyhow::Error),
+    #[error("the download stalled: no new data arrived for too long")]
+    Stalled,
     #[error("unsafe file name {name:?}: {reason}")]
     UnsafeName { name: String, reason: UnsafeName },
     #[error("could not save the transfer")]
@@ -151,7 +153,6 @@ struct SendInner {
     content_key: Mutex<Option<String>>,
     config: Mutex<SendConfig>,
     /// [`DOWNLOAD_STALL_LIMIT`], except in tests.
-    #[expect(dead_code)]
     download_stall_limit: Mutex<Duration>,
     transfers: Mutex<HashMap<String, TransferRecord>>,
     /// Outbound sender tags kept until TTL after completion.
@@ -892,8 +893,7 @@ impl SendManager {
             SendBlobFormat::HashSeq => BlobFormat::HashSeq,
         };
         self.download_from_peer(peer, hash, format, offer.size, transfer_id)
-            .await
-            .map_err(ReceiveError::Download)?;
+            .await?;
 
         let pin = self.inner.config.lock().pin_blobs;
         if pin {
@@ -923,13 +923,18 @@ impl SendManager {
         format: BlobFormat,
         total: u64,
         transfer_id: &str,
-    ) -> anyhow::Result<()> {
-        let conn = self
-            .inner
-            .pool
-            .get_alpn(peer, iroh_blobs::ALPN)
+    ) -> Result<(), ReceiveError> {
+        let stall_limit = *self.inner.download_stall_limit.lock();
+        let mut deadline = tokio::time::Instant::now() + stall_limit;
+        // On its own task: a dial dropped half-way blocks the pool's later dials to this peer.
+        let pool = self.inner.pool.clone();
+        let dial = tokio::spawn(async move { pool.get_alpn(peer, iroh_blobs::ALPN).await });
+        let conn = tokio::time::timeout_at(deadline, dial)
             .await
-            .context("connect blobs ALPN")?;
+            .map_err(|_| ReceiveError::Stalled)?
+            .unwrap_or_else(|e| Err(e.into()))
+            .context("connect blobs ALPN")
+            .map_err(ReceiveError::Download)?;
         let progress = self
             .inner
             .store
@@ -937,9 +942,13 @@ impl SendManager {
             .fetch(conn, HashAndFormat { hash, format });
 
         let mut stream = progress.stream();
+        let mut received = 0;
         let mut last_emit = Instant::now() - PROGRESS_THROTTLE;
         let mut last_pct = -1.0f32;
-        while let Some(item) = stream.next().await {
+        while let Some(item) = tokio::time::timeout_at(deadline, stream.next())
+            .await
+            .map_err(|_| ReceiveError::Stalled)?
+        {
             match item {
                 iroh_blobs::api::remote::GetProgressItem::Progress(bytes) => {
                     self.update_progress(transfer_id, bytes, total);
@@ -963,14 +972,20 @@ impl SendManager {
                         })
                         .await;
                     }
+                    if bytes > received {
+                        received = bytes;
+                        deadline = tokio::time::Instant::now() + stall_limit;
+                    }
                 }
                 iroh_blobs::api::remote::GetProgressItem::Done(_) => return Ok(()),
                 iroh_blobs::api::remote::GetProgressItem::Error(e) => {
-                    bail!("download failed: {e}");
+                    return Err(ReceiveError::Download(anyhow::anyhow!("{e}")));
                 }
             }
         }
-        bail!("download stream ended without result");
+        Err(ReceiveError::Download(anyhow::anyhow!(
+            "download stream ended without result"
+        )))
     }
 
     async fn export_to_inbox(
