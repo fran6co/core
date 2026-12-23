@@ -576,7 +576,6 @@ fn names_in(dir: &Path) -> io::Result<Vec<OsString>> {
 }
 
 /// The search path `path` with `to` in the place of `from`.
-#[cfg_attr(not(windows), allow(dead_code))]
 fn replace_in_path(path: &str, from: &Path, to: &Path) -> Option<String> {
     let is = |entry: &str, dir| is_same_name(Path::new(entry), dir);
     if !path.split(';').any(|entry| is(entry, from)) {
@@ -905,6 +904,102 @@ mod tests {
         left.sort();
         assert_eq!(left, ["inbox", "linked", "tunnet.toml"]);
         assert_eq!(files_in(&elsewhere).len(), 1);
+    }
+
+    /// A command of the new version made it while the earlier one was installed.
+    #[test]
+    fn a_state_directory_without_state_does_not_hide_the_networks() {
+        let Some(machine) = Machine::new() else {
+            return;
+        };
+        let state_dir = machine.installation.state_dir();
+        std::fs::create_dir_all(&machine.installation.dir).unwrap();
+        require_closed(&state_dir).unwrap();
+
+        machine.update_and_finish().unwrap();
+
+        machine.assert_finished();
+        machine.assert_state("state.json");
+    }
+
+    #[test]
+    fn what_was_in_a_state_directory_without_state_is_kept() {
+        let Some(machine) = Machine::new() else {
+            return;
+        };
+        let installation = &machine.installation;
+        std::fs::create_dir_all(&installation.dir).unwrap();
+        require_closed(&installation.state_dir()).unwrap();
+        put(
+            &installation.state_dir(),
+            RECEIVED,
+            "received by the new one",
+        );
+
+        // Twice, because the first one is taken back.
+        machine.update().unwrap();
+        installation.go_back(&machine).unwrap();
+        machine.update_and_finish().unwrap();
+
+        machine.assert_state("state.json");
+        let kept: Vec<_> = files_in(&installation.dir)
+            .into_values()
+            .filter(|content| content == "received by the new one")
+            .collect();
+        assert_eq!(kept.len(), 1);
+    }
+
+    /// Whoever moved the file in can also make it look trustworthy later.
+    #[test]
+    fn what_was_not_copied_stays_also_if_it_looks_trustworthy_later() {
+        let Some(machine) = Machine::new() else {
+            return;
+        };
+        let config = machine.installation.old_dir.join("tunnet.toml");
+        let second_name = machine.installation.old_dir.with_file_name("second-name");
+        std::fs::hard_link(&config, &second_name).unwrap();
+        assert_eq!(machine.update().unwrap().len(), 1);
+        std::fs::remove_file(second_name).unwrap();
+
+        machine.installation.finish(&machine).unwrap();
+
+        assert!(config.exists());
+    }
+
+    #[test]
+    fn an_update_that_fails_leaves_no_copy() {
+        let Some(machine) = Machine::new() else {
+            return;
+        };
+        let state_dir = machine.installation.state_dir();
+
+        machine
+            .installation
+            .change_over(&machine, &state_dir, || bail!("the disk is full"))
+            .unwrap_err();
+
+        assert_eq!(names_in(&machine.installation.dir).unwrap(), ["bin"]);
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn the_search_path_changes_with_a_chosen_state_directory_too() {
+        let Some(machine) = Machine::new() else {
+            return;
+        };
+        let installation = &machine.installation;
+        let chosen = installation.old_dir.with_file_name("chosen");
+        platform::create_closed(&chosen).unwrap();
+        let old = installation.old_dir.join("bin").display().to_string();
+        platform::MACHINE_PATH.set(old);
+
+        installation
+            .change_over(&machine, &chosen, || Ok(()))
+            .unwrap();
+        installation.finish(&machine).unwrap();
+
+        let new = installation.programs().display().to_string();
+        assert_eq!(platform::MACHINE_PATH.take(), new);
     }
 
     /// Any account can have made the directory, with any state in it.

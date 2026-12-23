@@ -142,13 +142,16 @@ fn wide(path: &Path) -> Vec<u16> {
 #[cfg(test)]
 mod tests {
     use std::io::Write;
+    use std::os::windows::process::CommandExt;
     use std::process::Command;
 
     use super::super::tests::{Machine, RECEIVED, STATE, put};
-    use super::super::{NotUsed, require_closed};
+    use super::super::{NotUsed, require_closed, shown};
     use super::*;
     use crate::state_dir::Distrust;
-    use crate::windows_test::{CLOSED, Forged, OrdinaryAccount, describe, run_suggested};
+    use crate::windows_test::{
+        CLOSED, Forged, OrdinaryAccount, create_dir, describe, run_suggested,
+    };
 
     fn new() -> Option<(OrdinaryAccount, Machine)> {
         Some((OrdinaryAccount::create()?, Machine::new()?))
@@ -319,5 +322,38 @@ mod tests {
             describe(&state)
         );
         assert_eq!(std::fs::read_to_string(state).unwrap(), "networks");
+    }
+
+    /// `icacls /t` may go where a junction leads, and change what is there.
+    #[test]
+    fn the_suggested_commands_change_nothing_behind_a_junction() {
+        let Some(machine) = Machine::new() else {
+            return;
+        };
+        let parent = machine.installation.old_dir.parent().unwrap();
+        let elsewhere = machine.installation.dir.with_file_name("elsewhere");
+        create_dir(&elsewhere, &format!("O:BA{CLOSED}"));
+        put(&elsewhere, "secret", "of an administrator");
+        let chosen = parent.join("chosen");
+        put(&chosen, "state.json", "networks");
+        let [link, target] = [chosen.join("link"), elsewhere.clone()].map(|path| shown(&path));
+        let made = Command::new("cmd")
+            .raw_arg(format!("/d /s /c \"mklink /j \"{link}\" \"{target}\"\""))
+            .output()
+            .unwrap();
+        assert!(made.status.success(), "{made:?}");
+        let before = [&elsewhere, &elsewhere.join("secret")].map(|path| describe(path));
+
+        let refusal = require_closed(&chosen).unwrap_err().to_string();
+        if refusal.contains("icacls ") {
+            run_suggested(&refusal);
+        }
+
+        let after = [&elsewhere, &elsewhere.join("secret")].map(|path| describe(path));
+        assert_eq!(after, before, "changed by the commands in:\n{refusal}");
+        assert!(refusal.contains("link"), "{refusal}");
+        std::fs::remove_dir(chosen.join("link")).unwrap();
+        run_suggested(&require_closed(&chosen).unwrap_err().to_string());
+        require_closed(&chosen).unwrap();
     }
 }

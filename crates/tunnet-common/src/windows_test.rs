@@ -29,6 +29,9 @@ use windows::core::{Owned, PCWSTR, PWSTR, w};
 
 use crate::windows_security::{SecurityDescriptor, account_of, process_is_elevated};
 
+mod earlier_release;
+pub use earlier_release::EarlierRelease;
+
 /// The access list of `%ProgramData%`: Users may read everything, add files and
 /// directories, and have full access to what they add.
 const PROGRAM_DATA: &str = "O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICIIO;GA;;;CO)\

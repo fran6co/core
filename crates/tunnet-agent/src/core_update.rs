@@ -1094,12 +1094,13 @@ mod activation_tests {
 }
 
 #[cfg(all(test, windows))]
-mod worker_tests {
-    use std::fs::File;
-    use std::io::Write;
+mod disposable_machine_tests;
 
+#[cfg(all(test, windows))]
+mod worker_tests {
     use parking_lot::Mutex;
     use tunnet_common::installation::{Installation, Service};
+    use tunnet_common::local_api::API_VERSION;
     use tunnet_common::windows_test::{OrdinaryAccount, create_dir, program_data, program_files};
 
     use super::*;
@@ -1225,33 +1226,9 @@ mod worker_tests {
         }
     }
 
+    /// Stages programs that contain only their version.
     fn stage(stage: &Path) {
-        std::fs::create_dir_all(stage).unwrap();
-        let mut zip = zip::ZipWriter::new(File::create(stage.join("core.zip")).unwrap());
-        for program in PROGRAMS {
-            let options = zip::write::SimpleFileOptions::default();
-            zip.start_file(format!("release/{program}"), options)
-                .unwrap();
-            zip.write_all(b"new").unwrap();
-        }
-        zip.finish().unwrap();
-        let arch = std::env::consts::ARCH;
-        let manifest = CoreManifest {
-            schema_version: 1,
-            version: "99.0.0".into(),
-            api_version: tunnet_common::local_api::API_VERSION,
-            artifacts: vec![CoreArtifact {
-                platform: "windows".into(),
-                arch: arch.into(),
-                environment: Some("msvc".into()),
-                url: format!(
-                    "https://github.com/tunnetio/core/releases/download/v99.0.0/tunnet-headless-99.0.0-{arch}-pc-windows-msvc.zip"
-                ),
-                sha256: "0".repeat(64),
-            }],
-        };
-        let manifest = serde_json::to_vec(&manifest).unwrap();
-        std::fs::write(stage.join("core-manifest.json"), manifest).unwrap();
+        super::disposable_machine_tests::stage(stage, API_VERSION, |_| b"new".to_vec());
     }
 
     #[tokio::test]
@@ -1368,5 +1345,32 @@ mod worker_tests {
         assert_eq!(machine.read(host.paths.state_file()), "networks");
         assert!(!host.paths.update_pending_file().exists());
         assert_eq!(machine.calls().last(), Some(&Call::Start));
+    }
+
+    /// A version installed by hand has no trial that would check this.
+    #[tokio::test]
+    async fn state_that_the_new_version_cannot_load_does_not_end_the_move() {
+        let Some(machine) = Machine::new(true) else {
+            return;
+        };
+        let Machine { host, earlier, .. } = &machine;
+        machine.activate(true).await.unwrap();
+        std::fs::write(host.paths.state_file(), "written by another version").unwrap();
+        let service = |program: PathBuf| FakeService {
+            program: Mutex::new(program),
+            calls: Arc::default(),
+            broken: None,
+        };
+        let finish = async || {
+            let service = service(host.installation.daemon());
+            finish_move(host.installation.clone(), service, host.paths.clone()).await;
+        };
+
+        finish().await;
+        assert!(earlier.join("state.json").exists());
+
+        std::fs::remove_file(host.paths.state_file()).unwrap();
+        finish().await;
+        assert!(!earlier.join("state.json").exists());
     }
 }

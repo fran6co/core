@@ -1,6 +1,7 @@
 //! Stands in for Windows, so that the sequence is tested everywhere. All files
 //! belong to administrators, and only links and second names are not trusted.
 
+use std::cell::RefCell;
 use std::fs::File;
 use std::io;
 use std::os::unix::fs::MetadataExt;
@@ -87,7 +88,17 @@ pub(super) fn free_space(_dir: &Path) -> io::Result<u64> {
     Ok(u64::MAX)
 }
 
-pub(super) fn replace_in_machine_path(_from: &Path, _to: &Path) -> io::Result<()> {
+thread_local! {
+    /// The search path of the machine.
+    pub(super) static MACHINE_PATH: RefCell<String> = const { RefCell::new(String::new()) };
+}
+
+pub(super) fn replace_in_machine_path(from: &Path, to: &Path) -> io::Result<()> {
+    MACHINE_PATH.with_borrow_mut(|path| {
+        if let Some(replaced) = super::replace_in_path(path, from, to) {
+            *path = replaced;
+        }
+    });
     Ok(())
 }
 

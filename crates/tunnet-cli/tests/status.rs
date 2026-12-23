@@ -237,4 +237,28 @@ mod windows {
         let status: serde_json::Value = serde_json::from_str(&output).unwrap();
         assert_eq!(status["daemon_running"], false, "{output}");
     }
+
+    /// Nobody knows whose it is, so it is not taken over, but the person is told.
+    #[test]
+    fn state_of_an_earlier_version_that_was_not_taken_over_is_reported() {
+        let _turn = one_daemon_at_a_time();
+        let dir = tempfile::tempdir().unwrap();
+        let old_dir = dir.path().join("ProgramData").join("tunnet");
+        std::fs::create_dir_all(&old_dir).unwrap();
+        std::fs::write(old_dir.join("state.json"), "{}").unwrap();
+
+        let output = std::process::Command::new(TUNNET)
+            .arg("status")
+            .env("PROGRAMDATA", dir.path().join("ProgramData"))
+            .env("PROGRAMFILES", dir.path().join("Program Files"))
+            .env("ProgramW6432", dir.path().join("Program Files"))
+            .env_remove("TUNNET_STATE_DIR")
+            .env_remove("TUNNET_API_PATH")
+            .output()
+            .unwrap();
+
+        let written = String::from_utf8_lossy(&output.stdout);
+        assert!(written.contains("robocopy"), "{written}");
+        assert!(written.contains(old_dir.to_str().unwrap()), "{written}");
+    }
 }

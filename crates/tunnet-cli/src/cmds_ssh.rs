@@ -669,6 +669,20 @@ mod tests {
         assert!(ssh_connect_error("10.0.0.2:22", &unreachable).contains("cannot route"));
     }
 
+    /// OpenSSH takes several files there, separated by spaces.
+    #[test]
+    fn a_known_hosts_file_with_a_space_in_its_path_is_one_file() {
+        let known_hosts = std::path::Path::new(r"C:\Program Files\Tunnet\state\known_hosts");
+        let quoted = "\"C:/Program Files/Tunnet/state/known_hosts\"";
+
+        assert_eq!(known_hosts_value(known_hosts), quoted);
+        let block = ssh_config_block(known_hosts, None).unwrap();
+        assert!(
+            block.contains(&format!("\tUserKnownHostsFile {quoted}\n")),
+            "{block}"
+        );
+    }
+
     #[test]
     fn upsert_replaces_existing_block() {
         let existing =
