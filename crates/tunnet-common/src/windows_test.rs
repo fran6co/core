@@ -2,8 +2,9 @@
 //! create an account, which an elevated process has.
 
 use std::ffi::{OsStr, OsString};
-use std::fs::OpenOptions;
+use std::fs::{File, OpenOptions};
 use std::os::windows::ffi::OsStrExt;
+use std::os::windows::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
@@ -13,6 +14,10 @@ use windows::Win32::Security::Authorization::{SE_FILE_OBJECT, SetNamedSecurityIn
 use windows::Win32::Security::{
     DACL_SECURITY_INFORMATION, ImpersonateLoggedOnUser, LOGON32_LOGON_INTERACTIVE,
     LOGON32_PROVIDER_DEFAULT, LogonUserW, PROTECTED_DACL_SECURITY_INFORMATION, RevertToSelf,
+};
+use windows::Win32::Storage::FileSystem::{
+    FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_WRITE_ATTRIBUTES,
+    FILE_WRITE_DATA, WRITE_DAC,
 };
 use windows::Win32::System::Threading::{
     CREATE_NO_WINDOW, CREATE_PROCESS_LOGON_FLAGS, CREATE_UNICODE_ENVIRONMENT,
@@ -66,6 +71,79 @@ pub fn describe(path: &Path) -> String {
     let entry = crate::windows_security::open_itself(path, Default::default())
         .and_then(|file| crate::windows_security::look_at(&file));
     format!("{}: {entry:#x?}", path.display())
+}
+
+/// The access lists that the daemon gives the state directory and what is in it.
+pub const CLOSED_STATE_DIR: &str =
+    "D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;;0x1200a0;;;S-1-5-32-545)";
+pub const CLOSED: &str = "D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)";
+pub const CLOSED_BUT_READABLE: &str = "D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;0x1200a9;;;BU)";
+
+/// A file or directory of an administrator that an ordinary account had full
+/// control of elsewhere. It looks as if it was made where it is, but the account
+/// has kept it open.
+pub struct Forged(File);
+
+impl Forged {
+    /// Makes `from`, a directory with what `fill` puts there, or a file. Then the
+    /// account moves it to `to` and gives it `access_list`, in SDDL.
+    pub fn dir(
+        user: &OrdinaryAccount,
+        from: &Path,
+        to: &Path,
+        access_list: &str,
+        fill: impl FnOnce(&Path),
+    ) -> Self {
+        create_dir(
+            from,
+            "O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FA;;;BU)",
+        );
+        user.act(|| fill(from));
+        Self::move_in(user, from, to, access_list)
+    }
+
+    /// Like [`Self::dir`], for a file with some text.
+    pub fn file(user: &OrdinaryAccount, from: &Path, to: &Path, access_list: &str) -> Self {
+        let elsewhere = from.with_extension("made-in");
+        create_dir(
+            &elsewhere,
+            "O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FA;;;BU)",
+        );
+        let made = elsewhere.join("file");
+        std::fs::write(&made, "# by an administrator\n").unwrap();
+        Self::move_in(user, &made, to, access_list)
+    }
+
+    fn move_in(user: &OrdinaryAccount, from: &Path, to: &Path, access_list: &str) -> Self {
+        user.act(|| {
+            let open = OpenOptions::new()
+                .access_mode((FILE_WRITE_DATA | FILE_WRITE_ATTRIBUTES | WRITE_DAC).0)
+                .custom_flags((FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT).0)
+                .open(from)
+                .unwrap();
+            std::fs::rename(from, to).unwrap();
+            let forged = Self(open);
+            forged.set_access_list(access_list);
+            forged
+        })
+    }
+
+    fn set_access_list(&self, access_list: &str) {
+        SecurityDescriptor::parse(access_list)
+            .unwrap()
+            .replace_access_list(&self.0)
+            .unwrap();
+    }
+
+    /// Lets everyone do everything with it again, wherever it is now.
+    pub fn open_up(&self, user: &OrdinaryAccount) {
+        user.act(|| self.set_access_list("D:P(A;OICI;FA;;;WD)"));
+    }
+
+    /// The handle that the account has kept.
+    pub fn handle(&self) -> &File {
+        &self.0
+    }
 }
 
 /// How Windows looks for the libraries that a program is linked with: the
@@ -144,7 +222,7 @@ pub fn wait_for_daemon(mut ended: impl FnMut() -> bool, output: impl Fn() -> Str
 
 /// The name of the daemon's pipe is the same for all of them, so tests that
 /// start one take turns.
-pub fn one_daemon_at_a_time() -> std::fs::File {
+pub fn one_daemon_at_a_time() -> File {
     let turn = std::env::temp_dir().join("tunnet-test-daemon.lock");
     // Windows does not lock a file that is open for appending only.
     let turn = OpenOptions::new()

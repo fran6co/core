@@ -408,7 +408,9 @@ mod tests {
 
 #[cfg(all(test, windows))]
 mod windows_tests {
-    use tunnet_common::windows_test::{OrdinaryAccount, describe, program_data};
+    use tunnet_common::windows_test::{
+        CLOSED_STATE_DIR, Forged, OrdinaryAccount, describe, program_data,
+    };
 
     use super::*;
 
@@ -511,5 +513,39 @@ mod windows_tests {
 
         assert!(document.exists(), "deleted through the link: {wiped:?}");
         assert!(wiped.is_err());
+    }
+    /// Such a directory passes every check of its owner and access list.
+    #[test]
+    fn a_first_installation_does_not_use_a_forged_state_directory() {
+        let Some(machine) = Machine::new() else {
+            return;
+        };
+        let from = machine.source.with_file_name("forged");
+        let forged = Forged::dir(
+            &machine.user,
+            &from,
+            &machine.state_dir,
+            CLOSED_STATE_DIR,
+            |dir| {
+                std::fs::write(dir.join("tunnet.toml"), "planted").unwrap();
+            },
+        );
+
+        let installed = machine.install().unwrap();
+
+        assert!(!machine.state_dir.join("tunnet.toml").exists());
+        forged.open_up(&machine.user);
+        let changed = machine.user.act(|| {
+            (
+                std::fs::write(machine.state_dir.join("added"), ""),
+                std::fs::rename(installed.parent().unwrap(), machine.state_dir.join("old")),
+            )
+        });
+        assert!(
+            changed.0.is_err() && changed.1.is_err(),
+            "{changed:?} {}",
+            describe(&machine.state_dir)
+        );
+        assert_eq!(std::fs::read_to_string(installed).unwrap(), "daemon");
     }
 }

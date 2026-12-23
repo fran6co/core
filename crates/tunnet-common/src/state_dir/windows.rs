@@ -418,7 +418,9 @@ mod tests {
     use super::super::{Entry, Kind, Readers, SET_ASIDE_DIR, SYSTEM, access};
     use super::*;
     use crate::windows_security::{SecurityDescriptor, look_at, open_itself};
-    use crate::windows_test::{OrdinaryAccount, describe, program_data};
+    use crate::windows_test::{
+        CLOSED, CLOSED_BUT_READABLE, Forged, OrdinaryAccount, describe, program_data,
+    };
 
     struct Machine {
         user: OrdinaryAccount,
@@ -1144,5 +1146,68 @@ mod tests {
             let created = machine.user.act(|| create_in(dir, "after"));
             assert_eq!(created, STATUS_ACCESS_DENIED);
         }
+    }
+    /// Nobody who opened a directory with full rights before can get back in, by
+    /// changing its access list or by turning it into a junction.
+    #[test]
+    fn a_forged_directory_is_not_used() {
+        let Some(machine) = Machine::new() else {
+            return;
+        };
+        let elsewhere = machine.dir.path().join("elsewhere");
+        std::fs::create_dir(&elsewhere).unwrap();
+        let forged = [
+            ("update", CLOSED),
+            ("bin", CLOSED_BUT_READABLE),
+            ("direct_authority", CLOSED),
+        ]
+        .map(|(name, access_list)| {
+            let from = machine.dir.path().join(name);
+            let to = machine.state_dir.join(name);
+            Forged::dir(&machine.user, &from, &to, access_list, |_| {})
+        });
+
+        protect(&machine.state_dir).unwrap();
+
+        for (forged, name) in forged.iter().zip(["update", "bin", "direct_authority"]) {
+            let dir = machine.state_dir.join(name);
+            // As the daemon does when it needs it.
+            std::fs::create_dir_all(&dir).unwrap();
+            forged.open_up(&machine.user);
+            let turned = machine
+                .user
+                .act(|| turn_into_link(forged.handle(), &elsewhere));
+            let added = machine
+                .user
+                .act(|| std::fs::write(dir.join("planted.dll"), ""));
+            let link = std::fs::symlink_metadata(&dir).unwrap().is_symlink();
+            assert!(
+                added.is_err() && !link,
+                "added: {added:?}, turned into a link: {turned:?} {}",
+                describe(&dir)
+            );
+        }
+    }
+
+    #[test]
+    fn a_forged_file_does_not_stay_open_to_the_account_that_moved_it_in() {
+        use std::io::Write;
+
+        let Some(machine) = Machine::new() else {
+            return;
+        };
+        let from = machine.dir.path().join("config");
+        let config = machine.state_dir.join("tunnet.toml");
+        let forged = Forged::file(&machine.user, &from, &config, CLOSED);
+
+        protect(&machine.state_dir).unwrap();
+
+        let mut handle = forged.handle();
+        machine
+            .user
+            .act(|| handle.write_all(b"# changed later\n"))
+            .unwrap();
+        let now = std::fs::read_to_string(&config).unwrap_or_default();
+        assert!(!now.contains("changed later"), "{now}");
     }
 }

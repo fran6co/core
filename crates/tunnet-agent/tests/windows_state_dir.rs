@@ -9,8 +9,8 @@ use std::process::{Child, Command};
 use std::time::{Duration, Instant};
 
 use tunnet_common::windows_test::{
-    OrdinaryAccount, create_dir, daemon_answers, describe, one_daemon_at_a_time, program_data,
-    wait_for_daemon,
+    CLOSED_STATE_DIR, Forged, OrdinaryAccount, create_dir, daemon_answers, describe,
+    one_daemon_at_a_time, program_data, wait_for_daemon,
 };
 
 const TUNNETD: &str = env!("CARGO_BIN_EXE_tunnetd");
@@ -230,6 +230,21 @@ fn an_ordinary_account_cannot_add_to_the_state_directory_after_a_start() {
 }
 
 #[test]
+fn a_first_start_does_not_use_a_forged_state_directory() {
+    let Some(machine) = Machine::new() else {
+        return;
+    };
+    let state_dir = machine.state_dir();
+    let from = machine.dir.path().join("forged");
+    let forged = Forged::dir(&machine.user, &from, &state_dir, CLOSED_STATE_DIR, |_| {});
+
+    let daemon = machine.start_up();
+
+    forged.open_up(&machine.user);
+    machine.assert_closed(&state_dir, &daemon);
+}
+
+#[test]
 fn a_daemon_does_not_start_from_the_state_directory_of_an_ordinary_account() {
     let Some(machine) = Machine::new() else {
         return;
@@ -323,4 +338,14 @@ fn a_daemon_of_an_ordinary_account_does_not_take_the_directory_of_the_service() 
 fn the_built_program_loads_its_libraries_from_the_system_only() {
     let flags = tunnet_common::windows_test::dependent_load_flags(Path::new(TUNNETD));
     assert_eq!(flags, 0x800, "LOAD_LIBRARY_SEARCH_SYSTEM32");
+}
+
+/// Without one, Windows also looks at files next to the program that say where
+/// its libraries are.
+#[test]
+fn the_built_program_has_a_manifest_inside() {
+    let program = std::fs::read(TUNNETD).unwrap();
+    let element = b"requestedExecutionLevel";
+    let found = program.windows(element.len()).any(|part| part == element);
+    assert!(found, "no manifest in {TUNNETD}");
 }
