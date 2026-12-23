@@ -34,6 +34,7 @@ pub mod join;
 pub mod mdns;
 #[cfg(feature = "direct")]
 pub mod membership;
+#[cfg(feature = "direct")]
 mod missing_content;
 #[cfg(feature = "direct")]
 pub mod policy_docs;
