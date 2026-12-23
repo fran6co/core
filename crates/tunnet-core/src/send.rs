@@ -34,10 +34,14 @@ use crate::routing::RoutingTable;
 use crate::transport_auth::TransportAuth;
 
 mod disk;
+#[cfg(unix)]
+mod half_imported;
 mod inbox;
 mod received_name;
 mod upload;
 
+#[cfg(unix)]
+pub(crate) use half_imported::remove_half_imported_files;
 pub use inbox::{InboxError, InboxPolicy, ProcessRights};
 pub use received_name::UnsafeName;
 use received_name::{NameRules, check_received_name};
@@ -181,7 +185,13 @@ impl SendManager {
         config: SendConfig,
         inbox_policy: InboxPolicy,
     ) -> anyhow::Result<Self> {
-        let store = crate::blob_store::open(&blobs_dir).await?;
+        std::fs::create_dir_all(&blobs_dir)
+            .with_context(|| format!("mkdir blobs {}", blobs_dir.display()))?;
+        let store = FsStore::load(&blobs_dir)
+            .await
+            .map_err(|e| anyhow::anyhow!("open FsStore: {e}"))?;
+        #[cfg(unix)]
+        remove_half_imported_files(&store, &blobs_dir, &inbox_policy);
         Self::from_store(
             store,
             pool,

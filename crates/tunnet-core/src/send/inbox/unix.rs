@@ -142,6 +142,14 @@ fn check_step(path: &Path, entry: &Entry) -> Result<(), InboxError> {
     }
 }
 
+/// Returns the directory that `dir` leads to, which must exist.
+pub(super) fn check(dir: &Path, look: Look) -> Result<PathBuf, InboxError> {
+    match resolve(dir, look)? {
+        Resolved::Directory(dir) => Ok(dir),
+        Resolved::Missing(missing) => Err(InboxError::io(&missing)(io::ErrorKind::NotFound.into())),
+    }
+}
+
 /// Returns the directory that `inbox` leads to, after creating what is missing.
 pub(super) fn prepare(inbox: &Path, readers: Readers, look: Look) -> Result<PathBuf, InboxError> {
     prepare_if(inbox, readers, look, |_| true)

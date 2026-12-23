@@ -221,6 +221,18 @@ impl InboxPolicy {
         Err(InboxError::NotTheDefault(self.default.path.clone()))
     }
 
+    /// Applies the rule for the inbox to another directory of the daemon's that
+    /// exists, and returns the path to use.
+    #[cfg(unix)]
+    pub(super) fn check_own_dir(&self, dir: &Path) -> Result<PathBuf, InboxError> {
+        let dir = std::path::absolute(dir).map_err(InboxError::io(dir))?;
+        refuse_link(&dir)?;
+        match self.rights {
+            ProcessRights::Privileged => unix::check(&dir, self.look),
+            ProcessRights::Ordinary => Ok(dir),
+        }
+    }
+
     /// Creates a directory for received files. Fails if anything has the name.
     /// If this process is privileged, only administrators can write to it.
     pub(super) fn create_dir(&self, dir: &Path) -> std::io::Result<()> {
@@ -271,6 +283,12 @@ pub(super) fn prepare_private(dir: &Path) -> Result<PathBuf, InboxError> {
         Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
         created => created.map_err(InboxError::io(dir))?,
     }
+    refuse_link(dir)?;
+    Ok(dir.to_path_buf())
+}
+
+/// Checks that `dir` is a directory and not a link to one.
+fn refuse_link(dir: &Path) -> Result<(), InboxError> {
     let meta = std::fs::symlink_metadata(dir).map_err(InboxError::io(dir))?;
     if meta.is_symlink() {
         return Err(InboxError::Link(dir.to_path_buf()));
@@ -278,7 +296,7 @@ pub(super) fn prepare_private(dir: &Path) -> Result<PathBuf, InboxError> {
     if !meta.is_dir() {
         return Err(InboxError::NotADirectory(dir.to_path_buf()));
     }
-    Ok(dir.to_path_buf())
+    Ok(())
 }
 
 fn home_inbox() -> PathBuf {
