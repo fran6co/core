@@ -281,6 +281,11 @@ pub async fn run_auth_server(
     send.finish()?;
     let _ = send.stopped().await;
     auth.insert(remote_hex.clone(), network_id);
+    // In this order, so that a removal during the handshake wins.
+    if (ctx.is_revoked)(network_id, &remote_hex) {
+        auth.remove_network(&remote_hex, network_id);
+        anyhow::bail!("peer was removed while it authenticated");
+    }
     Ok((remote_hex, network_id))
 }
 
