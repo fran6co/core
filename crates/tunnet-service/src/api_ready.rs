@@ -24,11 +24,7 @@ fn api_path() -> PathBuf {
     }
     #[cfg(windows)]
     {
-        let base = std::env::var("PROGRAMDATA").unwrap_or_else(|_| r"C:\ProgramData".into());
-        PathBuf::from(base)
-            .join("tunnet")
-            .join("ipc")
-            .join("tunnetd.pipe")
+        PathBuf::from(tunnet_common::local_api::PIPE)
     }
     #[cfg(not(any(unix, windows)))]
     {
@@ -58,13 +54,7 @@ fn meta_ready() -> bool {
             CreateFileW, FILE_ATTRIBUTE_NORMAL, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
         };
 
-        let marker = api_path();
-        let pipe = std::fs::read_to_string(&marker)
-            .ok()
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| r"\\.\pipe\tunnetd".into());
-
+        let pipe = tunnet_common::local_api::pipe_of(&api_path());
         let wide: Vec<u16> = std::ffi::OsStr::new(&pipe)
             .encode_wide()
             .chain(std::iter::once(0))

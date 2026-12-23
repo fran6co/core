@@ -4,6 +4,9 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
+#[cfg(windows)]
+use tunnet_common::local_api::{PIPE, pipe_of};
+
 /// Process-wide override for the API endpoint, set programmatically.
 ///
 /// Exists for embedders that cannot use the environment. Setting `TUNNET_API_PATH`
@@ -31,7 +34,7 @@ fn api_path_override() -> Option<PathBuf> {
     std::env::var("TUNNET_API_PATH").ok().map(PathBuf::from)
 }
 
-/// Resolve the fixed Local Management API endpoint path / pipe marker.
+/// Resolve the fixed Local Management API endpoint: a socket or a pipe.
 pub fn default_api_path() -> PathBuf {
     if let Some(override_path) = api_path_override() {
         return override_path;
@@ -45,7 +48,7 @@ pub fn default_api_path() -> PathBuf {
     }
     #[cfg(windows)]
     {
-        system_api_marker_path()
+        PathBuf::from(PIPE)
     }
     #[cfg(not(any(unix, windows)))]
     {
@@ -108,20 +111,6 @@ fn unix_bind_path() -> PathBuf {
     PathBuf::from("/tmp/tunnetd.sock")
 }
 
-#[cfg(windows)]
-fn system_api_marker_path() -> PathBuf {
-    let base = std::env::var("PROGRAMDATA").unwrap_or_else(|_| r"C:\ProgramData".into());
-    PathBuf::from(base)
-        .join("tunnet")
-        .join("ipc")
-        .join("tunnetd.pipe")
-}
-
-#[cfg(windows)]
-pub fn pipe_name_for() -> String {
-    r"\\.\pipe\tunnetd".to_string()
-}
-
 /// Abstract listener accepting Local API connections.
 pub struct ApiListener {
     #[cfg(unix)]
@@ -174,21 +163,16 @@ impl ApiListener {
         }
         #[cfg(windows)]
         {
-            let name = pipe_name_for();
-            // The default marker is in the state directory of the service, which
-            // no other account may create or change. Clients that find none use
-            // the same name.
-            let marker = (api_path_override().is_some()
-                || tunnet_common::windows_security::process_is_elevated()?)
-            .then(|| path.clone());
+            // Whoever chose a file for the name of the pipe reads it there.
+            let marker = api_path_override();
             if let Some(marker) = &marker {
                 if let Some(parent) = marker.parent() {
                     std::fs::create_dir_all(parent)?;
                 }
-                std::fs::write(marker, &name)?;
+                std::fs::write(marker, PIPE)?;
             }
-            let first = create_server_pipe(&name, true)?;
-            tracing::info!(pipe = %name, ?marker, "Local API listening (windows)");
+            let first = create_server_pipe(PIPE, true)?;
+            tracing::info!(pipe = PIPE, ?marker, "Local API listening (windows)");
             Ok((
                 Self {
                     windows: WindowsListener {
@@ -249,7 +233,6 @@ impl ApiListener {
         }
         #[cfg(windows)]
         {
-            let name = pipe_name_for();
             let mut guard = self.windows.pending.lock().await;
             let server = guard.take().ok_or_else(|| {
                 anyhow::anyhow!("Local API listener has no pending named pipe instance")
@@ -260,7 +243,7 @@ impl ApiListener {
             // instance before connect() races clients onto an unserved pipe.
             server.connect().await?;
 
-            let next = create_server_pipe(&name, false)?;
+            let next = create_server_pipe(PIPE, false)?;
             *self.windows.pending.lock().await = Some(next);
             Ok(ApiStream::Windows(server))
         }
@@ -356,7 +339,7 @@ pub async fn connect(path: &Path) -> io::Result<ClientStream> {
         use std::time::Duration;
         use tokio::net::windows::named_pipe::ClientOptions;
 
-        let pipe_name = resolve_windows_pipe_name(path);
+        let pipe_name = pipe_of(path);
 
         let mut last = None;
         for _ in 0..40 {
@@ -380,27 +363,12 @@ pub async fn connect(path: &Path) -> io::Result<ClientStream> {
     }
 }
 
-#[cfg(windows)]
-fn resolve_windows_pipe_name(path: &Path) -> String {
-    let candidates = [path.to_path_buf(), system_api_marker_path()];
-    for candidate in &candidates {
-        if let Ok(s) = std::fs::read_to_string(candidate) {
-            let trimmed = s.trim();
-            if !trimmed.is_empty() {
-                return trimmed.to_string();
-            }
-        }
-    }
-    // Named pipe is machine-global even when no marker is visible to this user.
-    pipe_name_for()
-}
-
 /// Returns true when a live Local API endpoint is reachable.
 pub async fn endpoint_reachable(path: &Path) -> bool {
     #[cfg(windows)]
     {
         use tokio::net::windows::named_pipe::ClientOptions;
-        let pipe_name = resolve_windows_pipe_name(path);
+        let pipe_name = pipe_of(path);
         ClientOptions::new().open(&pipe_name).is_ok()
     }
     #[cfg(unix)]
