@@ -211,7 +211,8 @@ async fn run_daemon(
                 loaded.notified().await;
                 let window = crate::auto_update::HEALTH_WINDOW_SECS;
                 tokio::time::sleep(std::time::Duration::from_secs(window)).await;
-                crate::core_update::finish_move(installation).await;
+                let service = tunnet_service::InstalledService::new(paths.root());
+                crate::core_update::finish_move(installation, service, paths.clone()).await;
                 std::future::pending().await
             };
             tokio::select! {

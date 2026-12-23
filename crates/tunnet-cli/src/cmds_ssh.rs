@@ -235,7 +235,7 @@ async fn run_connect(
         "-o".into(),
         "StrictHostKeyChecking=yes".into(),
         "-o".into(),
-        format!("UserKnownHostsFile={}", known_hosts.display()),
+        format!("UserKnownHostsFile={}", known_hosts_value(&known_hosts)),
         "-o".into(),
         format!("ProxyCommand={proxy}"),
         "-o".into(),
@@ -449,6 +449,11 @@ fn proxy_command_string(state_dir: Option<&str>) -> anyhow::Result<String> {
     Ok(cmd)
 }
 
+/// The value of `UserKnownHostsFile` for a file.
+fn known_hosts_value(known_hosts: &std::path::Path) -> String {
+    known_hosts.display().to_string().replace('\\', "/")
+}
+
 /// Prefer `name.tunnet` so OpenSSH HostKeyChecking matches known_hosts FQDNs.
 fn args_target_for_ssh(target: &str) -> String {
     if target.parse::<std::net::Ipv4Addr>().is_ok() {
@@ -465,7 +470,7 @@ fn ssh_config_block(
     state_dir: Option<&str>,
 ) -> anyhow::Result<String> {
     let proxy = proxy_command_string(state_dir)?;
-    let kh = known_hosts.display().to_string().replace('\\', "/");
+    let kh = known_hosts_value(known_hosts);
     Ok(format!(
         "{SSH_CONFIG_BEGIN}\n\
 Host *.tunnet\n\

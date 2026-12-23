@@ -189,8 +189,13 @@ impl Installation {
     /// except the received files and what was not used. Returns where the received
     /// files are if there are any.
     ///
-    /// If something cannot be deleted, the next call tries again.
-    pub fn finish(&self) -> Result<Option<PathBuf>> {
+    /// If something cannot be deleted, the next call tries again. Does nothing
+    /// while the service runs another version.
+    pub fn finish(&self, service: &dyn Service) -> Result<Option<PathBuf>> {
+        let program = service.program()?;
+        if program.is_some_and(|program| !is_same_name(&program, &self.daemon())) {
+            return Ok(None);
+        }
         let left_behind = self.state_dir().join(LEFT_BEHIND);
         if self.can_go_back() {
             step()?;
@@ -734,7 +739,7 @@ mod tests {
         pub(super) fn update_and_finish(&self) -> Result<Option<PathBuf>> {
             self.update()?;
             self.start()?;
-            self.installation.finish()
+            self.installation.finish(self)
         }
 
         fn old_files(&self) -> Files {
@@ -883,7 +888,7 @@ mod tests {
         std::os::windows::fs::symlink_dir(&elsewhere, old_dir.join("linked")).unwrap();
 
         let mut not_used = machine.update().unwrap();
-        machine.installation.finish().unwrap();
+        machine.installation.finish(&machine).unwrap();
 
         not_used.sort_by(|a, b| a.0.cmp(&b.0));
         assert_eq!(
@@ -952,7 +957,7 @@ mod tests {
 
         assert!(machine.has_new_version());
         assert!(!installation.state_dir().exists());
-        assert!(installation.finish().unwrap().is_none());
+        assert!(installation.finish(&machine).unwrap().is_none());
         assert_eq!(files_in(&chosen), Files::new());
     }
 

@@ -239,7 +239,7 @@ mod tests {
         machine.assert_state("state.json");
 
         // All of it is judged again.
-        machine.installation.finish().unwrap();
+        machine.installation.finish(&machine).unwrap();
         for (kept, _) in not_used {
             assert!(old_dir.join(&kept).exists(), "{}", kept.display());
         }

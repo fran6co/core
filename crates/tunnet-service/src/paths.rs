@@ -165,7 +165,7 @@ pub fn wipe_state_dir(dir: &Path) -> anyhow::Result<()> {
     // The state of an earlier version is wiped too.
     #[cfg(windows)]
     if dir == system_state_dir()
-        && let Err(error) = Installation::system().finish()
+        && let Err(error) = Installation::system().finish(&crate::InstalledService::new(dir))
     {
         eprintln!("warning: {error:#}");
     }

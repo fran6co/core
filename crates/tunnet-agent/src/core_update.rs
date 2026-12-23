@@ -467,12 +467,17 @@ pub fn schedule_rollback(worker: &Path, paths: &StatePaths) -> anyhow::Result<()
 
 /// Deletes what an earlier version left where every account can read it.
 #[cfg(windows)]
-pub async fn finish_move(installation: tunnet_common::installation::Installation) {
-    let finished = tokio::task::spawn_blocking(move || installation.finish()).await;
+pub async fn finish_move(
+    installation: tunnet_common::installation::Installation,
+    service: impl tunnet_common::installation::Service + Send + 'static,
+    paths: StatePaths,
+) {
+    let finished = tokio::task::spawn_blocking(move || installation.finish(&service)).await;
     match finished.map_err(anyhow::Error::from).flatten() {
         Ok(None) => {}
         Ok(Some(inbox)) => tracing::info!(
-            "the files that were received before the update are in {}",
+            "the state is in {}, and the files that were received before the update are in {}",
+            paths.root().display(),
             inbox.display()
         ),
         Err(error) => tracing::warn!("{error:#}. The next start tries again"),

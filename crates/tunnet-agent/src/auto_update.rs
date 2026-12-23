@@ -175,7 +175,9 @@ impl Trial {
                 tracing::info!(to = %self.pending.to_version, "auto-update healthy; previous binary discarded");
                 crate::core_update::publish_complete().await;
                 #[cfg(windows)]
-                crate::core_update::finish_move(self.installation).await;
+                let service = tunnet_service::InstalledService::new(self.paths.root());
+                #[cfg(windows)]
+                crate::core_update::finish_move(self.installation, service, self.paths).await;
             }
             Err(error) => {
                 let error = error.context("the update is healthy, but cannot be confirmed");
