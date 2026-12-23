@@ -133,7 +133,7 @@ impl UploadArea {
 
     fn remove_leftovers(&self) {
         match self.prepare_dir() {
-            Ok(dir) => clear_dir(&dir),
+            Ok(dir) => remove_uploads(&dir),
             Err(error) => {
                 tracing::warn!(%error, "cannot take uploads from local clients until this is fixed");
             }
@@ -412,15 +412,20 @@ fn remove_dir(dir: &Path) {
     }
 }
 
-fn clear_dir(dir: &Path) {
+/// Removes the uploads in `dir`, and nothing else that may be there.
+fn remove_uploads(dir: &Path) {
     let entries = std::fs::read_dir(dir).into_iter().flatten().flatten();
     for entry in entries {
-        if entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+        let is_dir = entry.file_type().is_ok_and(|kind| kind.is_dir());
+        if is_dir && entry.file_name().to_str().is_some_and(is_upload_name) {
             remove_dir(&entry.path());
-        } else if let Err(error) = std::fs::remove_file(entry.path()) {
-            tracing::warn!(%error, file = %entry.path().display(), "cannot remove an uploaded file");
         }
     }
+}
+
+/// Whether [`StagedUpload::create`] gives such names.
+fn is_upload_name(name: &str) -> bool {
+    Uuid::try_parse(name).is_ok_and(|uuid| uuid.to_string() == name)
 }
 
 struct UploadReader<'a, S> {
