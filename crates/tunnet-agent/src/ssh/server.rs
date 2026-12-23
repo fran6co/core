@@ -9,8 +9,9 @@ use std::sync::Arc;
 use parking_lot::Mutex;
 use russh::server::{Auth, ChannelOpenHandle, Handler, Msg, Session};
 use russh::{Channel, ChannelId, MethodKind, MethodSet, Pty};
+use tokio_util::sync::{CancellationToken, DropGuard};
 use tunnet_common::ws::ClientMsg;
-use tunnet_core::{AclEngine, ConnPool, RoutingTable};
+use tunnet_core::{AclEngine, ConnPool, RoutingTable, TaskGroup};
 use uuid::Uuid;
 
 use super::authorize::{
@@ -21,7 +22,7 @@ use super::listener::SshBinding;
 use super::tee::{
     RecorderTarget, RecordingTee, make_meta, recorder_unavailable, resolve_recorder_target,
 };
-use crate::actors::ssh_registry::{RegisterSession, SessionEnded, SshRegistryActor};
+use crate::actors::ssh_registry::{KillSession, RegisterSession, SessionEnded, SshRegistryActor};
 use crate::recorder::RecordingStore;
 
 type PtyInTx = std::sync::mpsc::Sender<Vec<u8>>;
@@ -58,6 +59,10 @@ pub struct SshHandler {
     width: u16,
     height: u16,
     env_vars: Vec<(String, String)>,
+    tasks: TaskGroup,
+    /// Cancelled as this handler is dropped, which is when its connection ends.
+    ended: CancellationToken,
+    _end: DropGuard,
 }
 
 impl SshHandler {
@@ -66,7 +71,9 @@ impl SshHandler {
         binding: SshBinding,
         peer_addr: SocketAddr,
         local_addr: SocketAddr,
+        tasks: TaskGroup,
     ) -> Self {
+        let ended = CancellationToken::new();
         Self {
             deps,
             binding,
@@ -82,6 +89,9 @@ impl SshHandler {
             width: 80,
             height: 24,
             env_vars: Vec::new(),
+            tasks,
+            _end: ended.clone().drop_guard(),
+            ended,
         }
     }
 
@@ -321,10 +331,20 @@ impl SshHandler {
         let pty_in = self.pty_in.clone();
         let pty_resize = self.pty_resize.clone();
         let started = std::time::Instant::now();
+        let ended = self.ended.clone();
 
-        tokio::spawn(async move {
+        self.tasks.spawn_finishing(async move {
             let mut tee = tee;
-            while let Some(chunk) = pty_out_rx.recv().await {
+            loop {
+                let chunk = tokio::select! {
+                    chunk = pty_out_rx.recv() => chunk,
+                    () = ended.cancelled() => {
+                        let session_id = session_id.to_string();
+                        sessions.ask(KillSession { session_id }).await.ok();
+                        None
+                    }
+                };
+                let Some(chunk) = chunk else { break };
                 if let Some(t) = tee.as_mut()
                     && let Err(e) = t.write_output(&chunk)
                 {
@@ -583,7 +603,8 @@ impl Handler for SshHandler {
             Ok(mut child) => {
                 let _ = session.channel_success(channel);
                 let stream = ch.into_stream();
-                tokio::spawn(async move {
+                let ended = self.ended.clone();
+                self.tasks.spawn_finishing(async move {
                     use tokio::io::{AsyncReadExt, AsyncWriteExt};
                     let mut stdin = match child.stdin.take() {
                         Some(s) => s,
@@ -616,7 +637,8 @@ impl Handler for SshHandler {
                         }
                         Ok::<_, std::io::Error>(())
                     };
-                    let _ = tokio::try_join!(upload, download);
+                    let transfer = async { tokio::try_join!(upload, download) };
+                    ended.run_until_cancelled(transfer).await;
                     let _ = child.kill().await;
                 });
             }

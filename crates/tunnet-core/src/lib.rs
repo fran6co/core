@@ -35,6 +35,7 @@ pub mod stream;
 pub mod stream_proxy;
 #[cfg(feature = "managed")]
 pub mod sync;
+pub mod task_group;
 pub mod transport_auth;
 #[cfg(feature = "tunnel")]
 pub mod tunnel;
@@ -78,6 +79,7 @@ pub use stream::{
     StreamHandler, StreamProtocolHandler, TUNNEL_STREAM_ALPN, dial_stream, serve_stream_connection,
 };
 pub use stream_proxy::stream_handler;
+pub use task_group::TaskGroup;
 pub use transport_auth::{TransportAuth, TransportHook};
 #[cfg(feature = "tunnel")]
 pub use tunnel::TunnelManager;

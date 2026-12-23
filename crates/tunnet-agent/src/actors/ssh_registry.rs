@@ -6,8 +6,8 @@
 
 use std::collections::{HashMap, HashSet};
 
-use kameo::actor::{Actor, ActorRef};
-use kameo::error::Infallible;
+use kameo::actor::{Actor, ActorRef, WeakActorRef};
+use kameo::error::{ActorStopReason, Infallible};
 use kameo::message::{Context, Message};
 use uuid::Uuid;
 
@@ -41,6 +41,18 @@ impl Actor for SshRegistryActor {
             meta: HashMap::new(),
             killed: HashSet::new(),
         })
+    }
+
+    /// Nobody else can end the shells that are left.
+    async fn on_stop(
+        &mut self,
+        _actor_ref: WeakActorRef<Self>,
+        _reason: ActorStopReason,
+    ) -> Result<(), Self::Error> {
+        for killer in self.killers.values_mut() {
+            killer.kill();
+        }
+        Ok(())
     }
 }
 
@@ -108,7 +120,7 @@ impl Message<KillSession> for SshRegistryActor {
             self.meta.remove(&id);
             self.killed.insert(id);
             killer.kill();
-            tracing::info!(%id, "killed SSH session by CP request");
+            tracing::info!(%id, "killed SSH session");
             true
         } else {
             tracing::debug!(%id, "KillSshSession: session not found locally");

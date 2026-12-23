@@ -19,6 +19,7 @@ impl SessionKill for ChildKiller {
     fn kill(&mut self) {
         if let Ok(mut child) = self.child.lock() {
             let _ = child.kill();
+            let _ = child.wait();
         }
     }
 }
