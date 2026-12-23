@@ -12,6 +12,7 @@ use crate::acl::SelfIdentity;
 use crate::state::StatePaths;
 
 mod names;
+mod refusals;
 mod reports;
 #[cfg(all(unix, feature = "local_api"))]
 mod upload;
