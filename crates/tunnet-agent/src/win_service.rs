@@ -185,20 +185,9 @@ async fn run_agent_service(
     result
 }
 
-/// Writes to the log if it is safe to: the start may have failed because it is
-/// not. `tunnet service start` then tells the person who runs it why.
+/// Writes to the log without the logger, which may not have started. That can be
+/// because the directory is not safe to use. `tunnet service start` then tells
+/// the person who runs it why.
 pub(crate) fn append_service_log(dir: &Path, line: &str) {
-    use std::io::Write;
-
-    const LOG: &str = "service.log";
-    if !tunnet_common::state_dir::may_use(dir, LOG) {
-        return;
-    }
-    if let Ok(mut f) = std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(dir.join(LOG))
-    {
-        let _ = writeln!(f, "{line}");
-    }
+    let _ = tunnet_common::state_dir::append_line(dir, "service.log", line);
 }

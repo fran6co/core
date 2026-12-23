@@ -3,7 +3,7 @@ use std::path::{Path, PathBuf};
 use tunnet_common::send::INBOX_DIR_NAME;
 use tunnet_common::state_dir::SET_ASIDE_DIR;
 #[cfg(windows)]
-use tunnet_common::state_dir::{SetAside, protect, protect_new, report};
+use tunnet_common::state_dir::{Origin, protect, report};
 
 /// System-wide state directory used by the Tunnet service.
 pub fn system_state_dir() -> PathBuf {
@@ -147,17 +147,14 @@ pub fn daemon_outdated(state_dir: Option<&str>) -> anyhow::Result<bool> {
 #[cfg(windows)]
 pub fn stage_daemon_exe(state_dir: Option<&str>) -> anyhow::Result<PathBuf> {
     let source = resolve_daemon_exe()?;
-    let is_first = !crate::win_service::probe().installed;
-    stage_from(
-        &source.canonicalize().unwrap_or(source),
-        state_dir,
-        is_first,
-    )
+    let origin = crate::origin_of(&resolve_state_dir(state_dir));
+    stage_from(&source.canonicalize().unwrap_or(source), state_dir, origin)
 }
 
 #[cfg(windows)]
-fn stage_from(source: &Path, state_dir: Option<&str>, is_first: bool) -> anyhow::Result<PathBuf> {
-    protect_for_programs(&resolve_state_dir(state_dir), is_first)?;
+fn stage_from(source: &Path, state_dir: Option<&str>, origin: Origin) -> anyhow::Result<PathBuf> {
+    // The service will run what is in there.
+    protect_and_print(&resolve_state_dir(state_dir), origin)?;
     let dest_dir = installed_bin_dir(state_dir);
     std::fs::create_dir_all(&dest_dir)
         .map_err(|e| anyhow::anyhow!("create {}: {e}", dest_dir.display()))?;
@@ -187,29 +184,18 @@ fn stage_from(source: &Path, state_dir: Option<&str>, is_first: bool) -> anyhow:
     Ok(dest)
 }
 
-/// Makes the state directory safe for the programs that the service will run. At
-/// the first installation, nothing in there can be from an update.
+/// Protects the state directory, and tells the person who runs a command what
+/// became of it.
 #[cfg(windows)]
-pub(crate) fn protect_for_programs(state_dir: &Path, is_first: bool) -> anyhow::Result<()> {
-    print_moved(&if is_first {
-        protect_new(state_dir)?
-    } else {
-        protect(state_dir)?
-    });
+pub(crate) fn protect_and_print(state_dir: &Path, origin: Origin) -> anyhow::Result<()> {
+    for line in report(&protect(state_dir, origin)?) {
+        eprintln!("warning: {line}");
+    }
     Ok(())
 }
 
-/// Tells the person who runs a command what it moved in the state directory.
-#[cfg(windows)]
-pub(crate) fn print_moved(set_aside: &[SetAside]) {
-    for line in report(set_aside) {
-        eprintln!("warning: {line}");
-    }
-}
-
 /// Wipe enrollment/config state under `dir`, preserving `bin/` (staged service
-/// binaries), the default inbox of a privileged daemon, and what it did not
-/// trust.
+/// binaries), the default inbox of a privileged daemon, and what was set aside.
 pub fn wipe_state_dir(dir: &Path) -> anyhow::Result<()> {
     if !dir.exists() {
         return Ok(());
@@ -217,7 +203,7 @@ pub fn wipe_state_dir(dir: &Path) -> anyhow::Result<()> {
     // Or it might empty another directory.
     #[cfg(windows)]
     if crate::is_admin() {
-        print_moved(&protect(dir)?);
+        protect_and_print(dir, crate::origin_of(dir))?;
     }
     for entry in
         std::fs::read_dir(dir).map_err(|e| anyhow::anyhow!("read {}: {e}", dir.display()))?
@@ -359,6 +345,11 @@ mod tests {
     #[test]
     fn a_reset_keeps_the_programs_the_received_files_and_what_was_set_aside() {
         let state = test_root();
+        // As the installation did. Otherwise the reset does not trust it.
+        #[cfg(windows)]
+        if crate::is_admin() {
+            super::protect(&state, super::Origin::Unknown).unwrap();
+        }
         let program = format!("bin/{}", daemon_name_for_tests());
         for file in [
             program.as_str(),
@@ -380,6 +371,8 @@ mod tests {
         let kept_program = kept(&program);
         let set_aside = kept("set-aside/1/state.json");
         let state_left = [state.join("state.json"), state.join("blobs")].map(|path| path.exists());
+        #[cfg(windows)]
+        let _ = tunnet_common::state_dir::forget(&state);
         std::fs::remove_dir_all(&state).unwrap();
         wiped.unwrap();
         assert_eq!(kept_program.as_deref(), Some(program.as_str()));
@@ -436,8 +429,14 @@ mod windows_tests {
             })
         }
 
-        fn install(&self) -> anyhow::Result<PathBuf> {
-            stage_from(&self.source, self.state_dir.to_str(), true)
+        fn install(&self, origin: Origin) -> anyhow::Result<PathBuf> {
+            stage_from(&self.source, self.state_dir.to_str(), origin)
+        }
+    }
+
+    impl Drop for Machine {
+        fn drop(&mut self) {
+            let _ = tunnet_common::state_dir::forget(&self.state_dir);
         }
     }
 
@@ -447,7 +446,7 @@ mod windows_tests {
             return;
         };
 
-        let installed = machine.install().unwrap();
+        let installed = machine.install(Origin::Unknown).unwrap();
 
         for dir in [&machine.state_dir, &machine.state_dir.join("bin")] {
             let added = machine
@@ -461,14 +460,35 @@ mod windows_tests {
     }
 
     #[test]
-    fn nothing_is_installed_into_the_state_directory_of_an_ordinary_account() {
+    fn a_first_installation_does_not_use_the_state_directory_of_an_ordinary_account() {
+        let Some(machine) = Machine::new() else {
+            return;
+        };
+        machine.user.act(|| {
+            std::fs::create_dir_all(machine.state_dir.join("bin")).unwrap();
+            std::fs::write(machine.state_dir.join("tunnet.toml"), "planted").unwrap();
+        });
+
+        let installed = machine.install(Origin::Unknown).unwrap();
+
+        assert_eq!(std::fs::read_to_string(installed).unwrap(), "daemon");
+        assert!(!machine.state_dir.join("tunnet.toml").exists());
+        let added = machine
+            .user
+            .act(|| std::fs::write(machine.state_dir.join("added"), ""));
+        assert!(added.is_err(), "{}", describe(&machine.state_dir));
+    }
+
+    /// Of an existing installation, because it may hold networks.
+    #[test]
+    fn an_installation_refuses_the_state_directory_of_an_ordinary_account() {
         let Some(machine) = Machine::new() else {
             return;
         };
         let bin = machine.state_dir.join("bin");
         machine.user.act(|| std::fs::create_dir_all(&bin)).unwrap();
 
-        let installed = machine.install();
+        let installed = machine.install(Origin::EarlierVersion);
 
         let program = bin.join(daemon_name());
         assert!(!program.exists(), "{installed:?} {}", describe(&program));
@@ -489,7 +509,7 @@ mod windows_tests {
             .act(|| std::fs::write(&planted, "planted"))
             .unwrap();
 
-        let installed = machine.install().unwrap();
+        let installed = machine.install(Origin::EarlierVersion).unwrap();
 
         assert!(
             !planted.exists(),
@@ -512,7 +532,8 @@ mod windows_tests {
         let wiped = wipe_state_dir(&machine.state_dir);
 
         assert!(document.exists(), "deleted through the link: {wiped:?}");
-        assert!(wiped.is_err());
+        let link = std::fs::symlink_metadata(&machine.state_dir).unwrap();
+        assert!(!link.is_symlink(), "{}", describe(&machine.state_dir));
     }
     /// Such a directory passes every check of its owner and access list.
     #[test]
@@ -531,7 +552,7 @@ mod windows_tests {
             },
         );
 
-        let installed = machine.install().unwrap();
+        let installed = machine.install(Origin::Unknown).unwrap();
 
         assert!(!machine.state_dir.join("tunnet.toml").exists());
         forged.open_up(&machine.user);

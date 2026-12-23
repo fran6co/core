@@ -1,25 +1,38 @@
-//! Closes the state directory to ordinary accounts.
+//! Makes a state directory that only administrators could have filled.
 
 use std::ffi::OsString;
 use std::fs::{File, OpenOptions};
-use std::io;
+use std::io::{self, Write};
 use std::os::windows::fs::OpenOptionsExt;
 use std::path::{Component, Path, PathBuf, Prefix};
+use std::time::{Duration, Instant};
 
 use uuid::Uuid;
+use windows::Win32::Foundation::{ERROR_ACCESS_DENIED, ERROR_SHARING_VIOLATION};
 use windows::Win32::Storage::FileSystem::{
-    FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_GENERIC_READ, FILE_SHARE_READ,
-    FILE_SHARE_WRITE, WRITE_DAC, WRITE_OWNER,
+    DELETE, FILE_ACCESS_RIGHTS, FILE_APPEND_DATA, FILE_FLAG_BACKUP_SEMANTICS,
+    FILE_FLAG_OPEN_REPARSE_POINT, FILE_GENERIC_READ, FILE_GENERIC_WRITE, FILE_READ_ATTRIBUTES,
+    FILE_SHARE_READ, FILE_SHARE_WRITE, READ_CONTROL, WRITE_DAC, WRITE_OWNER,
 };
+use winreg::RegKey;
+use winreg::enums::HKEY_LOCAL_MACHINE;
 
 use super::{
-    ADMINISTRATORS, Administrators, Before, CLIENT_DIRS, Distrust, Entry, GUARD_PREFIX, Grant,
-    Kind, Protection, Readers, SET_ASIDE_DIR, SetAside, access, is_examined_inside, readers, sddl,
-    state_dir_access,
+    ADMINISTRATORS, Administrators, Before, CLIENT_DIRS, Distrust, Kind, MadeAnew, Origin,
+    PROGRAMS, Progress, Readers, Return, SET_ASIDE_DIR, access, how_to_return, is_system_or_group,
+    readers, sddl, state_dir_access,
 };
 use crate::windows_security::{
-    BackupRights, SecurityDescriptor, administrators, look_at, open_itself, real_path,
+    BackupRights, SecurityDescriptor, administrators, delete_open, identity, look_at, open_itself,
+    real_path, rename_open,
 };
+
+/// Only administrators can write here. Each value has the identity of a
+/// directory as its name and its [`Progress`] as its data.
+const PROTECTED_DIRECTORIES: &str = r"SOFTWARE\Tunnet\ProtectedDirectories";
+
+/// More than any file outside of the stores has.
+const MAX_COPIED: u64 = 64 << 20;
 
 /// Why the state directory cannot be used.
 #[derive(Debug, thiserror::Error)]
@@ -29,14 +42,11 @@ pub enum ProtectError {
     #[error("the state directory {} is not a directory", .0.display())]
     NotADirectory(PathBuf),
     #[error(
-        "{} must not be used, because {why}, but it cannot be moved away: {error}",
+        "{} cannot be moved or read: {error}. Close the programs that use it, or restart the \
+         machine",
         entry.display()
     )]
-    Stuck {
-        entry: PathBuf,
-        why: Distrust,
-        error: io::Error,
-    },
+    InUse { entry: PathBuf, error: io::Error },
     #[error("{}: {error}", path.display())]
     Io { path: PathBuf, error: io::Error },
 }
@@ -56,76 +66,174 @@ fn advice(dir: &Path, why: &Distrust) -> String {
 }
 
 impl ProtectError {
-    fn io(path: &Path) -> impl FnOnce(io::Error) -> Self {
+    fn io(path: &Path) -> impl FnOnce(io::Error) -> Self + use<> {
         let path = path.to_path_buf();
         |error| Self::Io { path, error }
     }
-}
 
-/// Makes sure that only administrators can change the state directory `dir`,
-/// and moves away what they did not put there. Creates it if it is missing.
-///
-/// Whoever runs with special rights calls this before using anything in `dir`.
-pub fn protect(dir: &Path) -> Result<Vec<SetAside>, ProtectError> {
-    let mut state_dir = StateDir::close(dir)?;
-    state_dir.examine_everything()?;
-    Ok(state_dir.set_aside)
-}
-
-/// Like [`protect`], where no service is installed yet. Nothing there can have
-/// been saved by an update.
-pub fn protect_new(dir: &Path) -> Result<Vec<SetAside>, ProtectError> {
-    let mut state_dir = StateDir::close(dir)?;
-    if state_dir.protection == Protection::Complete {
-        state_dir.protection = Protection::Begun(Before::OthersCouldChange);
+    fn in_use(entry: &Path) -> impl FnOnce(io::Error) -> Self + use<> {
+        let entry = entry.to_path_buf();
+        |error| Self::InUse { entry, error }
     }
-    state_dir.examine_everything()?;
-    Ok(state_dir.set_aside)
 }
 
-/// The part of [`protect`] that concerns the programs of an update, for use
-/// while a daemon of an earlier version runs. That daemon keeps files open that
-/// may have to be moved.
-pub fn protect_programs(dir: &Path) -> Result<Vec<SetAside>, ProtectError> {
-    let mut state_dir = StateDir::close(dir)?;
-    state_dir.examine(vec!["update".into(), "bin".into()])?;
-    Ok(state_dir.set_aside)
-}
+/// Makes sure that only administrators can change the state directory `dir`, and
+/// that everything in it is theirs. Creates it if it is missing. The daemon must
+/// not run. Whoever runs with special rights calls this before using anything in
+/// `dir`.
+///
+/// Returns what became of a directory that was not protected before. If this is
+/// interrupted, the next call goes on with it.
+pub fn protect(dir: &Path, origin: Origin) -> Result<Option<MadeAnew>, ProtectError> {
+    let shown = std::path::absolute(dir).map_err(ProtectError::io(dir))?;
+    let error = || ProtectError::io(&shown);
+    let root = exact(&shown);
+    let _rights = BackupRights::acquire().map_err(error())?;
+    if let Some(parent) = root.parent() {
+        std::fs::create_dir_all(parent).map_err(error())?;
+    }
+    if create_closed(&root, &state_dir_access()).map_err(error())? {
+        StateDir::hold(shown, root)?.complete()?;
+        return Ok(None);
+    }
 
-/// Whether the state directory `dir` is closed, and `name` in it is trusted or
-/// free. For use where [`protect`] may have failed.
-pub fn may_use(dir: &Path, name: &str) -> bool {
-    let Ok(dir) = std::path::absolute(dir) else {
-        return false;
-    };
-    let nobody = Administrators::default();
-    let look = |path: &Path| look_at(&open_itself(&exact(path), Default::default())?);
-    let Ok(state_dir) = look(&dir) else {
-        return false;
-    };
-    let protection = state_dir.protection(&nobody);
-    let is_closed = matches!(protection, Protection::Complete | Protection::Begun(_));
-    is_closed
-        && match look(&dir.join(name)) {
-            Ok(entry) => entry
-                .distrust(Path::new(name), protection, &nobody)
-                .is_none(),
-            Err(error) => error.kind() == io::ErrorKind::NotFound,
+    let file = open_itself(&root, Default::default()).map_err(error())?;
+    let entry = look_at(&file).map_err(error())?;
+    let recorded = Record::of(&file).and_then(|record| record.read());
+    drop(file);
+    let progress = match recorded.map_err(error())? {
+        Some(Progress::Complete) if entry.is_closed_with(&state_dir_access()) => return Ok(None),
+        Some(progress @ (Progress::MovingAside(..) | Progress::BringingBack(..))) => progress,
+        None if origin == Origin::Unknown => return replace(shown, root).map(Some),
+        // Someone may have changed the access list of a protected one.
+        Some(Progress::Complete) | None => {
+            let administrators = administrators().map_err(error())?;
+            if let Some(why) = entry.distrust_as_state_dir(&administrators) {
+                return Err(ProtectError::Distrusted { dir: shown, why });
+            }
+            if entry.kind != Kind::Directory {
+                return Err(ProtectError::NotADirectory(shown));
+            }
+            Progress::MovingAside(Uuid::new_v4(), entry.before(&administrators))
         }
+    };
+    StateDir::hold(shown, root)?.make_anew(progress).map(Some)
 }
 
-/// A state directory that ordinary accounts cannot add to any more.
+/// Whether [`protect`] has completed for `dir`, and nobody undid it.
+pub fn is_protected(dir: &Path) -> bool {
+    let look = || -> io::Result<bool> {
+        let file = open_itself(&exact(&std::path::absolute(dir)?), Default::default())?;
+        Ok(look_at(&file)?.is_closed_with(&state_dir_access())
+            && Record::of(&file)?.read()? == Some(Progress::Complete))
+    };
+    look().unwrap_or(false)
+}
+
+/// Adds a line to a file of an administrator in `dir`, or makes the file. For
+/// use where [`protect`] may have failed: it does not follow a link, and changes
+/// no file that has another name elsewhere.
+pub fn append_line(dir: &Path, name: &str, line: &str) -> io::Result<()> {
+    let dir = exact(&std::path::absolute(dir)?);
+    let of_administrators = |file: &File| -> io::Result<Kind> {
+        let entry = look_at(file)?;
+        if is_system_or_group(&entry.owner) {
+            Ok(entry.kind)
+        } else {
+            Err(io::ErrorKind::PermissionDenied.into())
+        }
+    };
+    if of_administrators(&open_itself(&dir, Default::default())?)? != Kind::Directory {
+        return Err(io::ErrorKind::NotADirectory.into());
+    }
+    let path = dir.join(name);
+    let mut file = match open(&path, FILE_APPEND_DATA) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => File::create_new(&path)?,
+        file => file?,
+    };
+    if of_administrators(&file)? != (Kind::File { names: 1 }) {
+        return Err(io::ErrorKind::PermissionDenied.into());
+    }
+    writeln!(file, "{line}")
+}
+
+/// Removes what the registry says about `dir`.
+#[cfg(any(test, feature = "test-util"))]
+pub fn forget(dir: &Path) -> io::Result<()> {
+    let record = Record::of(&open_itself(dir, Default::default())?)?;
+    RegKey::predef(HKEY_LOCAL_MACHINE)
+        .create_subkey(PROTECTED_DIRECTORIES)?
+        .0
+        .delete_value(&record.0)
+}
+
+/// What the registry says about one directory, which it knows by its identity
+/// and not by its path.
+struct Record(String);
+
+impl Record {
+    fn of(dir: &File) -> io::Result<Self> {
+        identity(dir).map(Self)
+    }
+
+    /// `None` if nothing is known about it.
+    fn read(&self) -> io::Result<Option<Progress>> {
+        let value = RegKey::predef(HKEY_LOCAL_MACHINE)
+            .open_subkey(PROTECTED_DIRECTORIES)
+            .and_then(|key| key.get_value::<String, _>(&self.0));
+        match value {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+            value => Ok(value?.parse().ok()),
+        }
+    }
+
+    fn write(&self, progress: Progress) -> io::Result<()> {
+        RegKey::predef(HKEY_LOCAL_MACHINE)
+            .create_subkey(PROTECTED_DIRECTORIES)?
+            .0
+            .set_value(&self.0, &progress.to_string())
+    }
+}
+
+/// Moves away a directory that nobody knows anything about, whatever it is and
+/// whoever owns it, and makes a new one. An account that still has the old one
+/// open has no way into the new one.
+fn replace(shown: PathBuf, root: PathBuf) -> Result<MadeAnew, ProtectError> {
+    let id = Uuid::new_v4();
+    let beside = |path: &Path| {
+        let mut beside = path.as_os_str().to_owned();
+        beside.push(format!("-{id}"));
+        PathBuf::from(beside)
+    };
+    rename_patiently(&root, &beside(&root)).map_err(ProtectError::in_use(&shown))?;
+    if !create_closed(&root, &state_dir_access()).map_err(ProtectError::io(&shown))? {
+        let error = io::ErrorKind::AlreadyExists.into();
+        return Err(ProtectError::io(&shown)(error));
+    }
+    let state_dir = StateDir::hold(shown, root)?;
+    let area = state_dir.make_area(id)?;
+    let old = area.join("before").join("state-directory");
+    let moved = rename_patiently(&beside(&state_dir.root), &state_dir.root.join(&old));
+    let set_aside = match moved {
+        Ok(()) => state_dir.shown.join(old),
+        // It is not in the way there either.
+        Err(_) => beside(&state_dir.shown),
+    };
+    state_dir.complete()?;
+    Ok(MadeAnew {
+        origin: Origin::Unknown,
+        set_aside,
+        not_used: Vec::new(),
+    })
+}
+
+/// A state directory whose service does not run.
 ///
-/// From then on, a name in it can only be made to lead elsewhere by an
-/// administrator, so what was looked at through a path is still what is changed
-/// or moved through it. That holds for accounts that have opened a directory
-/// before, too:
-/// - Windows checks the access list again whenever something is added.
-/// - It does not when an open directory is turned into a junction, but that
-///   needs an empty one. So each directory gets a permanent entry before it is
-///   closed.
-///
-/// The owner of an entry could at most move it out of the state directory.
+/// While it is made anew, ordinary accounts can no longer add to it, nor change
+/// what a name in it leads to. They may still have directories open that they
+/// put there before, and lead them elsewhere at any time. So nothing is changed
+/// or moved through the path of an old directory: a file in one is opened, its
+/// real path is checked, and only the open file is used.
 struct StateDir {
     /// Its path as people know it.
     shown: PathBuf,
@@ -134,194 +242,342 @@ struct StateDir {
     root: PathBuf,
     /// Nobody can rename the directory while this is open.
     file: File,
-    /// What it was before it was closed.
-    protection: Protection,
-    administrators: Administrators,
-    /// Why the members of Administrators are not known, if so.
-    unknown_members: Option<io::Error>,
-    set_aside: Vec<SetAside>,
-    /// Where this run moves things, relative to the state directory.
-    area: Option<PathBuf>,
-    _rights: BackupRights,
 }
 
 impl StateDir {
-    fn close(dir: &Path) -> Result<Self, ProtectError> {
-        let shown = std::path::absolute(dir).map_err(ProtectError::io(dir))?;
-        let root = exact(&shown);
-        let error = || ProtectError::io(&shown);
-        let rights = BackupRights::acquire().map_err(error())?;
-        if let Some(parent) = root.parent() {
-            std::fs::create_dir_all(parent).map_err(error())?;
-        }
-        descriptor(&state_dir_access(Protection::Complete))
-            .and_then(|descriptor| descriptor.create_dir(&root))
-            .map_err(error())?;
-
+    fn hold(shown: PathBuf, root: PathBuf) -> Result<Self, ProtectError> {
         let file = OpenOptions::new()
             .access_mode((FILE_GENERIC_READ | WRITE_DAC | WRITE_OWNER).0)
             // Fails if someone may still rename it.
             .share_mode((FILE_SHARE_READ | FILE_SHARE_WRITE).0)
             .custom_flags((FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT).0)
             .open(&root)
-            .map_err(error())?;
-        let entry = look_at(&file).map_err(error())?;
-        let (administrators, mut unknown_members) = match administrators() {
-            Ok(administrators) => (administrators, None),
-            Err(error) => (Administrators::default(), Some(error)),
-        };
-        if let Some(why) = entry.distrust_as_state_dir(&administrators) {
-            if let Some(unknown) = unknown_members.take() {
-                return Err(ProtectError::io(&shown)(unknown));
+            .map_err(ProtectError::in_use(&shown))?;
+        Ok(Self { shown, root, file })
+    }
+
+    fn io(&self) -> impl FnOnce(io::Error) -> ProtectError + use<> {
+        ProtectError::io(&self.shown)
+    }
+
+    fn record(&self, progress: Progress) -> Result<(), ProtectError> {
+        Record::of(&self.file)
+            .and_then(|record| record.write(progress))
+            .map_err(self.io())
+    }
+
+    fn complete(&self) -> Result<(), ProtectError> {
+        for name in CLIENT_DIRS {
+            let wanted = access(Readers::Everyone, Kind::Directory);
+            create_closed(&self.root.join(name), &wanted).map_err(self.io())?;
+        }
+        self.record(Progress::Complete)
+    }
+
+    fn make_anew(&self, progress: Progress) -> Result<MadeAnew, ProtectError> {
+        let (id, before) = match progress {
+            Progress::MovingAside(id, before) => {
+                // First, because closing it hides what others could do before.
+                self.record(progress)?;
+                descriptor(&state_dir_access())
+                    .and_then(|descriptor| descriptor.replace_all(&self.file))
+                    .map_err(self.io())?;
+                let area = self.make_area(id)?;
+                if let Err(error) = self.move_aside(&area) {
+                    // So that an earlier version can still run from it.
+                    self.move_back(&area);
+                    return Err(error);
+                }
+                self.record(Progress::BringingBack(id, before))?;
+                (id, before)
             }
-            return Err(ProtectError::Distrusted { dir: shown, why });
+            Progress::BringingBack(id, before) => (id, before),
+            Progress::Complete => unreachable!("there is nothing left to do"),
+        };
+        let area = Path::new(SET_ASIDE_DIR).join(id.to_string());
+        let not_used = BringBack {
+            state_dir: self,
+            real_area: open_itself(&self.root.join(&area), Default::default())
+                .and_then(|area| real_path(&area))
+                .map_err(self.io())?,
+            area: self.root.join(&area),
+            before,
+            administrators: administrators().map_err(self.io())?,
+            not_used: Vec::new(),
         }
-        if entry.kind != Kind::Directory {
-            return Err(ProtectError::NotADirectory(shown));
-        }
-        let protection = entry.protection(&administrators);
-        if !close_dir(
-            &root,
-            &file,
-            &entry,
-            &state_dir_access(protection),
-            Readers::Administrators,
-        )
-        .map_err(error())?
-        {
-            let why = Distrust::Link;
-            return Err(ProtectError::Distrusted { dir: shown, why });
-        }
-        Ok(Self {
-            shown,
-            root,
-            file,
-            protection,
-            administrators,
-            unknown_members,
-            set_aside: Vec::new(),
-            area: None,
-            _rights: rights,
+        .run()?;
+        self.complete()?;
+        Ok(MadeAnew {
+            origin: Origin::EarlierVersion,
+            set_aside: self.shown.join(area),
+            not_used,
         })
     }
 
-    fn examine_everything(&mut self) -> Result<(), ProtectError> {
-        let names = names_in(&self.root, Path::new(""));
-        self.examine(names.map_err(ProtectError::io(&self.shown))?)?;
-        for name in CLIENT_DIRS {
-            let dir = self.root.join(name);
-            descriptor(&access(Readers::Everyone, Kind::Directory))
-                .and_then(|descriptor| descriptor.create_dir(&dir))
-                .map_err(ProtectError::io(&self.shown.join(name)))?;
+    /// Makes the directory that everything is moved to, unless an interrupted run
+    /// did. Returns its path relative to the state directory.
+    fn make_area(&self, id: Uuid) -> Result<PathBuf, ProtectError> {
+        let relative = Path::new(SET_ASIDE_DIR).join(id.to_string());
+        let make = || -> io::Result<bool> {
+            let area = self.root.join(&relative);
+            if !area.exists() {
+                let all = self.root.join(SET_ASIDE_DIR);
+                let closed = access(Readers::Administrators, Kind::Directory);
+                if !create_closed(&all, &closed)? {
+                    // Anyone may have made that one. It is moved with the rest.
+                    rename_patiently(&all, &self.root.join(Uuid::new_v4().to_string()))?;
+                    create_closed(&all, &closed)?;
+                }
+                std::fs::create_dir(&area)?;
+            }
+            for part in ["before", "programs"] {
+                create_closed(
+                    &area.join(part),
+                    &access(Readers::Administrators, Kind::Directory),
+                )?;
+            }
+            // While the state directory was empty, someone who had it open could
+            // have led it elsewhere. From now on it is never empty.
+            let real = real_path(&open_itself(&area, Default::default())?)?;
+            Ok(real == real_path(&self.file)?.join(&relative))
+        };
+        if make().map_err(self.io())? {
+            Ok(relative)
+        } else {
+            Err(ProtectError::Distrusted {
+                dir: self.shown.clone(),
+                why: Distrust::Link,
+            })
         }
-        descriptor(&state_dir_access(Protection::Complete))
-            .and_then(|descriptor| descriptor.replace_all(&self.file))
-            .map_err(ProtectError::io(&self.shown))
     }
 
-    /// Closes the entries with these names, relative to the state directory, and
-    /// all that is in them, or moves them away. A directory is closed before its
-    /// content is looked at.
-    fn examine(&mut self, mut waiting: Vec<PathBuf>) -> Result<(), ProtectError> {
-        // First, because the others may have to be moved there.
-        waiting.push(SET_ASIDE_DIR.into());
-        while let Some(relative) = waiting.pop() {
+    fn move_aside(&self, area: &Path) -> Result<(), ProtectError> {
+        // A directory with a running program in it cannot be moved, but the
+        // program can.
+        let programs = self.root.join(area).join("programs");
+        let mut running = PROGRAMS.map(|name| Path::new("bin").join(name)).to_vec();
+        let own = self.own_program().map_err(self.io())?;
+        running.extend(own.filter(|own| !running.iter().any(|path| is_same_name(path, own))));
+        for relative in running {
             let path = self.root.join(&relative);
-            let shown = self.shown.join(&relative);
-            let opened = open_itself(&path, WRITE_DAC | WRITE_OWNER)
-                .and_then(|file| Ok((look_at(&file)?, file)));
-            let (entry, file) = match opened {
-                Ok(opened) => opened,
-                // A running daemon deletes files.
-                Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
-                Err(error) => {
-                    self.move_away(relative, Distrust::Unreadable(error.to_string()))?;
-                    continue;
+            let real = real_path(&self.file).map_err(self.io())?.join(&relative);
+            let name = relative.file_name().expect("the path of a program");
+            let moved = open(&path, DELETE).and_then(|file| {
+                if is_same_name(&real_path(&file)?, &real) {
+                    rename_open(&file, &programs.join(name))?;
                 }
-            };
-            if let Some(why) = entry.distrust(&relative, self.protection, &self.administrators) {
-                drop(file);
-                // Its owner may well be an administrator.
-                if matches!(why, Distrust::BelongsTo(_))
-                    && let Some(unknown) = self.unknown_members.take()
-                {
-                    return Err(ProtectError::io(&shown)(unknown));
-                }
-                self.move_away(relative, why)?;
+                Ok(())
+            });
+            match moved {
+                Err(error)
+                    if [io::ErrorKind::NotFound, io::ErrorKind::AlreadyExists]
+                        .contains(&error.kind()) => {}
+                moved => moved.map_err(ProtectError::in_use(&self.shown.join(&relative)))?,
+            }
+        }
+        for name in names_in(&self.root).map_err(self.io())? {
+            if name == SET_ASIDE_DIR {
                 continue;
             }
-            let readers = readers(&relative);
-            let wanted = access(readers, entry.kind);
-            let closed = if entry.kind == Kind::Directory {
-                close_dir(&path, &file, &entry, &wanted, readers)
-            } else {
-                close(&file, &entry, &wanted).map(|()| true)
-            };
-            if !closed.map_err(ProtectError::io(&shown))? {
-                drop(file);
-                self.move_away(relative, Distrust::Link)?;
-                continue;
-            }
-            if entry.kind == Kind::Directory && is_examined_inside(&relative) {
-                match names_in(&self.root, &relative) {
-                    Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-                    names => waiting.extend(names.map_err(ProtectError::io(&shown))?),
-                }
+            let to = self.root.join(area).join("before").join(&name);
+            match rename_patiently(&self.root.join(&name), &to) {
+                // Its owner moved it elsewhere.
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                moved => moved.map_err(ProtectError::in_use(&self.shown.join(&name)))?,
             }
         }
         Ok(())
     }
 
-    /// Moves an entry to where nothing uses it. It stays on the same disk, so
-    /// this takes no space.
-    fn move_away(&mut self, relative: PathBuf, why: Distrust) -> Result<(), ProtectError> {
-        match self.try_move_away(&relative) {
-            Ok(Some(to)) => self.set_aside.push(SetAside {
-                entry: relative,
-                to: self.shown.join(to),
-                why,
-            }),
-            Ok(None) => {}
+    /// Undoes what [`Self::move_aside`] did, as far as that is possible.
+    fn move_back(&self, area: &Path) {
+        let area = self.root.join(area);
+        let before = area.join("before");
+        for name in names_in(&before).unwrap_or_default() {
+            let _ = rename_patiently(&before.join(&name), &self.root.join(&name));
+        }
+        for name in PROGRAMS {
+            let to = self.root.join("bin").join(name);
+            let _ = rename_patiently(&area.join("programs").join(name), &to);
+        }
+    }
+
+    /// The program that this process runs, if it is in here.
+    fn own_program(&self) -> io::Result<Option<PathBuf>> {
+        let program = open_itself(&std::env::current_exe()?, Default::default())?;
+        let program = real_path(&program)?;
+        let relative = program.strip_prefix(real_path(&self.file)?);
+        Ok(relative.ok().map(Path::to_path_buf))
+    }
+}
+
+/// Brings back what is needed of what was moved to `area`.
+struct BringBack<'a> {
+    state_dir: &'a StateDir,
+    area: PathBuf,
+    real_area: PathBuf,
+    before: Before,
+    administrators: Administrators,
+    not_used: Vec<(PathBuf, Distrust)>,
+}
+
+impl BringBack<'_> {
+    fn run(mut self) -> Result<Vec<(PathBuf, Distrust)>, ProtectError> {
+        let before = Path::new("before");
+        let names = names_in(&self.area.join(before)).map_err(self.state_dir.io())?;
+        let mut waiting: Vec<PathBuf> = names.into_iter().map(PathBuf::from).collect();
+        while let Some(relative) = waiting.pop() {
+            let how = how_to_return(&relative);
+            let from = before.join(&relative);
+            if how != Return::MadeAgain && self.entry(&from, &relative, how)? {
+                let names = names_in(&self.area.join(&from))
+                    .map_err(ProtectError::in_use(&self.state_dir.shown.join(&relative)))?;
+                waiting.extend(names.into_iter().map(|name| relative.join(name)));
+            }
+        }
+        // Last, because an earlier version must not run with half of its state.
+        self.directory(Path::new("bin"))?;
+        for name in PROGRAMS {
+            let relative = Path::new("bin").join(name);
+            self.entry(
+                &Path::new("programs").join(name),
+                &relative,
+                Return::MadeAgain,
+            )?;
+        }
+        Ok(self.not_used)
+    }
+
+    /// Brings one entry back from `from` in the area to `relative` in the state
+    /// directory. Returns whether it is a directory, which is then still empty.
+    fn entry(&mut self, from: &Path, relative: &Path, how: Return) -> Result<bool, ProtectError> {
+        let path = self.area.join(from);
+        let opened = open_itself(&path, Default::default())
+            .and_then(|file| Ok((look_at(&file)?, real_path(&file)?, file)));
+        let (entry, real, file) = match opened {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
             Err(error) => {
-                return Err(ProtectError::Stuck {
-                    entry: self.shown.join(relative),
-                    why,
-                    error,
-                });
+                let why = Distrust::Unreadable(error.to_string());
+                self.not_used.push((relative.into(), why));
+                return Ok(false);
             }
+            Ok(opened) => opened,
+        };
+        let distrust = if real == self.real_area.join(from) {
+            entry.distrust(relative, self.before, &self.administrators)
+        } else {
+            Some(Distrust::Link)
+        };
+        if let Some(why) = distrust {
+            self.not_used.push((relative.into(), why));
+            return Ok(false);
         }
-        Ok(())
+        if entry.kind == Kind::Directory {
+            return self.directory(relative).map(|()| true);
+        }
+        let to = self.state_dir.root.join(relative);
+        let bring_back = || -> io::Result<bool> {
+            let wanted = descriptor(&access(readers(relative), entry.kind))?;
+            if how == Return::Moved {
+                let file = open_same(&path, &file, DELETE | WRITE_DAC | WRITE_OWNER)?;
+                wanted.replace_all(&file)?;
+                return rename_open(&file, &to).map(|()| true);
+            }
+            let file = open_same(&path, &file, FILE_GENERIC_READ | DELETE)?;
+            // An interrupted run may have copied it.
+            let unfinished = self.state_dir.root.join(Uuid::new_v4().to_string());
+            let copied = to.exists() || copy(&file, &unfinished, &to, &wanted)?;
+            // Others can read this one, and it may hold secrets. A program may
+            // still run, so it cannot be deleted.
+            if copied && how == Return::Copied {
+                delete_open(&file)?;
+            }
+            Ok(copied)
+        };
+        let returned = bring_back();
+        // It is needed, so without it the daemon must not start.
+        if !returned.map_err(ProtectError::in_use(&self.state_dir.shown.join(relative)))? {
+            self.not_used.push((relative.into(), Distrust::TooLarge));
+        }
+        Ok(false)
     }
 
-    /// Returns where it is now, relative to the state directory. `None` if it is
-    /// gone, because its owner moved it elsewhere.
-    fn try_move_away(&mut self, relative: &Path) -> io::Result<Option<PathBuf>> {
-        // Its name may be the one of the directory that it has to be moved to.
-        let unused = self.root.join(Uuid::new_v4().to_string());
-        match std::fs::rename(self.root.join(relative), &unused) {
-            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
-            renamed => renamed?,
-        }
-        let to = self.area()?.join(relative);
-        let path = self.root.join(&to);
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
-        std::fs::rename(&unused, &path)?;
-        Ok(Some(to))
+    fn directory(&self, relative: &Path) -> Result<(), ProtectError> {
+        let wanted = access(readers(relative), Kind::Directory);
+        create_closed(&self.state_dir.root.join(relative), &wanted)
+            .map(|_| ())
+            .map_err(ProtectError::io(&self.state_dir.shown.join(relative)))
     }
+}
 
-    fn area(&mut self) -> io::Result<&Path> {
-        if self.area.is_none() {
-            let closed = access(Readers::Administrators, Kind::Directory);
-            // One that existed was examined before anything else.
-            descriptor(&closed)?.create_dir(&self.root.join(SET_ASIDE_DIR))?;
-            let area = Path::new(SET_ASIDE_DIR).join(Uuid::new_v4().to_string());
-            std::fs::create_dir(self.root.join(&area))?;
-            self.area = Some(area);
-        }
-        Ok(self.area.as_deref().expect("was just set"))
+/// Copies an open file to `to`, by way of `unfinished`. Returns `false` if it is
+/// too large.
+fn copy(
+    from: &File,
+    unfinished: &Path,
+    to: &Path,
+    descriptor: &SecurityDescriptor,
+) -> io::Result<bool> {
+    let meta = from.metadata()?;
+    if meta.len() > MAX_COPIED {
+        return Ok(false);
     }
+    let mut copy = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .access_mode((FILE_GENERIC_WRITE | WRITE_DAC | WRITE_OWNER).0)
+        .open(unfinished)?;
+    descriptor.replace_all(&copy)?;
+    // Whoever has it open could still make it larger.
+    io::copy(&mut io::Read::take(from, MAX_COPIED), &mut copy)?;
+    copy.set_modified(meta.modified()?)?;
+    copy.sync_all()?;
+    drop(copy);
+    std::fs::rename(unfinished, to)?;
+    Ok(true)
+}
+
+/// Opens whatever has that name, a link included.
+fn open(path: &Path, access: FILE_ACCESS_RIGHTS) -> io::Result<File> {
+    OpenOptions::new()
+        .access_mode((FILE_READ_ATTRIBUTES | READ_CONTROL | access).0)
+        .custom_flags((FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT).0)
+        .open(path)
+}
+
+/// Opens a file again with other rights. Fails if the path now leads to another.
+fn open_same(path: &Path, file: &File, access: FILE_ACCESS_RIGHTS) -> io::Result<File> {
+    let again = open(path, access)?;
+    if identity(&again)? == identity(file)? {
+        Ok(again)
+    } else {
+        Err(io::Error::other("it was exchanged"))
+    }
+}
+
+/// Renames within a disk. A virus scanner opens what is new for a moment, and a
+/// directory cannot be moved while something in it is open.
+fn rename_patiently(from: &Path, to: &Path) -> io::Result<()> {
+    let deadline = Instant::now() + Duration::from_secs(3);
+    let in_use = [ERROR_ACCESS_DENIED, ERROR_SHARING_VIOLATION].map(|error| Some(error.0 as i32));
+    loop {
+        match std::fs::rename(from, to) {
+            Err(error) if in_use.contains(&error.raw_os_error()) && Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            renamed => return renamed,
+        }
+    }
+}
+
+/// Makes a directory with an access list. Returns whether it did: something else
+/// may have that name.
+fn create_closed(dir: &Path, grants: &[super::Grant]) -> io::Result<bool> {
+    descriptor(grants)?.create_dir(dir)
+}
+
+fn descriptor(grants: &[super::Grant]) -> io::Result<SecurityDescriptor> {
+    SecurityDescriptor::parse(&sddl(grants))
 }
 
 /// An absolute path in the form that Windows does not interpret.
@@ -344,51 +600,14 @@ fn exact(path: &Path) -> PathBuf {
     exact.into()
 }
 
-/// The names in the directory `relative`, with that before them.
-fn names_in(root: &Path, relative: &Path) -> io::Result<Vec<PathBuf>> {
-    std::fs::read_dir(root.join(relative))?
-        .map(|entry| Ok(relative.join(entry?.file_name())))
+fn is_same_name(a: &Path, b: &Path) -> bool {
+    a.as_os_str().eq_ignore_ascii_case(b)
+}
+
+fn names_in(dir: &Path) -> io::Result<Vec<OsString>> {
+    std::fs::read_dir(dir)?
+        .map(|entry| Ok(entry?.file_name()))
         .collect()
-}
-
-/// Closes a directory, and makes sure that it always has an entry. `readers` may
-/// read that. Returns `false` if the directory leads elsewhere, or did just now.
-fn close_dir(
-    path: &Path,
-    file: &File,
-    entry: &Entry,
-    wanted: &[Grant],
-    readers: Readers,
-) -> io::Result<bool> {
-    // Whoever made it closed may have opened it, but nobody else has.
-    if entry.is_closed_with(wanted) {
-        return Ok(true);
-    }
-    let name = format!("{GUARD_PREFIX}{}", Uuid::new_v4());
-    let guard = path.join(&name);
-    let is_in_there = descriptor(&access(readers, Kind::Directory))?
-        .create_dir(&guard)
-        .and_then(|_| open_itself(&guard, Default::default()))
-        // Through a link, it was made elsewhere.
-        .and_then(|guard| Ok(real_path(&guard)? == real_path(file)?.join(&name)));
-    match is_in_there {
-        Ok(true) => close(file, entry, wanted).map(|()| true),
-        Ok(false) => Ok(false),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
-        Err(_) if look_at(file)?.kind == Kind::Link => Ok(false),
-        Err(error) => Err(error),
-    }
-}
-
-fn close(file: &File, entry: &Entry, wanted: &[Grant]) -> io::Result<()> {
-    if entry.is_closed_with(wanted) {
-        return Ok(());
-    }
-    descriptor(wanted)?.replace_all(file)
-}
-
-fn descriptor(grants: &[Grant]) -> io::Result<SecurityDescriptor> {
-    SecurityDescriptor::parse(&sddl(grants))
 }
 
 #[cfg(test)]
@@ -415,7 +634,7 @@ mod tests {
     use windows::Win32::System::SystemServices::IO_REPARSE_TAG_MOUNT_POINT;
     use windows::core::{Owned, PWSTR};
 
-    use super::super::{Entry, Kind, Readers, SET_ASIDE_DIR, SYSTEM, access};
+    use super::super::{Entry, SYSTEM};
     use super::*;
     use crate::windows_security::{SecurityDescriptor, look_at, open_itself};
     use crate::windows_test::{
@@ -467,25 +686,55 @@ mod tests {
             assert_ne!(entry(&to).owner, self.user.sid(), "{}", describe(&to));
         }
 
+        /// One of the ordinary account, a link to the real one, and a file.
+        fn foreign_state_directories(&self) -> [PathBuf; 3] {
+            let parent = self.dir.path().join("ProgramData");
+            let [planted, link, file] = ["planted", "link", "file"].map(|name| parent.join(name));
+            self.user.act(|| {
+                std::fs::create_dir(&planted).unwrap();
+                std::fs::write(planted.join("tunnet.toml"), "planted").unwrap();
+            });
+            std::os::windows::fs::symlink_dir(&self.state_dir, &link).unwrap();
+            std::fs::write(&file, "").unwrap();
+            [planted, link, file]
+        }
+
         fn read(&self, name: &str) -> Option<String> {
             std::fs::read_to_string(self.state_dir.join(name)).ok()
         }
 
-        /// The entries that `protect` moves away, sorted, after a check that
-        /// their content is kept.
+        /// Protects the directory as one of an earlier version. Returns what is not
+        /// used of it, sorted, after a check that it was kept.
         fn protect(&self) -> Vec<String> {
-            let mut moved = Vec::new();
-            for SetAside { entry, to, why } in protect(&self.state_dir).unwrap() {
-                let left = self.state_dir.join(&entry).exists();
-                // These are made again right away.
-                let made_again = [SET_ASIDE_DIR, "bin", "ipc"].map(Path::new);
-                assert!(!left || made_again.contains(&entry.as_path()), "{entry:?}");
-                assert!(to.starts_with(self.state_dir.join(SET_ASIDE_DIR)));
-                assert!(std::fs::symlink_metadata(&to).is_ok(), "{}", to.display());
-                moved.push(format!("{}: {why:?}", entry.display()));
+            let made_anew = protect(&self.state_dir, Origin::EarlierVersion).unwrap();
+            let Some(MadeAnew {
+                set_aside,
+                not_used,
+                ..
+            }) = made_anew
+            else {
+                return Vec::new();
+            };
+            assert!(set_aside.starts_with(self.state_dir.join(SET_ASIDE_DIR)));
+            let mut all = Vec::new();
+            for (entry, why) in not_used {
+                assert!(!self.state_dir.join(&entry).exists(), "{entry:?}");
+                let kept = ["before", "programs"].iter().any(|part| {
+                    let name = entry.strip_prefix("bin").unwrap_or(&entry);
+                    let kept = set_aside.join(part).join(name);
+                    std::fs::symlink_metadata(kept).is_ok()
+                });
+                assert!(kept, "{entry:?} is not in {}", set_aside.display());
+                all.push(format!("{}: {why:?}", entry.display()));
             }
-            moved.sort();
-            moved
+            all.sort();
+            all
+        }
+    }
+
+    impl Drop for Machine {
+        fn drop(&mut self) {
+            let _ = forget(&self.state_dir);
         }
     }
 
@@ -493,10 +742,6 @@ mod tests {
         let output = Command::new("icacls").arg(path).args(args).output();
         let output = output.unwrap();
         assert!(output.status.success(), "{output:?}");
-    }
-
-    fn is_protected(dir: &Path) -> bool {
-        entry(dir).protection(&Administrators::default()) == Protection::Complete
     }
 
     fn assert_protected(dir: &Path) {
@@ -512,16 +757,17 @@ mod tests {
     }
 
     /// What every installation has.
-    const HEALTHY: [&str; 9] = [
+    const HEALTHY: [&str; 10] = [
         "state.json",
         "state.enc",
         "tunnet.toml",
         "known_hosts",
         "bin\\tunnet.exe",
         "blobs\\data\\one.data",
+        "direct_authority\\6b8c5cfa.json",
         "docs\\docs.redb",
         "inbox\\photo.jpg",
-        "ipc\\tunnetd.pipe",
+        "posture.d\\check.ps1",
     ];
 
     #[test]
@@ -541,6 +787,51 @@ mod tests {
             }
             assert_protected(&machine.state_dir);
         }
+        let again = protect(&machine.state_dir, Origin::EarlierVersion);
+        assert_eq!(again.unwrap(), None);
+    }
+
+    /// The first run gets no further than the file that is open.
+    #[test]
+    fn a_run_that_is_interrupted_loses_nothing() {
+        let Some(machine) = Machine::new() else {
+            return;
+        };
+        for name in HEALTHY {
+            machine.write(name);
+        }
+        let open = machine.user.act(|| {
+            OpenOptions::new()
+                .read(true)
+                .share_mode(0)
+                .open(machine.state_dir.join("docs\\docs.redb"))
+        });
+
+        let failed = protect(&machine.state_dir, Origin::EarlierVersion);
+
+        let in_use = matches!(failed, Err(ProtectError::InUse { .. }));
+        assert!(in_use, "{failed:?}");
+        assert_not_protected(&machine.state_dir);
+        drop(open);
+        assert_eq!(machine.protect(), [""; 0]);
+        for name in HEALTHY {
+            assert_eq!(machine.read(name).as_deref(), Some(name));
+        }
+    }
+
+    /// What is copied is not left where everyone can still read it.
+    #[test]
+    fn no_secret_stays_behind() {
+        let Some(machine) = Machine::new() else {
+            return;
+        };
+        machine.write("state.enc");
+
+        let made_anew = protect(&machine.state_dir, Origin::EarlierVersion).unwrap();
+
+        let left = made_anew.unwrap().set_aside.join("before");
+        let left: Vec<_> = names_in(&left).unwrap();
+        assert!(left.is_empty(), "{left:?}");
     }
 
     #[test]
@@ -552,16 +843,16 @@ mod tests {
             machine.write(name);
         }
         machine.protect();
+        // The daemon writes this when it starts.
+        machine.write("ipc\\tunnetd.pipe");
 
-        let readable = machine
-            .user
-            .act(|| HEALTHY.map(|name| machine.read(name).is_some()));
+        let names = || HEALTHY.into_iter().chain(["ipc\\tunnetd.pipe"]);
+        let readable: Vec<_> = machine.user.act(|| {
+            names()
+                .filter(|name| machine.read(name).is_some())
+                .collect()
+        });
 
-        let readable: Vec<_> = HEALTHY
-            .into_iter()
-            .zip(readable)
-            .filter_map(|(name, readable)| readable.then_some(name))
-            .collect();
         assert_eq!(
             readable,
             [
@@ -569,7 +860,9 @@ mod tests {
                 "bin\\tunnet.exe",
                 "inbox\\photo.jpg",
                 "ipc\\tunnetd.pipe"
-            ]
+            ],
+            "{}",
+            describe(&machine.state_dir)
         );
     }
 
@@ -602,7 +895,7 @@ mod tests {
     }
 
     #[test]
-    fn what_an_ordinary_account_owns_is_moved_away_at_any_depth() {
+    fn what_an_ordinary_account_owns_is_not_used_at_any_depth() {
         let Some(machine) = Machine::new() else {
             return;
         };
@@ -620,23 +913,22 @@ mod tests {
             }
         });
         let user = entry(&machine.state_dir.join("state.json")).owner;
-        assert!(!may_use(&machine.state_dir, "state.json"));
         assert!(![SYSTEM, ADMINISTRATORS].contains(&user.as_str()));
 
         let why = format!("BelongsTo(\"{user}\")");
         assert_eq!(
             machine.protect(),
             [
-                format!("bin\\version.dll: {why}"),
                 format!("blobs: {why}"),
                 format!("direct_authority\\planted.json: {why}"),
-                format!("set-aside: {why}"),
                 format!("state.json: {why}"),
             ]
         );
         assert!(machine.read("direct_authority\\ours.json").is_some());
         assert!(machine.read("bin\\tunnetd.exe").is_some());
-        assert!(may_use(&machine.state_dir, "state.json"));
+        for gone in ["bin\\version.dll", "set-aside\\trap"] {
+            assert!(machine.read(gone).is_none(), "{gone}");
+        }
         let area = entry(&machine.state_dir.join(SET_ASIDE_DIR));
         let closed = access(Readers::Administrators, Kind::Directory);
         assert!(area.is_closed_with(&closed), "{area:#x?}");
@@ -644,7 +936,7 @@ mod tests {
     }
 
     #[test]
-    fn links_and_second_names_are_moved_away() {
+    fn links_and_second_names_are_not_used() {
         let Some(machine) = Machine::new() else {
             return;
         };
@@ -668,7 +960,7 @@ mod tests {
     }
 
     #[test]
-    fn a_file_that_an_ordinary_account_could_change_elsewhere_is_moved_away() {
+    fn a_file_that_an_ordinary_account_could_change_elsewhere_is_not_used() {
         let Some(machine) = Machine::new() else {
             return;
         };
@@ -677,50 +969,34 @@ mod tests {
         assert_eq!(machine.protect(), ["state.json: ChangeableByOthers"]);
     }
 
+    /// Closing the directory does not hide what others could do before.
     #[test]
-    fn such_a_file_is_moved_away_too_after_an_update_closed_the_programs() {
+    fn such_a_file_is_not_used_after_a_start_that_failed_either() {
         let Some(machine) = Machine::new() else {
             return;
         };
         machine.move_in("tunnet.toml", "M");
-
-        assert_eq!(protect_programs(&machine.state_dir).unwrap(), []);
-
-        assert_eq!(machine.protect(), ["tunnet.toml: ChangeableByOthers"]);
-    }
-
-    #[test]
-    fn such_a_file_is_moved_away_too_after_a_start_that_failed() {
-        let Some(machine) = Machine::new() else {
-            return;
-        };
-        machine.move_in("tunnet.toml", "M");
-        // It is examined before the other one, so the first start gets no further.
-        let blocking = SET_ASIDE_DIR;
         let open = machine.user.act(|| {
-            machine.write(blocking);
+            machine.write("planted");
             OpenOptions::new()
                 .read(true)
                 .share_mode(0)
-                .open(machine.state_dir.join(blocking))
+                .open(machine.state_dir.join("planted"))
         });
-        let failed = protect(&machine.state_dir);
-        assert!(
-            matches!(failed, Err(ProtectError::Stuck { .. })),
-            "{failed:?}"
-        );
-        assert!(machine.read("tunnet.toml").is_some());
+        let failed = protect(&machine.state_dir, Origin::EarlierVersion);
+        let in_use = matches!(failed, Err(ProtectError::InUse { .. }));
+        assert!(in_use, "{failed:?}");
         drop(open);
 
-        let moved = machine.protect();
+        let not_used = machine.protect();
 
-        assert_eq!(moved.len(), 2, "{moved:?}");
-        assert_eq!(moved[1], "tunnet.toml: ChangeableByOthers");
+        assert_eq!(not_used.len(), 2, "{not_used:?}");
+        assert_eq!(not_used[1], "tunnet.toml: ChangeableByOthers");
     }
 
     /// The daemon would run or load each of these as SYSTEM.
     #[test]
-    fn a_program_with_a_forged_access_list_is_moved_away() {
+    fn a_program_with_a_forged_access_list_is_not_used() {
         let Some(machine) = Machine::new() else {
             return;
         };
@@ -739,18 +1015,12 @@ mod tests {
             });
         }
 
-        assert_eq!(
-            machine.protect(),
-            [
-                "bin\\netapi32.dll: BeforeProtection",
-                "runtime: BeforeProtection",
-                "update\\tunnet-rollback-worker.exe: BeforeProtection",
-            ]
-        );
-
-        assert!(machine.read("bin\\tunnetd.exe").is_some());
-        machine.write("runtime\\wintun-1.dll");
         assert_eq!(machine.protect(), [""; 0]);
+
+        for name in ["bin\\netapi32.dll", "runtime", "update"] {
+            assert!(!machine.state_dir.join(name).exists(), "{name}");
+        }
+        assert!(machine.read("bin\\tunnetd.exe").is_some());
     }
 
     #[test]
@@ -762,71 +1032,59 @@ mod tests {
         for name in saved {
             machine.write(name);
         }
-        assert_eq!(
-            machine.protect(),
-            [
-                "update\\pending.json: BeforeProtection",
-                "update\\previous: BeforeProtection"
-            ]
-        );
+        assert_eq!(machine.protect(), [""; 0]);
+        for name in saved {
+            assert!(machine.read(name).is_none(), "{name}");
+        }
 
         for name in saved {
             machine.write(name);
         }
         assert_eq!(machine.protect(), [""; 0]);
-        assert_eq!(protect_programs(&machine.state_dir).unwrap(), []);
         for name in saved {
             assert!(machine.read(name).is_some(), "{name}");
         }
-
-        assert_eq!(protect_new(&machine.state_dir).unwrap().len(), 2);
     }
 
-    #[test]
-    fn a_protection_of_the_programs_alone_is_not_complete() {
-        let Some(machine) = Machine::new() else {
-            return;
-        };
-        machine.user.act(|| {
-            machine.write("state.json");
-            machine.write("update\\staged\\payload\\tunnetd.exe");
-        });
-
-        let moved = protect_programs(&machine.state_dir).unwrap();
-
-        assert_eq!(moved.len(), 1);
-        assert_eq!(moved[0].entry, Path::new("update"));
-        assert!(!may_use(&machine.state_dir, "state.json"));
-        assert!(may_use(&machine.state_dir, "service.log"));
-        assert_not_protected(&machine.state_dir);
-        let added = machine
-            .user
-            .act(|| std::fs::write(machine.state_dir.join("added"), ""));
-        assert!(added.is_err(), "{}", describe(&machine.state_dir));
-        assert_eq!(machine.protect().len(), 1);
-        assert_protected(&machine.state_dir);
-    }
-
+    /// Of an existing installation, because it may hold networks.
     #[test]
     fn a_state_directory_that_is_not_ours_is_refused_and_left_alone() {
         let Some(machine) = Machine::new() else {
             return;
         };
-        let parent = machine.dir.path().join("ProgramData");
-        let planted = parent.join("planted");
-        machine.user.act(|| std::fs::create_dir(&planted)).unwrap();
-        let link = parent.join("link");
-        std::os::windows::fs::symlink_dir(&machine.state_dir, &link).unwrap();
-        let file = parent.join("file");
-        std::fs::write(&file, "").unwrap();
-        let before = [entry(&planted), entry(&machine.state_dir)];
+        let before = entry(&machine.state_dir);
 
-        for dir in [&planted, &link, &file] {
-            let refused = protect(dir);
-            assert!(refused.is_err(), "{refused:?} {}", describe(dir));
-            assert_not_protected(dir);
+        for dir in machine.foreign_state_directories() {
+            let was = entry(&dir);
+            let refused = protect(&dir, Origin::EarlierVersion);
+            assert!(refused.is_err(), "{refused:?} {}", describe(&dir));
+            assert_not_protected(&dir);
+            assert_eq!(entry(&dir), was);
         }
-        assert_eq!([entry(&planted), entry(&machine.state_dir)], before);
+        assert_eq!(entry(&machine.state_dir), before);
+    }
+
+    #[test]
+    fn whatever_is_where_a_new_state_directory_goes_is_moved_away() {
+        let Some(machine) = Machine::new() else {
+            return;
+        };
+        machine.write("genuine");
+
+        for dir in machine.foreign_state_directories() {
+            let was = entry(&dir);
+            let made_anew = protect(&dir, Origin::Unknown).unwrap().unwrap();
+
+            assert_protected(&dir);
+            assert_eq!(entry(&made_anew.set_aside).kind, was.kind);
+            assert_eq!(entry(&made_anew.set_aside).owner, was.owner);
+            let mut names = names_in(&dir).unwrap();
+            names.sort();
+            assert_eq!(names, ["bin", "ipc", SET_ASIDE_DIR]);
+            assert_eq!(protect(&dir, Origin::Unknown).unwrap(), None);
+            forget(&dir).unwrap();
+        }
+        assert_eq!(machine.read("genuine").as_deref(), Some("genuine"));
     }
 
     #[test]
@@ -836,9 +1094,10 @@ mod tests {
         };
         let missing = machine.dir.path().join("custom").join("tunnet");
 
-        assert_eq!(protect(&missing).unwrap(), []);
+        assert_eq!(protect(&missing, Origin::Unknown).unwrap(), None);
 
         assert_protected(&missing);
+        forget(&missing).unwrap();
     }
 
     /// An administrator whose files belong to the account and not to the group.
@@ -869,7 +1128,7 @@ mod tests {
     }
 
     #[test]
-    fn an_entry_that_denies_access_is_moved_away_too() {
+    fn an_entry_that_denies_access_is_not_used_either() {
         let Some(machine) = Machine::new() else {
             return;
         };
@@ -884,7 +1143,7 @@ mod tests {
     }
 
     #[test]
-    fn an_entry_with_an_unusual_access_list_is_moved_away() {
+    fn an_entry_with_an_unusual_access_list_is_not_used() {
         let Some(machine) = Machine::new() else {
             return;
         };
@@ -905,7 +1164,7 @@ mod tests {
 
     /// Plants files with names that Windows reads in another way, unless the
     /// path starts with `\\\\?\\`.
-    fn strange_names_are_moved_away(strange: &[&str]) {
+    fn strange_names_are_not_used(strange: &[&str]) {
         let Some(machine) = Machine::new() else {
             return;
         };
@@ -922,14 +1181,15 @@ mod tests {
         });
         assert_eq!(names().len(), strange.len(), "{:?}", names());
 
-        let moved = protect(&machine.state_dir).unwrap();
+        let made_anew = protect(&machine.state_dir, Origin::EarlierVersion).unwrap();
 
-        let mut moved: Vec<_> = moved
+        let not_used = made_anew.unwrap().not_used;
+        let mut not_used: Vec<_> = not_used
             .iter()
-            .map(|moved| moved.entry.to_str().unwrap())
+            .map(|(entry, _)| entry.to_str().unwrap())
             .collect();
-        moved.sort();
-        assert_eq!(moved, strange);
+        not_used.sort();
+        assert_eq!(not_used, strange);
         let left = names();
         assert!(
             !strange
@@ -941,13 +1201,13 @@ mod tests {
     }
 
     #[test]
-    fn a_file_with_the_name_of_a_device_is_moved_away() {
-        strange_names_are_moved_away(&["nul"]);
+    fn a_file_with_the_name_of_a_device_is_not_used() {
+        strange_names_are_not_used(&["nul"]);
     }
 
     #[test]
-    fn a_name_that_ends_with_a_dot_or_a_space_is_moved_away() {
-        strange_names_are_moved_away(&["state.json ", "tunnet.toml."]);
+    fn a_name_that_ends_with_a_dot_or_a_space_is_not_used() {
+        strange_names_are_not_used(&["state.json ", "tunnet.toml."]);
     }
 
     fn replace_access_list(path: &Path, sddl: &str) {
@@ -970,7 +1230,8 @@ mod tests {
             machine.write("bin\\tunnetd.exe");
         });
 
-        let refused = protect(&machine.state_dir).unwrap_err().to_string();
+        let refused = protect(&machine.state_dir, Origin::EarlierVersion);
+        let refused = refused.unwrap_err().to_string();
         let command = refused.split('`').nth(1);
         let command = command.unwrap_or_else(|| panic!("no command in: {refused}"));
         let output = Command::new("cmd")
@@ -981,7 +1242,7 @@ mod tests {
 
         let moved = machine.protect();
 
-        assert_eq!(moved, ["bin: ChangeableByOthers"]);
+        assert_eq!(moved, ["bin\\tunnetd.exe: ChangeableByOthers"]);
         assert!(machine.read("state.json").is_some());
     }
 
@@ -998,9 +1259,9 @@ mod tests {
         });
         let open = open.unwrap();
 
-        let error = protect(&machine.state_dir).unwrap_err();
+        let error = protect(&machine.state_dir, Origin::EarlierVersion).unwrap_err();
 
-        assert!(matches!(error, ProtectError::Stuck { .. }), "{error}");
+        assert!(matches!(error, ProtectError::InUse { .. }), "{error}");
         assert_not_protected(&machine.state_dir);
         drop(open);
         assert_eq!(machine.protect().len(), 1);
@@ -1110,9 +1371,10 @@ mod tests {
         assert_eq!(machine.protect(), [""; 0]);
 
         for (dir, open) in dirs[..4].iter().zip(&open) {
-            let turned = machine.user.act(|| turn_into_link(open, &elsewhere));
+            // Where it is now, nobody uses it.
+            let _ = machine.user.act(|| turn_into_link(open, &elsewhere));
             let link = std::fs::symlink_metadata(dir).unwrap().is_symlink();
-            assert!(turned.is_err() && !link, "{turned:?} {}", describe(dir));
+            assert!(!link, "{}", describe(dir));
         }
     }
 
@@ -1127,7 +1389,7 @@ mod tests {
             machine.state_dir.join("direct_authority"),
         ];
         let open = machine.user.act(|| {
-            dirs.map(|dir| {
+            dirs.each_ref().map(|dir| {
                 OpenOptions::new()
                     .access_mode((FILE_ADD_FILE | FILE_TRAVERSE).0)
                     .custom_flags(FILE_FLAG_BACKUP_SEMANTICS.0)
@@ -1142,9 +1404,13 @@ mod tests {
 
         assert_eq!(machine.protect().len(), 2);
 
-        for dir in &open {
-            let created = machine.user.act(|| create_in(dir, "after"));
-            assert_eq!(created, STATUS_ACCESS_DENIED);
+        // The state directory is still the same one, the other is not.
+        let created = open
+            .each_ref()
+            .map(|dir| machine.user.act(|| create_in(dir, "after")));
+        assert_eq!(created[0], STATUS_ACCESS_DENIED);
+        for dir in dirs {
+            assert!(!dir.join("after").exists(), "{}", describe(&dir));
         }
     }
     /// Nobody who opened a directory with full rights before can get back in, by
@@ -1167,7 +1433,7 @@ mod tests {
             Forged::dir(&machine.user, &from, &to, access_list, |_| {})
         });
 
-        protect(&machine.state_dir).unwrap();
+        protect(&machine.state_dir, Origin::EarlierVersion).unwrap();
 
         for (forged, name) in forged.iter().zip(["update", "bin", "direct_authority"]) {
             let dir = machine.state_dir.join(name);
@@ -1200,7 +1466,7 @@ mod tests {
         let config = machine.state_dir.join("tunnet.toml");
         let forged = Forged::file(&machine.user, &from, &config, CLOSED);
 
-        protect(&machine.state_dir).unwrap();
+        protect(&machine.state_dir, Origin::EarlierVersion).unwrap();
 
         let mut handle = forged.handle();
         machine
@@ -1209,5 +1475,31 @@ mod tests {
             .unwrap();
         let now = std::fs::read_to_string(&config).unwrap_or_default();
         assert!(!now.contains("changed later"), "{now}");
+    }
+    #[test]
+    fn a_line_is_added_only_to_a_file_of_an_administrator() {
+        let Some(machine) = Machine::new() else {
+            return;
+        };
+        let add = |name: &str| append_line(&machine.state_dir, name, "added");
+        let elsewhere = machine.dir.path().join("elsewhere");
+        std::fs::write(&elsewhere, "").unwrap();
+        std::os::windows::fs::symlink_file(&elsewhere, machine.state_dir.join("link")).unwrap();
+        std::fs::hard_link(&elsewhere, machine.state_dir.join("second-name")).unwrap();
+        machine.user.act(|| machine.write("planted"));
+
+        for name in ["link", "second-name", "planted"] {
+            let added = add(name);
+            assert!(added.is_err(), "{name}");
+        }
+        for _ in 0..2 {
+            add("service.log").unwrap();
+        }
+
+        assert_eq!(std::fs::read_to_string(elsewhere).unwrap(), "");
+        assert_eq!(
+            machine.read("service.log").as_deref(),
+            Some("added\nadded\n")
+        );
     }
 }

@@ -796,10 +796,12 @@ mod upgrade {
         let before = load();
         assert_eq!(before.1.len(), 1);
 
-        let set_aside = tunnet_common::state_dir::protect(paths.root()).unwrap();
+        let earlier = tunnet_common::state_dir::Origin::EarlierVersion;
+        let made_anew = tunnet_common::state_dir::protect(paths.root(), earlier).unwrap();
 
-        assert!(set_aside.is_empty(), "{set_aside:?}");
+        assert_eq!(made_anew.unwrap().not_used, []);
         assert_eq!(load(), before);
+        tunnet_common::state_dir::forget(paths.root()).unwrap();
     }
 }
 

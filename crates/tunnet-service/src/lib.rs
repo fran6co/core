@@ -58,7 +58,7 @@ pub fn ensure_admin() -> anyhow::Result<()> {
 /// administrator without the daemon. Only Windows needs that.
 pub fn protect_state_dir(state_dir: &std::path::Path) -> anyhow::Result<()> {
     #[cfg(windows)]
-    paths::print_moved(&tunnet_common::state_dir::protect(state_dir)?);
+    paths::protect_and_print(state_dir, origin_of(state_dir))?;
     #[cfg(not(windows))]
     let _ = state_dir;
     Ok(())
@@ -109,15 +109,35 @@ pub fn install(state_dir: Option<&str>) -> anyhow::Result<()> {
 #[cfg(windows)]
 pub fn protect_for_installation(state_dir: Option<&str>) -> anyhow::Result<()> {
     win_service::ensure_elevated()?;
-    let is_first = !win_service::probe().installed;
-    paths::protect_for_programs(&resolve_state_dir(state_dir), is_first)
+    protect_state_dir(&resolve_state_dir(state_dir))
+}
+
+/// Whether an earlier version used the state directory `dir`. Only an
+/// administrator can register a service, so one that runs from there tells.
+#[cfg(windows)]
+pub fn origin_of(dir: &std::path::Path) -> tunnet_common::state_dir::Origin {
+    use tunnet_common::state_dir::Origin;
+    use tunnet_common::windows_security::{identity, open_itself};
+
+    let identity = |dir: &std::path::Path| identity(&open_itself(dir, Default::default())?);
+    let program = win_service::program();
+    // In `bin` in the state directory.
+    let used = program
+        .as_deref()
+        .and_then(|program| program.ancestors().nth(2));
+    match (used.map(identity), identity(dir)) {
+        (Some(Ok(used)), Ok(dir)) if used == dir => Origin::EarlierVersion,
+        _ => Origin::Unknown,
+    }
 }
 
 fn install_inner(state_dir: Option<&str>, announce: bool) -> anyhow::Result<()> {
     #[cfg(windows)]
     let exe = {
         win_service::ensure_elevated()?;
-        if paths::daemon_outdated(state_dir).unwrap_or(true) && win_service::probe().active {
+        let is_ready = tunnet_common::state_dir::is_protected(&resolve_state_dir(state_dir))
+            && !paths::daemon_outdated(state_dir).unwrap_or(true);
+        if !is_ready && win_service::probe().active {
             win_service::stop_and_wait()?;
         }
         let staged = paths::stage_daemon_exe(state_dir)?;

@@ -69,33 +69,27 @@ pub fn prepare(
     cli: &DaemonCli,
 ) -> anyhow::Result<Option<tracing_appender::non_blocking::WorkerGuard>> {
     #[cfg(windows)]
-    let set_aside = {
+    let report = if tunnet_core::ProcessRights::current() == tunnet_core::ProcessRights::Privileged
+    {
+        // The system directory holds the programs, the log and the name of the
+        // pipe, also when the state is elsewhere.
         let state_dir = StatePaths::resolve(cli.state_dir.as_deref());
-        protect_dirs(&[StatePaths::system_dir(), state_dir.root().to_path_buf()])?
+        let mut report = Vec::new();
+        for dir in [&StatePaths::system_dir(), state_dir.root()] {
+            let origin = tunnet_service::origin_of(dir);
+            let made_anew = tunnet_common::state_dir::protect(dir, origin)?;
+            report.extend(tunnet_common::state_dir::report(&made_anew));
+        }
+        report
+    } else {
+        Vec::new()
     };
     let guard = init_logging(cli);
     #[cfg(windows)]
-    for line in tunnet_common::state_dir::report(&set_aside) {
+    for line in report {
         tracing::warn!("{line}");
     }
     Ok(guard)
-}
-
-/// The system directory holds the programs, the log and the name of the pipe,
-/// also when the state is elsewhere.
-#[cfg(windows)]
-pub(crate) fn protect_dirs(
-    dirs: &[std::path::PathBuf],
-) -> Result<Vec<tunnet_common::state_dir::SetAside>, tunnet_common::state_dir::ProtectError> {
-    let mut set_aside = Vec::new();
-    if tunnet_core::ProcessRights::current() == tunnet_core::ProcessRights::Privileged {
-        for (index, dir) in dirs.iter().enumerate() {
-            if !dirs[..index].contains(dir) {
-                set_aside.extend(tunnet_common::state_dir::protect(dir)?);
-            }
-        }
-    }
-    Ok(set_aside)
 }
 
 fn init_logging(cli: &DaemonCli) -> Option<tracing_appender::non_blocking::WorkerGuard> {

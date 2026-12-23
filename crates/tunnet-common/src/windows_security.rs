@@ -27,14 +27,16 @@ use windows::Win32::Security::{
     TOKEN_ELEVATION, TOKEN_QUERY, TOKEN_USER, TokenElevation, TokenUser,
 };
 use windows::Win32::Storage::FileSystem::{
-    BY_HANDLE_FILE_INFORMATION, CreateDirectoryW, FILE_ACCESS_RIGHTS, FILE_FLAG_BACKUP_SEMANTICS,
-    FILE_FLAG_OPEN_REPARSE_POINT, FILE_FLAGS_AND_ATTRIBUTES, FILE_READ_ATTRIBUTES,
-    FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, GetFileInformationByHandle,
-    GetFinalPathNameByHandleW, READ_CONTROL, ReOpenFile, VOLUME_NAME_NT, WRITE_DAC, WRITE_OWNER,
+    BY_HANDLE_FILE_INFORMATION, CreateDirectoryW, FILE_ACCESS_RIGHTS, FILE_DISPOSITION_INFO,
+    FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_FLAGS_AND_ATTRIBUTES,
+    FILE_READ_ATTRIBUTES, FILE_RENAME_INFO, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
+    FileDispositionInfo, FileRenameInfo, GetFileInformationByHandle, GetFinalPathNameByHandleW,
+    READ_CONTROL, ReOpenFile, SetFileInformationByHandle, VOLUME_NAME_NT, WRITE_DAC, WRITE_OWNER,
 };
 use windows::Win32::System::LibraryLoader::{
     LOAD_LIBRARY_SEARCH_SYSTEM32, SetDefaultDllDirectories,
 };
+use windows::Win32::System::SystemInformation::GetSystemDirectoryW;
 use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
 use windows::core::{Error, Owned, PCWSTR, PWSTR};
 
@@ -72,6 +74,32 @@ pub fn load_system_libraries_only() -> io::Result<()> {
     Ok(())
 }
 
+/// The path of a program that comes with Windows, relative to System32. By its
+/// name alone, one that lies next to the running program would come first.
+pub fn system_program(relative: &str) -> PathBuf {
+    let mut path = [0; 260];
+    // SAFETY: the buffer has the length that the call is told.
+    let length = unsafe { GetSystemDirectoryW(Some(&mut path)) } as usize;
+    assert!((1..path.len()).contains(&length), "Windows has no System32");
+    PathBuf::from(OsString::from_wide(&path[..length])).join(relative)
+}
+
+/// The path of Windows PowerShell.
+pub fn powershell() -> PathBuf {
+    system_program(r"WindowsPowerShell\v1.0\powershell.exe")
+}
+
+/// Makes a directory that only administrators can use. Fails if something has
+/// that name, because anyone may have made it.
+pub fn create_private_dir(dir: &Path) -> io::Result<()> {
+    let wanted = access(Readers::Administrators, Kind::Directory);
+    if SecurityDescriptor::parse(&sddl(&wanted))?.create_dir(dir)? {
+        Ok(())
+    } else {
+        Err(io::ErrorKind::AlreadyExists.into())
+    }
+}
+
 /// Opens whatever has that name, a link included, to look at it and to use its
 /// security descriptor. This works while others use it.
 pub fn open_itself(path: &Path, access: FILE_ACCESS_RIGHTS) -> io::Result<File> {
@@ -89,11 +117,8 @@ pub fn look_at(file: &File) -> io::Result<Entry> {
     } else if meta.is_dir() {
         Kind::Directory
     } else {
-        let mut info = BY_HANDLE_FILE_INFORMATION::default();
-        // SAFETY: the handle is open.
-        unsafe { GetFileInformationByHandle(HANDLE(file.as_raw_handle()), &mut info) }?;
         Kind::File {
-            names: info.nNumberOfLinks,
+            names: information(file)?.nNumberOfLinks,
         }
     };
     let mut owner = PSID::default();
@@ -167,6 +192,66 @@ pub fn real_path(file: &File) -> io::Result<PathBuf> {
         }
         path.resize(length + 1, 0);
     }
+}
+
+/// What tells an open file or directory from every other one, now or later.
+pub fn identity(file: &File) -> io::Result<String> {
+    let info = information(file)?;
+    Ok(format!(
+        "{:08x}-{:08x}{:08x}",
+        info.dwVolumeSerialNumber, info.nFileIndexHigh, info.nFileIndexLow
+    ))
+}
+
+fn information(file: &File) -> io::Result<BY_HANDLE_FILE_INFORMATION> {
+    let mut info = BY_HANDLE_FILE_INFORMATION::default();
+    // SAFETY: the handle is open.
+    unsafe { GetFileInformationByHandle(HANDLE(file.as_raw_handle()), &mut info) }?;
+    Ok(info)
+}
+
+/// Renames an open file, whatever path led to it, to an absolute path on the same
+/// disk. Needs `DELETE`. Fails if something has that name.
+pub fn rename_open(file: &File, to: &Path) -> io::Result<()> {
+    let to: Vec<u16> = to.as_os_str().encode_wide().collect();
+    let name_at = std::mem::offset_of!(FILE_RENAME_INFO, FileName);
+    let size = name_at + size_of_val(to.as_slice()) + size_of::<u16>();
+    // Zeros mean: do not replace, no other directory, and a NUL after the name.
+    let mut buffer = vec![0u64; size.div_ceil(size_of::<u64>())];
+    let info = buffer.as_mut_ptr().cast::<FILE_RENAME_INFO>();
+    // SAFETY: the buffer is aligned for the structure and has room for it and the
+    // name, which it ends with.
+    unsafe {
+        (*info).FileNameLength = size_of_val(to.as_slice()) as u32;
+        std::ptr::copy_nonoverlapping(
+            to.as_ptr(),
+            info.cast::<u8>().add(name_at).cast::<u16>(),
+            to.len(),
+        );
+        SetFileInformationByHandle(
+            HANDLE(file.as_raw_handle()),
+            FileRenameInfo,
+            info.cast(),
+            size as u32,
+        )?;
+    }
+    Ok(())
+}
+
+/// Deletes an open file, whatever path led to it, once it is closed. Needs
+/// `DELETE`.
+pub fn delete_open(file: &File) -> io::Result<()> {
+    let disposition = FILE_DISPOSITION_INFO { DeleteFile: true };
+    // SAFETY: the handle is open and the structure has the given size.
+    unsafe {
+        SetFileInformationByHandle(
+            HANDLE(file.as_raw_handle()),
+            FileDispositionInfo,
+            (&raw const disposition).cast(),
+            size_of::<FILE_DISPOSITION_INFO>() as u32,
+        )?;
+    }
+    Ok(())
 }
 
 /// Lets everyone read an open file, and only administrators change it.

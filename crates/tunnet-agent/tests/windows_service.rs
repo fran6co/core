@@ -8,6 +8,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 use std::time::{Duration, Instant};
 
+use tunnet_common::windows_security::system_program;
 use tunnet_common::windows_test::{
     OrdinaryAccount, daemon_answers, describe, one_daemon_at_a_time, program_data, wait_for_daemon,
 };
@@ -33,7 +34,7 @@ impl TestService {
             r"PROGRAMDATA={0}\0TUNNET_STATE_DIR={0}\tunnet",
             program_data.display()
         );
-        let set = Command::new("reg")
+        let set = Command::new(system_program("reg.exe"))
             .args(["add", &key, "/v", "Environment", "/t", "REG_MULTI_SZ"])
             .args(["/d", &variables, "/f"])
             .output()
@@ -43,7 +44,7 @@ impl TestService {
     }
 
     fn sc(&self, verb: &str, args: &[&str]) -> Output {
-        Command::new("sc")
+        Command::new(system_program("sc.exe"))
             .arg(verb)
             .arg(&self.name)
             .args(args)
@@ -74,7 +75,7 @@ impl Drop for TestService {
     fn drop(&mut self) {
         if !self.stop() {
             let filter = format!("SERVICES eq {}", self.name);
-            let _ = Command::new("taskkill")
+            let _ = Command::new(system_program("taskkill.exe"))
                 .args(["/f", "/fi", &filter])
                 .output();
         }
@@ -158,11 +159,11 @@ fn the_service_protects_its_directory_before_it_uses_it() {
     let worker = state_dir.join("update").join("tunnet-rollback-worker.exe");
     assert!(!worker.exists(), "the planted program ran: {}", details());
     // The log is written by another thread.
-    let logged = ["update is not used", "service.log is not used"];
-    let complete = until(PATIENCE, || logged.iter().all(|line| log().contains(line)));
-    assert!(complete, "{}", details());
+    let logged = "only administrators can change the state directory from now on";
+    assert!(until(PATIENCE, || log().contains(logged)), "{}", details());
     assert!(!log().contains("planted"), "{}", details());
     let added = user.act(|| std::fs::write(state_dir.join("added"), ""));
     assert!(added.is_err(), "{}", describe(&state_dir));
     assert!(service.stop(), "it does not stop: {}", details());
+    tunnet_common::state_dir::forget(&state_dir).unwrap();
 }

@@ -23,6 +23,12 @@ struct Machine {
     _turn: File,
 }
 
+impl Drop for Machine {
+    fn drop(&mut self) {
+        let _ = tunnet_common::state_dir::forget(&self.state_dir());
+    }
+}
+
 enum Start {
     Up(Daemon),
     /// With what it wrote.
@@ -245,28 +251,22 @@ fn a_first_start_does_not_use_a_forged_state_directory() {
 }
 
 #[test]
-fn a_daemon_does_not_start_from_the_state_directory_of_an_ordinary_account() {
+fn a_first_start_does_not_use_the_state_directory_of_an_ordinary_account() {
     let Some(machine) = Machine::new() else {
         return;
     };
     let state_dir = machine.state_dir();
-    machine
-        .user
-        .act(|| std::fs::create_dir(&state_dir))
-        .unwrap();
+    machine.user.act(|| {
+        std::fs::create_dir(&state_dir).unwrap();
+        std::fs::write(state_dir.join("tunnet.toml"), "# planted").unwrap();
+    });
 
-    let output = match machine.start() {
-        Start::Ended(output) => output,
-        Start::Up(daemon) => panic!(
-            "the daemon started from {}\ndaemon:\n{}",
-            describe(&state_dir),
-            daemon.output()
-        ),
-    };
+    let daemon = machine.start_up();
 
-    assert!(output.contains("belongs to"), "{output}");
-    let made: Vec<_> = std::fs::read_dir(&state_dir).unwrap().collect();
-    assert!(made.is_empty(), "{made:?}\n{output}");
+    let output = daemon.output();
+    assert!(!state_dir.join("tunnet.toml").exists(), "{output}");
+    assert_eq!(files_named(&state_dir, "tunnet.toml"), ["# planted"]);
+    machine.assert_closed(&state_dir, &daemon);
 }
 
 #[test]

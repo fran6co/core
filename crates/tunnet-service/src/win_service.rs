@@ -7,6 +7,7 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use anyhow::Context;
+use tunnet_common::windows_security::system_program;
 use windows_service::service::{
     ServiceAccess, ServiceErrorControl, ServiceInfo, ServiceStartType, ServiceState, ServiceType,
 };
@@ -29,7 +30,7 @@ pub fn install(exe: &str, state_dir: Option<&str>) -> anyhow::Result<()> {
 
     let dir = resolve_state_dir(state_dir).display().to_string();
     unsafe { std::env::set_var("TUNNET_STATE_DIR", &dir) };
-    let _ = std::process::Command::new("setx")
+    let _ = std::process::Command::new(system_program("setx.exe"))
         .args(["TUNNET_STATE_DIR", &dir, "/M"])
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
@@ -69,7 +70,7 @@ pub fn install(exe: &str, state_dir: Option<&str>) -> anyhow::Result<()> {
         }
     }
 
-    let _ = std::process::Command::new("sc")
+    let _ = std::process::Command::new(system_program("sc.exe"))
         .args(["failure", SERVICE_NAME, "reset= 0", "actions= restart/2000"])
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
@@ -87,6 +88,15 @@ pub fn uninstall() -> anyhow::Result<()> {
     let _ = wait_for_state(&service, ServiceState::Stopped, Duration::from_secs(30));
     service.delete().context("delete tunnet service")?;
     Ok(())
+}
+
+/// The program that the installed service runs.
+pub fn program() -> Option<PathBuf> {
+    let config = open_service(ServiceAccess::QUERY_CONFIG)
+        .and_then(|service| service.query_config())
+        .ok()?;
+    let command = config.executable_path.to_str()?;
+    tunnet_common::state_dir::program_of_service(command).map(PathBuf::from)
 }
 
 pub fn probe() -> Probe {

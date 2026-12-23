@@ -342,48 +342,91 @@ async fn replace_programs(
     daemon: u32,
     verify: impl AsyncFnOnce(&Path, &CoreManifest, &CoreArtifact) -> anyhow::Result<()>,
 ) -> anyhow::Result<()> {
-    match task {
-        WorkerTask::RollBack => {
-            host.service.stop(daemon);
-            protect_or_restart(host)?;
-            crate::auto_update::revert_to_previous(host)
+    let update = match task {
+        // While the service still runs, because it may need the network.
+        WorkerTask::Activate => Some(VerifiedUpdate::load(&host.paths, verify).await?),
+        WorkerTask::RollBack => None,
+    };
+    host.service.stop(daemon);
+    let ready = protect_dirs(host).and_then(|()| match &update {
+        Some(update) => update.stage_again(&host.paths),
+        None => Ok(()),
+    });
+    if let Err(error) = ready {
+        // As it was: to install it again would need the same protection first.
+        if let Err(error) = host.service.start() {
+            log(host, &format!("the service did not start again: {error:#}"));
         }
-        WorkerTask::Activate => {
-            // The daemon that started this may be older than the protection of
-            // its directory. While it runs, only the programs can be dealt with.
-            for dir in host.dirs() {
-                log_moved(host, &tunnet_common::state_dir::protect_programs(&dir)?);
-            }
-            let manifest = load_staged_and_verify(&host.paths, verify).await?;
-            host.service.stop(daemon);
-            protect_or_restart(host)?;
-            activate_verified(host, &manifest)
-        }
+        return Err(error);
+    }
+    match update {
+        Some(update) => activate_verified(host, &update.manifest),
+        None => crate::auto_update::revert_to_previous(host),
     }
 }
 
-/// Protects the directories of the stopped service, or starts it again as it was.
-/// To install it again would need the same protection first.
+/// Protects the directories of the stopped service.
 #[cfg(windows)]
-fn protect_or_restart(host: &UpdateHost) -> anyhow::Result<()> {
-    match crate::daemon::protect_dirs(&host.dirs()) {
-        Ok(set_aside) => {
-            log_moved(host, &set_aside);
-            Ok(())
+fn protect_dirs(host: &UpdateHost) -> anyhow::Result<()> {
+    for dir in [&host.system_dir(), host.paths.root()] {
+        let made_anew = tunnet_common::state_dir::protect(dir, host.service.origin_of(dir))?;
+        for line in tunnet_common::state_dir::report(&made_anew) {
+            log(host, &line);
         }
-        Err(error) => {
-            if let Err(error) = host.service.start() {
-                log(host, &format!("the service did not start again: {error:#}"));
-            }
-            Err(error.into())
+    }
+    Ok(())
+}
+
+/// A staged update in a directory that only administrators can use. The daemon
+/// that staged it may be older than the protection of its own directory, so
+/// others may have put files there or have them open.
+#[cfg(windows)]
+struct VerifiedUpdate {
+    dir: PathBuf,
+    manifest: CoreManifest,
+}
+
+#[cfg(windows)]
+impl VerifiedUpdate {
+    async fn load(
+        paths: &StatePaths,
+        verify: impl AsyncFnOnce(&Path, &CoreManifest, &CoreArtifact) -> anyhow::Result<()>,
+    ) -> anyhow::Result<Self> {
+        let raw = std::fs::read(paths.update_staging_dir().join("core-manifest.json"))?;
+        let dir = std::env::temp_dir().join(format!("tunnet-update-{}", uuid::Uuid::new_v4()));
+        tunnet_common::windows_security::create_private_dir(&dir)?;
+        let update = Self {
+            manifest: tunnet_update::parse_manifest(&raw)?,
+            dir,
+        };
+        let artifact = tunnet_update::current_artifact(&update.manifest)?;
+        let archive = artifact.staged_file_name();
+        std::fs::copy(
+            paths.update_staging_dir().join(&archive),
+            update.dir.join(&archive),
+        )?;
+        verify_staged(&update.dir, &update.manifest, artifact, verify).await?;
+        Ok(update)
+    }
+
+    /// Unpacks the update again if the protection moved away what was staged.
+    fn stage_again(&self, paths: &StatePaths) -> anyhow::Result<()> {
+        ensure_nothing_pending(paths)?;
+        if staged_payload(paths).is_ok() {
+            return Ok(());
         }
+        let payload = paths.update_staging_dir().join("payload");
+        std::fs::create_dir_all(&payload)?;
+        let artifact = tunnet_update::current_artifact(&self.manifest)?;
+        let archive = self.dir.join(artifact.staged_file_name());
+        extract_archive(artifact.archive_format(), &archive, &payload)
     }
 }
 
 #[cfg(windows)]
-fn log_moved(host: &UpdateHost, set_aside: &[tunnet_common::state_dir::SetAside]) {
-    for line in tunnet_common::state_dir::report(set_aside) {
-        log(host, &line);
+impl Drop for VerifiedUpdate {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.dir);
     }
 }
 
@@ -470,6 +513,7 @@ fn staged_manifest(paths: &StatePaths) -> anyhow::Result<CoreManifest> {
     tunnet_update::parse_manifest(&raw)
 }
 
+#[cfg(not(windows))]
 async fn load_staged_and_verify(
     paths: &StatePaths,
     verify: impl AsyncFnOnce(&Path, &CoreManifest, &CoreArtifact) -> anyhow::Result<()>,
@@ -1045,6 +1089,7 @@ mod worker_tests {
     use std::process::Command;
 
     use parking_lot::Mutex;
+    use tunnet_common::state_dir::Origin;
     use tunnet_common::windows_test::{OrdinaryAccount, describe, program_data};
 
     use super::*;
@@ -1076,6 +1121,10 @@ mod worker_tests {
             self.0.lock().push(Call::InstallAndStart);
             Ok(())
         }
+
+        fn origin_of(&self, _: &Path) -> Origin {
+            Origin::EarlierVersion
+        }
     }
 
     /// An installation of an earlier version, whose daemon has staged an update.
@@ -1102,7 +1151,15 @@ mod worker_tests {
                 }
             }
             std::fs::write(paths.state_file(), "networks").unwrap();
-            std::fs::write(stage.join("core.zip"), "archive").unwrap();
+            let mut zip =
+                zip::ZipWriter::new(std::fs::File::create(stage.join("core.zip")).unwrap());
+            for program in PROGRAMS {
+                let options = zip::write::SimpleFileOptions::default();
+                zip.start_file(format!("release/{program}"), options)
+                    .unwrap();
+                std::io::Write::write_all(&mut zip, b"new").unwrap();
+            }
+            zip.finish().unwrap();
             let arch = std::env::consts::ARCH;
             let manifest = CoreManifest {
                 schema_version: 1,
@@ -1142,6 +1199,11 @@ mod worker_tests {
             run_worker(&self.host, WorkerTask::Activate, DAEMON, genuine).await
         }
 
+        async fn activate_forged(&self) -> anyhow::Result<()> {
+            let forged = async |_: &Path, _: &_, _: &_| anyhow::bail!("no valid attestation");
+            run_worker(&self.host, WorkerTask::Activate, DAEMON, forged).await
+        }
+
         fn calls(&self) -> Vec<Call> {
             self.calls.lock().clone()
         }
@@ -1166,6 +1228,12 @@ mod worker_tests {
 
         fn log(&self) -> String {
             self.read("service.log").unwrap_or_default()
+        }
+    }
+
+    impl Drop for Machine {
+        fn drop(&mut self) {
+            let _ = tunnet_common::state_dir::forget(&self.state_dir);
         }
     }
 
@@ -1208,8 +1276,7 @@ mod worker_tests {
         assert!(!config.exists(), "{}\nlog:\n{log}", describe(&config));
         assert!(log.contains("tunnet.toml is not used"), "{log}");
         // The new version finds all it needs to go back.
-        let moved = tunnet_common::state_dir::protect(&machine.state_dir).unwrap();
-        assert_eq!(moved, []);
+        assert!(tunnet_common::state_dir::is_protected(&machine.state_dir));
         for program in PROGRAMS {
             let saved = machine.read(&format!("update\\previous\\{program}"));
             assert_eq!(saved.as_deref(), Some("old"), "{program}\n{log}");
@@ -1242,14 +1309,12 @@ mod worker_tests {
         let Some(machine) = Machine::new() else {
             return;
         };
-        let _open = machine.plant_and_hold("update\\planted");
-
-        let error = machine.activate().await.unwrap_err();
+        let error = machine.activate_forged().await.unwrap_err();
 
         let log = machine.log();
         assert_eq!(machine.calls(), [], "{error:#}");
         assert_eq!(machine.installed(), version("old"), "{error:#}");
-        let reason = "update\\planted must not be used";
+        let reason = "no valid attestation";
         assert!(log.contains(reason), "log: {log}\nerror: {error:#}");
     }
 }

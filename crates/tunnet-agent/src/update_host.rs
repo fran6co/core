@@ -1,11 +1,15 @@
 //! The installation an update changes: its state, its binaries and its service.
 
+#[cfg(windows)]
+use std::path::Path;
 use std::path::PathBuf;
 use std::time::Duration;
 
 #[cfg(not(windows))]
 use anyhow::Context;
 use anyhow::Result;
+#[cfg(windows)]
+use tunnet_common::state_dir::Origin;
 use tunnet_core::StatePaths;
 #[cfg(not(windows))]
 use tunnet_service::{ServiceCommand, ServiceManager};
@@ -37,6 +41,8 @@ pub(crate) trait ServiceControl: Send + Sync {
     fn start(&self) -> Result<()>;
     /// Installs the programs that are in place, and starts it.
     fn install_and_start(&self) -> Result<()>;
+    /// Where the state directory `dir` comes from, if it is not protected yet.
+    fn origin_of(&self, dir: &Path) -> Origin;
 }
 
 struct InstalledService;
@@ -53,6 +59,10 @@ impl ServiceControl for InstalledService {
 
     fn install_and_start(&self) -> Result<()> {
         tunnet_service::start(None)
+    }
+
+    fn origin_of(&self, dir: &Path) -> Origin {
+        tunnet_service::origin_of(dir)
     }
 }
 
@@ -94,12 +104,6 @@ impl UpdateHost {
     pub(crate) fn system_dir(&self) -> PathBuf {
         let parent = self.install_dir.parent();
         parent.expect("the programs are in it").to_path_buf()
-    }
-
-    /// The directories that a privileged daemon uses.
-    #[cfg(windows)]
-    pub(crate) fn dirs(&self) -> [PathBuf; 2] {
-        [self.system_dir(), self.paths.root().to_path_buf()]
     }
 
     /// Starts the service, which the update worker has stopped.

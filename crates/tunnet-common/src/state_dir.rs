@@ -2,23 +2,33 @@
 //! in it is trusted.
 //!
 //! `%ProgramData%` lets every account add files and directories below it, and
-//! gives whoever adds one full access to it. So the daemon and the installer
-//! close the state directory before they use anything in it, and set aside what
-//! someone else put there. The rules are here; `protect` applies them.
+//! gives whoever adds one full access to it. What is there proves nothing: an
+//! owner and an access list can be those of the daemon's files, while an account
+//! still has the file open with every right. So before a directory is used for
+//! the first time, everything in it is moved aside, and only what an earlier
+//! version left is brought back, into new directories. The registry, where only
+//! administrators write, says for which directory that was done.
+//!
+//! The rules are here; `protect` applies them.
 
 use std::fmt;
 use std::path::{Path, PathBuf};
 
+use uuid::Uuid;
+
 #[cfg(windows)]
 mod windows;
+#[cfg(all(windows, any(test, feature = "test-util")))]
+pub use windows::forget;
 #[cfg(windows)]
-pub use windows::{ProtectError, may_use, protect, protect_new, protect_programs};
+pub use windows::{ProtectError, append_line, is_protected, protect};
 
-/// Holds what was set aside. Nothing is ever read from it.
+/// Holds what was in the state directory before it was protected. Nothing in it
+/// is used.
 pub const SET_ASIDE_DIR: &str = "set-aside";
 
-/// How the names of the directories start that keep others from being empty.
-pub const GUARD_PREFIX: &str = "keep-this-directory-";
+/// The programs that the service and its clients run.
+pub const PROGRAMS: [&str; 2] = ["tunnet.exe", "tunnetd.exe"];
 
 /// The SID of the account that Windows services run as by default.
 pub const SYSTEM: &str = "S-1-5-18";
@@ -38,8 +48,6 @@ const EVERYTHING: u32 = 0x1f_01ff;
 const READ_AND_EXECUTE: u32 = 0x12_00a9;
 /// To open what is in a directory by its name, but not to list it.
 const PASS_THROUGH: u32 = 0x12_00a0;
-/// To see when it was changed and the like.
-const LOOK_AT_ATTRIBUTES: u32 = 0x10_0080;
 
 /// Add to a file, or add files and directories to a directory.
 const WRITE_OR_ADD: u32 = 0x2 | 0x4;
@@ -110,6 +118,15 @@ fn is_system_or_group(sid: &str) -> bool {
     [SYSTEM, ADMINISTRATORS].contains(&sid)
 }
 
+/// Why a state directory exists that was not protected yet.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Origin {
+    /// The service runs from it, so an earlier version made or used it.
+    EarlierVersion,
+    /// Nobody knows. Any account may have made it.
+    Unknown,
+}
+
 /// What ordinary accounts could do in the state directory before it was closed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Before {
@@ -119,15 +136,55 @@ pub enum Before {
     OthersCouldChange,
 }
 
-/// How far the state directory is closed to ordinary accounts.
+/// How far the protection of a directory got. It is kept in the registry.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Protection {
-    /// It is closed, and everything in it was examined after that.
+pub enum Progress {
+    /// What was there is being moved aside, under this name.
+    MovingAside(Uuid, Before),
+    /// What is needed of it is being brought back.
+    BringingBack(Uuid, Before),
     Complete,
-    /// It is closed, but not everything in it was examined.
-    Begun(Before),
-    /// It is not closed.
-    Open(Before),
+}
+
+impl fmt::Display for Progress {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let (step, id, before) = match self {
+            Self::Complete => return f.write_str("complete"),
+            Self::MovingAside(id, before) => ("moving", id, before),
+            Self::BringingBack(id, before) => ("bringing-back", id, before),
+        };
+        let before = match before {
+            Before::OthersCouldAdd => "add",
+            Before::OthersCouldChange => "change",
+        };
+        write!(f, "{step} {id} {before}")
+    }
+}
+
+impl std::str::FromStr for Progress {
+    type Err = ();
+
+    fn from_str(text: &str) -> Result<Self, ()> {
+        let words: Vec<_> = text.split(' ').collect();
+        let [step, id, before] = words[..] else {
+            return if text == "complete" {
+                Ok(Self::Complete)
+            } else {
+                Err(())
+            };
+        };
+        let id = id.parse().map_err(|_| ())?;
+        let before = match before {
+            "add" => Before::OthersCouldAdd,
+            "change" => Before::OthersCouldChange,
+            _ => return Err(()),
+        };
+        match step {
+            "moving" => Ok(Self::MovingAside(id, before)),
+            "bringing-back" => Ok(Self::BringingBack(id, before)),
+            _ => Err(()),
+        }
+    }
 }
 
 /// Why something is not used.
@@ -138,9 +195,8 @@ pub enum Distrust {
     /// With the SID of the owner.
     BelongsTo(String),
     ChangeableByOthers,
-    /// The daemon would run or load it, and it may have been put there before
-    /// the directory was closed.
-    BeforeProtection,
+    /// No file that the daemon keeps there gets so large.
+    TooLarge,
     /// With the reason why it cannot be judged.
     Unreadable(String),
 }
@@ -154,46 +210,54 @@ impl fmt::Display for Distrust {
                 write!(f, "it belongs to {owner}, which is not an administrator")
             }
             Self::ChangeableByOthers => f.write_str("ordinary accounts can change it"),
-            Self::BeforeProtection => {
-                f.write_str("it was there before the directory was closed to ordinary accounts")
-            }
+            Self::TooLarge => f.write_str("it is too large for what it should be"),
             Self::Unreadable(reason) => write!(f, "it cannot be examined: {reason}"),
         }
     }
 }
 
-/// Something that was moved out of the way.
+/// What became of a state directory that was not protected before.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct SetAside {
-    /// Relative to the state directory.
-    pub entry: PathBuf,
-    pub to: PathBuf,
-    pub why: Distrust,
+pub struct MadeAnew {
+    pub origin: Origin,
+    /// Where everything is that was in it and was not brought back. From an
+    /// unknown origin, nothing was.
+    pub set_aside: PathBuf,
+    /// What could not be trusted, relative to the state directory.
+    pub not_used: Vec<(PathBuf, Distrust)>,
 }
 
-impl fmt::Display for SetAside {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(
-            f,
-            "{} is not used and was moved to {}: {}",
-            self.entry.display(),
-            self.to.display(),
-            self.why
-        )
-    }
-}
-
-/// Says what was moved away, one line each. An account can leave any number of
-/// entries, so many are only counted.
-pub fn report(set_aside: &[SetAside]) -> Vec<String> {
+/// Says what became of a state directory, for the log or for the person who runs
+/// a command. An account can leave any number of entries, so many are only
+/// counted.
+pub fn report(made_anew: &Option<MadeAnew>) -> Vec<String> {
     const LINES: usize = 100;
-    let mut lines: Vec<_> = set_aside
+    let Some(MadeAnew {
+        origin,
+        set_aside,
+        not_used,
+    }) = made_anew
+    else {
+        return Vec::new();
+    };
+    let rest = match origin {
+        Origin::EarlierVersion => "What was in it and is not needed is in",
+        Origin::Unknown => {
+            "No Tunnet service ran from it, so nothing that was in it is used. If that was yours, \
+             stop Tunnet and move back what you need from"
+        }
+    };
+    let mut lines = vec![format!(
+        "only administrators can change the state directory from now on. {rest} {}",
+        set_aside.display()
+    )];
+    let not_used_lines = not_used
         .iter()
         .take(LINES)
-        .map(|moved| moved.to_string())
-        .collect();
-    if let Some(more @ 1..) = set_aside.len().checked_sub(LINES) {
-        lines.push(format!("{more} more were moved for such reasons"));
+        .map(|(entry, why)| format!("{} is not used: {why}", entry.display()));
+    lines.extend(not_used_lines);
+    if let Some(more @ 1..) = not_used.len().checked_sub(LINES) {
+        lines.push(format!("{more} more are not used for such reasons"));
     }
     lines
 }
@@ -246,38 +310,33 @@ impl Entry {
         (!administrators.include(&self.owner)).then(|| Distrust::BelongsTo(self.owner.clone()))
     }
 
-    /// How far the state directory is protected, if it is this.
-    pub fn protection(&self, administrators: &Administrators) -> Protection {
-        if self.is_closed_with(&state_dir_access(Protection::Complete)) {
-            Protection::Complete
-        } else if let Some(begun) = [Before::OthersCouldAdd, Before::OthersCouldChange]
-            .map(Protection::Begun)
-            .into_iter()
-            .find(|begun| self.is_closed_with(&state_dir_access(*begun)))
-        {
-            begun
-        } else if self.is_changeable_by_others(administrators) {
-            Protection::Open(Before::OthersCouldChange)
+    /// What others can do in the state directory, if it is this.
+    pub fn before(&self, administrators: &Administrators) -> Before {
+        if self.is_changeable_by_others(administrators) {
+            Before::OthersCouldChange
         } else {
-            Protection::Open(Before::OthersCouldAdd)
+            Before::OthersCouldAdd
         }
     }
 
-    /// Why this is not used under the name `relative` in a state directory with
-    /// that protection.
+    /// Why this is not brought back to the name `relative` in a state directory
+    /// that was used by an earlier version.
     ///
-    /// The owner alone does not prove that an administrator put it there. An
-    /// ordinary account can give a file of theirs a second name, or move one
-    /// here that it can change. What it could change where it was is still
-    /// written in its access list, unless it could change that too. So of what
-    /// was there before the directory was closed, only the programs are run that
-    /// have to be there.
+    /// The owner alone does not say that the daemon made it. An ordinary account
+    /// can give a file of theirs a second name, or move one there that it can
+    /// change, and what it could change is usually still in the access list.
     pub fn distrust(
         &self,
         relative: &Path,
-        protection: Protection,
+        before: Before,
         administrators: &Administrators,
     ) -> Option<Distrust> {
+        // Where others could only add, what they can change was not made there.
+        let is_strict = before == Before::OthersCouldAdd || holds_programs(relative);
+        self.distrust_if(is_strict, administrators)
+    }
+
+    fn distrust_if(&self, is_strict: bool, administrators: &Administrators) -> Option<Distrust> {
         match self.kind {
             Kind::Link => return Some(Distrust::Link),
             Kind::File { names } if names > 1 => return Some(Distrust::SeveralNames),
@@ -286,43 +345,23 @@ impl Entry {
         if !administrators.include(&self.owner) {
             return Some(Distrust::BelongsTo(self.owner.clone()));
         }
-        if protection != Protection::Complete && !is_expected_program(relative, self.kind) {
-            return Some(Distrust::BeforeProtection);
-        }
-        // Where others could only add, what they can change was not made there.
-        let changeable_is_foreign = matches!(
-            protection,
-            Protection::Begun(Before::OthersCouldAdd) | Protection::Open(Before::OthersCouldAdd)
-        );
-        ((changeable_is_foreign || holds_programs(relative))
-            && self.is_changeable_by_others(administrators))
-        .then_some(Distrust::ChangeableByOthers)
+        (is_strict && self.is_changeable_by_others(administrators))
+            .then_some(Distrust::ChangeableByOthers)
     }
 
     /// Why a program in this directory, or this program, is not run.
     pub fn distrust_as_program(&self, administrators: &Administrators) -> Option<Distrust> {
-        let distrust = self.distrust(Path::new("bin"), Protection::Complete, administrators);
-        distrust.or_else(|| {
+        self.distrust_if(true, administrators).or_else(|| {
             (self.kind == Kind::Directory && self.others_have(WRITE_OR_ADD, administrators))
                 .then_some(Distrust::ChangeableByOthers)
         })
     }
 }
 
-/// The access list to give the state directory itself, to close it. Its three
-/// forms tell the next run how far this one got, and what others could do
-/// before.
-pub fn state_dir_access(protection: Protection) -> Vec<Grant> {
+/// The access list of the state directory itself.
+pub fn state_dir_access() -> Vec<Grant> {
     let mut grants = access(Readers::Administrators, Kind::Directory);
-    let for_users = match protection {
-        Protection::Complete => Some(PASS_THROUGH),
-        Protection::Begun(Before::OthersCouldAdd) | Protection::Open(Before::OthersCouldAdd) => {
-            None
-        }
-        Protection::Begun(Before::OthersCouldChange)
-        | Protection::Open(Before::OthersCouldChange) => Some(LOOK_AT_ATTRIBUTES),
-    };
-    grants.extend(for_users.map(|rights| grant(USERS, rights, 0)));
+    grants.push(grant(USERS, PASS_THROUGH, 0));
     grants
 }
 
@@ -403,38 +442,39 @@ pub fn readers(relative: &Path) -> Readers {
     }
 }
 
-/// Whether the daemon runs or loads what is in there.
+/// Whether the daemon runs what is in there.
 fn holds_programs(relative: &Path) -> bool {
-    ["bin", "runtime", "update", "posture.d"].contains(&first_name(relative).as_str())
+    ["bin", "posture.d"].contains(&first_name(relative).as_str())
 }
 
-/// Whether something has to be where programs are run or loaded, while an
-/// earlier version may still run. Nobody but an administrator can replace the
-/// installed programs, but others could have added a library next to them, a
-/// driver, or an update that a rollback goes back to. The daemon makes all of
-/// these again when it needs them.
-fn is_expected_program(relative: &Path, kind: Kind) -> bool {
-    let names: Vec<_> = relative
-        .components()
-        .map(|name| name.as_os_str().to_string_lossy().to_ascii_lowercase())
-        .collect();
-    let names: Vec<_> = names.iter().map(String::as_str).collect();
-    match names.as_slice() {
-        ["runtime", ..] => false,
-        ["bin" | "update", guard] if kind == Kind::Directory && guard.starts_with(GUARD_PREFIX) => {
-            true
-        }
-        ["bin", name] => ["tunnet.exe", "tunnetd.exe"].contains(name),
-        // The update that is being installed.
-        ["update", name] => *name == "staged",
-        _ => true,
+/// How an entry of an earlier version comes back.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Return {
+    /// Not at all: the daemon makes it again when it needs it. Only the installed
+    /// programs are copied.
+    MadeAgain,
+    /// As a copy, so that nobody still has it open.
+    Copied,
+    /// As the same file, because there may be many large ones. Whoever still has
+    /// one open can go on changing it, but it only holds data.
+    Moved,
+}
+
+/// How `relative` comes back, which depends on the first name in it. The two
+/// installed programs come back on their own.
+pub fn how_to_return(relative: &Path) -> Return {
+    match first_name(relative).as_str() {
+        "bin" | "ipc" | "runtime" | "update" | "uploads" | SET_ASIDE_DIR => Return::MadeAgain,
+        "blobs" | "docs" | "recordings" | crate::send::INBOX_DIR_NAME => Return::Moved,
+        _ => Return::Copied,
     }
 }
 
-/// Whether what is inside a directory counts too. The daemon only adds to the
-/// inbox, under names that are not taken, and never reads what was set aside.
-pub fn is_examined_inside(relative: &Path) -> bool {
-    ![crate::send::INBOX_DIR_NAME, SET_ASIDE_DIR].contains(&first_name(relative).as_str())
+/// The program that the command line of a service starts.
+pub fn program_of_service(command: &str) -> Option<&Path> {
+    let command = command.trim_start().trim_start_matches('"');
+    let end = command.to_ascii_lowercase().find(".exe")? + ".exe".len();
+    Some(Path::new(&command[..end]))
 }
 
 #[cfg(test)]
@@ -542,37 +582,17 @@ mod tests {
         ("firewall_pending/6b8c5cfa.json", FILE),
     ];
 
-    const PROTECTIONS: [Protection; 5] = [
-        Protection::Complete,
-        Protection::Begun(Before::OthersCouldAdd),
-        Protection::Begun(Before::OthersCouldChange),
-        Protection::Open(Before::OthersCouldAdd),
-        Protection::Open(Before::OthersCouldChange),
-    ];
-
-    /// What the daemon would run or load, and does not need to find.
-    const UNPROVEN: [(&str, Kind); 10] = [
-        ("update/pending.json", FILE),
-        ("update/previous", Kind::Directory),
-        ("Update/PREVIOUS", Kind::Directory),
-        ("update/tunnet-rollback-worker.exe", FILE),
-        ("runtime", Kind::Directory),
-        ("runtime/wintun-0123456789abcdef.dll", FILE),
-        ("bin/version.dll", FILE),
-        ("bin/tunnetd.exe.local", Kind::Directory),
-        ("bin/tunnetd.exe.manifest", FILE),
-        ("bin/keep-this-directory-1.dll", FILE),
-    ];
+    const BEFORE: [Before; 2] = [Before::OthersCouldAdd, Before::OthersCouldChange];
 
     #[test]
     fn an_entry_of_an_ordinary_account_is_never_used() {
         for (name, kind) in ENTRIES {
-            for protection in PROTECTIONS {
+            for before in BEFORE {
                 let entry = made_by(ALICE, kind);
                 assert_eq!(
-                    entry.distrust(Path::new(name), protection, &administrators()),
+                    entry.distrust(Path::new(name), before, &administrators()),
                     belongs_to_alice(),
-                    "{name} {protection:?}"
+                    "{name} {before:?}"
                 );
             }
         }
@@ -584,16 +604,12 @@ mod tests {
     fn a_healthy_installation_keeps_every_entry() {
         for owner in [SYSTEM, ADMINISTRATORS, ADA] {
             for (name, kind) in ENTRIES {
-                for protection in PROTECTIONS {
-                    let unproven = UNPROVEN.iter().any(|(unproven, _)| *unproven == name);
-                    if unproven && protection != Protection::Complete {
-                        continue;
-                    }
+                for before in BEFORE {
                     let entry = made_by(owner, kind);
                     assert_eq!(
-                        entry.distrust(Path::new(name), protection, &administrators()),
+                        entry.distrust(Path::new(name), before, &administrators()),
                         None,
-                        "{name} of {owner} {protection:?}"
+                        "{name} of {owner} {before:?}"
                     );
                 }
             }
@@ -609,80 +625,22 @@ mod tests {
             for (name, _) in ENTRIES {
                 let entry = made_by(SYSTEM, kind);
                 let distrust =
-                    entry.distrust(Path::new(name), Protection::Complete, &administrators());
+                    entry.distrust(Path::new(name), Before::OthersCouldAdd, &administrators());
                 assert_eq!(distrust, Some(why.clone()), "{name}");
             }
         }
     }
 
-    /// A file with a forged access list looks as if an administrator made it.
-    #[test]
-    fn a_program_is_used_only_if_it_was_saved_after_the_protection() {
-        for (name, kind) in UNPROVEN {
-            for protection in PROTECTIONS {
-                let entry = made_by(SYSTEM, kind);
-                let expected =
-                    (protection != Protection::Complete).then_some(Distrust::BeforeProtection);
-                assert_eq!(
-                    entry.distrust(Path::new(name), protection, &administrators()),
-                    expected,
-                    "{name} {protection:?}"
-                );
-            }
-        }
-    }
-
-    #[test]
-    fn a_running_service_and_a_started_update_keep_what_they_need() {
-        for (name, kind) in [
-            ("bin", Kind::Directory),
-            ("bin/tunnetd.exe", FILE),
-            ("bin/Tunnet.EXE", FILE),
-            ("bin/keep-this-directory-1", Kind::Directory),
-            ("update", Kind::Directory),
-            ("update/staged", Kind::Directory),
-            ("update/staged/tunnet-update-worker.exe", FILE),
-            ("update/keep-this-directory-1", Kind::Directory),
-        ] {
-            for protection in PROTECTIONS {
-                let entry = made_by(ADMINISTRATORS, kind);
-                let distrust = entry.distrust(Path::new(name), protection, &administrators());
-                assert_eq!(distrust, None, "{name} {protection:?}");
-            }
-        }
-    }
-
     #[rstest]
-    #[case::state_where_others_could_only_add(
-        "state.json",
-        Protection::Open(Before::OthersCouldAdd),
-        false
-    )]
+    #[case::state_where_others_could_only_add("state.json", Before::OthersCouldAdd, false)]
     // A directory at the top of a disk lets every account change what is in it,
     // so there this tells nothing.
-    #[case::state_where_others_could_change(
-        "state.json",
-        Protection::Open(Before::OthersCouldChange),
-        true
-    )]
-    #[case::state_of_an_interrupted_run(
-        "state.json",
-        Protection::Begun(Before::OthersCouldAdd),
-        false
-    )]
-    #[case::state_of_an_interrupted_run_where_others_could_change(
-        "state.json",
-        Protection::Begun(Before::OthersCouldChange),
-        true
-    )]
-    // Then an administrator allowed it.
-    #[case::state_after_the_protection("state.json", Protection::Complete, true)]
-    #[case::a_program("bin/tunnetd.exe", Protection::Open(Before::OthersCouldChange), false)]
-    #[case::a_library("runtime/wintun.dll", Protection::Complete, false)]
-    #[case::a_script("posture.d/check.ps1", Protection::Complete, false)]
+    #[case::state_where_others_could_change("state.json", Before::OthersCouldChange, true)]
+    #[case::a_program("bin/tunnetd.exe", Before::OthersCouldChange, false)]
+    #[case::a_script("posture.d/check.ps1", Before::OthersCouldChange, false)]
     fn a_file_that_others_can_change(
         #[case] name: &str,
-        #[case] protection: Protection,
+        #[case] before: Before,
         #[case] is_used: bool,
     ) {
         for (to, rights) in [
@@ -691,7 +649,7 @@ mod tests {
             (ALICE, 0x4_0000),
         ] {
             let entry = made_by(ADMINISTRATORS, FILE).granting(to, rights);
-            let distrust = entry.distrust(Path::new(name), protection, &administrators());
+            let distrust = entry.distrust(Path::new(name), before, &administrators());
             let expected = (!is_used).then_some(Distrust::ChangeableByOthers);
             assert_eq!(distrust, expected, "{to} {rights:#x}");
         }
@@ -704,7 +662,7 @@ mod tests {
             assert_eq!(
                 program.distrust(
                     Path::new("bin/tunnetd.exe"),
-                    Protection::Open(Before::OthersCouldAdd),
+                    Before::OthersCouldAdd,
                     &administrators()
                 ),
                 None,
@@ -757,50 +715,87 @@ mod tests {
             belongs_to_alice()
         );
         // Even one that looks protected.
-        let access = state_dir_access(Protection::Complete);
+        let access = state_dir_access();
         assert_eq!(distrust(closed(ALICE, access)), belongs_to_alice());
         assert_eq!(distrust(made_by(SYSTEM, Kind::Link)), Some(Distrust::Link));
     }
 
     #[test]
-    fn the_access_list_of_the_state_directory_tells_how_far_it_is_protected() {
-        let protection = |entry: Entry| entry.protection(&administrators());
+    fn the_access_list_of_the_state_directory_tells_what_others_could_do() {
+        let before = |entry: Entry| entry.before(&administrators());
 
         assert_eq!(
-            protection(made_by(SYSTEM, Kind::Directory)),
-            Protection::Open(Before::OthersCouldAdd)
+            before(made_by(SYSTEM, Kind::Directory)),
+            Before::OthersCouldAdd
         );
         let at_the_top_of_a_disk =
             made_by(ADMINISTRATORS, Kind::Directory).granting(AUTHENTICATED_USERS, MODIFY);
+        assert_eq!(before(at_the_top_of_a_disk), Before::OthersCouldChange);
+    }
+
+    /// The registry has only what this wrote, but a later version may write more.
+    #[test]
+    fn progress_is_read_as_it_was_written() {
+        let id = Uuid::from_u128(7);
+        let mut all = vec![Progress::Complete];
+        for before in BEFORE {
+            all.push(Progress::MovingAside(id, before));
+            all.push(Progress::BringingBack(id, before));
+        }
+        for progress in all {
+            assert_eq!(progress.to_string().parse(), Ok(progress));
+        }
+        for text in ["", "complete 1", "moving", "moving 7 add", "other x add"] {
+            assert_eq!(text.parse::<Progress>(), Err(()), "{text}");
+        }
+        let unknown = format!("moving {id} nothing");
+        assert_eq!(unknown.parse::<Progress>(), Err(()));
+    }
+
+    #[test]
+    fn only_data_comes_back_as_the_same_file() {
+        let returning = |how| {
+            let names = ENTRIES.iter().map(|(name, _)| *name);
+            names
+                .filter(|name| how_to_return(Path::new(name)) == how)
+                .collect::<Vec<_>>()
+        };
         assert_eq!(
-            protection(at_the_top_of_a_disk),
-            Protection::Open(Before::OthersCouldChange)
+            returning(Return::Moved),
+            ["blobs", "docs/6b8c5cfa/docs.redb", "recordings", "inbox"]
         );
-        for expected in [
-            Protection::Begun(Before::OthersCouldAdd),
-            Protection::Begun(Before::OthersCouldChange),
-            Protection::Complete,
-        ] {
-            let access = state_dir_access(expected);
-            let entry = closed(ADMINISTRATORS, access.clone());
-            assert_eq!(protection(entry.clone()), expected);
-            assert_ne!(protection(entry.granting(ALICE, 0x2)), expected);
-            // The account could give itself any right.
-            assert_ne!(protection(closed(ADA, access)), expected);
+        assert_eq!(
+            returning(Return::MadeAgain),
+            [
+                "bin",
+                "bin/tunnetd.exe",
+                "bin/version.dll",
+                "runtime",
+                "runtime/wintun-0123456789abcdef.dll",
+                "update",
+                "update/staged/payload/tunnetd.exe",
+                "update/tunnet-rollback-worker.exe",
+                "ipc",
+                "ipc/tunnetd.pipe",
+                "uploads",
+            ]
+        );
+        // What a later version or an administrator adds is not lost.
+        for name in ["state.json", "posture.d/check.ps1", "something-new"] {
+            assert_eq!(how_to_return(Path::new(name)), Return::Copied, "{name}");
         }
     }
 
-    /// So that a run that is interrupted leaves behind what it found.
-    #[test]
-    fn closing_the_state_directory_keeps_what_others_could_do_before() {
-        for before in [Before::OthersCouldAdd, Before::OthersCouldChange] {
-            let access = state_dir_access(Protection::Open(before));
-            let entry = closed(ADMINISTRATORS, access);
-            assert_eq!(
-                entry.protection(&administrators()),
-                Protection::Begun(before)
-            );
-        }
+    #[rstest]
+    #[case(r"C:\ProgramData\tunnet\bin\tunnetd.exe --service")]
+    #[case(r#""C:\ProgramData\tunnet\bin\tunnetd.exe" --service"#)]
+    fn the_program_of_a_service_is_found_in_its_command(#[case] command: &str) {
+        let program = program_of_service(command).unwrap();
+        assert_eq!(
+            program.to_str(),
+            Some(r"C:\ProgramData\tunnet\bin\tunnetd.exe")
+        );
+        assert_eq!(program_of_service("tunnetd"), None);
     }
 
     #[test]
@@ -848,7 +843,7 @@ mod tests {
 
     #[test]
     fn nobody_but_administrators_gets_more_than_to_read() {
-        let mut lists = Vec::from(PROTECTIONS.map(state_dir_access));
+        let mut lists = vec![state_dir_access()];
         for readers in [Readers::Everyone, Readers::Administrators] {
             for kind in [FILE, Kind::Directory] {
                 lists.push(access(readers, kind));
@@ -870,7 +865,7 @@ mod tests {
     #[test]
     fn access_lists_are_written_as_windows_reads_them() {
         assert_eq!(
-            sddl(&state_dir_access(Protection::Complete)),
+            sddl(&state_dir_access()),
             "O:S-1-5-32-544D:P(A;OICI;0x1f01ff;;;S-1-5-18)(A;OICI;0x1f01ff;;;S-1-5-32-544)\
              (A;;0x1200a0;;;S-1-5-32-545)"
         );
@@ -895,30 +890,19 @@ mod tests {
     #[test]
     fn a_report_does_not_grow_with_what_was_planted() {
         let planted = |count| {
-            let moved = SetAside {
-                entry: "tunnet.toml".into(),
-                to: "set-aside/1/tunnet.toml".into(),
-                why: Distrust::Link,
-            };
-            report(&vec![moved; count])
+            let entry = (PathBuf::from("tunnet.toml"), Distrust::Link);
+            report(&Some(MadeAnew {
+                origin: Origin::EarlierVersion,
+                set_aside: "set-aside/1".into(),
+                not_used: vec![entry; count],
+            }))
         };
-        assert_eq!(planted(0), [""; 0]);
-        assert_eq!(
-            planted(1),
-            ["tunnet.toml is not used and was moved to set-aside/1/tunnet.toml: it is a link"]
-        );
-        assert_eq!(planted(100).len(), 100);
+        assert_eq!(report(&None), [""; 0]);
+        assert_eq!(planted(0).len(), 1);
+        assert_eq!(planted(1)[1], "tunnet.toml is not used: it is a link");
+        assert_eq!(planted(100).len(), 101);
         let many = planted(5000);
-        assert_eq!(many.len(), 101);
-        assert_eq!(many[100], "4900 more were moved for such reasons");
-    }
-
-    #[test]
-    fn only_the_inbox_and_what_was_set_aside_are_not_looked_into() {
-        for (name, _) in ENTRIES {
-            let looked_into = is_examined_inside(Path::new(name));
-            assert_eq!(looked_into, name != "inbox", "{name}");
-        }
-        assert!(!is_examined_inside(Path::new("Set-Aside")));
+        assert_eq!(many.len(), 102);
+        assert_eq!(many[101], "4900 more are not used for such reasons");
     }
 }
