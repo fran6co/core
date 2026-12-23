@@ -12,6 +12,8 @@ use super::*;
 use crate::acl::SelfIdentity;
 use crate::state::StatePaths;
 
+#[cfg(feature = "managed")]
+mod control;
 mod interrupted;
 mod names;
 mod refusals;
