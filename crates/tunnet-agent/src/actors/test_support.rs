@@ -87,17 +87,18 @@ pub fn test_metrics() -> AgentMetrics {
     AgentMetrics::for_tests()
 }
 
+/// When the default inbox, in the real home, last changed. `None` if absent.
+pub fn real_inbox_modified() -> Option<std::time::SystemTime> {
+    std::fs::metadata(tunnet_core::SendConfig::default().inbox_path)
+        .and_then(|m| m.modified())
+        .ok()
+}
+
 #[tokio::test]
 async fn test_node_leaves_the_real_inbox_alone() {
-    let real_inbox = tunnet_core::SendConfig::default().inbox_path;
-    let modified = || {
-        std::fs::metadata(&real_inbox)
-            .and_then(|m| m.modified())
-            .ok()
-    };
-    let before = modified();
+    let before = real_inbox_modified();
 
     let (_node, _tmp) = test_node().await;
 
-    assert_eq!(modified(), before, "touched {}", real_inbox.display());
+    assert_eq!(real_inbox_modified(), before);
 }

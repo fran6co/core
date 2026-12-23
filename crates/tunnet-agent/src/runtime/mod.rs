@@ -577,6 +577,7 @@ mod tests {
 
     #[tokio::test]
     async fn mesh_only_mode_runs_without_dataplane_and_rejects_bring_up() {
+        let real_inbox = crate::actors::test_support::real_inbox_modified();
         let dir = tempfile::tempdir().expect("tempdir");
         let runtime = AgentRuntime::start(
             AgentConfig::new(dir.path())
@@ -625,6 +626,10 @@ mod tests {
         assert_eq!(err.kind, AgentErrorKind::InvalidRequest);
         let err = handle.ping_peer("   ").await.expect_err("empty peer");
         assert_eq!(err.kind, AgentErrorKind::InvalidRequest);
+        assert_eq!(
+            crate::actors::test_support::real_inbox_modified(),
+            real_inbox
+        );
 
         runtime.shutdown().await;
     }
