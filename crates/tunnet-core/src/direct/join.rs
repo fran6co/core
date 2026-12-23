@@ -423,7 +423,7 @@ async fn wait_until_terminal<P: JoinPublisher>(
     }
 }
 
-async fn resolve_once<P: JoinPublisher>(
+pub(super) async fn resolve_once<P: JoinPublisher>(
     remote_id: &str,
     hostname: String,
     invite_secret: &str,

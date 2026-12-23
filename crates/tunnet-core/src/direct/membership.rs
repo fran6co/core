@@ -1875,10 +1875,12 @@ mod tests {
 
     use super::*;
     use crate::acl::SelfIdentity;
-    use crate::direct::addrplan::select_peer_cidr;
+    use crate::direct::addrplan::{allocate_peer_ip, select_peer_cidr};
+    use crate::direct::authority::{DirectAuthority, JoinDecision};
     use crate::direct::grants::{
         GENESIS_SCHEMA_VERSION, generate_coordinator_keypair, sign_genesis,
     };
+    use crate::direct::join::{JoinPublisher, JoinResponse, resolve_once};
     use crate::direct::missing_content::fetch_missing_content;
     use crate::identity::AgentIdentity;
 
@@ -2030,17 +2032,51 @@ mod tests {
         }
 
         async fn admit_endpoint(&self, endpoint_id: &str, hostname: &str, host: u32) {
-            let entry = MembershipEntry {
-                endpoint_id: endpoint_id.into(),
-                hostname: hostname.into(),
-                ipv4: address(&self.genesis, host),
-                tags: vec![],
-                joined_at: Timestamp::now(),
-                coordinator: false,
-                status: default_active(),
-                ssh_host_key: None,
-            };
+            let mut entry = entry(&self.genesis, endpoint_id, host);
+            entry.hostname = hostname.into();
             self.docs.admit_peer(&entry).await.unwrap();
+        }
+
+        fn authority(&self) -> DirectAuthority {
+            let paths = &self.docs.inner.paths;
+            let genesis = self.genesis.clone();
+            DirectAuthority::load(paths, genesis.network_id, genesis, String::new()).unwrap()
+        }
+
+        /// The address that someone with a new one-time invite is given.
+        async fn decide(&self, authority: &DirectAuthority, endpoint_id: &str) -> Ipv4Addr {
+            let secret = one_time_invite(authority).await;
+            let decision = authority
+                .decide(endpoint_id, "h".into(), &secret, &self.docs.snapshot())
+                .await;
+            let JoinDecision::Admit { entry, .. } = decision else {
+                panic!("{decision:?}");
+            };
+            entry.ipv4
+        }
+
+        /// Someone whom an empty network would give the address of `host`.
+        fn newcomer_preferring(&self, host: u32) -> String {
+            let genesis = &self.genesis;
+            let free = HashSet::new();
+            std::iter::repeat_with(|| AgentIdentity::generate().endpoint_id_hex())
+                .find(|id| {
+                    let preferred =
+                        allocate_peer_ip(&genesis.address_plan, &genesis.network_id, id, &free);
+                    preferred.unwrap() == address(genesis, host)
+                })
+                .unwrap()
+        }
+
+        /// Files a record that was signed without regard to who holds the
+        /// address, by v0.10.5 or before this coordinator was restored.
+        async fn file_record(&self, endpoint_id: &str, host: u32) {
+            let docs = &self.docs;
+            let entry = entry(&self.genesis, endpoint_id, host);
+            let grant = docs.issue_grant(endpoint_id, MemberRole::Member, docs.network_epoch());
+            let record = docs.build_record(&entry, grant.unwrap(), 1).unwrap();
+            docs.write_member_record(&record).await.unwrap();
+            docs.rebuild_from_doc().await.unwrap();
         }
 
         fn is_member(&self, endpoint_id: &str) -> bool {
@@ -2257,6 +2293,197 @@ mod tests {
 
     fn address(genesis: &Genesis, host: u32) -> Ipv4Addr {
         Ipv4Addr::from(u32::from(genesis.address_plan.peer_cidr.network()) + host)
+    }
+
+    fn entry(genesis: &Genesis, endpoint_id: &str, host: u32) -> MembershipEntry {
+        MembershipEntry {
+            endpoint_id: endpoint_id.into(),
+            hostname: "h".into(),
+            ipv4: address(genesis, host),
+            tags: vec![],
+            joined_at: Timestamp::now(),
+            coordinator: false,
+            status: default_active(),
+            ssh_host_key: None,
+        }
+    }
+
+    async fn one_time_invite(authority: &DirectAuthority) -> String {
+        let expires = jiff::Span::new().hours(1);
+        let invite = authority.issue_invite("c", false, false, expires).await;
+        invite.unwrap().invite_secret
+    }
+
+    /// What a removal leaves of someone who was falsely revoked meanwhile.
+    #[tokio::test]
+    async fn those_left_behind_by_a_removal_keep_their_addresses() {
+        let coordinator = OpenedCoordinator::new().await;
+        let docs = &coordinator.docs;
+        let authority = coordinator.authority();
+        let alice = coordinator.admit("alice", 2).await;
+        docs.publish_epoch(1).await.unwrap();
+        docs.rebuild_from_doc().await.unwrap();
+        assert!(docs.snapshot_members().is_empty());
+
+        for host in [1, 2] {
+            let newcomer = coordinator.newcomer_preferring(host);
+            let given = coordinator.decide(&authority, &newcomer).await;
+            assert_ne!(given, address(&coordinator.genesis, host));
+        }
+
+        // The entry is replaced by one whose content has not arrived.
+        let unread = iroh_blobs::Hash::new("not arrived");
+        let inner = &docs.inner;
+        inner
+            .doc
+            .set_hash(inner.author, record_key(&alice), unread, 100)
+            .await
+            .unwrap();
+        for _ in 0..2 {
+            docs.rebuild_from_doc().await.unwrap();
+        }
+        let newcomer = coordinator.newcomer_preferring(2);
+        let alices = address(&coordinator.genesis, 2);
+        assert_ne!(coordinator.decide(&authority, &newcomer).await, alices);
+        assert_eq!(coordinator.decide(&authority, &alice).await, alices);
+    }
+
+    #[tokio::test]
+    async fn the_address_of_a_coordinator_that_is_no_member_is_not_given_out() {
+        let coordinator = OpenedCoordinator::new().await;
+        let docs = &coordinator.docs;
+        docs.kick_peer(&docs.inner.self_endpoint_id).await.unwrap();
+        assert!(docs.snapshot_members().is_empty());
+
+        let newcomer = coordinator.newcomer_preferring(1);
+        let given = coordinator
+            .decide(&coordinator.authority(), &newcomer)
+            .await;
+
+        assert_ne!(given, address(&coordinator.genesis, 1));
+    }
+
+    #[tokio::test]
+    async fn a_left_out_member_holds_its_address_only_once_nobody_else_does() {
+        let coordinator = OpenedCoordinator::new().await;
+        let docs = &coordinator.docs;
+        let bob = coordinator.admit("bob", 2).await;
+        let [second, third] = [7, 8].map(|seed| endpoint(seed).to_string());
+        coordinator.file_record(&second, 2).await;
+        coordinator.file_record(&third, 2).await;
+        let shared = address(&coordinator.genesis, 2);
+        let authority = coordinator.authority();
+        assert_ne!(coordinator.decide(&authority, &third).await, shared);
+
+        // Bob is gone, but no rebuild has given his address to the other yet.
+        docs.kick_peer(&bob).await.unwrap();
+        assert!(!coordinator.is_member(&second));
+        let newcomer = coordinator.newcomer_preferring(2);
+        assert_ne!(coordinator.decide(&authority, &newcomer).await, shared);
+
+        docs.rebuild_from_doc().await.unwrap();
+        assert!(coordinator.is_member(&second));
+    }
+
+    /// Changes the membership between a decision and its publication.
+    struct ChangedMeanwhile<'a, C> {
+        docs: &'a DocsMembership,
+        change: Mutex<Option<C>>,
+    }
+
+    impl<C: Future<Output = ()> + Send> JoinPublisher for ChangedMeanwhile<'_, C> {
+        fn snapshot(&self) -> crate::direct::authority::JoinSnapshot {
+            self.docs.snapshot()
+        }
+
+        async fn publish(
+            &self,
+            entry: MembershipEntry,
+        ) -> anyhow::Result<crate::direct::join::JoinAdmission> {
+            let change = self.change.lock().take();
+            if let Some(change) = change {
+                change.await;
+            }
+            self.docs.publish(entry).await
+        }
+
+        async fn recover(
+            &self,
+            entry: &MembershipEntry,
+        ) -> anyhow::Result<crate::direct::join::JoinAdmission> {
+            self.docs.recover(entry).await
+        }
+    }
+
+    async fn join_while(
+        coordinator: &OpenedCoordinator,
+        authority: &DirectAuthority,
+        endpoint_id: &str,
+        change: impl Future<Output = ()> + Send,
+    ) -> JoinResponse {
+        let secret = one_time_invite(authority).await;
+        let publisher = ChangedMeanwhile {
+            docs: &coordinator.docs,
+            change: Mutex::new(Some(change)),
+        };
+        resolve_once(endpoint_id, "h".into(), &secret, authority, &publisher).await
+    }
+
+    #[tokio::test]
+    async fn an_address_taken_since_the_decision_is_not_published() {
+        let coordinator = OpenedCoordinator::new().await;
+        let authority = coordinator.authority();
+        let newcomer = coordinator.newcomer_preferring(2);
+        let other = endpoint(7).to_string();
+
+        let joined = join_while(&coordinator, &authority, &newcomer, async {
+            coordinator.file_record(&other, 2).await;
+        })
+        .await;
+
+        let given = joined.admission.expect("a new decision").ipv4;
+        assert_ne!(given, address(&coordinator.genesis, 2));
+        coordinator.docs.rebuild_from_doc().await.unwrap();
+        assert!(coordinator.is_member(&newcomer));
+        assert!(coordinator.is_member(&other));
+        assert_eq!(coordinator.decide(&authority, &newcomer).await, given);
+    }
+
+    #[tokio::test]
+    async fn someone_removed_since_the_decision_is_refused_as_removed() {
+        let coordinator = OpenedCoordinator::new().await;
+        let authority = coordinator.authority();
+        let newcomer = coordinator.newcomer_preferring(2);
+
+        let joined = join_while(&coordinator, &authority, &newcomer, async {
+            coordinator.docs.kick_peer(&newcomer).await.unwrap();
+        })
+        .await;
+
+        assert_eq!(joined.reason.as_deref(), Some("revoked"));
+        assert!(!coordinator.is_member(&newcomer));
+        // The address reserved for them is free again.
+        let next = coordinator.newcomer_preferring(2);
+        let given = coordinator.decide(&authority, &next).await;
+        assert_eq!(given, address(&coordinator.genesis, 2));
+    }
+
+    #[tokio::test]
+    async fn someone_who_joins_since_the_decision_gets_another_address() {
+        let coordinator = OpenedCoordinator::new().await;
+        let authority = coordinator.authority();
+        let [first, second] = [(); 2].map(|()| coordinator.newcomer_preferring(2));
+
+        let joined = join_while(&coordinator, &authority, &first, async {
+            let meanwhile = join_while(&coordinator, &authority, &second, async {}).await;
+            assert!(meanwhile.admission.is_some());
+        })
+        .await;
+
+        assert!(joined.admission.is_some());
+        coordinator.docs.rebuild_from_doc().await.unwrap();
+        assert!(coordinator.is_member(&first));
+        assert!(coordinator.is_member(&second));
     }
 
     #[tokio::test]
