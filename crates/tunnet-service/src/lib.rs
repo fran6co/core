@@ -54,6 +54,16 @@ pub fn ensure_admin() -> anyhow::Result<()> {
     }
 }
 
+/// Makes the state directory safe to use for a command that runs as an
+/// administrator without the daemon. Only Windows needs that.
+pub fn protect_state_dir(state_dir: &std::path::Path) -> anyhow::Result<()> {
+    #[cfg(windows)]
+    paths::print_moved(&tunnet_common::state_dir::protect(state_dir)?);
+    #[cfg(not(windows))]
+    let _ = state_dir;
+    Ok(())
+}
+
 /// True when this process already has admin/root privileges.
 pub fn is_admin() -> bool {
     #[cfg(windows)]
@@ -101,6 +111,10 @@ fn install_inner(state_dir: Option<&str>, announce: bool) -> anyhow::Result<()> 
         win_service::ensure_elevated()?;
         if paths::daemon_outdated(state_dir).unwrap_or(true) && win_service::probe().active {
             win_service::stop_and_wait()?;
+        }
+        if !win_service::probe().installed {
+            let dir = resolve_state_dir(state_dir);
+            paths::print_moved(&tunnet_common::state_dir::protect_new(&dir)?);
         }
         let staged = paths::stage_daemon_exe(state_dir)?;
         staged

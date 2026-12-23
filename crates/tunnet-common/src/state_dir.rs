@@ -5,9 +5,6 @@
 //! gives whoever adds one full access to it. So the daemon and the installer
 //! close the state directory before they use anything in it, and set aside what
 //! someone else put there. The rules are here; `protect` applies them.
-//!
-//! For now they describe what happens without them: Windows decides, and
-//! everything is trusted.
 
 use std::fmt;
 use std::path::{Path, PathBuf};
@@ -15,7 +12,7 @@ use std::path::{Path, PathBuf};
 #[cfg(windows)]
 mod windows;
 #[cfg(windows)]
-pub use windows::{ProtectError, is_protected, protect, protect_new, protect_programs};
+pub use windows::{ProtectError, may_use, protect, protect_new, protect_programs};
 
 /// Holds what was set aside. Nothing is ever read from it.
 pub const SET_ASIDE_DIR: &str = "set-aside";
@@ -26,18 +23,28 @@ pub const SYSTEM: &str = "S-1-5-18";
 pub const ADMINISTRATORS: &str = "S-1-5-32-544";
 const USERS: &str = "S-1-5-32-545";
 /// These two stand for the owner of the file, whoever that is.
-#[cfg(test)]
 const OWNER_RIGHTS: &str = "S-1-3-4";
-#[cfg(test)]
 const CREATOR_OWNER: &str = "S-1-3-0";
+
+/// The directories that local clients read from.
+#[cfg(windows)]
+const CLIENT_DIRS: [&str; 2] = ["bin", "ipc"];
 
 const EVERYTHING: u32 = 0x1f_01ff;
 const READ_AND_EXECUTE: u32 = 0x12_00a9;
+/// To open what is in a directory by its name, but not to list it.
+const PASS_THROUGH: u32 = 0x12_00a0;
+
+/// Add to a file, or add files and directories to a directory.
+const WRITE_OR_ADD: u32 = 0x2 | 0x4;
+const DELETE_CHILD: u32 = 0x40;
+/// Delete or rename, change the access list, take ownership, or any of these
+/// and more through a generic right.
+const REPLACE: u32 = 0x1_0000 | 0x4_0000 | 0x8_0000 | 0x1000_0000 | 0x4000_0000;
 
 /// The entry of the access list applies to files and directories below.
 const FOR_ALL_BELOW: u8 = 0x1 | 0x2;
 /// The entry of the access list does not apply to the directory itself.
-#[cfg(test)]
 const ONLY_BELOW: u8 = 0x8;
 /// All that decides what an entry applies to, but not where it comes from.
 const APPLIES_TO: u8 = 0xf;
@@ -85,6 +92,12 @@ pub struct Entry {
 pub struct Administrators {
     /// SIDs of the direct members of the Administrators group.
     pub members: Vec<String>,
+}
+
+impl Administrators {
+    fn include(&self, sid: &str) -> bool {
+        is_system_or_group(sid) || self.members.iter().any(|member| member == sid)
+    }
 }
 
 fn is_system_or_group(sid: &str) -> bool {
@@ -152,7 +165,44 @@ impl fmt::Display for SetAside {
     }
 }
 
+/// Says what was moved away, one line each. An account can leave any number of
+/// entries, so many are only counted.
+pub fn report(set_aside: &[SetAside]) -> Vec<String> {
+    const LINES: usize = 100;
+    let mut lines: Vec<_> = set_aside
+        .iter()
+        .take(LINES)
+        .map(|moved| moved.to_string())
+        .collect();
+    if let Some(more @ 1..) = set_aside.len().checked_sub(LINES) {
+        lines.push(format!("{more} more were moved for such reasons"));
+    }
+    lines
+}
+
 impl Entry {
+    /// Whether someone who is not an administrator can change what this is or
+    /// what it contains. Adding to a directory does not count.
+    fn is_changeable_by_others(&self, administrators: &Administrators) -> bool {
+        let rights = match self.kind {
+            Kind::Directory => REPLACE | DELETE_CHILD,
+            Kind::File { .. } | Kind::Link => REPLACE | WRITE_OR_ADD,
+        };
+        self.others_have(rights, administrators)
+    }
+
+    fn others_have(&self, rights: u32, administrators: &Administrators) -> bool {
+        let Some(grants) = &self.grants else {
+            return true;
+        };
+        grants.iter().any(|grant| {
+            grant.flags & ONLY_BELOW == 0
+                && grant.rights & rights != 0
+                && ![OWNER_RIGHTS, CREATOR_OWNER].contains(&grant.to.as_str())
+                && !administrators.include(&grant.to)
+        })
+    }
+
     /// Whether SYSTEM or the Administrators group owns this, and its access list
     /// is `wanted`, given to it or inherited.
     pub fn is_closed_with(&self, wanted: &[Grant]) -> bool {
@@ -172,14 +222,23 @@ impl Entry {
 
     /// Why the state directory itself cannot be used, if it is this.
     pub fn distrust_as_state_dir(&self, administrators: &Administrators) -> Option<Distrust> {
-        let _ = administrators;
-        None
+        if self.kind == Kind::Link {
+            return Some(Distrust::Link);
+        }
+        (!administrators.include(&self.owner)).then(|| Distrust::BelongsTo(self.owner.clone()))
     }
 
     /// How far the state directory is protected, if it is this.
     pub fn protection(&self, administrators: &Administrators) -> Protection {
-        let _ = administrators;
-        Protection::OthersCanAdd
+        if self.is_closed_with(&state_dir_access(Protection::Complete)) {
+            Protection::Complete
+        } else if self.is_closed_with(&state_dir_access(Protection::Begun)) {
+            Protection::Begun
+        } else if self.is_changeable_by_others(administrators) {
+            Protection::OthersCanChange
+        } else {
+            Protection::OthersCanAdd
+        }
     }
 
     /// Why this is not used under the name `relative` in a state directory with
@@ -196,37 +255,57 @@ impl Entry {
         protection: Protection,
         administrators: &Administrators,
     ) -> Option<Distrust> {
-        let _ = (relative, protection, administrators);
-        None
+        match self.kind {
+            Kind::Link => return Some(Distrust::Link),
+            Kind::File { names } if names > 1 => return Some(Distrust::SeveralNames),
+            Kind::File { .. } | Kind::Directory => {}
+        }
+        if !administrators.include(&self.owner) {
+            return Some(Distrust::BelongsTo(self.owner.clone()));
+        }
+        if protection != Protection::Complete && is_saved_for_rollback(relative) {
+            return Some(Distrust::UpdateBeforeProtection);
+        }
+        // Where others could only add, what they can change was not made there.
+        let changeable_is_foreign = protection == Protection::OthersCanAdd;
+        ((changeable_is_foreign || holds_programs(relative))
+            && self.is_changeable_by_others(administrators))
+        .then_some(Distrust::ChangeableByOthers)
     }
 
     /// Why a program in this directory, or this program, is not run.
     pub fn distrust_as_program(&self, administrators: &Administrators) -> Option<Distrust> {
-        let _ = administrators;
-        None
+        let distrust = self.distrust(Path::new("bin"), Protection::Complete, administrators);
+        distrust.or_else(|| {
+            (self.kind == Kind::Directory && self.others_have(WRITE_OR_ADD, administrators))
+                .then_some(Distrust::ChangeableByOthers)
+        })
     }
 }
 
-/// The access list of the state directory itself. Its two forms tell whether
-/// everything in it was examined since it was closed.
+/// The access list to give the state directory itself, after which it is
+/// protected as far as `protection` says. Its two forms tell whether everything
+/// in it was examined since it was closed.
 pub fn state_dir_access(protection: Protection) -> Vec<Grant> {
-    let _ = protection;
-    access(Readers::Everyone, Kind::Directory)
+    let mut grants = access(Readers::Administrators, Kind::Directory);
+    if protection == Protection::Complete {
+        grants.push(grant(USERS, PASS_THROUGH, 0));
+    }
+    grants
 }
 
 /// The access list for something in the state directory.
 pub fn access(readers: Readers, kind: Kind) -> Vec<Grant> {
-    let _ = readers;
+    let flags = match kind {
+        Kind::Directory => FOR_ALL_BELOW,
+        Kind::File { .. } | Kind::Link => 0,
+    };
     let mut grants = vec![
-        grant(SYSTEM, EVERYTHING, 0),
-        grant(ADMINISTRATORS, EVERYTHING, 0),
-        grant(USERS, READ_AND_EXECUTE, 0),
+        grant(SYSTEM, EVERYTHING, flags),
+        grant(ADMINISTRATORS, EVERYTHING, flags),
     ];
-    if kind == Kind::Directory {
-        for grant in &mut grants {
-            grant.flags = FOR_ALL_BELOW;
-        }
-        grants.push(grant(USERS, 0x116, 0x2));
+    if readers == Readers::Everyone {
+        grants.push(grant(USERS, READ_AND_EXECUTE, flags));
     }
     grants
 }
@@ -254,19 +333,40 @@ pub fn sddl(grants: &[Grant]) -> String {
     sddl
 }
 
+fn first_name(relative: &Path) -> String {
+    let first = relative.components().next();
+    let first = first.map(|name| name.as_os_str().to_string_lossy());
+    first.unwrap_or_default().to_ascii_lowercase()
+}
+
 /// Who may read `relative` in the state directory. Local clients need the
 /// programs, the name of the daemon's pipe, the keys of SSH hosts and the
 /// received files.
 pub fn readers(relative: &Path) -> Readers {
-    let _ = relative;
-    Readers::Everyone
+    match first_name(relative).as_str() {
+        "bin" | "ipc" | crate::send::INBOX_DIR_NAME | "known_hosts" => Readers::Everyone,
+        _ => Readers::Administrators,
+    }
+}
+
+/// Whether the daemon runs or loads what is in there.
+fn holds_programs(relative: &Path) -> bool {
+    ["bin", "runtime", "update", "posture.d"].contains(&first_name(relative).as_str())
+}
+
+/// Whether a rollback uses it.
+fn is_saved_for_rollback(relative: &Path) -> bool {
+    let names: Vec<_> = relative
+        .components()
+        .map(|name| name.as_os_str().to_ascii_lowercase())
+        .collect();
+    names == ["update", "pending.json"] || names == ["update", "previous"]
 }
 
 /// Whether what is inside a directory counts too. The daemon only adds to the
 /// inbox, under names that are not taken, and never reads what was set aside.
 pub fn is_examined_inside(relative: &Path) -> bool {
-    let _ = relative;
-    false
+    ![crate::send::INBOX_DIR_NAME, SET_ASIDE_DIR].contains(&first_name(relative).as_str())
 }
 
 #[cfg(test)]
@@ -633,6 +733,27 @@ mod tests {
         let wanted = |readers| access(readers, Kind::Directory);
         assert!(entry.is_closed_with(&wanted(Readers::Administrators)));
         assert!(!entry.is_closed_with(&wanted(Readers::Everyone)));
+    }
+
+    #[test]
+    fn a_report_does_not_grow_with_what_was_planted() {
+        let planted = |count| {
+            let moved = SetAside {
+                entry: "tunnet.toml".into(),
+                to: "set-aside/1/tunnet.toml".into(),
+                why: Distrust::Link,
+            };
+            report(&vec![moved; count])
+        };
+        assert_eq!(planted(0), [""; 0]);
+        assert_eq!(
+            planted(1),
+            ["tunnet.toml is not used and was moved to set-aside/1/tunnet.toml: it is a link"]
+        );
+        assert_eq!(planted(100).len(), 100);
+        let many = planted(5000);
+        assert_eq!(many.len(), 101);
+        assert_eq!(many[100], "4900 more were moved for such reasons");
     }
 
     #[test]

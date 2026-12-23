@@ -1,5 +1,10 @@
 use std::path::{Path, PathBuf};
 
+use tunnet_common::send::INBOX_DIR_NAME;
+use tunnet_common::state_dir::SET_ASIDE_DIR;
+#[cfg(windows)]
+use tunnet_common::state_dir::{SetAside, protect, report};
+
 /// System-wide state directory used by the Tunnet service.
 pub fn system_state_dir() -> PathBuf {
     #[cfg(unix)]
@@ -136,6 +141,8 @@ pub fn stage_daemon_exe(state_dir: Option<&str>) -> anyhow::Result<PathBuf> {
 
 #[cfg(windows)]
 fn stage_from(source: &Path, state_dir: Option<&str>) -> anyhow::Result<PathBuf> {
+    // The service will run what is in there.
+    print_moved(&protect(&resolve_state_dir(state_dir))?);
     let dest_dir = installed_bin_dir(state_dir);
     std::fs::create_dir_all(&dest_dir)
         .map_err(|e| anyhow::anyhow!("create {}: {e}", dest_dir.display()))?;
@@ -165,11 +172,25 @@ fn stage_from(source: &Path, state_dir: Option<&str>) -> anyhow::Result<PathBuf>
     Ok(dest)
 }
 
+/// Tells the person who runs a command what it moved in the state directory.
+#[cfg(windows)]
+pub(crate) fn print_moved(set_aside: &[SetAside]) {
+    for line in report(set_aside) {
+        eprintln!("warning: {line}");
+    }
+}
+
 /// Wipe enrollment/config state under `dir`, preserving `bin/` (staged service
-/// binaries) and the default inbox of a privileged daemon.
+/// binaries), the default inbox of a privileged daemon, and what it did not
+/// trust.
 pub fn wipe_state_dir(dir: &Path) -> anyhow::Result<()> {
     if !dir.exists() {
         return Ok(());
+    }
+    // Or it might empty another directory.
+    #[cfg(windows)]
+    if crate::is_admin() {
+        print_moved(&protect(dir)?);
     }
     for entry in
         std::fs::read_dir(dir).map_err(|e| anyhow::anyhow!("read {}: {e}", dir.display()))?
@@ -177,7 +198,10 @@ pub fn wipe_state_dir(dir: &Path) -> anyhow::Result<()> {
         let entry = entry.map_err(|e| anyhow::anyhow!("read {}: {e}", dir.display()))?;
         let path = entry.path();
         let name = entry.file_name();
-        if name == "bin" || name == tunnet_common::send::INBOX_DIR_NAME {
+        if ["bin", INBOX_DIR_NAME, SET_ASIDE_DIR]
+            .iter()
+            .any(|kept| name == *kept)
+        {
             continue;
         }
         if path.is_dir() {

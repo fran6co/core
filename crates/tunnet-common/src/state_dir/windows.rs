@@ -1,9 +1,23 @@
 //! Closes the state directory to ordinary accounts.
 
+use std::fs::{File, OpenOptions};
 use std::io;
+use std::os::windows::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 
-use super::{Distrust, SetAside};
+use uuid::Uuid;
+use windows::Win32::Storage::FileSystem::{
+    FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_GENERIC_READ, FILE_SHARE_READ,
+    FILE_SHARE_WRITE, WRITE_DAC, WRITE_OWNER,
+};
+
+use super::{
+    Administrators, CLIENT_DIRS, Distrust, Entry, Grant, Kind, Protection, Readers, SET_ASIDE_DIR,
+    SetAside, access, is_examined_inside, readers, sddl, state_dir_access,
+};
+use crate::windows_security::{
+    BackupRights, SecurityDescriptor, administrators, look_at, open_itself,
+};
 
 /// Why the state directory cannot be used.
 #[derive(Debug, thiserror::Error)]
@@ -36,25 +50,243 @@ impl ProtectError {
     }
 }
 
-/// Creates the state directory `dir` if it is missing, and trusts it as it is.
+/// Makes sure that only administrators can change the state directory `dir`,
+/// and moves away what they did not put there. Creates it if it is missing.
+///
+/// Whoever runs with special rights calls this before using anything in `dir`.
 pub fn protect(dir: &Path) -> Result<Vec<SetAside>, ProtectError> {
-    std::fs::create_dir_all(dir).map_err(ProtectError::io(dir))?;
-    Ok(Vec::new())
+    let mut state_dir = StateDir::close(dir)?;
+    state_dir.examine_everything()?;
+    Ok(state_dir.set_aside)
 }
 
-/// Like [`protect`], where no service is installed yet.
+/// Like [`protect`], where no service is installed yet. Nothing there can have
+/// been saved by an update.
 pub fn protect_new(dir: &Path) -> Result<Vec<SetAside>, ProtectError> {
-    protect(dir)
+    let mut state_dir = StateDir::close(dir)?;
+    if state_dir.protection == Protection::Complete {
+        state_dir.protection = Protection::Begun;
+    }
+    state_dir.examine_everything()?;
+    Ok(state_dir.set_aside)
 }
 
-/// Like [`protect`], while a daemon of an earlier version runs.
+/// The part of [`protect`] that concerns the programs of an update, for use
+/// while a daemon of an earlier version runs. That daemon keeps files open that
+/// may have to be moved.
 pub fn protect_programs(dir: &Path) -> Result<Vec<SetAside>, ProtectError> {
-    protect(dir)
+    let mut state_dir = StateDir::close(dir)?;
+    state_dir.examine(vec!["update".into(), "bin".into()])?;
+    Ok(state_dir.set_aside)
 }
 
-/// Whether [`protect`] has succeeded for `dir`, and nobody undid it.
-pub fn is_protected(dir: &Path) -> bool {
-    dir.is_dir()
+/// Whether the state directory `dir` is closed, and `name` in it is trusted or
+/// free. For use where [`protect`] may have failed.
+pub fn may_use(dir: &Path, name: &str) -> bool {
+    let nobody = Administrators::default();
+    let look = |path: &Path| look_at(&open_itself(path, Default::default())?);
+    let Ok(state_dir) = look(dir) else {
+        return false;
+    };
+    let protection = state_dir.protection(&nobody);
+    let is_closed = matches!(protection, Protection::Complete | Protection::Begun);
+    is_closed
+        && match look(&dir.join(name)) {
+            Ok(entry) => entry
+                .distrust(Path::new(name), protection, &nobody)
+                .is_none(),
+            Err(error) => error.kind() == io::ErrorKind::NotFound,
+        }
+}
+
+/// A state directory that ordinary accounts cannot add to any more.
+///
+/// From then on, a name in it can only be made to lead elsewhere by an
+/// administrator. That holds for accounts that have opened the directory before
+/// too: Windows checks the access list again whenever something is added. So
+/// what was looked at through a path is still what is moved through it. The
+/// owner of an entry could at most move it out of the state directory.
+struct StateDir {
+    root: PathBuf,
+    /// Nobody can rename the directory while this is open.
+    file: File,
+    /// What it was before it was closed.
+    protection: Protection,
+    administrators: Administrators,
+    /// Why the members of Administrators are not known, if so.
+    unknown_members: Option<io::Error>,
+    set_aside: Vec<SetAside>,
+    /// Where this run moves things.
+    area: Option<PathBuf>,
+    _rights: BackupRights,
+}
+
+impl StateDir {
+    fn close(dir: &Path) -> Result<Self, ProtectError> {
+        let root = std::path::absolute(dir).map_err(ProtectError::io(dir))?;
+        let error = || ProtectError::io(&root);
+        let rights = BackupRights::acquire().map_err(error())?;
+        if let Some(parent) = root.parent() {
+            std::fs::create_dir_all(parent).map_err(error())?;
+        }
+        descriptor(&state_dir_access(Protection::Complete))
+            .and_then(|descriptor| descriptor.create_dir(&root))
+            .map_err(error())?;
+
+        let file = OpenOptions::new()
+            .access_mode((FILE_GENERIC_READ | WRITE_DAC | WRITE_OWNER).0)
+            // Fails if someone may still rename it.
+            .share_mode((FILE_SHARE_READ | FILE_SHARE_WRITE).0)
+            .custom_flags((FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT).0)
+            .open(&root)
+            .map_err(error())?;
+        let entry = look_at(&file).map_err(error())?;
+        let (administrators, mut unknown_members) = match administrators() {
+            Ok(administrators) => (administrators, None),
+            Err(error) => (Administrators::default(), Some(error)),
+        };
+        if let Some(why) = entry.distrust_as_state_dir(&administrators) {
+            if let Some(unknown) = unknown_members.take() {
+                return Err(ProtectError::io(&root)(unknown));
+            }
+            return Err(ProtectError::Distrusted { dir: root, why });
+        }
+        if entry.kind != Kind::Directory {
+            return Err(ProtectError::NotADirectory(root));
+        }
+        let protection = entry.protection(&administrators);
+        close(&file, &entry, &state_dir_access(protection)).map_err(error())?;
+        Ok(Self {
+            root,
+            file,
+            protection,
+            administrators,
+            unknown_members,
+            set_aside: Vec::new(),
+            area: None,
+            _rights: rights,
+        })
+    }
+
+    fn examine_everything(&mut self) -> Result<(), ProtectError> {
+        let names = names_in(&self.root, Path::new(""));
+        self.examine(names.map_err(ProtectError::io(&self.root))?)?;
+        for name in CLIENT_DIRS {
+            let dir = self.root.join(name);
+            descriptor(&access(Readers::Everyone, Kind::Directory))
+                .and_then(|descriptor| descriptor.create_dir(&dir))
+                .map_err(ProtectError::io(&dir))?;
+        }
+        descriptor(&state_dir_access(Protection::Complete))
+            .and_then(|descriptor| descriptor.replace_all(&self.file))
+            .map_err(ProtectError::io(&self.root))
+    }
+
+    /// Closes the entries with these names, relative to the state directory, and
+    /// all that is in them, or moves them away. A directory is closed before its
+    /// content is looked at.
+    fn examine(&mut self, mut waiting: Vec<PathBuf>) -> Result<(), ProtectError> {
+        // First, because the others may have to be moved there.
+        waiting.push(SET_ASIDE_DIR.into());
+        while let Some(relative) = waiting.pop() {
+            let path = self.root.join(&relative);
+            let file = match open_itself(&path, WRITE_DAC | WRITE_OWNER) {
+                // A running daemon deletes files.
+                Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+                file => file.map_err(ProtectError::io(&path))?,
+            };
+            let entry = look_at(&file).map_err(ProtectError::io(&path))?;
+            if let Some(why) = entry.distrust(&relative, self.protection, &self.administrators) {
+                drop(file);
+                // Its owner may well be an administrator.
+                if matches!(why, Distrust::BelongsTo(_))
+                    && let Some(unknown) = self.unknown_members.take()
+                {
+                    return Err(ProtectError::io(&path)(unknown));
+                }
+                self.move_away(relative, why)?;
+                continue;
+            }
+            close(&file, &entry, &access(readers(&relative), entry.kind))
+                .map_err(ProtectError::io(&path))?;
+            if entry.kind == Kind::Directory && is_examined_inside(&relative) {
+                match names_in(&self.root, &relative) {
+                    Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                    names => waiting.extend(names.map_err(ProtectError::io(&path))?),
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Moves an entry to where nothing uses it. It stays on the same disk, so
+    /// this takes no space.
+    fn move_away(&mut self, relative: PathBuf, why: Distrust) -> Result<(), ProtectError> {
+        let path = self.root.join(&relative);
+        match self.try_move_away(&path, &relative) {
+            Ok(Some(to)) => self.set_aside.push(SetAside {
+                entry: relative,
+                to,
+                why,
+            }),
+            Ok(None) => {}
+            Err(error) => {
+                return Err(ProtectError::Stuck {
+                    entry: path,
+                    why,
+                    error,
+                });
+            }
+        }
+        Ok(())
+    }
+
+    /// `None` if it is gone, because its owner moved it elsewhere.
+    fn try_move_away(&mut self, path: &Path, relative: &Path) -> io::Result<Option<PathBuf>> {
+        // Its name may be the one of the directory that it has to be moved to.
+        let unused = self.root.join(Uuid::new_v4().to_string());
+        match std::fs::rename(path, &unused) {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+            renamed => renamed?,
+        }
+        let to = self.area()?.join(relative);
+        if let Some(parent) = to.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        std::fs::rename(&unused, &to)?;
+        Ok(Some(to))
+    }
+
+    fn area(&mut self) -> io::Result<&Path> {
+        if self.area.is_none() {
+            let all = self.root.join(SET_ASIDE_DIR);
+            let closed = access(Readers::Administrators, Kind::Directory);
+            // One that existed was examined before anything else.
+            descriptor(&closed)?.create_dir(&all)?;
+            let area = all.join(Uuid::new_v4().to_string());
+            std::fs::create_dir(&area)?;
+            self.area = Some(area);
+        }
+        Ok(self.area.as_deref().expect("was just set"))
+    }
+}
+
+/// The names in the directory `relative`, with that before them.
+fn names_in(root: &Path, relative: &Path) -> io::Result<Vec<PathBuf>> {
+    std::fs::read_dir(root.join(relative))?
+        .map(|entry| Ok(relative.join(entry?.file_name())))
+        .collect()
+}
+
+fn close(file: &File, entry: &Entry, wanted: &[Grant]) -> io::Result<()> {
+    if entry.is_closed_with(wanted) {
+        return Ok(());
+    }
+    descriptor(wanted)?.replace_all(file)
+}
+
+fn descriptor(grants: &[Grant]) -> io::Result<SecurityDescriptor> {
+    SecurityDescriptor::parse(&sddl(grants))
 }
 
 #[cfg(test)]
@@ -131,6 +363,12 @@ mod tests {
         let output = Command::new("icacls").arg(path).args(args).output();
         let output = output.unwrap();
         assert!(output.status.success(), "{output:?}");
+    }
+
+    fn is_protected(dir: &Path) -> bool {
+        let dir = open_itself(dir, Default::default()).unwrap();
+        let dir = look_at(&dir).unwrap();
+        dir.protection(&Administrators::default()) == Protection::Complete
     }
 
     fn entry(path: &Path) -> Entry {
@@ -246,6 +484,7 @@ mod tests {
             }
         });
         let user = entry(&machine.state_dir.join("state.json")).owner;
+        assert!(!may_use(&machine.state_dir, "state.json"));
         assert!(![SYSTEM, ADMINISTRATORS].contains(&user.as_str()));
 
         let why = format!("BelongsTo(\"{user}\")");
@@ -261,6 +500,7 @@ mod tests {
         );
         assert!(machine.read("direct_authority\\ours.json").is_some());
         assert!(machine.read("bin\\tunnetd.exe").is_some());
+        assert!(may_use(&machine.state_dir, "state.json"));
         let area = entry(&machine.state_dir.join(SET_ASIDE_DIR));
         assert!(area.is_closed_with(&access(Readers::Administrators, Kind::Directory)));
         assert_eq!(machine.protect(), [""; 0]);
@@ -354,6 +594,8 @@ mod tests {
 
         assert_eq!(moved.len(), 1);
         assert_eq!(moved[0].entry, Path::new("update"));
+        assert!(!may_use(&machine.state_dir, "state.json"));
+        assert!(may_use(&machine.state_dir, "service.log"));
         assert!(!is_protected(&machine.state_dir));
         let added = machine
             .user
@@ -467,7 +709,7 @@ mod tests {
     }
 
     /// Creates `name` in a directory that is already open.
-    fn create_in(dir: &std::fs::File, name: &str) -> NTSTATUS {
+    fn create_in(dir: &File, name: &str) -> NTSTATUS {
         let mut name: Vec<u16> = name.encode_utf16().collect();
         let length = size_of_val(name.as_slice()) as u16;
         let name = UNICODE_STRING {

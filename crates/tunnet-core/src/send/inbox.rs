@@ -5,6 +5,8 @@ use std::path::{Path, PathBuf};
 #[cfg(unix)]
 use std::sync::OnceLock;
 
+pub(super) use tunnet_common::state_dir::Readers;
+
 use crate::state::StatePaths;
 
 #[cfg(unix)]
@@ -100,13 +102,6 @@ pub struct InboxPolicy {
     default: DaemonDir,
     #[cfg(unix)]
     look: unix::Look,
-}
-
-/// Who may read a directory that only administrators can change.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum Readers {
-    Everyone,
-    Administrators,
 }
 
 /// A directory that a privileged process makes for itself, and uses only while

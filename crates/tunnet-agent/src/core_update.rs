@@ -304,18 +304,49 @@ pub fn maybe_run_activation_worker() -> anyhow::Result<bool> {
         .context("activation worker missing parent PID")?
         .parse()?;
     let host = UpdateHost::current(StatePaths::resolve(Some(&state.to_string_lossy())))?;
+    let dirs = [StatePaths::system_dir(), host.paths.root().to_path_buf()];
     if mode == Some("--rollback-core-update") {
         stop_service_and_wait_for_parent(parent);
+        protect_or_restart(&host, &dirs)?;
         crate::auto_update::revert_to_previous(&host)?;
     } else {
+        // The daemon that started this may be older than the protection of its
+        // directory. While it runs, only the programs can be dealt with.
+        for dir in &dirs {
+            log_moved(&tunnet_common::state_dir::protect_programs(dir)?);
+        }
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()?;
         let manifest = runtime.block_on(load_staged_and_verify(&host.paths, verify_release))?;
         stop_service_and_wait_for_parent(parent);
+        protect_or_restart(&host, &dirs)?;
         activate_verified(&host, &manifest)?;
     }
     Ok(true)
+}
+
+/// Protects the directories of the stopped service, or starts it again.
+#[cfg(windows)]
+fn protect_or_restart(host: &UpdateHost, dirs: &[PathBuf]) -> anyhow::Result<()> {
+    match crate::daemon::protect_dirs(dirs) {
+        Ok(set_aside) => {
+            log_moved(&set_aside);
+            Ok(())
+        }
+        Err(error) => {
+            crate::win_service::append_service_log(&format!("update stopped: {error}"));
+            let _ = host.restart_service();
+            Err(error.into())
+        }
+    }
+}
+
+#[cfg(windows)]
+fn log_moved(set_aside: &[tunnet_common::state_dir::SetAside]) {
+    for line in tunnet_common::state_dir::report(set_aside) {
+        crate::win_service::append_service_log(&line);
+    }
 }
 
 #[cfg(windows)]

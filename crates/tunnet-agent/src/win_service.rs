@@ -3,7 +3,6 @@
 #![cfg(windows)]
 
 use std::ffi::OsString;
-use std::path::PathBuf;
 use std::sync::mpsc;
 use std::time::Duration;
 
@@ -161,8 +160,14 @@ async fn run_agent_service(
     // Do not pass `--service` here: main already routed us into the SCM path.
     // Parsing only daemon options avoids clap aborting before Local API binds.
     let cli = DaemonCli::parse_from(std::env::args().filter(|a| a != "--service"));
+    // Not on this thread, which reports to the SCM that the start goes on.
+    let (cli, prepared) = tokio::task::spawn_blocking(move || {
+        let prepared = crate::daemon::prepare(&cli);
+        (cli, prepared)
+    })
+    .await?;
     // Own the log worker guard past daemon shutdown so the error below flushes.
-    let _log_guard = crate::daemon::init_logging(&cli);
+    let _log_guard = prepared?;
 
     let result = crate::daemon::run_with_shutdown(
         cli.run,
@@ -178,20 +183,20 @@ async fn run_agent_service(
     result
 }
 
-fn service_log_path() -> PathBuf {
-    tunnet_core::StatePaths::system_dir().join("service.log")
-}
-
-fn append_service_log(line: &str) {
+/// Writes to the log if it is safe to: the start may have failed because it is
+/// not. `tunnet service start` then tells the person who runs it why.
+pub(crate) fn append_service_log(line: &str) {
     use std::io::Write;
-    let path = service_log_path();
-    if let Some(parent) = path.parent() {
-        let _ = std::fs::create_dir_all(parent);
+
+    const LOG: &str = "service.log";
+    let dir = tunnet_core::StatePaths::system_dir();
+    if !tunnet_common::state_dir::may_use(&dir, LOG) {
+        return;
     }
     if let Ok(mut f) = std::fs::OpenOptions::new()
         .create(true)
         .append(true)
-        .open(path)
+        .open(dir.join(LOG))
     {
         let _ = writeln!(f, "{line}");
     }

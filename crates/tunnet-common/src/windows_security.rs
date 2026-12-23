@@ -5,7 +5,7 @@ use std::fs::{File, OpenOptions};
 use std::io;
 use std::os::windows::ffi::OsStrExt;
 use std::os::windows::fs::OpenOptionsExt;
-use std::os::windows::io::AsRawHandle;
+use std::os::windows::io::{AsRawHandle, FromRawHandle};
 use std::path::Path;
 
 use windows::Win32::Foundation::{
@@ -28,7 +28,9 @@ use windows::Win32::Security::{
 };
 use windows::Win32::Storage::FileSystem::{
     BY_HANDLE_FILE_INFORMATION, CreateDirectoryW, FILE_ACCESS_RIGHTS, FILE_FLAG_BACKUP_SEMANTICS,
-    FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES, GetFileInformationByHandle, READ_CONTROL,
+    FILE_FLAG_OPEN_REPARSE_POINT, FILE_FLAGS_AND_ATTRIBUTES, FILE_READ_ATTRIBUTES,
+    FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, GetFileInformationByHandle, READ_CONTROL,
+    ReOpenFile, WRITE_DAC, WRITE_OWNER,
 };
 use windows::Win32::System::SystemServices::{
     ACCESS_ALLOWED_ACE_TYPE, ACCESS_ALLOWED_CALLBACK_ACE_TYPE, ACCESS_DENIED_ACE_TYPE,
@@ -37,7 +39,7 @@ use windows::Win32::System::SystemServices::{
 use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
 use windows::core::{Error, Owned, PCWSTR, PWSTR};
 
-use crate::state_dir::{ADMINISTRATORS, Administrators, Entry, Grant, Kind};
+use crate::state_dir::{ADMINISTRATORS, Administrators, Entry, Grant, Kind, Readers, access, sddl};
 
 /// Whether this process runs as SYSTEM or an elevated administrator.
 pub fn process_is_elevated() -> io::Result<bool> {
@@ -150,6 +152,25 @@ unsafe fn grants(access_list: *const ACL) -> io::Result<Option<Vec<Grant>>> {
         }
     }
     Ok(Some(grants))
+}
+
+/// Lets everyone read an open file, and only administrators change it.
+pub fn let_everyone_read(file: &File) -> io::Result<()> {
+    let kind = Kind::File { names: 1 };
+    // The handle that wrote the file does not allow this.
+    // SAFETY: the handle is open, and `File` owns the new one.
+    let file = unsafe {
+        File::from_raw_handle(
+            ReOpenFile(
+                HANDLE(file.as_raw_handle()),
+                (WRITE_DAC | WRITE_OWNER).0,
+                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                FILE_FLAGS_AND_ATTRIBUTES(0),
+            )?
+            .0,
+        )
+    };
+    SecurityDescriptor::parse(&sddl(&access(Readers::Everyone, kind)))?.replace_all(&file)
 }
 
 /// SIDs of the direct members of the Administrators group. Members of a group

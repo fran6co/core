@@ -1,25 +1,18 @@
 //! The directories a privileged daemon makes for itself on Windows.
 //!
-//! `%ProgramData%` lets every account add directories below it, so each gets an
-//! access list of its own, and one that is already there is not trusted for its
-//! name.
+//! The daemon closes its state directory to ordinary accounts when it starts.
+//! These directories are checked again whenever they are used, and also when an
+//! application runs a node in a state directory of its own.
 
 use std::fs::File;
 use std::os::windows::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
-use tunnet_common::state_dir::{ADMINISTRATORS, SYSTEM};
+use tunnet_common::state_dir::{ADMINISTRATORS, Kind, SYSTEM, access, sddl};
 use tunnet_common::windows_security::{SecurityDescriptor, look_at, open_itself};
 use windows::Win32::Storage::FileSystem::{FILE_ATTRIBUTE_REPARSE_POINT, WRITE_DAC};
 
 use super::{InboxError, Readers};
-
-/// Owned by Administrators. SYSTEM and Administrators have full access and
-/// Users may read, here and below; nothing is inherited from above.
-const INBOX_SECURITY: &str = "O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FRFX;;;BU)";
-
-/// Like [`INBOX_SECURITY`], but closed to Users.
-const UPLOADS_SECURITY: &str = "O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)";
 
 /// Full access for the owner, SYSTEM and Administrators, here and below;
 /// nothing is inherited from above.
@@ -34,11 +27,8 @@ pub(super) fn prepare_default(path: &Path, readers: Readers) -> Result<PathBuf, 
     if let Some(state_dir) = path.parent() {
         open_owned_by_administrators(state_dir)?;
     }
-    let security = match readers {
-        Readers::Everyone => INBOX_SECURITY,
-        Readers::Administrators => UPLOADS_SECURITY,
-    };
-    let security = SecurityDescriptor::parse(security).map_err(InboxError::io(path))?;
+    let security = SecurityDescriptor::parse(&sddl(&access(readers, Kind::Directory)))
+        .map_err(InboxError::io(path))?;
     security.create_dir(path).map_err(InboxError::io(path))?;
     let dir = open_owned_by_administrators(path)?;
     security
@@ -102,7 +92,7 @@ mod tests {
         }
         let tmp = tempfile::tempdir().unwrap();
         let state_dir = tmp.path().join("state");
-        SecurityDescriptor::parse(INBOX_SECURITY)
+        SecurityDescriptor::parse(&sddl(&access(Readers::Everyone, Kind::Directory)))
             .unwrap()
             .create_dir(&state_dir)
             .unwrap();
