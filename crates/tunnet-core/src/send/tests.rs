@@ -292,6 +292,21 @@ impl Node {
         (conn, send, recv)
     }
 
+    /// Like [`Self::offer_without_reading`], with room for a "yes" and no more.
+    async fn offer_reading_only_the_decision(
+        &self,
+        peer: &Self,
+        offer: TransferOffer,
+    ) -> (Connection, SendStream, RecvStream) {
+        let decision = SendWireMsg::Decision(TransferDecision {
+            transfer_id: offer.transfer_id.clone(),
+            accepted: true,
+            reason: None,
+        });
+        let window = size_of::<u32>() + decision.encode().unwrap().len();
+        self.offer_without_reading(peer, offer, window).await
+    }
+
     fn limit_stalls_to(&self, limit: Duration) {
         *self.mgr.inner.download_stall_limit.lock() = limit;
     }
@@ -941,14 +956,8 @@ async fn a_peer_that_stops_reading_does_not_hang_the_final_answer() {
     receiver.mgr.set_client_tx(client_tx);
     let (offer, _) = sender.file_offer("photo.jpg", "pixels").await;
     let id = offer.transfer_id.clone();
-    let decision = SendWireMsg::Decision(TransferDecision {
-        transfer_id: id.clone(),
-        accepted: true,
-        reason: None,
-    });
-    let decision_only = size_of::<u32>() + decision.encode().unwrap().len();
     let _peer = sender
-        .offer_without_reading(&receiver, offer, decision_only)
+        .offer_reading_only_the_decision(&receiver, offer)
         .await;
     receiver.wait_for_question(&id).await;
 

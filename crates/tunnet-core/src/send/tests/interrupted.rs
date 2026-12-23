@@ -55,3 +55,34 @@ async fn an_offer_cannot_take_the_id_of_a_transfer_that_has_not_ended() {
     let (_conn, _send, _recv) = sender.offer_without_reading(&receiver, second, 1000).await;
     receiver.wait_for_question(&id).await;
 }
+
+/// A sender may offer again under the same id while it is still being told how
+/// the first transfer ended.
+#[tokio::test]
+async fn the_end_of_a_transfer_does_not_touch_the_next_one_with_its_id() {
+    let (sender, receiver) = Node::spawn_pair().await;
+    receiver.ask_before_receiving();
+    let (offer, _) = sender.file_offer("photo.jpg", "pixels").await;
+    let id = offer.transfer_id.clone();
+    let _first = sender
+        .offer_reading_only_the_decision(&receiver, offer.clone())
+        .await;
+    receiver.wait_for_question(&id).await;
+    let (mgr, first_id) = (receiver.mgr.clone(), id.clone());
+    let accepting = tokio::spawn(async move { mgr.accept_pending(&first_id).await });
+    let first = receiver.finished_transfer().await;
+    assert_eq!(first.status, TransferStatus::Completed, "{first:?}");
+
+    let _second = sender.offer_without_reading(&receiver, offer, 1000).await;
+    receiver.wait_for_question(&id).await;
+    assert!(!accepting.is_finished(), "the first answer was taken");
+    tokio::time::pause();
+    accepting.await.unwrap().unwrap();
+    tokio::time::resume();
+
+    let second = receiver.mgr.list_pending().pop().expect("it is undecided");
+    assert_eq!(second.transfer_id, id);
+    receiver.mgr.accept_pending(&id).await.unwrap();
+    let second = receiver.finished_transfer().await;
+    assert_eq!(second.status, TransferStatus::Completed, "{second:?}");
+}
