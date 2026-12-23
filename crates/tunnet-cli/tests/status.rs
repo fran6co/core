@@ -107,7 +107,7 @@ mod windows {
     use std::time::Duration;
 
     use tokio::net::windows::named_pipe::ServerOptions;
-    use tunnet_common::windows_test::{OrdinaryAccount, create_dir};
+    use tunnet_common::windows_test::{OrdinaryAccount, create_dir, one_daemon_at_a_time};
 
     use super::*;
 
@@ -120,6 +120,8 @@ mod windows {
         let Some(user) = OrdinaryAccount::create() else {
             return;
         };
+        // While the pipe below is busy, the client also tries the usual name.
+        let _turn = one_daemon_at_a_time();
         let dir = tempfile::tempdir().unwrap();
         let state_dir = dir.path().join("tunnet");
         create_dir(&state_dir, &format!("{ADMINISTRATORS}(A;;0x1200a0;;;BU)"));
