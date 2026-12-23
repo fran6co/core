@@ -280,7 +280,8 @@ fn end() -> Bytes {
 }
 
 fn directory_upload(files: &[(&str, &str)]) -> Vec<u8> {
-    let mut upload = upload_of("photos", SendContent::Directory);
+    let size = files.iter().map(|(_, text)| text.len() as u64).sum();
+    let mut upload = upload_of("photos", SendContent::Directory { size });
     for (name, text) in files {
         upload.extend(entry(name, text.len() as u64));
         upload.extend(text.as_bytes());
@@ -368,7 +369,7 @@ async fn names_that_cannot_exist_together_fail_the_upload_at_once(
 ) {
     let mut uploads = Uploads::spawn().await;
     uploads.area.limits.stall = Duration::from_millis(500);
-    let mut upload = upload_of("photos", SendContent::Directory);
+    let mut upload = upload_of("photos", SendContent::Directory { size: 0 });
     for name in first {
         upload.extend(entry(name, 0));
     }
@@ -431,7 +432,7 @@ async fn an_upload_that_stalls_is_dropped(#[case] pause: Duration) {
 async fn an_endless_list_of_names_is_dropped(#[case] len: usize) {
     let mut uploads = Uploads::spawn().await;
     uploads.area.limits.names = 100_000;
-    let start = upload_of("photos", SendContent::Directory);
+    let start = upload_of("photos", SendContent::Directory { size: 0 });
 
     let numbered = move |number| entry(&format!("{}{number}", "x".repeat(len)), 0);
     let body = endless(start, numbered, Duration::ZERO);
@@ -486,7 +487,7 @@ async fn only_so_many_uploads_run_at_once() {
 #[rstest]
 #[case::path(br#"{"target":"receiver","path":"/etc/shadow"}"#.to_vec())]
 #[case::extra_path(
-    br#"{"target":"receiver","name":"a","content":"directory","path":"/etc/shadow"}"#.to_vec()
+    br#"{"target":"receiver","name":"a","content":{"directory":{"size":0}},"path":"/etc/shadow"}"#.to_vec()
 )]
 #[case::not_json(b"pixels".to_vec())]
 #[case::too_long(vec![b' '; MAX_UPLOAD_HEADER_BYTES + 1])]

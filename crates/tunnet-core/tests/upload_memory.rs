@@ -49,7 +49,9 @@ fn directory_upload() -> impl stream::Stream<Item = Result<Bytes, Infallible>> +
         target: "receiver".into(),
         message: None,
         name: "photos".into(),
-        content: SendContent::Directory,
+        content: SendContent::Directory {
+            size: (FILES * MIB) as u64,
+        },
     };
     let files = stream::iter(0..FILES).flat_map(|index| {
         let entry = UploadEntry::File {

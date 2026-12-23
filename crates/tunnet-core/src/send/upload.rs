@@ -192,7 +192,7 @@ impl UploadArea {
                     }
                 }
             }
-            SendContent::Directory => {
+            SendContent::Directory { .. } => {
                 while let UploadEntry::File { name, size } = body.header().await? {
                     check_name(&name)?;
                     upload.add_name(name, size)?;

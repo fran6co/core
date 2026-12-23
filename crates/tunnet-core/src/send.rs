@@ -1256,7 +1256,9 @@ impl SendManager {
         // Before the first import, because the store does not give anything back.
         let largest = match content {
             SendContent::File { size } => size,
-            SendContent::Directory => names.values().map(|file| file.size).max().unwrap_or(0),
+            SendContent::Directory { .. } => {
+                names.values().map(|file| file.size).max().unwrap_or(0)
+            }
         };
         upload.check_disk(largest.saturating_mul(copies))?;
 
@@ -1277,7 +1279,7 @@ impl SendManager {
                 size,
                 is_directory: false,
             }),
-            SendContent::Directory => {
+            SendContent::Directory { .. } => {
                 let mut collection = Collection::default();
                 let mut total_size = 0;
                 for (name, file) in names {

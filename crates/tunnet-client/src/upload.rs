@@ -85,7 +85,9 @@ impl Upload {
                 Source::File(file) => SendContent::File {
                     size: file.stamp.len,
                 },
-                Source::Directory(_) => SendContent::Directory,
+                Source::Directory(files) => SendContent::Directory {
+                    size: files.iter().map(|(_, file)| file.stamp.len).sum(),
+                },
             },
         };
         match &self.source {

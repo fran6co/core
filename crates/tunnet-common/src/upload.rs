@@ -35,8 +35,14 @@ pub struct SendFileRequest {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case", deny_unknown_fields)]
 pub enum SendContent {
-    File { size: u64 },
-    Directory,
+    File {
+        size: u64,
+    },
+    /// `size` is the sum of its files, announced so that the daemon can refuse
+    /// what does not fit before it arrives.
+    Directory {
+        size: u64,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
