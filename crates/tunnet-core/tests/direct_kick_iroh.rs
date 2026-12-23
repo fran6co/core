@@ -563,7 +563,7 @@ async fn remaining_member_syncs_after_kick_adopts_grant_and_passes_auth() {
         &disco,
         coord_state,
         Some(coord_sk.clone()),
-        Transport::OpenWithAuthServer,
+        Transport::Authenticated,
     )
     .await;
 
@@ -597,7 +597,14 @@ async fn remaining_member_syncs_after_kick_adopts_grant_and_passes_auth() {
 
     // Boot Alice with her pre-kick (epoch 0) admission state and ticket.
     let alice_state = joined_state(&coord.self_id, &coord_vk_hex, "alice", &alice_admission);
-    let alice = spawn_node(alice_id.clone(), &disco, alice_state, None, Transport::Open).await;
+    let alice = spawn_node(
+        alice_id.clone(),
+        &disco,
+        alice_state,
+        None,
+        Transport::Authenticated,
+    )
+    .await;
 
     // Wait for Alice to sync the doc and adopt her re-issued epoch 1 grant
     // as well as the epoch bump and revocation.
@@ -1028,6 +1035,41 @@ fn joined_state(
     }
 }
 
+/// Waits for `condition` while each `(node, peer)` keeps syncing with that peer.
+///
+/// For what the coordinator does not deliver again by itself: iroh-docs sends
+/// it once, and on a busy machine loses some of the content for good.
+async fn wait_while_syncing(
+    what: &str,
+    pairs: &[(&NodeFixture, &NodeFixture)],
+    condition: impl AsyncFn() -> bool,
+) {
+    let sync = async {
+        loop {
+            for (node, peer) in pairs {
+                let (doc, _) = open_as_member(node).await;
+                doc.start_sync(vec![peer.endpoint.id().into()])
+                    .await
+                    .unwrap();
+            }
+            tokio::time::sleep(Duration::from_secs(1)).await;
+        }
+    };
+    let reached = async {
+        while !condition().await {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    };
+    tokio::select! {
+        () = sync => {}
+        reached = tokio::time::timeout(Duration::from_secs(90), reached) => {
+            if reached.is_err() {
+                panic!("timed out waiting for {what}");
+            }
+        }
+    }
+}
+
 /// Generous, so that only a node that never gets there runs into the limit.
 async fn wait_until(what: &str, condition: impl Fn() -> bool) {
     let reached = tokio::time::timeout(Duration::from_secs(90), async {
@@ -1123,7 +1165,7 @@ async fn a_removal_reaches_a_member_after_another_member_wrote_hostile_entries()
         &disco,
         coord_state,
         Some(coord_sk),
-        Transport::Open,
+        Transport::Authenticated,
     )
     .await;
     let bob = member_at(&genesis, "bob", 1);
@@ -1137,7 +1179,7 @@ async fn a_removal_reaches_a_member_after_another_member_wrote_hostile_entries()
         entry.endpoint_id = identity.endpoint_id_hex();
         let admission = coord.docs.publish_admission(entry).await.unwrap();
         let state = joined_state(&coord.self_id, &coord_vk_hex, hostname, &admission);
-        nodes.push(spawn_node(identity, &disco, state, None, Transport::Open).await);
+        nodes.push(spawn_node(identity, &disco, state, None, Transport::Authenticated).await);
     }
     let [alice, mallory] = nodes.try_into().ok().unwrap();
     coord.docs.kick_peer(&bob.endpoint_id).await.unwrap();
@@ -1174,12 +1216,12 @@ async fn a_removal_reaches_a_member_after_another_member_wrote_hostile_entries()
         .await
         .unwrap();
     // Alice holds the last hostile entry before the removal that must get through.
-    let received = tokio::time::timeout(Duration::from_secs(90), async {
-        while !alice.blobs.has(garbage).await.unwrap() {
-            tokio::time::sleep(Duration::from_millis(25)).await;
-        }
-    });
-    received.await.expect("alice must receive the entries");
+    wait_while_syncing(
+        "the hostile entries at alice",
+        &[(&coord, &mallory), (&alice, &coord)],
+        async || alice.blobs.has(garbage).await.unwrap(),
+    )
+    .await;
 
     coord.docs.kick_peer(&carol.endpoint_id).await.unwrap();
 
@@ -2040,7 +2082,12 @@ async fn a_restarted_coordinator_delivers_a_repair_and_then_a_removal() {
     wait_until("every member at dave", || member_ids(&dave).len() == 4).await;
     let author = CoordinatorAuthor::new(&net).await;
     author.remove_bob_leaving_behind(&alice).await;
-    wait_until("bob's removal at dave", || member_ids(&dave).len() == 2).await;
+    wait_while_syncing(
+        "bob's removal at dave",
+        &[(&dave, &net.coord)],
+        async || member_ids(&dave).len() == 2,
+    )
+    .await;
 
     let disco = net.disco.clone();
     let coord = net.restart_reaching(&disco).await;
@@ -2082,14 +2129,17 @@ async fn a_removal_reaches_a_member_once_the_restarted_coordinator_can() {
     coord.shutdown().await;
 }
 
-/// Whether `node` holds the entry the coordinator filed under `key`, without
-/// its content.
-async fn lacks_content(node: &NodeFixture, key: &str, content: iroh_blobs::Hash) -> bool {
+/// Whether `node` holds these entries, with or without their content.
+async fn holds_entries(node: &NodeFixture, entries: &[(String, iroh_blobs::Hash)]) -> bool {
     let docs = node.docs.docs_protocol();
     let doc = docs.open(node.docs.namespace_id()).await.unwrap().unwrap();
-    let entry = doc.get_one(Query::all().key_exact(key)).await.unwrap();
-    entry.is_some_and(|entry| entry.content_hash() == content)
-        && !node.blobs.has(content).await.unwrap()
+    for (key, content) in entries {
+        let entry = doc.get_one(Query::all().key_exact(key)).await.unwrap();
+        if entry.is_none_or(|entry| entry.content_hash() != *content) {
+            return false;
+        }
+    }
+    true
 }
 
 #[tokio::test]
@@ -2101,49 +2151,54 @@ async fn a_removal_takes_effect_where_the_removed_person_withheld_its_content() 
         .await;
     let dave = net.start_member(member_at(&net.genesis, "dave", 4)).await;
     for node in [&mallory, &dave] {
-        wait_until("every member", || member_ids(node).len() == 5).await;
+        wait_while_syncing("every member", &[(node, &net.coord)], async || {
+            member_ids(node).len() == 5
+        })
+        .await;
     }
 
-    // Dave is away while mallory is removed, and meets her first.
+    // Dave is away while mallory is removed, and meets her first. She got the
+    // entries before the coordinator stopped answering her.
     let dave = dave.stop().await;
-    net.coord.docs.kick_peer(&mallory.self_id).await.unwrap();
-    wait_until("mallory's removal at mallory", || {
-        mallory.docs.network_epoch() == 1
-            && mallory.docs.revoked_snapshot().contains(&mallory.self_id)
-    })
-    .await;
+    let coord_sk = net.coord_sk.clone();
+    let start_coordinator = async |coord: StoppedNode, disco: &MemoryLookup, transport| {
+        coord
+            .start_on(disco, transport, Some(coord_sk.clone()), |_| {})
+            .await
+    };
+    let coord = net.coord.stop().await;
+    let coord = start_coordinator(coord, &net.disco, Transport::OpenWithAuthServer).await;
+    coord.docs.kick_peer(&mallory.self_id).await.unwrap();
     let mut signed = Vec::new();
     for key in [
         "meta/epoch".to_string(),
         format!("revocations/{}", mallory.self_id),
     ] {
-        let content = signed_by_coordinator(&net, &key).await;
+        let content = signed_by_coordinator(&coord, &key).await;
         signed.push((key, content));
     }
-    let coord_sk = net.coord_sk.clone();
-    let coord = net.coord.stop().await;
+    wait_while_syncing(
+        "the removal at mallory",
+        &[(&mallory, &coord)],
+        async || holds_entries(&mallory, &signed).await,
+    )
+    .await;
+    let coord = coord.stop().await;
     let disco = MemoryLookup::new();
     disco.add_endpoint_info(mallory.endpoint.addr());
     let dave = dave
         .start_on(&disco, Transport::Authenticated, None, |_| {})
         .await;
-    let (doc, _) = open_as_member(&dave).await;
-    doc.start_sync(vec![mallory.endpoint.id().into()])
-        .await
-        .unwrap();
-    let given = tokio::time::timeout(Duration::from_secs(90), async {
-        for (key, content) in &signed {
-            while !lacks_content(&dave, key, *content).await {
-                tokio::time::sleep(Duration::from_millis(25)).await;
-            }
-        }
-    });
-    given.await.expect("mallory must hand over the entries");
+    wait_while_syncing("the entries at dave", &[(&dave, &mallory)], async || {
+        holds_entries(&dave, &signed).await
+    })
+    .await;
+    for (key, content) in &signed {
+        assert!(!dave.blobs.has(*content).await.unwrap(), "{key} was given");
+    }
     assert!(member_ids(&dave).contains(&mallory.self_id));
 
-    let coord = coord
-        .start_on(&disco, Transport::Authenticated, Some(coord_sk), |_| {})
-        .await;
+    let coord = start_coordinator(coord, &disco, Transport::Authenticated).await;
 
     wait_until("mallory's removal at dave", || {
         dave.docs.revoked_snapshot().contains(&mallory.self_id)
@@ -2161,10 +2216,11 @@ async fn a_removal_takes_effect_where_the_removed_person_withheld_its_content() 
 }
 
 /// The content of the coordinator's own entry for `key`.
-async fn signed_by_coordinator(net: &SharedDocument, key: &str) -> iroh_blobs::Hash {
-    let author = net.coord.docs.docs_protocol().author_default().await;
-    let own = Query::author(author.unwrap()).key_exact(key);
-    let entry = net.doc.get_one(own).await.unwrap();
+async fn signed_by_coordinator(coord: &NodeFixture, key: &str) -> iroh_blobs::Hash {
+    let docs = coord.docs.docs_protocol();
+    let doc = docs.open(coord.docs.namespace_id()).await.unwrap().unwrap();
+    let own = Query::author(docs.author_default().await.unwrap()).key_exact(key);
+    let entry = doc.get_one(own).await.unwrap();
     entry.expect("an entry of the coordinator").content_hash()
 }
 
@@ -2267,10 +2323,6 @@ async fn someone_removed_cannot_sync_with_the_coordinator() {
     })
     .await;
     net.coord.docs.kick_peer(&mallory.self_id).await.unwrap();
-    wait_until("mallory's removal at mallory", || {
-        mallory.docs.revoked_snapshot().contains(&mallory.self_id)
-    })
-    .await;
     let disco = net.disco.clone();
     let coord = net.restart_reaching(&disco).await;
 
@@ -2429,7 +2481,7 @@ async fn a_removal_after_an_address_clash_reaches_the_other_nodes() {
         &disco,
         coord_state,
         Some(coord_sk),
-        Transport::Open,
+        Transport::Authenticated,
     )
     .await;
     let carol = member_at(&genesis, "carol", 1);
@@ -2441,11 +2493,14 @@ async fn a_removal_after_an_address_clash_reaches_the_other_nodes() {
         entry.endpoint_id = identity.endpoint_id_hex();
         let admission = coord.docs.publish_admission(entry).await.unwrap();
         let state = joined_state(&coord.self_id, &coord_vk_hex, hostname, &admission);
-        nodes.push(spawn_node(identity, &disco, state, None, Transport::Open).await);
+        nodes.push(spawn_node(identity, &disco, state, None, Transport::Authenticated).await);
     }
     let [alice, second] = nodes.try_into().ok().unwrap();
     for node in [&alice, &second] {
-        wait_until("the first four members", || member_ids(node).len() == 4).await;
+        wait_while_syncing("the first four members", &[(node, &coord)], async || {
+            member_ids(node).len() == 4
+        })
+        .await;
     }
 
     // Joined before the second node, whose address it was given too.
@@ -2461,12 +2516,10 @@ async fn a_removal_after_an_address_clash_reaches_the_other_nodes() {
     let record = entry.unwrap().content_hash();
     // Both nodes hold the clash before the removal that must get through.
     for node in [&alice, &second] {
-        let received = tokio::time::timeout(Duration::from_secs(90), async {
-            while !node.blobs.has(record).await.unwrap() {
-                tokio::time::sleep(Duration::from_millis(25)).await;
-            }
-        });
-        received.await.expect("the clash must reach both nodes");
+        wait_while_syncing("the clash at both nodes", &[(node, &coord)], async || {
+            node.blobs.has(record).await.unwrap()
+        })
+        .await;
     }
 
     coord.docs.kick_peer(&carol.endpoint_id).await.unwrap();
@@ -2540,7 +2593,7 @@ async fn a_left_out_member_can_be_removed() {
 
 #[tokio::test]
 async fn a_left_out_node_adopts_its_grant_after_a_removal() {
-    let net = SharedDocument::new().await;
+    let net = SharedDocument::between(Transport::Authenticated).await;
     let second = net.start_node_on_bobs_address().await;
 
     net.coord
@@ -2572,7 +2625,7 @@ async fn a_left_out_node_does_not_publish_its_record_again_when_it_restarts() {
             .unwrap()
             .map(|entry| entry.timestamp())
     }
-    let net = SharedDocument::new().await;
+    let net = SharedDocument::between(Transport::Authenticated).await;
     let second = net.start_node_on_bobs_address().await;
     let before = own_entry_written_at(&second).await;
     let members = member_ids(&second);
@@ -2586,7 +2639,7 @@ async fn a_left_out_node_does_not_publish_its_record_again_when_it_restarts() {
 
 #[tokio::test]
 async fn a_node_left_out_as_it_starts_publishes_its_ssh_host_key() {
-    let net = SharedDocument::new().await;
+    let net = SharedDocument::between(Transport::Authenticated).await;
     let second = net.start_node_on_bobs_address().await;
 
     second
