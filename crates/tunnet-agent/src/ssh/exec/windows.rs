@@ -5,10 +5,11 @@ use std::fs::File;
 use std::io::{Read, Write};
 use std::os::windows::io::{FromRawHandle, OwnedHandle, RawHandle};
 use std::ptr;
-use std::sync::{Arc, mpsc};
+use std::sync::Arc;
 
 use anyhow::bail;
 use parking_lot::Mutex;
+use tokio::sync::mpsc;
 use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, INVALID_HANDLE_VALUE, LocalFree};
 use windows_sys::Win32::Security::Authorization::ConvertStringSidToSidW;
 use windows_sys::Win32::Security::{EqualSid, GetTokenInformation, TOKEN_USER, TokenUser};
@@ -49,14 +50,14 @@ type Console = Arc<Mutex<Option<HPCON>>>;
 /// The daemon's side of a console. Its pipes only know blocking calls, so each
 /// has a thread. They end once this is dropped and the shell has ended.
 pub struct Terminal {
-    output: tokio::sync::Mutex<tokio::sync::mpsc::Receiver<Vec<u8>>>,
+    output: tokio::sync::Mutex<mpsc::Receiver<Vec<u8>>>,
     input: mpsc::Sender<Vec<u8>>,
     console: Console,
 }
 
 impl Terminal {
     fn new(mut output: File, mut input: File, console: Console) -> Self {
-        let (printed, prints) = tokio::sync::mpsc::channel(256);
+        let (printed, prints) = mpsc::channel(256);
         std::thread::spawn(move || {
             let mut buf = [0; 16 * 1024];
             while let Ok(read @ 1..) = output.read(&mut buf) {
@@ -65,9 +66,9 @@ impl Terminal {
                 }
             }
         });
-        let (typed, types) = mpsc::channel::<Vec<u8>>();
+        let (typed, mut types) = mpsc::channel::<Vec<u8>>(1);
         std::thread::spawn(move || {
-            while let Ok(data) = types.recv() {
+            while let Some(data) = types.blocking_recv() {
                 if input.write_all(&data).is_err() {
                     break;
                 }
@@ -85,8 +86,9 @@ impl Terminal {
         self.output.lock().await.recv().await
     }
 
+    /// Waits for as long as nobody takes what was written before.
     pub async fn write(&self, data: Vec<u8>) {
-        let _ = self.input.send(data);
+        let _ = self.input.send(data).await;
     }
 
     pub fn resize(&self, cols: u16, rows: u16) {

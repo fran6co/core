@@ -7,7 +7,7 @@ use std::sync::Arc;
 
 use russh::server::{Auth, ChannelOpenHandle, Handler, Msg, Session};
 use russh::{Channel, ChannelId, MethodKind, MethodSet, Pty};
-use tokio::sync::mpsc;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc};
 use tokio_util::sync::{CancellationToken, DropGuard};
 use tunnet_common::ws::ClientMsg;
 use tunnet_core::{AclEngine, ConnPool, RoutingTable, TaskGroup};
@@ -31,8 +31,17 @@ enum TerminalInput {
     End,
 }
 
+/// How many bytes may wait for one shell. Far more than a paste, or a file that
+/// someone pipes into a command, which can arrive faster than a terminal takes
+/// it. russh has no way to make the client of a single channel wait.
+const WAITING_INPUT: usize = 16 << 20;
+/// What a message counts for beside its data.
+const COST_OF_INPUT: usize = 128;
+
 struct OpenShell {
-    input: mpsc::UnboundedSender<TerminalInput>,
+    /// Each message holds its share of `room` until the terminal has taken it.
+    input: mpsc::UnboundedSender<(TerminalInput, OwnedSemaphorePermit)>,
+    room: Arc<Semaphore>,
     /// Ends the session when dropped.
     _end: DropGuard,
 }
@@ -155,6 +164,38 @@ impl SshHandler {
         eval.get("reauthUrl")
             .and_then(|u| u.as_str())
             .map(|s| s.to_string())
+    }
+
+    /// Never waits, because russh would then notice nothing else of the
+    /// connection. Ends the session once too much is waiting for its shell.
+    fn type_in(
+        &mut self,
+        channel: ChannelId,
+        input: TerminalInput,
+        session: &mut Session,
+    ) -> Result<(), russh::Error> {
+        let Some(shell) = self.shells.get(&channel) else {
+            return Ok(());
+        };
+        let data = match &input {
+            TerminalInput::Data(data) => data.len(),
+            TerminalInput::Size { .. } | TerminalInput::End => 0,
+        };
+        let cost = u32::try_from(data + COST_OF_INPUT).unwrap_or(u32::MAX);
+        if let Ok(room) = shell.room.clone().try_acquire_many_owned(cost) {
+            // Fails if the session has just ended.
+            let _ = shell.input.send((input, room));
+            return Ok(());
+        }
+        self.shells.remove(&channel);
+        tracing::warn!(peer = %self.peer_addr, "ended an SSH session that takes no input");
+        let limit = WAITING_INPUT >> 20;
+        let reason = format!(
+            "tunnet: session ended: the command does not take its input, and over {limit} MiB \
+             are waiting\r\n"
+        );
+        const STDERR: u32 = 1;
+        session.extended_data(channel, STDERR, reason.into_bytes())
     }
 
     async fn start_shell(
@@ -300,6 +341,7 @@ impl SshHandler {
         let (input, mut inputs) = mpsc::unbounded_channel();
         let open = OpenShell {
             input,
+            room: Arc::new(Semaphore::new(WAITING_INPUT)),
             _end: closed.clone().drop_guard(),
         };
         self.shells.insert(channel, open);
@@ -334,7 +376,7 @@ impl SshHandler {
                 }
             };
             let take_input = async {
-                while let Some(input) = inputs.recv().await {
+                while let Some((input, _room)) = inputs.recv().await {
                     match input {
                         TerminalInput::Data(data) => terminal.write(data).await,
                         TerminalInput::Size { cols, rows } => terminal.resize(cols, rows),
@@ -350,7 +392,7 @@ impl SshHandler {
                 () = killed.cancelled() => true,
             };
             // First, because a client that reads nothing holds up the rest.
-            drop(process);
+            drop((process, inputs));
             let _ = sessions.tell(SessionEnded { id: session_id }).send().await;
             let _ = handle.eof(channel).await;
             let _ = handle.close(channel).await;
@@ -665,12 +707,11 @@ impl Handler for SshHandler {
     ) -> Result<(), Self::Error> {
         self.width = col_width.max(1) as u16;
         self.height = row_height.max(1) as u16;
-        if let Some(shell) = self.shells.get(&channel) {
-            let _ = shell.input.send(TerminalInput::Size {
-                cols: self.width,
-                rows: self.height,
-            });
-        }
+        let size = TerminalInput::Size {
+            cols: self.width,
+            rows: self.height,
+        };
+        self.type_in(channel, size, session)?;
         session.channel_success(channel)?;
         Ok(())
     }
@@ -679,12 +720,13 @@ impl Handler for SshHandler {
         &mut self,
         channel: ChannelId,
         data: &[u8],
-        _session: &mut Session,
+        session: &mut Session,
     ) -> Result<(), Self::Error> {
-        if let Some(shell) = self.shells.get(&channel) {
-            let _ = shell.input.send(TerminalInput::Data(data.to_vec()));
+        // SFTP gets its data elsewhere.
+        if !self.shells.contains_key(&channel) {
+            return Ok(());
         }
-        Ok(())
+        self.type_in(channel, TerminalInput::Data(data.to_vec()), session)
     }
 
     async fn channel_eof(
@@ -693,13 +735,11 @@ impl Handler for SshHandler {
         session: &mut Session,
     ) -> Result<(), Self::Error> {
         // A shell may still have something to say, and ends the session itself.
-        match self.shells.get(&channel) {
-            Some(shell) => {
-                let _ = shell.input.send(TerminalInput::End);
-            }
-            None => session.close(channel)?,
+        if self.shells.contains_key(&channel) {
+            self.type_in(channel, TerminalInput::End, session)
+        } else {
+            session.close(channel)
         }
-        Ok(())
     }
 
     async fn channel_close(
