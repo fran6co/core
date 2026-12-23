@@ -327,7 +327,7 @@ async fn a_command_runs_to_its_end_after_the_input_of_its_client(
     } else {
         Mesh::pause()
     };
-    let command = format!("echo $$; {work}; echo done");
+    let command = format!("echo $$; {work}; echo finished");
     let (mut channel, shell) = Shell::run(&client, &command).await;
     let session = ssh.next_session().await;
 
@@ -340,7 +340,7 @@ async fn a_command_runs_to_its_end_after_the_input_of_its_client(
             output += std::str::from_utf8(&data).unwrap();
         }
     }
-    assert!(output.contains("done"), "{output:?}");
+    assert!(output.contains("finished"), "{output:?}");
     if reads_input {
         // The terminal prints it as well.
         assert_eq!(output.matches("one").count(), printed, "{output:?}");
