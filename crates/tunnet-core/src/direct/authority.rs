@@ -523,13 +523,16 @@ mod tests {
     };
 
     fn genesis() -> Genesis {
+        genesis_of(Uuid::new_v4(), select_peer_cidr(&[], &[]).unwrap())
+    }
+
+    fn genesis_of(network_id: Uuid, cidr: AddressPlan) -> Genesis {
         let (sk, vk) = generate_coordinator_keypair();
-        let cidr = select_peer_cidr(&[], &[]).unwrap();
         sign_genesis(
             &sk,
             Genesis {
                 schema_version: GENESIS_SCHEMA_VERSION,
-                network_id: Uuid::new_v4(),
+                network_id,
                 network_name: "t".into(),
                 coordinator_endpoint_id: "aa".repeat(32),
                 coordinator_verifying_key: hex::encode(vk.to_bytes()),
@@ -542,11 +545,19 @@ mod tests {
     }
 
     fn tmp_auth() -> (tempfile::TempDir, DirectAuthority, Genesis) {
+        tmp_auth_of(genesis())
+    }
+
+    fn tmp_auth_of(g: Genesis) -> (tempfile::TempDir, DirectAuthority, Genesis) {
         let dir = tempfile::tempdir().unwrap();
-        let paths = StatePaths::from_dir(dir.path().to_path_buf());
-        let g = genesis();
-        let auth = DirectAuthority::load(&paths, g.network_id, g.clone(), "tt".into()).unwrap();
+        let auth = load(&dir, &g);
         (dir, auth, g)
+    }
+
+    /// What a coordinator does as it starts.
+    fn load(dir: &tempfile::TempDir, g: &Genesis) -> DirectAuthority {
+        let paths = StatePaths::from_dir(dir.path().to_path_buf());
+        DirectAuthority::load(&paths, g.network_id, g.clone(), "tt".into()).unwrap()
     }
 
     fn empty_snap() -> JoinSnapshot {
@@ -564,6 +575,238 @@ mod tests {
         auth.issue_invite("c", reusable, require_approval, Span::new().hours(24))
             .await
             .unwrap()
+    }
+
+    fn members(members: &[&MembershipEntry]) -> JoinSnapshot {
+        JoinSnapshot {
+            members: members.iter().copied().cloned().collect(),
+            ..empty_snap()
+        }
+    }
+
+    /// Decides on a join, with the approval of a person if it needs one.
+    async fn admit(
+        auth: &DirectAuthority,
+        endpoint_id: &str,
+        invite: &InviteCode,
+        snapshot: &JoinSnapshot,
+    ) -> MembershipEntry {
+        let ask = || auth.decide(endpoint_id, "h".into(), &invite.invite_secret, snapshot);
+        let mut decision = ask().await;
+        if matches!(decision, JoinDecision::Pending) {
+            auth.approve(endpoint_id).await.unwrap();
+            decision = ask().await;
+        }
+        let JoinDecision::Admit { entry, .. } = decision else {
+            panic!("{endpoint_id}: {decision:?}");
+        };
+        entry
+    }
+
+    /// Two endpoints that an empty network would give the same address.
+    fn colliding_endpoints(g: &Genesis) -> [String; 2] {
+        let mut preferred = HashMap::new();
+        for i in 0.. {
+            let endpoint_id = format!("endpoint-{i}");
+            let ip = allocate_peer_ip(
+                &g.address_plan,
+                &g.network_id,
+                &endpoint_id,
+                &HashSet::new(),
+            );
+            if let Some(other) = preferred.insert(ip.unwrap(), endpoint_id.clone()) {
+                return [other, endpoint_id];
+            }
+        }
+        unreachable!()
+    }
+
+    #[tokio::test]
+    async fn everyone_on_a_reusable_invite_gets_another_address() {
+        let (_d, auth, _) = tmp_auth();
+        let inv = issue_now(&auth, true, true).await;
+        let alice = admit(&auth, "endpoint-a", &inv, &empty_snap()).await;
+        auth.confirm("endpoint-a", alice.ipv4).await.unwrap();
+
+        let bob = admit(&auth, "endpoint-b", &inv, &members(&[&alice])).await;
+
+        assert_ne!(bob.ipv4, alice.ipv4);
+    }
+
+    #[tokio::test]
+    async fn a_member_who_presents_a_reusable_invite_does_not_affect_the_next_address() {
+        let (_d, auth, _) = tmp_auth();
+        let own_invite = issue_now(&auth, false, false).await;
+        let alice = admit(&auth, "endpoint-a", &own_invite, &empty_snap()).await;
+        auth.confirm("endpoint-a", alice.ipv4).await.unwrap();
+        let inv = issue_now(&auth, true, true).await;
+        let again = admit(&auth, "endpoint-a", &inv, &members(&[&alice])).await;
+        assert_eq!(again.ipv4, alice.ipv4);
+
+        let bob = admit(&auth, "endpoint-b", &inv, &members(&[&alice])).await;
+
+        assert_ne!(bob.ipv4, alice.ipv4);
+    }
+
+    #[tokio::test]
+    async fn overlapping_joins_get_different_addresses() {
+        let (dir, auth, g) = tmp_auth();
+        let [first, second] = colliding_endpoints(&g);
+        let third = colliding_with(&g, &first, &second);
+        let mut invites = Vec::new();
+        for _ in 0..3 {
+            invites.push(issue_now(&auth, false, false).await);
+        }
+
+        // Neither is a member by the time the next one is decided on.
+        let first = admit(&auth, &first, &invites[0], &empty_snap()).await;
+        let second = admit(&auth, &second, &invites[1], &empty_snap()).await;
+        assert_ne!(first.ipv4, second.ipv4);
+
+        let restarted = load(&dir, &g);
+        let third = admit(&restarted, &third, &invites[2], &empty_snap()).await;
+        assert!(![first.ipv4, second.ipv4].contains(&third.ipv4));
+    }
+
+    /// Someone else whom an empty network would give the address of `first`.
+    fn colliding_with(g: &Genesis, first: &str, second: &str) -> String {
+        let preferred = |endpoint_id: &str| {
+            let free = HashSet::new();
+            allocate_peer_ip(&g.address_plan, &g.network_id, endpoint_id, &free).unwrap()
+        };
+        (0..)
+            .map(|i| format!("other-{i}"))
+            .find(|id| preferred(id) == preferred(first) && id != second)
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_retry_gets_the_same_address_before_and_after_a_restart() {
+        for reusable in [false, true] {
+            let (dir, auth, g) = tmp_auth();
+            let inv = issue_now(&auth, reusable, reusable).await;
+            // It is never published: the coordinator stops before that.
+            let first = admit(&auth, "endpoint-a", &inv, &empty_snap()).await;
+            let retry = admit(&auth, "endpoint-a", &inv, &empty_snap()).await;
+            assert_eq!(retry.ipv4, first.ipv4);
+
+            let restarted = load(&dir, &g);
+            let retry = admit(&restarted, "endpoint-a", &inv, &empty_snap()).await;
+            assert_eq!(retry.ipv4, first.ipv4);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_reserved_address_that_another_member_holds_is_not_given_out() {
+        let (_d, auth, _) = tmp_auth();
+        let inv = issue_now(&auth, false, false).await;
+        let reserved = admit(&auth, "endpoint-a", &inv, &empty_snap()).await;
+        let mut other = reserved.clone();
+        other.endpoint_id = "endpoint-b".into();
+
+        let retry = admit(&auth, "endpoint-a", &inv, &members(&[&other])).await;
+
+        assert_ne!(retry.ipv4, other.ipv4);
+        let again = admit(&auth, "endpoint-a", &inv, &empty_snap()).await;
+        assert_eq!(again.ipv4, retry.ipv4, "the new address was not reserved");
+    }
+
+    /// The smallest network has 14 addresses.
+    #[tokio::test]
+    async fn only_those_let_in_and_not_removed_use_up_addresses() {
+        let smallest = AddressPlan {
+            peer_cidr: "10.31.0.0/28".parse().unwrap(),
+        };
+        let (_d, auth, _) = tmp_auth_of(genesis_of(Uuid::new_v4(), smallest));
+        let inv = issue_now(&auth, true, true).await;
+        let secret = &inv.invite_secret;
+        for i in 0..50 {
+            let asked = auth
+                .decide(&format!("stranger-{i}"), "h".into(), secret, &empty_snap())
+                .await;
+            assert!(matches!(asked, JoinDecision::Pending));
+        }
+
+        let mut given = HashSet::new();
+        for i in 0..14 {
+            let id = format!("endpoint-{i}");
+            given.insert(admit(&auth, &id, &inv, &empty_snap()).await.ipv4);
+        }
+        assert_eq!(given.len(), 14);
+
+        let full = auth.decide("late", "h".into(), secret, &empty_snap()).await;
+        assert!(matches!(full, JoinDecision::Pending));
+        auth.approve("late").await.unwrap();
+        let full = auth.decide("late", "h".into(), secret, &empty_snap()).await;
+        let expected = "pool_exhausted";
+        assert!(
+            matches!(full, JoinDecision::Denied { reason } if reason == expected),
+            "{full:?}"
+        );
+
+        let removed = JoinSnapshot {
+            revoked: HashSet::from(["endpoint-3".into()]),
+            ..empty_snap()
+        };
+        assert!(given.contains(&admit(&auth, "late", &inv, &removed).await.ipv4));
+    }
+
+    /// Written by v0.10.5 itself, with a reusable invite that let alice in and
+    /// remembers her address, dave let in by a one-time invite, bob approved
+    /// and not back yet, carol waiting, and mallory denied.
+    const SAVED_BY_V0_10_5: &str = include_str!("fixtures/authority-v0.10.5.json");
+
+    #[tokio::test]
+    async fn state_saved_by_v0_10_5_loads_and_gives_the_next_person_a_free_address() {
+        const REUSABLE: &str = "b81b039fd772526416eb1842f5fee8ae827681d105dee5710f4d4adf01fa36b9";
+        const ALICE: &str = "8139770ea87d175f56a35466c34c7ecccb8d8a91b4ee37a25df60f5b8fc9b394";
+        const BOB: &str = "ed4928c628d1c2c6eae90338905995612959273a5c63f93636c14614ac8737d1";
+        const CAROL: &str = "ca93ac1705187071d67b83c7ff0efe8108e8ec4530575d7726879333dbdabe7c";
+        const DAVE: &str = "6e7a1cdd29b0b78fd13af4c5598feff4ef2a97166e3ca6f2e4fbfccd80505bf1";
+        const MALLORY: &str = "8a875fff1eb38451577acd5afee405456568dd7c89e090863a0557bc7af49f17";
+        let network_id = "0f67356f-c91e-4c02-ba3d-10c8a23879b9".parse().unwrap();
+        let plan = AddressPlan {
+            peer_cidr: "10.31.0.0/24".parse().unwrap(),
+        };
+        let g = genesis_of(network_id, plan);
+        let dir = tempfile::tempdir().unwrap();
+        let paths = StatePaths::from_dir(dir.path().to_path_buf());
+        paths.ensure_network_dirs(network_id).unwrap();
+        std::fs::write(paths.authority_file(network_id), SAVED_BY_V0_10_5).unwrap();
+        let member = |endpoint_id: &str, ipv4: [u8; 4]| MembershipEntry {
+            endpoint_id: endpoint_id.into(),
+            hostname: "h".into(),
+            ipv4: ipv4.into(),
+            tags: vec![],
+            joined_at: Timestamp::now(),
+            coordinator: false,
+            status: "active".into(),
+            ssh_host_key: None,
+        };
+        let alice = member(ALICE, [10, 31, 0, 98]);
+        let dave = member(DAVE, [10, 31, 0, 188]);
+        let snapshot = members(&[&alice, &dave]);
+
+        let auth = load(&dir, &g);
+
+        let pending: Vec<String> = auth
+            .pending()
+            .await
+            .into_iter()
+            .map(|p| p.endpoint_id)
+            .collect();
+        assert_eq!(pending, [CAROL]);
+        let denied = auth.decide(MALLORY, "h".into(), REUSABLE, &snapshot).await;
+        assert!(matches!(
+            denied,
+            JoinDecision::Denied { reason: "rejected" }
+        ));
+        // Approved before the upgrade.
+        let bob = auth.decide(BOB, "bob".into(), REUSABLE, &snapshot).await;
+        let JoinDecision::Admit { entry: bob, .. } = bob else {
+            panic!("{bob:?}");
+        };
+        assert!(![alice.ipv4, dave.ipv4].contains(&bob.ipv4));
     }
 
     #[tokio::test]
