@@ -188,10 +188,14 @@ mod tests {
 
     use super::*;
 
-    /// A state directory that belongs to Administrators, or `None` where the
-    /// tests are not elevated.
+    /// A state directory that belongs to Administrators. `None` where the tests
+    /// are not elevated, which is a failure in CI.
     fn state_dir() -> Option<(tempfile::TempDir, PathBuf)> {
         if !process_is_elevated().unwrap() {
+            assert!(
+                std::env::var_os("CI").is_none(),
+                "nothing was tested: in CI these tests must run elevated"
+            );
             return None;
         }
         let tmp = tempfile::tempdir().unwrap();
@@ -300,9 +304,8 @@ mod tests {
             return;
         };
         let own_sid = own_sid();
-        if own_sid == "S-1-5-18" {
-            return; // SYSTEM has no ordinary account to plant it with
-        }
+        // SYSTEM would be trusted, so it cannot plant anything.
+        assert_ne!(own_sid, "S-1-5-18", "run the tests as an administrator");
         let sddl = format!("O:{own_sid}D:(A;OICI;FA;;;{own_sid})(A;OICI;FA;;;BA)\0");
         let sddl: Vec<u16> = sddl.encode_utf16().collect();
         let planted = state_dir.join("planted");
