@@ -1208,3 +1208,6 @@ async fn read_wire(recv: &mut RecvStream) -> anyhow::Result<SendWireMsg> {
     }
     SendWireMsg::decode(&buf)
 }
+
+#[cfg(test)]
+mod tests;
