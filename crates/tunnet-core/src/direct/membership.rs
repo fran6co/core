@@ -1013,7 +1013,13 @@ impl DocsMembership {
                     continue;
                 }
             };
-            let revocation: Revocation = serde_json::from_slice(&bytes)?;
+            let revocation: Revocation = match serde_json::from_slice(&bytes) {
+                Ok(r) => r,
+                Err(e) => {
+                    tracing::warn!(peer = %endpoint_id, error = %e, "invalid revocation json");
+                    continue;
+                }
+            };
             if revocation.endpoint_id == endpoint_id
                 && verify_revocation(&coord_vk, &revocation).is_ok()
             {
