@@ -37,23 +37,31 @@ mod disk;
 #[cfg(unix)]
 mod half_imported;
 mod inbox;
+mod partial;
 mod received_name;
+mod reports;
+mod tasks;
 mod upload;
 
 #[cfg(unix)]
 pub(crate) use half_imported::remove_half_imported_files;
 pub use inbox::{InboxError, InboxPolicy, ProcessRights};
+use partial::Partial;
 pub use received_name::UnsafeName;
-use received_name::{NameRules, check_received_name};
+use received_name::{NameRules, check_received_name, shortened};
+use reports::Reports;
+pub use tasks::TransferTasks;
 use upload::StagedUpload;
 pub use upload::{UploadArea, UploadError};
 
 const SENDER_TTL: Duration = Duration::from_secs(60 * 60);
 const PROGRESS_THROTTLE: Duration = Duration::from_secs(1);
 const WRITE_BUFFER_BYTES: usize = 1024 * 1024;
-/// How long a download may go without new data.
+/// How long a sender may take to accept the blob connection, and then to send
+/// each piece of new data.
 const DOWNLOAD_STALL_LIMIT: Duration = Duration::from_secs(60);
-/// How long the receiver waits for the sender to take one of its answers.
+/// How long the receiver waits for the sender to take one of its answers, a
+/// refusal included.
 const ANSWER_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Why an accepted transfer failed. The message is sent to the peer, so local
@@ -72,6 +80,10 @@ enum ReceiveError {
     UnsafeName { name: String, reason: UnsafeName },
     #[error("could not save the transfer")]
     Save(#[source] anyhow::Error),
+    #[error("the sender was removed from the network")]
+    Removed,
+    #[error("the transfer was interrupted")]
+    Interrupted,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -85,6 +97,13 @@ pub enum TransferStatus {
 }
 
 impl TransferStatus {
+    pub fn is_final(self) -> bool {
+        match self {
+            Self::Offered | Self::Pending | Self::Transferring => false,
+            Self::Completed | Self::Failed | Self::Rejected => true,
+        }
+    }
+
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Offered => "offered",
@@ -116,6 +135,9 @@ pub struct TransferRecord {
     pub inbox_path: Option<String>,
     pub started_at: jiff::Timestamp,
     pub completed_at: Option<jiff::Timestamp>,
+    /// Whether to tell the control plane more about it. False if the report of
+    /// the offer was dropped.
+    reported: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -164,7 +186,7 @@ struct SendInner {
     retained_tags: Mutex<Vec<(String, Instant)>>,
     /// Pending inbound offers waiting for prompt consent.
     pending: Mutex<HashMap<String, PendingOffer>>,
-    client_tx: Mutex<Option<mpsc::Sender<ClientMsg>>>,
+    reports: Reports,
     events_tx: Mutex<Option<tokio::sync::broadcast::Sender<LocalEvent>>>,
 }
 
@@ -173,6 +195,40 @@ struct PendingOffer {
     peer: EndpointId,
     send: SendStream,
     recv: RecvStream,
+}
+
+/// A transfer that is being received. Dropping it ends the transfer as failed.
+struct RunningTransfer {
+    mgr: SendManager,
+    transfer_id: String,
+    disarmed: bool,
+}
+
+impl RunningTransfer {
+    fn start(mgr: SendManager, transfer_id: String) -> Self {
+        mgr.start_transferring(&transfer_id);
+        Self {
+            mgr,
+            transfer_id,
+            disarmed: false,
+        }
+    }
+
+    /// Call this right before recording the end: from then on, the id may belong
+    /// to another transfer.
+    fn disarm(mut self) {
+        self.disarmed = true;
+    }
+}
+
+impl Drop for RunningTransfer {
+    fn drop(&mut self) {
+        if self.disarmed {
+            return;
+        }
+        let reason = ReceiveError::Interrupted.to_string();
+        self.mgr.fail(&self.transfer_id, reason.clone(), reason);
+    }
 }
 
 impl SendManager {
@@ -238,7 +294,7 @@ impl SendManager {
                 transfers: Mutex::new(HashMap::new()),
                 retained_tags: Mutex::new(Vec::new()),
                 pending: Mutex::new(HashMap::new()),
-                client_tx: Mutex::new(None),
+                reports: Reports::start(),
                 events_tx: Mutex::new(None),
             }),
         };
@@ -256,7 +312,7 @@ impl SendManager {
     }
 
     pub fn set_client_tx(&self, tx: mpsc::Sender<ClientMsg>) {
-        *self.inner.client_tx.lock() = Some(tx);
+        self.inner.reports.set_client_tx(tx);
     }
 
     pub fn set_transport_auth(&self, transport: TransportAuth) {
@@ -314,14 +370,7 @@ impl SendManager {
             .transfers
             .lock()
             .values()
-            .filter(|t| {
-                matches!(
-                    t.status,
-                    TransferStatus::Offered
-                        | TransferStatus::Pending
-                        | TransferStatus::Transferring
-                )
-            })
+            .filter(|t| !t.status.is_final())
             .cloned()
             .collect()
     }
@@ -332,12 +381,7 @@ impl SendManager {
             .transfers
             .lock()
             .values()
-            .filter(|t| {
-                matches!(
-                    t.status,
-                    TransferStatus::Completed | TransferStatus::Failed | TransferStatus::Rejected
-                )
-            })
+            .filter(|t| t.status.is_final())
             .cloned()
             .collect();
         v.sort_by_key(|transfer| std::cmp::Reverse(transfer.started_at));
@@ -354,13 +398,6 @@ impl SendManager {
             .collect()
     }
 
-    async fn emit(&self, msg: ClientMsg) {
-        let tx = self.inner.client_tx.lock().clone();
-        if let Some(tx) = tx {
-            let _ = tx.send(msg).await;
-        }
-    }
-
     fn emit_local(&self, event: LocalEvent) {
         if let Some(tx) = self.inner.events_tx.lock().as_ref() {
             let _ = tx.send(event);
@@ -374,41 +411,110 @@ impl SendManager {
             .insert(record.transfer_id.clone(), record);
     }
 
-    fn update_status(
+    /// Files an offer and reports it, unless its id belongs to a transfer that
+    /// has not ended: the sender chose the id.
+    fn register_offer(&self, mut record: TransferRecord, report: ClientMsg) -> bool {
+        let mut transfers = self.inner.transfers.lock();
+        let id = &record.transfer_id;
+        if transfers.get(id).is_some_and(|t| !t.status.is_final()) {
+            return false;
+        }
+        record.reported = self.inner.reports.send_if_it_fits(report);
+        if !record.reported {
+            tracing::warn!(peer = %record.peer_endpoint_id, "too many reports wait; the control plane will not hear of an offer");
+        }
+        transfers.insert(id.clone(), record);
+        true
+    }
+
+    fn start_transferring(&self, id: &str) {
+        let mut transfers = self.inner.transfers.lock();
+        if let Some(t) = transfers.get_mut(id)
+            && !t.status.is_final()
+        {
+            t.status = TransferStatus::Transferring;
+        }
+    }
+
+    /// Tells the control plane that a file it asked for was never offered.
+    pub fn report_unsent(&self, transfer_id: String, error: String) {
+        let report = ClientMsg::TransferFailed {
+            transfer_id,
+            error,
+            rejected: false,
+        };
+        if !self.inner.reports.send_if_it_fits(report) {
+            tracing::warn!(
+                "too many reports wait; the control plane will not hear of a file that was not sent"
+            );
+        }
+    }
+
+    /// Records that a transfer completed. `reported` goes to the control plane.
+    fn complete(&self, id: &str, inbox_path: Option<String>, reported: ClientMsg) {
+        self.end(id, TransferStatus::Completed, None, inbox_path, reported);
+    }
+
+    /// Records why a transfer failed. The control plane only gets `reported`.
+    fn fail(&self, id: &str, error: String, reported: String) {
+        let report = ClientMsg::TransferFailed {
+            transfer_id: id.into(),
+            error: reported,
+            rejected: false,
+        };
+        self.end(id, TransferStatus::Failed, Some(error), None, report);
+    }
+
+    /// Records why a transfer was refused. The control plane only gets `reported`.
+    fn reject(&self, id: &str, error: Option<String>, reported: String) {
+        let report = ClientMsg::TransferFailed {
+            transfer_id: id.into(),
+            error: reported,
+            rejected: true,
+        };
+        self.end(id, TransferStatus::Rejected, error, None, report);
+    }
+
+    /// Records how a transfer ended, and reports it if the control plane knows
+    /// about it. Only its first end counts.
+    fn end(
         &self,
         id: &str,
         status: TransferStatus,
         error: Option<String>,
-        inbox: Option<String>,
+        inbox_path: Option<String>,
+        report: ClientMsg,
     ) {
-        let mut guard = self.inner.transfers.lock();
-        if let Some(t) = guard.get_mut(id) {
+        let reported = {
+            let mut transfers = self.inner.transfers.lock();
+            let Some(t) = transfers.get_mut(id).filter(|t| !t.status.is_final()) else {
+                return;
+            };
             t.status = status;
             t.error = error;
-            if inbox.is_some() {
-                t.inbox_path = inbox;
+            t.inbox_path = inbox_path;
+            t.completed_at = Some(jiff::Timestamp::now());
+            if status == TransferStatus::Completed {
+                t.percent = 100.0;
             }
-            if matches!(
-                status,
-                TransferStatus::Completed | TransferStatus::Failed | TransferStatus::Rejected
-            ) {
-                t.completed_at = Some(jiff::Timestamp::now());
-                if status == TransferStatus::Completed {
-                    t.percent = 100.0;
-                }
-            }
+            t.reported
+        };
+        if reported {
+            self.inner.reports.send(report);
         }
     }
 
-    fn update_progress(&self, id: &str, bytes: u64, total: u64) {
+    /// Returns whether to report the progress.
+    fn update_progress(&self, id: &str, bytes: u64, total: u64) -> bool {
         let mut guard = self.inner.transfers.lock();
-        if let Some(t) = guard.get_mut(id) {
-            t.bytes_transferred = bytes;
-            t.status = TransferStatus::Transferring;
-            if total > 0 {
-                t.percent = (bytes as f32 / total as f32) * 100.0;
-            }
+        let Some(t) = guard.get_mut(id) else {
+            return false;
+        };
+        t.bytes_transferred = bytes;
+        if total > 0 {
+            t.percent = (bytes as f32 / total as f32) * 100.0;
         }
+        t.reported
     }
 
     /// Resolve target hostname / IP / endpoint id / `tag:foo` to peer endpoint ids.
@@ -504,12 +610,13 @@ impl SendManager {
                 inbox_path: None,
                 started_at: jiff::Timestamp::now(),
                 completed_at: None,
+                reported: true,
             };
             self.upsert(record.clone());
             self.emit_local(LocalEvent::TransferCreated {
                 id: transfer_id.clone(),
             });
-            self.emit(ClientMsg::TransferOffer {
+            self.inner.reports.send(ClientMsg::TransferOffer {
                 transfer_id: transfer_id.clone(),
                 sender_endpoint_id: self.inner.self_endpoint_id.clone(),
                 receiver_endpoint_id: Some(peer.endpoint_hex.clone()),
@@ -518,8 +625,7 @@ impl SendManager {
                 blake3_hash: imported.hash.to_hex(),
                 status: "offered".into(),
                 message: message.clone(),
-            })
-            .await;
+            });
 
             let mgr = self.clone();
             let peer_id: EndpointId = peer
@@ -546,13 +652,7 @@ impl SendManager {
                     .await
                 {
                     tracing::warn!(?e, "outbound transfer failed");
-                    mgr.update_status(&tid, TransferStatus::Failed, Some(e.to_string()), None);
-                    mgr.emit(ClientMsg::TransferFailed {
-                        transfer_id: tid,
-                        error: e.to_string(),
-                        rejected: false,
-                    })
-                    .await;
+                    mgr.fail(&tid, e.to_string(), e.to_string());
                 }
             });
             records.push(record);
@@ -589,78 +689,40 @@ impl SendManager {
         write_wire(&mut send, &SendWireMsg::Offer(offer)).await?;
         let decision = match read_wire(&mut recv).await? {
             SendWireMsg::Decision(d) => d,
-            other => bail!("expected Decision, got {other:?}"),
+            _ => bail!("the receiver did not answer with a decision"),
         };
         if !decision.accepted {
-            self.update_status(
-                &transfer_id,
-                TransferStatus::Rejected,
-                decision.reason.clone(),
-                None,
-            );
+            let reason = decision.reason;
+            let reported = reason.clone().unwrap_or_else(|| "rejected".into());
+            self.reject(&transfer_id, reason, reported);
             let _ = self.inner.store.tags().delete(tag_name.as_bytes()).await;
-            self.emit(ClientMsg::TransferFailed {
-                transfer_id: transfer_id.clone(),
-                error: decision.reason.unwrap_or_else(|| "rejected".into()),
-                rejected: true,
-            })
-            .await;
             return Ok(());
         }
 
-        self.update_status(&transfer_id, TransferStatus::Transferring, None, None);
+        self.start_transferring(&transfer_id);
         // Wait for Done from receiver.
         match read_wire(&mut recv).await {
             Ok(SendWireMsg::Done(done)) => {
                 if done.status == "completed" {
-                    self.update_status(
-                        &transfer_id,
-                        TransferStatus::Completed,
-                        None,
-                        done.inbox_path,
-                    );
+                    let report = ClientMsg::TransferComplete {
+                        transfer_id: transfer_id.clone(),
+                        inbox_path: None,
+                        duration_ms: None,
+                    };
+                    self.complete(&transfer_id, done.inbox_path, report);
                     self.inner
                         .retained_tags
                         .lock()
                         .push((tag_name, Instant::now() + SENDER_TTL));
-                    self.emit(ClientMsg::TransferComplete {
-                        transfer_id: transfer_id.clone(),
-                        inbox_path: None,
-                        duration_ms: None,
-                    })
-                    .await;
                     self.emit_local(LocalEvent::TransferCompleted { id: transfer_id });
                 } else {
-                    self.update_status(
-                        &transfer_id,
-                        TransferStatus::Failed,
-                        done.error.clone(),
-                        None,
-                    );
+                    let error = done.error.unwrap_or_else(|| "failed".into());
+                    self.fail(&transfer_id, error.clone(), error);
                     let _ = self.inner.store.tags().delete(tag_name.as_bytes()).await;
-                    self.emit(ClientMsg::TransferFailed {
-                        transfer_id,
-                        error: done.error.unwrap_or_else(|| "failed".into()),
-                        rejected: false,
-                    })
-                    .await;
                 }
             }
-            Ok(other) => bail!("expected Done, got {other:?}"),
-            Err(e) => {
-                self.update_status(
-                    &transfer_id,
-                    TransferStatus::Failed,
-                    Some(e.to_string()),
-                    None,
-                );
-                self.emit(ClientMsg::TransferFailed {
-                    transfer_id,
-                    error: e.to_string(),
-                    rejected: false,
-                })
-                .await;
-            }
+            Ok(_) => bail!("the receiver did not say how the transfer ended"),
+            Err(e) => self.fail(&transfer_id, e.to_string(), e.to_string()),
         }
         Ok(())
     }
@@ -668,12 +730,12 @@ impl SendManager {
     /// Handle inbound SEND_ALPN connection (offer stream).
     pub async fn handle_offer_connection(&self, conn: Connection) {
         let peer_hex = format!("{}", conn.remote_id());
-        if !self.inner.transport.lock().allows(&peer_hex) {
+        if !self.is_member(&peer_hex) {
             tracing::debug!(%peer_hex, "send offer from non-member; closing");
             conn.close(1u32.into(), b"not_member");
             return;
         }
-        let (mut send, mut recv) = match conn.accept_bi().await {
+        let (send, mut recv) = match conn.accept_bi().await {
             Ok(s) => s,
             Err(e) => {
                 tracing::debug!(?e, "send accept_bi closed");
@@ -682,8 +744,8 @@ impl SendManager {
         };
         let offer = match read_wire(&mut recv).await {
             Ok(SendWireMsg::Offer(o)) => o,
-            Ok(other) => {
-                tracing::warn!(?other, "unexpected first send msg");
+            Ok(_) => {
+                tracing::warn!("the first message of a sender was not an offer");
                 return;
             }
             Err(e) => {
@@ -720,12 +782,9 @@ impl SendManager {
             inbox_path: None,
             started_at: jiff::Timestamp::now(),
             completed_at: None,
+            reported: false,
         };
-        self.upsert(record);
-        self.emit_local(LocalEvent::TransferCreated {
-            id: offer.transfer_id.clone(),
-        });
-        self.emit(ClientMsg::TransferOffer {
+        let report = ClientMsg::TransferOffer {
             transfer_id: offer.transfer_id.clone(),
             sender_endpoint_id: offer.sender_endpoint_id.clone(),
             receiver_endpoint_id: Some(self.inner.self_endpoint_id.clone()),
@@ -734,34 +793,33 @@ impl SendManager {
             blake3_hash: offer.hash.clone(),
             status: "pending".into(),
             message: offer.message.clone(),
-        })
-        .await;
+        };
+        if !self.register_offer(record, report) {
+            let reason = "a transfer with this id is still in progress";
+            deliver(send, refusal(offer.transfer_id, reason.into())).await;
+            return;
+        }
+        self.emit_local(LocalEvent::TransferCreated {
+            id: offer.transfer_id.clone(),
+        });
 
         let consent = self.decide_consent(&peer_hex);
         match consent {
             ConsentDecision::Accept => {
-                if let Err(e) = self.accept_offer_inner(offer, peer, send, recv).await {
+                let offer = PendingOffer {
+                    offer,
+                    peer,
+                    send,
+                    recv,
+                };
+                if let Err(e) = self.receive(offer).await {
                     tracing::warn!(?e, "accept offer failed");
                 }
             }
             ConsentDecision::Deny => {
-                let id = offer.transfer_id.clone();
-                let _ = write_wire(
-                    &mut send,
-                    &SendWireMsg::Decision(TransferDecision {
-                        transfer_id: id.clone(),
-                        accepted: false,
-                        reason: Some("denied by consent policy".into()),
-                    }),
-                )
-                .await;
-                self.update_status(&id, TransferStatus::Rejected, Some("denied".into()), None);
-                self.emit(ClientMsg::TransferFailed {
-                    transfer_id: id,
-                    error: "denied by consent policy".into(),
-                    rejected: true,
-                })
-                .await;
+                let reason = "denied by consent policy";
+                self.reject(&offer.transfer_id, Some("denied".into()), reason.into());
+                deliver(send, refusal(offer.transfer_id, reason.into())).await;
             }
             ConsentDecision::Prompt => {
                 self.inner.pending.lock().insert(
@@ -795,20 +853,10 @@ impl SendManager {
     }
 
     pub async fn accept_pending(&self, transfer_id: &str) -> anyhow::Result<TransferRecord> {
-        let pending = self
-            .inner
-            .pending
-            .lock()
-            .remove(transfer_id)
-            .with_context(|| format!("no pending transfer `{transfer_id}`"))?;
         // On its own task: a Local API client that disconnects drops this future.
-        let mgr = self.clone();
-        tokio::spawn(async move {
-            mgr.accept_offer_inner(pending.offer, pending.peer, pending.send, pending.recv)
-                .await
-        })
-        .await
-        .context("transfer task")??;
+        tokio::spawn(self.accept(transfer_id)?)
+            .await
+            .context("transfer task")??;
         self.inner
             .transfers
             .lock()
@@ -822,107 +870,127 @@ impl SendManager {
         transfer_id: &str,
         reason: Option<String>,
     ) -> anyhow::Result<()> {
-        let mut pending = self
-            .inner
-            .pending
-            .lock()
-            .remove(transfer_id)
-            .with_context(|| format!("no pending transfer `{transfer_id}`"))?;
-        let reason = reason.unwrap_or_else(|| "rejected".into());
-        write_wire(
-            &mut pending.send,
-            &SendWireMsg::Decision(TransferDecision {
-                transfer_id: transfer_id.to_string(),
-                accepted: false,
-                reason: Some(reason.clone()),
-            }),
-        )
-        .await?;
-        self.update_status(
-            transfer_id,
-            TransferStatus::Rejected,
-            Some(reason.clone()),
-            None,
-        );
-        self.emit(ClientMsg::TransferFailed {
-            transfer_id: transfer_id.to_string(),
-            error: reason,
-            rejected: true,
-        })
-        .await;
+        self.refuse(transfer_id, reason)?.await;
         Ok(())
     }
 
-    async fn accept_offer_inner(
+    /// Accepts a pending offer: nobody can decide on it again. The returned
+    /// future receives the transfer. Dropping it ends the transfer as failed and
+    /// deletes what has been saved.
+    fn accept(
         &self,
-        offer: TransferOffer,
-        peer: EndpointId,
-        mut send: SendStream,
-        _recv: RecvStream,
+        transfer_id: &str,
+    ) -> anyhow::Result<impl Future<Output = anyhow::Result<()>> + Send + use<>> {
+        Ok(self.receive(self.take_offer(transfer_id)?))
+    }
+
+    /// Refuses a pending offer, which ends the transfer. The returned future
+    /// tells its sender, which takes at most [`ANSWER_TIMEOUT`].
+    fn refuse(
+        &self,
+        transfer_id: &str,
+        reason: Option<String>,
+    ) -> anyhow::Result<impl Future<Output = ()> + Send + use<>> {
+        let pending = self.take_offer(transfer_id)?;
+        let reason = reason.unwrap_or_else(|| "rejected".into());
+        self.reject(transfer_id, Some(reason.clone()), reason.clone());
+        let answer = refusal(transfer_id.into(), reason);
+        Ok(deliver(pending.send, answer))
+    }
+
+    fn take_offer(&self, transfer_id: &str) -> anyhow::Result<PendingOffer> {
+        self.inner
+            .pending
+            .lock()
+            .remove(transfer_id)
+            .with_context(|| format!("no pending transfer `{transfer_id}`"))
+    }
+
+    fn receive(
+        &self,
+        pending: PendingOffer,
+    ) -> impl Future<Output = anyhow::Result<()>> + Send + use<> {
+        let mgr = self.clone();
+        let running = RunningTransfer::start(mgr.clone(), pending.offer.transfer_id.clone());
+        async move { mgr.receive_and_answer(pending, running).await }
+    }
+
+    async fn receive_and_answer(
+        &self,
+        pending: PendingOffer,
+        running: RunningTransfer,
     ) -> anyhow::Result<()> {
+        let PendingOffer {
+            offer,
+            peer,
+            mut send,
+            recv: _recv,
+        } = pending;
         let transfer_id = offer.transfer_id.clone();
         let started = Instant::now();
-        match self.receive_transfer(&offer, peer, &mut send).await {
+        // Dropping what is received undoes it. Nothing may wait between the end
+        // of the save and its record, or a saved file could end as failed.
+        let received = tokio::select! {
+            biased;
+            () = self.removal_of(peer) => Err(ReceiveError::Removed),
+            received = self.receive_transfer(&offer, peer, &mut send) => received,
+        };
+        match received {
             Ok(inbox) => {
                 let inbox_str = inbox.display().to_string();
-                self.update_status(
-                    &transfer_id,
-                    TransferStatus::Completed,
-                    None,
-                    Some(inbox_str.clone()),
-                );
+                let report = ClientMsg::TransferComplete {
+                    transfer_id: transfer_id.clone(),
+                    inbox_path: Some(inbox_str.clone()),
+                    duration_ms: Some(started.elapsed().as_millis() as u64),
+                };
+                running.disarm();
+                self.complete(&transfer_id, Some(inbox_str.clone()), report);
                 self.emit_local(LocalEvent::TransferCompleted {
                     id: transfer_id.clone(),
                 });
-                let duration_ms = started.elapsed().as_millis() as u64;
-                deliver_done(
-                    send,
-                    TransferDone {
-                        transfer_id: transfer_id.clone(),
-                        status: "completed".into(),
-                        error: None,
-                        inbox_path: Some(inbox_str.clone()),
-                    },
-                )
-                .await;
-                self.emit(ClientMsg::TransferComplete {
+                self.drop_tags_unless_pinned(&transfer_id).await;
+                let done = TransferDone {
                     transfer_id,
+                    status: "completed".into(),
+                    error: None,
                     inbox_path: Some(inbox_str),
-                    duration_ms: Some(duration_ms),
-                })
-                .await;
+                };
+                deliver(send, SendWireMsg::Done(done)).await;
                 Ok(())
             }
             Err(e) => {
-                // The sender took no answer, or only part of one: nothing more can follow.
-                let sender_listens = !matches!(e, ReceiveError::Answer(_));
+                // A sender that took no answer, or only part of one, can get no other.
+                let sender_listens = !matches!(e, ReceiveError::Answer(_) | ReceiveError::Removed);
                 let peer_reason = e.to_string();
                 let e = anyhow::Error::from(e);
-                self.update_status(
-                    &transfer_id,
-                    TransferStatus::Failed,
-                    Some(format!("{e:#}")),
-                    None,
-                );
+                running.disarm();
+                self.fail(&transfer_id, format!("{e:#}"), peer_reason.clone());
                 if sender_listens {
-                    deliver_done(
-                        send,
-                        TransferDone {
-                            transfer_id: transfer_id.clone(),
-                            status: "failed".into(),
-                            error: Some(peer_reason.clone()),
-                            inbox_path: None,
-                        },
-                    )
-                    .await;
+                    let done = TransferDone {
+                        transfer_id,
+                        status: "failed".into(),
+                        error: Some(peer_reason),
+                        inbox_path: None,
+                    };
+                    deliver(send, SendWireMsg::Done(done)).await;
                 }
-                self.emit(ClientMsg::TransferFailed {
-                    transfer_id,
-                    error: peer_reason,
-                    rejected: false,
-                })
-                .await;
                 Err(e)
+            }
+        }
+    }
+
+    fn is_member(&self, peer_hex: &str) -> bool {
+        self.inner.transport.lock().allows(peer_hex)
+    }
+
+    /// Returns once `peer` is not a member of the network.
+    async fn removal_of(&self, peer: EndpointId) {
+        let peer_hex = peer.to_string();
+        // Every removal changes the routes. In a Direct network that comes last.
+        let mut changes = self.inner.routes.subscribe_changes();
+        while self.is_member(&peer_hex) {
+            if changes.changed().await.is_err() {
+                return;
             }
         }
     }
@@ -935,7 +1003,6 @@ impl SendManager {
         send: &mut SendStream,
     ) -> Result<PathBuf, ReceiveError> {
         let transfer_id = &offer.transfer_id;
-        self.update_status(transfer_id, TransferStatus::Transferring, None, None);
         let accepted = SendWireMsg::Decision(TransferDecision {
             transfer_id: transfer_id.clone(),
             accepted: true,
@@ -960,19 +1027,16 @@ impl SendManager {
             let tag = format!("pin-{transfer_id}");
             let _ = self.inner.store.tags().set(tag.as_bytes(), haf).await;
         }
-        let inbox = self.export_to_inbox(offer, hash).await?;
-        // When not pinning, drop any named tags so FsStore GC can reclaim
-        // after TempTags from the download are released.
-        if !pin {
-            let _ = self
-                .inner
-                .store
-                .tags()
-                .delete(format!("recv-{transfer_id}").as_bytes())
-                .await;
-            let _ = self.inner.store.tags().delete(transfer_id.as_bytes()).await;
+        self.export_to_inbox(offer, hash).await
+    }
+
+    /// Lets the store reclaim a transfer once its temporary tags are gone.
+    async fn drop_tags_unless_pinned(&self, transfer_id: &str) {
+        if !self.inner.config.lock().pin_blobs {
+            let tags = self.inner.store.tags();
+            let _ = tags.delete(format!("recv-{transfer_id}").as_bytes()).await;
+            let _ = tags.delete(transfer_id.as_bytes()).await;
         }
-        Ok(inbox)
     }
 
     async fn download_from_peer(
@@ -983,24 +1047,30 @@ impl SendManager {
         total: u64,
         transfer_id: &str,
     ) -> Result<(), ReceiveError> {
+        // A disk that is slow to tell what has arrived before is not the sender's
+        // fault, so only what follows is timed.
+        let remote = self.inner.store.remote();
+        let local = remote
+            .local(HashAndFormat { hash, format })
+            .await
+            .map_err(|e| ReceiveError::Download(anyhow::anyhow!("read the blob store: {e}")))?;
+        if local.is_complete() {
+            return Ok(());
+        }
+
         let stall_limit = *self.inner.download_stall_limit.lock();
-        let mut deadline = tokio::time::Instant::now() + stall_limit;
         // On its own task: a dial dropped half-way blocks the pool's later dials to this peer.
         let pool = self.inner.pool.clone();
         let dial = tokio::spawn(async move { pool.get_alpn(peer, iroh_blobs::ALPN).await });
-        let conn = tokio::time::timeout_at(deadline, dial)
+        let conn = tokio::time::timeout(stall_limit, dial)
             .await
             .map_err(|_| ReceiveError::Stalled)?
             .unwrap_or_else(|e| Err(e.into()))
             .context("connect blobs ALPN")
             .map_err(ReceiveError::Download)?;
-        let progress = self
-            .inner
-            .store
-            .remote()
-            .fetch(conn, HashAndFormat { hash, format });
 
-        let mut stream = progress.stream();
+        let mut stream = remote.execute_get(conn, local.missing()).stream();
+        let mut deadline = tokio::time::Instant::now() + stall_limit;
         let mut received = 0;
         let mut last_emit = Instant::now() - PROGRESS_THROTTLE;
         let mut last_pct = -1.0f32;
@@ -1010,7 +1080,7 @@ impl SendManager {
         {
             match item {
                 iroh_blobs::api::remote::GetProgressItem::Progress(bytes) => {
-                    self.update_progress(transfer_id, bytes, total);
+                    let reported = self.update_progress(transfer_id, bytes, total);
                     let pct = if total > 0 {
                         (bytes as f32 / total as f32) * 100.0
                     } else {
@@ -1023,13 +1093,14 @@ impl SendManager {
                             id: transfer_id.to_string(),
                             bytes,
                         });
-                        self.emit(ClientMsg::TransferProgress {
-                            transfer_id: transfer_id.to_string(),
-                            percent: pct,
-                            bytes_transferred: bytes,
-                            bytes_total: Some(total),
-                        })
-                        .await;
+                        if reported {
+                            self.inner.reports.send_now(ClientMsg::TransferProgress {
+                                transfer_id: transfer_id.to_string(),
+                                percent: pct,
+                                bytes_transferred: bytes,
+                                bytes_total: Some(total),
+                            });
+                        }
                     }
                     if bytes > received {
                         received = bytes;
@@ -1092,14 +1163,10 @@ impl SendManager {
         let (dest_dir, ()) = create_unique(&inbox.join(safe_name), |dir| {
             self.inner.inbox_policy.create_dir(dir)
         })
-        .with_context(|| format!("create {safe_name:?} in {}", inbox.display()))?;
-        if let Err(e) = self.write_collection(collection, &dest_dir).await {
-            if let Err(e) = std::fs::remove_dir_all(&dest_dir) {
-                tracing::warn!(?e, dir = %dest_dir.display(), "remove partial transfer");
-            }
-            return Err(e);
-        }
-        Ok(dest_dir)
+        .with_context(|| format!("create {:?} in {}", shortened(safe_name), inbox.display()))?;
+        let partial = Partial::directory(dest_dir);
+        self.write_collection(collection, partial.path()).await?;
+        Ok(partial.keep())
     }
 
     async fn save_blob(
@@ -1111,14 +1178,10 @@ impl SendManager {
         let (target, file) = create_unique(&inbox.join(safe_name), |file| {
             self.inner.inbox_policy.create_file(file)
         })
-        .with_context(|| format!("create {safe_name:?} in {}", inbox.display()))?;
-        if let Err(e) = self.write_blob(hash, file).await {
-            if let Err(e) = std::fs::remove_file(&target) {
-                tracing::warn!(?e, file = %target.display(), "remove partial transfer");
-            }
-            return Err(e);
-        }
-        Ok(target)
+        .with_context(|| format!("create {:?} in {}", shortened(safe_name), inbox.display()))?;
+        let partial = Partial::file(target);
+        self.write_blob(hash, file).await?;
+        Ok(partial.keep())
     }
 
     async fn write_collection(
@@ -1134,15 +1197,17 @@ impl SendManager {
                 dir.push(parent);
                 match policy.create_dir(&dir) {
                     Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
-                    created => created.with_context(|| format!("create {}", dir.display()))?,
+                    created => {
+                        created.with_context(|| format!("create {:?}", shortened(parents)))?
+                    }
                 }
             }
             let file = policy
                 .create_file(&dir.join(file_name))
-                .with_context(|| format!("create {name:?}"))?;
+                .with_context(|| format!("create {:?}", shortened(name)))?;
             self.write_blob(*hash, file)
                 .await
-                .with_context(|| format!("write {name:?}"))?;
+                .with_context(|| format!("write {:?}", shortened(name)))?;
         }
         Ok(())
     }
@@ -1315,7 +1380,7 @@ impl SendManager {
     /// Serve an inbound blobs ALPN connection (membership-gated).
     pub async fn handle_blobs_connection(&self, conn: Connection) {
         let peer_hex = format!("{}", conn.remote_id());
-        if !self.inner.transport.lock().allows(&peer_hex) {
+        if !self.is_member(&peer_hex) {
             tracing::debug!(%peer_hex, "blobs ALPN from non-member; closing");
             conn.close(1u32.into(), b"not_member");
             return;
@@ -1417,7 +1482,7 @@ fn sanitize_file_name(name: &str) -> String {
 
 fn ensure_safe_name(name: &str) -> Result<(), ReceiveError> {
     check_received_name(name, NameRules::LOCAL).map_err(|reason| ReceiveError::UnsafeName {
-        name: name.to_string(),
+        name: shortened(name),
         reason,
     })
 }
@@ -1471,19 +1536,27 @@ async fn write_wire(send: &mut SendStream, msg: &SendWireMsg) -> anyhow::Result<
     Ok(())
 }
 
-/// Sends the final answer and waits until the peer has it: dropping the last
+fn refusal(transfer_id: String, reason: String) -> SendWireMsg {
+    SendWireMsg::Decision(TransferDecision {
+        transfer_id,
+        accepted: false,
+        reason: Some(reason),
+    })
+}
+
+/// Sends the last answer and waits until the peer has it: dropping the last
 /// handle to a connection closes it at once and discards unacknowledged data.
-async fn deliver_done(mut send: SendStream, done: TransferDone) {
+async fn deliver(mut send: SendStream, answer: SendWireMsg) {
     let delivery = async {
-        write_wire(&mut send, &SendWireMsg::Done(done)).await?;
+        write_wire(&mut send, &answer).await?;
         send.finish()?;
         send.stopped().await?;
         anyhow::Ok(())
     };
     match tokio::time::timeout(ANSWER_TIMEOUT, delivery).await {
         Ok(Ok(())) => {}
-        Ok(Err(e)) => tracing::debug!(?e, "deliver final answer"),
-        Err(_) => tracing::debug!("the sender did not take the final answer in time"),
+        Ok(Err(e)) => tracing::debug!(?e, "deliver the last answer"),
+        Err(_) => tracing::debug!("the sender did not take the last answer in time"),
     }
 }
 
