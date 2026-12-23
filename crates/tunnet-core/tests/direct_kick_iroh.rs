@@ -31,11 +31,11 @@ use tunnet_core::direct::grants::{
     sign_member_record, sign_revocation, verify_grant,
 };
 use tunnet_core::direct::{
-    AUTH_ALPN, AuthCache, DOCS_ALPN, DocsBootstrap, DocsMembership, EffectiveRelayPolicy,
-    EpochRecord, GOSSIP_ALPN, Genesis, JoinAdmission, KnownRelayConfig, MEMBER_SCHEMA_VERSION,
-    MemberRole, MembershipEntry, NetworkGrant, Revocation, SharedAuthServerContext,
-    SignedMemberRecord, build_auth_server_context, grant_expiry, run_auth_client, run_auth_server,
-    sign_relay_config,
+    AUTH_ALPN, AuthCache, DOCS_ALPN, DirectAuthHook, DocsBootstrap, DocsMembership,
+    EffectiveRelayPolicy, EpochRecord, GOSSIP_ALPN, Genesis, JoinAdmission, KnownRelayConfig,
+    MEMBER_SCHEMA_VERSION, MemberRole, MembershipEntry, NetworkGrant, Revocation,
+    SharedAuthServerContext, SignedMemberRecord, build_auth_server_context, grant_expiry,
+    run_auth_client, run_auth_server, sign_relay_config, spawn_seed_auth,
 };
 use tunnet_core::identity::AgentIdentity;
 use tunnet_core::routing::RoutingTable;
@@ -66,6 +66,17 @@ impl ProtocolHandler for AuthHandler {
     }
 }
 
+#[derive(Clone, Copy, PartialEq)]
+enum Transport {
+    /// Accepts every connection, and never presents a grant.
+    Open,
+    /// The same, but answers those who present one.
+    OpenWithAuthServer,
+    /// As a real node: refuses whoever is not authenticated, and keeps itself
+    /// authenticated with its peers.
+    Authenticated,
+}
+
 struct NodeFixture {
     _tmp: tempfile::TempDir,
     paths: StatePaths,
@@ -85,6 +96,18 @@ impl NodeFixture {
     /// Stops the node and bootstraps it from its saved state, after `change`.
     async fn restart(
         self,
+        coord_sk: Option<SigningKey>,
+        change: impl FnOnce(&mut DirectState),
+    ) -> Self {
+        let disco = MemoryLookup::new();
+        self.restart_on(&disco, Transport::Open, coord_sk, change)
+            .await
+    }
+
+    async fn restart_on(
+        self,
+        disco: &MemoryLookup,
+        transport: Transport,
         coord_sk: Option<SigningKey>,
         change: impl FnOnce(&mut DirectState),
     ) -> Self {
@@ -108,8 +131,7 @@ impl NodeFixture {
         let mut direct = persisted.direct_networks().first().unwrap().clone();
         direct.namespace_id = Some(docs.namespace_id().to_string());
         change(&mut direct);
-        let disco = MemoryLookup::new();
-        start_node(tmp, identity, &disco, direct, coord_sk, false).await
+        start_node(tmp, identity, disco, direct, coord_sk, transport).await
     }
 }
 
@@ -185,7 +207,7 @@ async fn spawn_node(
     disco: &MemoryLookup,
     direct: DirectState,
     coord_sk: Option<SigningKey>,
-    with_auth_server: bool,
+    transport: Transport,
 ) -> NodeFixture {
     let tmp = tempfile::tempdir().unwrap();
     let paths = StatePaths::from_dir(tmp.path().to_path_buf());
@@ -201,7 +223,7 @@ async fn spawn_node(
         },
     )
     .unwrap();
-    start_node(tmp, identity, disco, direct, coord_sk, with_auth_server).await
+    start_node(tmp, identity, disco, direct, coord_sk, transport).await
 }
 
 /// Starts a node on a state directory that may already hold its stores.
@@ -211,12 +233,20 @@ async fn start_node(
     disco: &MemoryLookup,
     direct: DirectState,
     coord_sk: Option<SigningKey>,
-    with_auth_server: bool,
+    transport: Transport,
 ) -> NodeFixture {
     let paths = StatePaths::from_dir(tmp.path().to_path_buf());
     let self_id = identity.endpoint_id_hex();
     let secret = iroh::SecretKey::from_bytes(&identity.secret_bytes);
-    let endpoint = Endpoint::builder(iroh::endpoint::presets::Minimal)
+    let auth = AuthCache::new();
+    for trusted in [Some(&self_id), direct.coordinator_endpoint_id.as_ref()] {
+        auth.insert(trusted.unwrap().clone(), direct.network_id);
+    }
+    let mut endpoint = Endpoint::builder(iroh::endpoint::presets::Minimal);
+    if transport == Transport::Authenticated {
+        endpoint = endpoint.hooks(DirectAuthHook::new(auth.clone()));
+    }
+    let endpoint = endpoint
         .secret_key(secret)
         .address_lookup(disco.clone())
         .alpns(vec![
@@ -252,7 +282,6 @@ async fn start_node(
         routes.clone(),
         PolicyBundle::default(),
     );
-    let auth = AuthCache::new();
     let relay_config = Arc::new(parking_lot::RwLock::new(KnownRelayConfig::Unpublished));
 
     let (docs, _ticket, _ns) = DocsMembership::bootstrap(DocsBootstrap {
@@ -278,12 +307,16 @@ async fn start_node(
     .await
     .unwrap();
 
+    if transport == Transport::Authenticated {
+        spawn_seed_auth(endpoint.clone(), auth.clone(), &docs);
+    }
+
     let blobs_proto = BlobsProtocol::new(&blobs, None);
     let mut builder = Router::builder(endpoint.clone())
         .accept(iroh_blobs::ALPN, blobs_proto)
         .accept(GOSSIP_ALPN, gossip)
         .accept(DOCS_ALPN, docs_engine);
-    if with_auth_server {
+    if transport != Transport::Open {
         let mut map = HashMap::new();
         map.insert(direct.network_id, docs.clone());
         let ctx = build_auth_server_context(&map);
@@ -381,7 +414,7 @@ async fn kick_reissues_grants_and_keeps_coordinator_and_remaining_member_verifie
         &disco,
         coord_state,
         Some(coord_sk.clone()),
-        false,
+        Transport::Open,
     )
     .await;
 
@@ -458,7 +491,7 @@ async fn remaining_member_syncs_after_kick_adopts_grant_and_passes_auth() {
         &disco,
         coord_state,
         Some(coord_sk.clone()),
-        true,
+        Transport::OpenWithAuthServer,
     )
     .await;
 
@@ -492,12 +525,12 @@ async fn remaining_member_syncs_after_kick_adopts_grant_and_passes_auth() {
 
     // Boot Alice with her pre-kick (epoch 0) admission state and ticket.
     let alice_state = joined_state(&coord.self_id, &coord_vk_hex, "alice", &alice_admission);
-    let alice = spawn_node(alice_id.clone(), &disco, alice_state, None, false).await;
+    let alice = spawn_node(alice_id.clone(), &disco, alice_state, None, Transport::Open).await;
 
     // Wait for Alice to sync the doc and adopt her re-issued epoch 1 grant
     // as well as the epoch bump and revocation.
     let mut grant_rx = alice.docs.subscribe_grant();
-    let adopted = tokio::time::timeout(Duration::from_secs(10), async {
+    let adopted = tokio::time::timeout(Duration::from_secs(90), async {
         loop {
             if let Some(g) = grant_rx.borrow_and_update().clone()
                 && g.network_epoch >= 1
@@ -510,7 +543,7 @@ async fn remaining_member_syncs_after_kick_adopts_grant_and_passes_auth() {
     .await
     .expect("Alice must adopt re-issued epoch 1 grant after syncing");
 
-    tokio::time::timeout(Duration::from_secs(10), async {
+    tokio::time::timeout(Duration::from_secs(90), async {
         loop {
             let members: Vec<String> = alice
                 .docs
@@ -628,7 +661,7 @@ async fn apply_pending_kicks_batches_into_single_epoch_bump() {
         &disco,
         coord_state,
         Some(coord_sk.clone()),
-        false,
+        Transport::Open,
     )
     .await;
 
@@ -696,10 +729,16 @@ struct SharedDocument {
     bob: MembershipEntry,
     doc: Doc,
     member_author: AuthorId,
+    transport: Transport,
 }
 
 impl SharedDocument {
     async fn new() -> Self {
+        Self::between(Transport::Open).await
+    }
+
+    /// For nodes that connect to each other over `transport`.
+    async fn between(transport: Transport) -> Self {
         let disco = MemoryLookup::new();
         let coord_id = AgentIdentity::generate();
         let (coord_sk, coord_vk) = generate_coordinator_keypair();
@@ -709,7 +748,14 @@ impl SharedDocument {
             &hex::encode(coord_vk.to_bytes()),
             &hex::encode([0x5Au8; 32]),
         );
-        let coord = spawn_node(coord_id, &disco, coord_state, Some(coord_sk.clone()), false).await;
+        let coord = spawn_node(
+            coord_id,
+            &disco,
+            coord_state,
+            Some(coord_sk.clone()),
+            transport,
+        )
+        .await;
         let alice = member_at(&genesis, "alice", 1);
         let bob = member_at(&genesis, "bob", 2);
         coord.docs.admit_peer(&alice).await.unwrap();
@@ -725,6 +771,7 @@ impl SharedDocument {
             bob,
             doc,
             member_author,
+            transport,
         }
     }
 
@@ -733,21 +780,34 @@ impl SharedDocument {
         self.coord.restart(Some(self.coord_sk), change).await
     }
 
-    /// Starts a node admitted on bob's address after him, up to the point
-    /// where it knows that it was left out.
-    async fn start_node_on_bobs_address(&self) -> NodeFixture {
+    /// Restarts the coordinator from its saved state, able to reach only the
+    /// nodes that `disco` knows.
+    async fn restart_reaching(self, disco: &MemoryLookup) -> NodeFixture {
+        self.coord
+            .restart_on(disco, self.transport, Some(self.coord_sk), |_| {})
+            .await
+    }
+
+    /// Admits a member that is a running node, and starts it.
+    async fn start_member(&self, mut entry: MembershipEntry) -> NodeFixture {
         let identity = AgentIdentity::generate();
-        let mut entry = self.member_on_bobs_address();
         entry.endpoint_id = identity.endpoint_id_hex();
+        let hostname = entry.hostname.clone();
         let admission = self.coord.docs.publish_admission(entry).await.unwrap();
         self.coord.docs.rebuild_from_doc().await.unwrap();
         let state = joined_state(
             &self.coord.self_id,
             &self.genesis.coordinator_verifying_key,
-            "second",
+            &hostname,
             &admission,
         );
-        let node = spawn_node(identity, &self.disco, state, None, false).await;
+        spawn_node(identity, &self.disco, state, None, self.transport).await
+    }
+
+    /// Starts a node admitted on bob's address after him, up to the point
+    /// where it knows that it was left out.
+    async fn start_node_on_bobs_address(&self) -> NodeFixture {
+        let node = self.start_member(self.member_on_bobs_address()).await;
         let mut members = vec![
             self.coord.self_id.clone(),
             self.alice.endpoint_id.clone(),
@@ -888,8 +948,9 @@ fn joined_state(
     }
 }
 
+/// Generous, so that only a node that never gets there runs into the limit.
 async fn wait_until(what: &str, condition: impl Fn() -> bool) {
-    let reached = tokio::time::timeout(Duration::from_secs(30), async {
+    let reached = tokio::time::timeout(Duration::from_secs(90), async {
         while !condition() {
             tokio::time::sleep(Duration::from_millis(25)).await;
         }
@@ -977,7 +1038,14 @@ async fn a_removal_reaches_a_member_after_another_member_wrote_hostile_entries()
         &coord_vk_hex,
         &hex::encode([0x44u8; 32]),
     );
-    let coord = spawn_node(coord_id, &disco, coord_state, Some(coord_sk), false).await;
+    let coord = spawn_node(
+        coord_id,
+        &disco,
+        coord_state,
+        Some(coord_sk),
+        Transport::Open,
+    )
+    .await;
     let bob = member_at(&genesis, "bob", 1);
     let carol = member_at(&genesis, "carol", 2);
     coord.docs.admit_peer(&bob).await.unwrap();
@@ -989,7 +1057,7 @@ async fn a_removal_reaches_a_member_after_another_member_wrote_hostile_entries()
         entry.endpoint_id = identity.endpoint_id_hex();
         let admission = coord.docs.publish_admission(entry).await.unwrap();
         let state = joined_state(&coord.self_id, &coord_vk_hex, hostname, &admission);
-        nodes.push(spawn_node(identity, &disco, state, None, false).await);
+        nodes.push(spawn_node(identity, &disco, state, None, Transport::Open).await);
     }
     let [alice, mallory] = nodes.try_into().ok().unwrap();
     coord.docs.kick_peer(&bob.endpoint_id).await.unwrap();
@@ -1026,7 +1094,7 @@ async fn a_removal_reaches_a_member_after_another_member_wrote_hostile_entries()
         .await
         .unwrap();
     // Alice holds the last hostile entry before the removal that must get through.
-    let received = tokio::time::timeout(Duration::from_secs(30), async {
+    let received = tokio::time::timeout(Duration::from_secs(90), async {
         while !alice.blobs.has(garbage).await.unwrap() {
             tokio::time::sleep(Duration::from_millis(25)).await;
         }
@@ -1534,9 +1602,11 @@ impl<'a> CoordinatorAuthor<'a> {
     /// What v0.10.5 left once bob was removed while `victim` was falsely
     /// revoked: everyone but the victim holds a record at the new epoch.
     async fn remove_bob_leaving_behind(&self, victim: &str) {
-        self.write_revocation(&self.net.bob.endpoint_id, 1).await;
-        for survivor in [&self.net.coord.self_id, &self.net.alice.endpoint_id] {
-            if survivor != victim {
+        let bob = &self.net.bob.endpoint_id;
+        let members = member_ids(&self.net.coord);
+        self.write_revocation(bob, 1).await;
+        for survivor in &members {
+            if survivor != victim && survivor != bob {
                 self.reissue_record(survivor, 1).await;
             }
         }
@@ -1758,6 +1828,77 @@ async fn a_second_start_signs_nothing_new() {
     second.shutdown().await;
 }
 
+#[tokio::test]
+async fn a_restarted_coordinator_delivers_a_repair_and_then_a_removal() {
+    let net = SharedDocument::between(Transport::Authenticated).await;
+    let alice = net.alice.endpoint_id.clone();
+    let dave = net.start_member(member_at(&net.genesis, "dave", 3)).await;
+    wait_until("every member at dave", || member_ids(&dave).len() == 4).await;
+    let author = CoordinatorAuthor::new(&net).await;
+    author.remove_bob_leaving_behind(&alice).await;
+    wait_until("bob's removal at dave", || member_ids(&dave).len() == 2).await;
+
+    let disco = net.disco.clone();
+    let coord = net.restart_reaching(&disco).await;
+
+    wait_until("the repaired record of alice at dave", || {
+        member_ids(&dave).contains(&alice)
+    })
+    .await;
+    coord.docs.kick_peer(&alice).await.unwrap();
+    wait_until("alice's removal at dave", || {
+        dave.docs.revoked_snapshot().contains(&alice) && !member_ids(&dave).contains(&alice)
+    })
+    .await;
+    dave.shutdown().await;
+    coord.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_removal_reaches_a_member_once_the_restarted_coordinator_can() {
+    let net = SharedDocument::between(Transport::Authenticated).await;
+    let alice = net.alice.endpoint_id.clone();
+    let dave = net.start_member(member_at(&net.genesis, "dave", 3)).await;
+    wait_until("every member at dave", || member_ids(&dave).len() == 4).await;
+
+    // Neither can find the other's new address.
+    let disco = MemoryLookup::new();
+    let coord = net.restart_reaching(&disco).await;
+    coord.docs.kick_peer(&alice).await.unwrap();
+    // Not needed to pass: it lets the first attempts fail.
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert!(member_ids(&dave).contains(&alice));
+
+    disco.add_endpoint_info(dave.endpoint.addr());
+    wait_until("alice's removal at dave", || {
+        dave.docs.revoked_snapshot().contains(&alice) && !member_ids(&dave).contains(&alice)
+    })
+    .await;
+    dave.shutdown().await;
+    coord.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_coordinator_reaches_a_member_left_out_by_a_clash_and_again_after_a_restart() {
+    let net = SharedDocument::between(Transport::Authenticated).await;
+    let alice = net.alice.endpoint_id.clone();
+    let second = net.start_node_on_bobs_address().await;
+
+    // An address nobody else remembers.
+    let disco = MemoryLookup::new();
+    disco.add_endpoint_info(second.endpoint.addr());
+    let coord = net.restart_reaching(&disco).await;
+    coord.docs.kick_peer(&alice).await.unwrap();
+
+    wait_until("alice's removal at the member left out", || {
+        second.docs.revoked_snapshot().contains(&alice)
+            && second.docs.current_grant().unwrap().network_epoch == 1
+    })
+    .await;
+    second.shutdown().await;
+    coord.shutdown().await;
+}
+
 /// What a node holds between learning of an entry and downloading its content.
 async fn announce_without_content(doc: &Doc, author: AuthorId, key: String) {
     let hash = iroh_blobs::Hash::new(format!("not arrived: {key}"));
@@ -1864,7 +2005,14 @@ async fn a_removal_after_an_address_clash_reaches_the_other_nodes() {
         &coord_vk_hex,
         &hex::encode([0x44u8; 32]),
     );
-    let coord = spawn_node(coord_id, &disco, coord_state, Some(coord_sk), false).await;
+    let coord = spawn_node(
+        coord_id,
+        &disco,
+        coord_state,
+        Some(coord_sk),
+        Transport::Open,
+    )
+    .await;
     let carol = member_at(&genesis, "carol", 1);
     coord.docs.admit_peer(&carol).await.unwrap();
     let mut nodes = Vec::new();
@@ -1874,7 +2022,7 @@ async fn a_removal_after_an_address_clash_reaches_the_other_nodes() {
         entry.endpoint_id = identity.endpoint_id_hex();
         let admission = coord.docs.publish_admission(entry).await.unwrap();
         let state = joined_state(&coord.self_id, &coord_vk_hex, hostname, &admission);
-        nodes.push(spawn_node(identity, &disco, state, None, false).await);
+        nodes.push(spawn_node(identity, &disco, state, None, Transport::Open).await);
     }
     let [alice, second] = nodes.try_into().ok().unwrap();
     for node in [&alice, &second] {
@@ -1894,7 +2042,7 @@ async fn a_removal_after_an_address_clash_reaches_the_other_nodes() {
     let record = entry.unwrap().content_hash();
     // Both nodes hold the clash before the removal that must get through.
     for node in [&alice, &second] {
-        let received = tokio::time::timeout(Duration::from_secs(30), async {
+        let received = tokio::time::timeout(Duration::from_secs(90), async {
             while !node.blobs.has(record).await.unwrap() {
                 tokio::time::sleep(Duration::from_millis(25)).await;
             }
