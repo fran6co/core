@@ -929,60 +929,67 @@ impl SendManager {
 
     async fn export_to_inbox(&self, offer: &TransferOffer, hash: Hash) -> anyhow::Result<PathBuf> {
         let inbox = self.inner.config.lock().inbox_path.clone();
-        std::fs::create_dir_all(&inbox)?;
         let safe_name = sanitize_file_name(&offer.file_name);
-        check_received_name(&safe_name, NameRules::LOCAL)?;
-        let content_key = self.content_key();
+        ensure_safe_name(&safe_name)?;
         if offer.is_directory || offer.format == SendBlobFormat::HashSeq {
-            let dest_dir = unique_path(inbox.join(&safe_name));
-            std::fs::create_dir_all(&dest_dir)?;
             let collection = Collection::load(hash, self.inner.store.as_ref())
                 .await
                 .map_err(|e| anyhow::anyhow!("load collection: {e}"))?;
-            for (name, file_hash) in collection.iter() {
-                check_received_name(name, NameRules::LOCAL)?;
-                let target = dest_dir.join(name);
-                if let Some(parent) = target.parent() {
-                    std::fs::create_dir_all(parent)?;
+            for (name, _) in collection.iter() {
+                ensure_safe_name(name)?;
+            }
+            std::fs::create_dir_all(&inbox)?;
+            let dest_dir = create_unique_dir(&inbox.join(&safe_name))?;
+            if let Err(e) = self.write_collection(&collection, &dest_dir).await {
+                if let Err(e) = std::fs::remove_dir_all(&dest_dir) {
+                    tracing::warn!(?e, dir = %dest_dir.display(), "remove partial transfer");
                 }
-                if let Some(ref key) = content_key {
-                    let enc = self
-                        .inner
-                        .store
-                        .get_bytes(*file_hash)
-                        .await
-                        .map_err(|e| anyhow::anyhow!("get encrypted blob {name}: {e}"))?;
-                    let plain = crate::direct::grants::decrypt_content(key, &enc)?;
-                    tokio::fs::write(&target, &plain).await?;
-                } else {
-                    self.inner
-                        .store
-                        .export(*file_hash, &target)
-                        .await
-                        .map_err(|e| anyhow::anyhow!("export {name}: {e}"))?;
-                }
+                return Err(e);
             }
             Ok(dest_dir)
         } else {
+            std::fs::create_dir_all(&inbox)?;
             let target = unique_path(inbox.join(&safe_name));
-            if let Some(ref key) = content_key {
-                let enc = self
-                    .inner
-                    .store
-                    .get_bytes(hash)
-                    .await
-                    .map_err(|e| anyhow::anyhow!("get encrypted blob: {e}"))?;
-                let plain = crate::direct::grants::decrypt_content(key, &enc)?;
-                tokio::fs::write(&target, &plain).await?;
-            } else {
-                self.inner
-                    .store
-                    .export(hash, &target)
-                    .await
-                    .map_err(|e| anyhow::anyhow!("export: {e}"))?;
-            }
+            self.write_blob(hash, &target).await?;
             Ok(target)
         }
+    }
+
+    async fn write_collection(
+        &self,
+        collection: &Collection,
+        dest_dir: &Path,
+    ) -> anyhow::Result<()> {
+        for (name, hash) in collection.iter() {
+            let target = dest_dir.join(name);
+            if let Some(parent) = target.parent() {
+                std::fs::create_dir_all(parent)?;
+            }
+            self.write_blob(*hash, &target)
+                .await
+                .with_context(|| format!("write {name:?}"))?;
+        }
+        Ok(())
+    }
+
+    async fn write_blob(&self, hash: Hash, target: &Path) -> anyhow::Result<()> {
+        if let Some(key) = self.content_key() {
+            let enc = self
+                .inner
+                .store
+                .get_bytes(hash)
+                .await
+                .map_err(|e| anyhow::anyhow!("get encrypted blob: {e}"))?;
+            let plain = crate::direct::grants::decrypt_content(&key, &enc)?;
+            tokio::fs::write(target, &plain).await?;
+        } else {
+            self.inner
+                .store
+                .export(hash, target)
+                .await
+                .map_err(|e| anyhow::anyhow!("export: {e}"))?;
+        }
+        Ok(())
     }
 
     async fn import_path(&self, path: &Path) -> anyhow::Result<ImportedBlob> {
@@ -1159,6 +1166,24 @@ fn sanitize_file_name(name: &str) -> String {
         return "file".into();
     }
     name.replace(['/', '\\', '\0'], "_")
+}
+
+fn ensure_safe_name(name: &str) -> anyhow::Result<()> {
+    check_received_name(name, NameRules::LOCAL)
+        .with_context(|| format!("unsafe file name {name:?}"))
+}
+
+/// Creates `path`, or a free variant of it, and never reuses a directory that
+/// another transfer made in the meantime.
+fn create_unique_dir(path: &Path) -> std::io::Result<PathBuf> {
+    loop {
+        let dir = unique_path(path.to_path_buf());
+        match std::fs::create_dir(&dir) {
+            Ok(()) => return Ok(dir),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && dir.exists() => {}
+            Err(e) => return Err(e),
+        }
+    }
 }
 
 fn unique_path(path: PathBuf) -> PathBuf {

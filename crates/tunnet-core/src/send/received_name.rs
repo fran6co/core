@@ -15,12 +15,85 @@ impl NameRules {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
-pub(crate) enum UnsafeName {}
+pub(crate) enum UnsafeName {
+    #[error("it is empty")]
+    Empty,
+    #[error("it is absolute")]
+    Absolute,
+    #[error("it has an empty component")]
+    EmptyComponent,
+    #[error("it has a `.` or `..` component")]
+    DotComponent,
+    #[error("it contains a NUL")]
+    Nul,
+    #[error("it contains a backslash")]
+    Backslash,
+    #[error("it contains a colon")]
+    Colon,
+    #[error("it uses a reserved device name")]
+    DeviceName,
+    #[error("it has a component ending in a dot or a space")]
+    TrailingDotOrSpace,
+}
 
 /// Checks a `/`-separated name received from a peer, relative to the directory
 /// it will be created in.
-pub(crate) fn check_received_name(_name: &str, _rules: NameRules) -> Result<(), UnsafeName> {
+pub(crate) fn check_received_name(name: &str, rules: NameRules) -> Result<(), UnsafeName> {
+    if name.is_empty() {
+        return Err(UnsafeName::Empty);
+    }
+    if name.starts_with('/') {
+        return Err(UnsafeName::Absolute);
+    }
+    if name.contains('\0') {
+        return Err(UnsafeName::Nul);
+    }
+    for component in name.split('/') {
+        match component {
+            "" => return Err(UnsafeName::EmptyComponent),
+            "." | ".." => return Err(UnsafeName::DotComponent),
+            _ => {}
+        }
+        if rules == NameRules::Windows {
+            check_windows_component(component)?;
+        }
+    }
     Ok(())
+}
+
+fn check_windows_component(component: &str) -> Result<(), UnsafeName> {
+    if component.contains('\\') {
+        return Err(UnsafeName::Backslash);
+    }
+    if component.contains(':') {
+        return Err(UnsafeName::Colon);
+    }
+    if component.ends_with(['.', ' ']) {
+        return Err(UnsafeName::TrailingDotOrSpace);
+    }
+    if is_windows_device(component) {
+        return Err(UnsafeName::DeviceName);
+    }
+    Ok(())
+}
+
+/// Windows opens the device whatever the case, and even when an extension
+/// follows the name.
+fn is_windows_device(component: &str) -> bool {
+    let stem = component.split('.').next().unwrap_or(component);
+    let stem = stem.trim_end_matches(' ').to_ascii_uppercase();
+    if matches!(
+        stem.as_str(),
+        "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$"
+    ) {
+        return true;
+    }
+    let port = stem.strip_prefix("COM").or(stem.strip_prefix("LPT"));
+    let mut port = port.unwrap_or_default().chars();
+    matches!(
+        (port.next(), port.next()),
+        (Some('1'..='9' | '\u{b9}' | '\u{b2}' | '\u{b3}'), None)
+    )
 }
 
 #[cfg(test)]
