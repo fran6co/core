@@ -21,6 +21,8 @@ pub mod connectivity;
 #[cfg(feature = "direct")]
 pub mod discovery;
 #[cfg(feature = "direct")]
+mod document_content;
+#[cfg(feature = "direct")]
 mod document_reader;
 #[cfg(feature = "direct")]
 mod effective_membership;
@@ -72,6 +74,8 @@ pub use connectivity::{
 pub use contact::{contact_id_from_endpoint, contact_id_from_hex, is_contact_id, parse_contact_id};
 #[cfg(feature = "direct")]
 pub use discovery::{DiscoveryHandle, spawn_discovery, spawn_seed_auth, topic_from_name_secret};
+#[cfg(feature = "direct")]
+pub(crate) use document_content::open_document_content;
 pub use firewall::{
     EvalResult, FirewallConfig, FirewallEngine, FirewallRule, FirewallStats, PacketDirection,
     default_firewall,

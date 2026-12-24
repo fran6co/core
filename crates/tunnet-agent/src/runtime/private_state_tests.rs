@@ -9,7 +9,7 @@ use super::{AgentConfig, AgentLifecycle, AgentRuntime, CreateRequest, DataPlaneM
 
 /// What may be at the top of a state directory, and whether others may read it.
 /// Whoever adds a name decides that here.
-const NAMES: [(&str, bool); 28] = [
+const NAMES: [(&str, bool); 29] = [
     ("inbox", true),
     ("known_hosts", true),
     // Where a client may be installed.
@@ -35,13 +35,14 @@ const NAMES: [(&str, bool); 28] = [
     ("state.enc.meta", false),
     ("state.json", false),
     (".state.json.x7Kq2B", false),
+    ("transfers", false),
     ("tunnet.toml", false),
     ("update", false),
     ("uploads", false),
     ("upgrade_notice.json", false),
 ];
 
-const DIRECTORIES: [&str; 14] = [
+const DIRECTORIES: [&str; 15] = [
     "bin",
     "blobs",
     "direct_authority",
@@ -54,9 +55,13 @@ const DIRECTORIES: [&str; 14] = [
     "inbox",
     "recordings",
     "runtime",
+    "transfers",
     "update",
     "uploads",
 ];
+
+/// No version up to 0.10.5 has these, so they are closed from the start.
+const NEW: [&str; 2] = ["transfers", "uploads"];
 
 fn mode(path: &Path) -> u32 {
     std::fs::symlink_metadata(path).unwrap().mode() & 0o7777
@@ -187,7 +192,12 @@ async fn others_cannot_read_what_a_new_daemon_makes() {
 
     machine.create_network().await;
 
-    for name in ["state.json", "docs/docs.redb", "blobs/blobs.db"] {
+    for name in [
+        "state.json",
+        "docs/docs.redb",
+        "blobs/blobs.db",
+        "transfers/blobs.db",
+    ] {
         assert!(machine.path(name).is_file(), "{name} was not made");
     }
     assert_private(&machine.state_dir());
@@ -197,10 +207,11 @@ async fn others_cannot_read_what_a_new_daemon_makes() {
 async fn a_start_closes_what_an_earlier_version_left_open() {
     let machine = Machine::new();
     machine.create_network().await;
-    // No earlier version had it.
-    std::fs::remove_dir(machine.path("uploads")).unwrap();
+    for name in NEW {
+        std::fs::remove_dir_all(machine.path(name)).unwrap();
+    }
     for (name, _) in NAMES {
-        if name == "uploads" || machine.path(name).exists() {
+        if NEW.contains(&name) || machine.path(name).exists() {
             continue;
         }
         match DIRECTORIES.contains(&name) {

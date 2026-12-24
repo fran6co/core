@@ -56,13 +56,10 @@ async fn a_directory_whose_files_are_larger_than_offered_is_not_saved() {
 async fn content_that_is_already_here_counts_as_well(#[case] listed_often: bool) {
     let (sender, receiver) = Node::spawn_pair().await;
     let text = "x".repeat(2 * MIB);
-    receiver
-        .mgr
-        .inner
-        .store
-        .add_bytes(text.clone())
-        .await
-        .unwrap();
+    let taking = receiver.taking().await;
+    let store = &receiver.mgr.inner.store;
+    store.add_bytes(text.clone()).await.unwrap();
+    drop(taking);
     let (mut offer, _) = if listed_often {
         let files = [("a", text.as_str()), ("b", &text), ("c", &text)];
         sender.directory_offer(&files).await
@@ -103,6 +100,8 @@ async fn the_names_in_a_directory_do_not_count_as_more_than_was_offered() {
     let peer = sender.mgr.inner.self_endpoint_id.parse().unwrap();
 
     let format = BlobFormat::HashSeq;
+    let content = HashAndFormat { hash, format };
+    let _in_use = receiver.mgr.inner.content.download(content).await.unwrap();
     let downloaded = receiver
         .mgr
         .download_from_peer(peer, hash, format, offer.size, "t")
@@ -143,6 +142,7 @@ async fn a_transfer_must_leave_the_spare_disk_space_free(
     for (size, refusal) in [(fits, None), (fits + 1, Some(NO_ROOM))] {
         let answer = offer_to_a_full_disk(size, async |receiver, text| {
             if is_here {
+                let _taking = receiver.taking().await;
                 let store = &receiver.mgr.inner.store;
                 store.add_bytes(text.to_owned()).await.unwrap();
             }

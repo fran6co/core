@@ -142,17 +142,14 @@ async fn a_receiver_cannot_put_a_very_long_name_in_the_senders_reason(#[case] de
         .unwrap();
     lookup.add_endpoint_info(receiver.addr());
     let peer = receiver.id();
-    let (offer, hash) = sender.file_offer("photo.jpg", "pixels").await;
+    let (offer, _) = sender.file_offer("photo.jpg", "pixels").await;
     let answer = TransferOffer {
         file_name: "é".repeat(400_000),
         ..offer.clone()
     };
     let answering = tokio::spawn(answer_with_an_offer(receiver, answer, decides));
 
-    let ended = sender
-        .mgr
-        .run_outbound(peer, offer, "tag".into(), hash, SendBlobFormat::Blob)
-        .await;
+    let ended = sender.mgr.run_outbound(peer, offer).await;
 
     assert_short(&format!("{:?}", ended.unwrap_err()));
     answering.abort();

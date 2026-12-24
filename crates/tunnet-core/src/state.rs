@@ -94,8 +94,14 @@ impl StatePaths {
     pub fn update_staging_dir(&self) -> PathBuf {
         self.update_dir().join("staged")
     }
+    /// Content of the documents of Direct networks. Up to v0.10.5, that of
+    /// transfers as well.
     pub fn blobs_dir(&self) -> PathBuf {
         self.dir.join("blobs")
+    }
+    /// Content of transfers.
+    pub fn transfers_dir(&self) -> PathBuf {
+        self.dir.join("transfers")
     }
     /// Default inbox of a privileged daemon. Wiping the state directory keeps it.
     pub fn inbox_dir(&self) -> PathBuf {

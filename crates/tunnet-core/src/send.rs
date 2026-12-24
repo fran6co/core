@@ -10,13 +10,13 @@ use anyhow::{Context, bail};
 use futures_util::StreamExt;
 use iroh::EndpointId;
 use iroh::endpoint::{Connection, RecvStream, SendStream};
-use iroh::protocol::ProtocolHandler;
 use iroh_blobs::api::blobs::{BlobStatus, EncodedItem};
 use iroh_blobs::format::collection::Collection;
 use iroh_blobs::hashseq::HashSeq;
 use iroh_blobs::protocol::ChunkRanges;
+use iroh_blobs::provider::events::EventSender;
 use iroh_blobs::store::fs::FsStore;
-use iroh_blobs::{BlobFormat, BlobsProtocol, Hash, HashAndFormat};
+use iroh_blobs::{BlobFormat, Hash, HashAndFormat};
 use parking_lot::Mutex;
 use tokio::io::AsyncWriteExt;
 use tokio::sync::mpsc;
@@ -34,22 +34,31 @@ use crate::iroh_pool::ConnPool;
 use crate::routing::RoutingTable;
 use crate::transport_auth::TransportAuth;
 
+mod content;
 mod disk;
+mod fetching;
 #[cfg(unix)]
 mod half_imported;
 mod inbox;
 mod incoming;
+#[cfg(feature = "managed")]
+mod old_transfers;
 mod partial;
 mod received_name;
 mod reports;
+mod serving;
 mod tasks;
 mod upload;
 
+use content::{Download, Held, TransferContent};
 use disk::{DiskLedger, LookAtDisk, disk_space};
+use fetching::fetch;
 #[cfg(unix)]
 pub(crate) use half_imported::remove_half_imported_files;
 pub use inbox::{InboxError, InboxPolicy, ProcessRights};
 use incoming::{IncomingSpace, most_content, most_download};
+#[cfg(feature = "managed")]
+pub(crate) use old_transfers::delete_old_transfers;
 use partial::Partial;
 pub use received_name::UnsafeName;
 use received_name::{NameRules, check_received_name, shortened};
@@ -58,7 +67,6 @@ pub use tasks::TransferTasks;
 use upload::StagedUpload;
 pub use upload::{UploadArea, UploadError};
 
-const SENDER_TTL: Duration = Duration::from_secs(60 * 60);
 const PROGRESS_THROTTLE: Duration = Duration::from_secs(1);
 const WRITE_BUFFER_BYTES: usize = 1024 * 1024;
 /// How long a sender may take to accept the blob connection, and then to send
@@ -92,6 +100,41 @@ enum ReceiveError {
     Removed,
     #[error("the transfer was interrupted")]
     Interrupted,
+}
+
+/// The store cannot read what it takes for complete. A power cut can damage
+/// files like that, because their content is not written through to the disk.
+#[derive(Debug, thiserror::Error)]
+#[error("read the blob store: {0}")]
+struct Unreadable(String);
+
+impl Unreadable {
+    fn new(error: impl std::fmt::Display) -> Self {
+        Self(error.to_string())
+    }
+}
+
+impl ReceiveError {
+    fn is_damage(&self) -> bool {
+        match self {
+            Self::Download(error) | Self::Save(error) => error.is::<Unreadable>(),
+            _ => false,
+        }
+    }
+
+    /// Whether another try may go on with what has arrived.
+    fn leaves_hope(&self) -> bool {
+        match self {
+            Self::InvalidHash | Self::MoreThanOffered | Self::DiskFull => false,
+            Self::Answer(_)
+            | Self::Download(_)
+            | Self::Stalled
+            | Self::UnsafeName { .. }
+            | Self::Save(_)
+            | Self::Removed
+            | Self::Interrupted => true,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -183,8 +226,11 @@ pub struct SendManager {
 }
 
 struct SendInner {
+    /// The store of `content`.
     store: FsStore,
-    blobs: BlobsProtocol,
+    content: Arc<TransferContent>,
+    /// The content of the documents, which peers ask for in the same way.
+    documents: Mutex<Option<iroh_blobs::api::Store>>,
     pool: ConnPool,
     routes: RoutingTable,
     acl: AclEngine,
@@ -196,15 +242,13 @@ struct SendInner {
     inbox_policy: InboxPolicy,
     /// [`DOWNLOAD_STALL_LIMIT`], except in tests.
     download_stall_limit: Mutex<Duration>,
-    blobs_dir: PathBuf,
-    /// The disk of `blobs_dir`, which uploads are kept on as well.
+    store_dir: PathBuf,
+    /// The disk of `store_dir`, which uploads are kept on as well.
     disk: Arc<DiskLedger>,
     /// The disk of the inbox, if it is another one.
     inbox_disk: Arc<DiskLedger>,
     disk_space: Mutex<LookAtDisk>,
     transfers: Mutex<HashMap<String, TransferRecord>>,
-    /// Outbound sender tags kept until TTL after completion.
-    retained_tags: Mutex<Vec<(String, Instant)>>,
     /// Pending inbound offers waiting for prompt consent.
     pending: Mutex<HashMap<String, PendingOffer>>,
     reports: Reports,
@@ -253,40 +297,9 @@ impl Drop for RunningTransfer {
 }
 
 impl SendManager {
+    /// Keeps the content of transfers in `store_dir`.
     pub async fn open(
-        blobs_dir: PathBuf,
-        pool: ConnPool,
-        routes: RoutingTable,
-        acl: AclEngine,
-        self_endpoint_id: String,
-        config: SendConfig,
-        inbox_policy: InboxPolicy,
-    ) -> anyhow::Result<Self> {
-        tunnet_common::persistence::create_private_dir_all(&blobs_dir)
-            .with_context(|| format!("mkdir blobs {}", blobs_dir.display()))?;
-        let store = FsStore::load(&blobs_dir)
-            .await
-            .map_err(|e| anyhow::anyhow!("open FsStore: {e}"))?;
-        #[cfg(unix)]
-        remove_half_imported_files(&store, &blobs_dir, &inbox_policy);
-        Self::from_store(
-            store,
-            blobs_dir,
-            pool,
-            routes,
-            acl,
-            self_endpoint_id,
-            config,
-            inbox_policy,
-        )
-        .await
-    }
-
-    /// `store` keeps its files in `blobs_dir`.
-    #[allow(clippy::too_many_arguments)]
-    pub async fn from_store(
-        store: FsStore,
-        blobs_dir: PathBuf,
+        store_dir: PathBuf,
         pool: ConnPool,
         routes: RoutingTable,
         acl: AclEngine,
@@ -294,6 +307,10 @@ impl SendManager {
         mut config: SendConfig,
         inbox_policy: InboxPolicy,
     ) -> anyhow::Result<Self> {
+        let content = TransferContent::open(&store_dir).await?;
+        let store = content.store().clone();
+        #[cfg(unix)]
+        remove_half_imported_files(&store, &store_dir, &inbox_policy);
         let checked = match config.inbox.clone() {
             Some(inbox) => inbox_policy.choose(inbox).map(|inbox| config.inbox = inbox),
             None => inbox_policy.prepare_again(None).map(drop),
@@ -301,12 +318,12 @@ impl SendManager {
         if let Err(error) = checked {
             tracing::warn!(%error, "cannot use the inbox; transfers will fail until it is fixed");
         }
-        let blobs = BlobsProtocol::new(store.as_ref(), None);
         let transport = TransportAuth::managed(&routes);
         let mgr = Self {
             inner: Arc::new(SendInner {
                 store,
-                blobs,
+                content,
+                documents: Mutex::new(None),
                 pool,
                 routes,
                 acl,
@@ -316,27 +333,16 @@ impl SendManager {
                 config: Mutex::new(config),
                 inbox_policy,
                 download_stall_limit: Mutex::new(DOWNLOAD_STALL_LIMIT),
-                blobs_dir,
+                store_dir,
                 disk: Arc::default(),
                 inbox_disk: Arc::default(),
                 disk_space: Mutex::new(disk_space),
                 transfers: Mutex::new(HashMap::new()),
-                retained_tags: Mutex::new(Vec::new()),
                 pending: Mutex::new(HashMap::new()),
                 reports: Reports::start(),
                 events_tx: Mutex::new(None),
             }),
         };
-        let weak = Arc::downgrade(&mgr.inner);
-        tokio::spawn(async move {
-            loop {
-                tokio::time::sleep(Duration::from_secs(60)).await;
-                let Some(inner) = weak.upgrade() else {
-                    break;
-                };
-                Self { inner }.gc_retained_tags().await;
-            }
-        });
         Ok(mgr)
     }
 
@@ -352,8 +358,18 @@ impl SendManager {
         *self.inner.events_tx.lock() = Some(tx);
     }
 
-    pub fn blobs_protocol(&self) -> BlobsProtocol {
-        self.inner.blobs.clone()
+    /// Also serves the content of the documents, from `store`.
+    pub fn serve_documents(&self, store: iroh_blobs::api::Store) {
+        *self.inner.documents.lock() = Some(store);
+    }
+
+    /// Closes the stores that this serves from.
+    pub async fn shutdown(&self) {
+        let documents = self.inner.documents.lock().take();
+        if let Some(documents) = documents {
+            documents.shutdown().await.ok();
+        }
+        self.inner.content.close().await;
     }
 
     pub fn config(&self) -> SendConfig {
@@ -624,6 +640,12 @@ impl SendManager {
         message: Option<String>,
         transfer_id: Option<String>,
     ) -> anyhow::Result<Vec<TransferRecord>> {
+        let content = self.inner.content.offer(imported.content);
+        let HashAndFormat { hash, format } = content.content();
+        let format = match format {
+            BlobFormat::Raw => SendBlobFormat::Blob,
+            BlobFormat::HashSeq => SendBlobFormat::HashSeq,
+        };
         let mut records = Vec::new();
         for (i, peer) in peers.into_iter().enumerate() {
             let transfer_id = if i == 0 {
@@ -640,8 +662,8 @@ impl SendManager {
                 peer_hostname: Some(peer.hostname.clone()),
                 file_name: imported.file_name.clone(),
                 size: imported.size,
-                hash: imported.hash.to_hex(),
-                format: imported.format,
+                hash: hash.to_hex(),
+                format,
                 is_directory: imported.is_directory,
                 status: TransferStatus::Offered,
                 percent: 0.0,
@@ -663,7 +685,7 @@ impl SendManager {
                 receiver_endpoint_id: Some(peer.endpoint_hex.clone()),
                 file_name: imported.file_name.clone(),
                 size: imported.size,
-                blake3_hash: imported.hash.to_hex(),
+                blake3_hash: hash.to_hex(),
                 status: "offered".into(),
                 message: message.clone(),
             });
@@ -675,23 +697,20 @@ impl SendManager {
                 .context("parse peer endpoint id")?;
             let offer = TransferOffer {
                 transfer_id: transfer_id.clone(),
-                hash: imported.hash.to_hex(),
-                format: imported.format,
+                hash: hash.to_hex(),
+                format,
                 file_name: imported.file_name.clone(),
                 size: imported.size,
                 sender_endpoint_id: self.inner.self_endpoint_id.clone(),
                 message: message.clone(),
                 is_directory: imported.is_directory,
             };
-            let tag_name = transfer_id.clone();
             let tid = transfer_id.clone();
-            let hash = imported.hash;
-            let format = imported.format;
+            let content = content.clone();
             tokio::spawn(async move {
-                if let Err(e) = mgr
-                    .run_outbound(peer_id, offer, tag_name, hash, format)
-                    .await
-                {
+                // The peer can ask for it until this has ended.
+                let _content = content;
+                if let Err(e) = mgr.run_outbound(peer_id, offer).await {
                     tracing::warn!(?e, "outbound transfer failed");
                     mgr.fail(&tid, e.to_string(), e.to_string());
                 }
@@ -701,30 +720,8 @@ impl SendManager {
         Ok(records)
     }
 
-    async fn run_outbound(
-        &self,
-        peer: EndpointId,
-        offer: TransferOffer,
-        tag_name: String,
-        hash: Hash,
-        format: SendBlobFormat,
-    ) -> anyhow::Result<()> {
+    async fn run_outbound(&self, peer: EndpointId, offer: TransferOffer) -> anyhow::Result<()> {
         let transfer_id = offer.transfer_id.clone();
-        // Persist a named tag so the blob survives until TTL.
-        let haf = HashAndFormat {
-            hash,
-            format: match format {
-                SendBlobFormat::Blob => BlobFormat::Raw,
-                SendBlobFormat::HashSeq => BlobFormat::HashSeq,
-            },
-        };
-        self.inner
-            .store
-            .tags()
-            .set(tag_name.as_bytes(), haf)
-            .await
-            .map_err(|e| anyhow::anyhow!("set tag: {e}"))?;
-
         let conn = self.inner.pool.get_alpn(peer, SEND_ALPN).await?;
         let (mut send, mut recv) = conn.open_bi().await.context("open_bi send")?;
         write_wire(&mut send, &SendWireMsg::Offer(offer)).await?;
@@ -736,7 +733,6 @@ impl SendManager {
             let reason = decision.reason;
             let reported = reason.clone().unwrap_or_else(|| "rejected".into());
             self.reject(&transfer_id, reason, reported);
-            let _ = self.inner.store.tags().delete(tag_name.as_bytes()).await;
             return Ok(());
         }
 
@@ -751,15 +747,10 @@ impl SendManager {
                         duration_ms: None,
                     };
                     self.complete(&transfer_id, done.inbox_path, report);
-                    self.inner
-                        .retained_tags
-                        .lock()
-                        .push((tag_name, Instant::now() + SENDER_TTL));
                     self.emit_local(LocalEvent::TransferCompleted { id: transfer_id });
                 } else {
                     let error = done.error.unwrap_or_else(|| "failed".into());
                     self.fail(&transfer_id, error.clone(), error);
-                    let _ = self.inner.store.tags().delete(tag_name.as_bytes()).await;
                 }
             }
             Ok(_) => bail!("the receiver did not say how the transfer ended"),
@@ -977,7 +968,7 @@ impl SendManager {
             received = self.receive_transfer(&offer, peer, &mut send) => received,
         };
         match received {
-            Ok(inbox) => {
+            Ok((inbox, download)) => {
                 let inbox_str = inbox.display().to_string();
                 let report = ClientMsg::TransferComplete {
                     transfer_id: transfer_id.clone(),
@@ -989,7 +980,7 @@ impl SendManager {
                 self.emit_local(LocalEvent::TransferCompleted {
                     id: transfer_id.clone(),
                 });
-                self.drop_tags_unless_pinned(&transfer_id).await;
+                download.finish().await;
                 let done = TransferDone {
                     transfer_id,
                     status: "completed".into(),
@@ -1030,13 +1021,14 @@ impl SendManager {
         members.removal_of(&peer.to_string()).await;
     }
 
-    /// Accepts the offer, then downloads it and saves it to the inbox.
+    /// Accepts the offer, then downloads it and saves it to the inbox. The
+    /// download is still to be finished.
     async fn receive_transfer(
         &self,
         offer: &TransferOffer,
         peer: EndpointId,
         send: &mut SendStream,
-    ) -> Result<PathBuf, ReceiveError> {
+    ) -> Result<(PathBuf, Download), ReceiveError> {
         let transfer_id = &offer.transfer_id;
         let accepted = SendWireMsg::Decision(TransferDecision {
             transfer_id: transfer_id.clone(),
@@ -1053,27 +1045,40 @@ impl SendManager {
             SendBlobFormat::Blob => BlobFormat::Raw,
             SendBlobFormat::HashSeq => BlobFormat::HashSeq,
         };
+        let content = HashAndFormat { hash, format };
+        let download = self.inner.content.download(content).await;
+        let mut download = download.map_err(ReceiveError::Save)?;
+        match self.download_and_save(offer, peer, &download).await {
+            Ok(inbox) => Ok((inbox, download)),
+            Err(error) => {
+                if error.is_damage() {
+                    // Another try has to download it again.
+                    download.finish().await;
+                } else if !error.leaves_hope() {
+                    download.give_up();
+                }
+                Err(error)
+            }
+        }
+    }
+
+    async fn download_and_save(
+        &self,
+        offer: &TransferOffer,
+        peer: EndpointId,
+        download: &Download,
+    ) -> Result<PathBuf, ReceiveError> {
+        let HashAndFormat { hash, format } = download.content();
         let mut space = self
-            .download_from_peer(peer, hash, format, offer.size, transfer_id)
+            .download_from_peer(peer, hash, format, offer.size, &offer.transfer_id)
             .await?;
         space.all_arrived(self.content_size(offer, hash).await?)?;
 
         let pin = self.inner.config.lock().pin_blobs;
         if pin {
-            let haf = HashAndFormat { hash, format };
-            let tag = format!("pin-{transfer_id}");
-            let _ = self.inner.store.tags().set(tag.as_bytes(), haf).await;
+            download.pin().await.map_err(ReceiveError::Save)?;
         }
         self.export_to_inbox(offer, hash).await
-    }
-
-    /// Lets the store reclaim a transfer once its temporary tags are gone.
-    async fn drop_tags_unless_pinned(&self, transfer_id: &str) {
-        if !self.inner.config.lock().pin_blobs {
-            let tags = self.inner.store.tags();
-            let _ = tags.delete(format!("recv-{transfer_id}").as_bytes()).await;
-            let _ = tags.delete(transfer_id.as_bytes()).await;
-        }
     }
 
     /// Returns the space that the transfer still needs to be saved.
@@ -1091,7 +1096,7 @@ impl SendManager {
         let local = remote
             .local(HashAndFormat { hash, format })
             .await
-            .map_err(|e| ReceiveError::Download(anyhow::anyhow!("read the blob store: {e}")))?;
+            .map_err(|e| ReceiveError::Download(Unreadable::new(e).into()))?;
         let mut space = IncomingSpace::new(&self.inner, &self.inbox_path(), total);
         if local.is_complete() {
             return Ok(space);
@@ -1110,57 +1115,63 @@ impl SendManager {
             .context("connect blobs ALPN")
             .map_err(ReceiveError::Download)?;
 
-        let mut stream = remote.execute_get(conn, local.missing()).stream();
+        let (progress, mut arrived) = mpsc::channel(32);
+        let store = self.inner.store.as_ref();
+        let mut fetching = std::pin::pin!(fetch(store, conn, local.missing(), progress));
+        let mut fetched = None;
         let mut deadline = tokio::time::Instant::now() + stall_limit;
         let mut received = 0;
         let mut last_emit = Instant::now() - PROGRESS_THROTTLE;
         let mut last_pct = -1.0f32;
-        while let Some(item) = tokio::time::timeout_at(deadline, stream.next())
-            .await
-            .map_err(|_| ReceiveError::Stalled)?
-        {
-            match item {
-                iroh_blobs::api::remote::GetProgressItem::Progress(bytes) => {
-                    if bytes > most {
-                        return Err(ReceiveError::MoreThanOffered);
-                    }
-                    let reported = self.update_progress(transfer_id, bytes, total);
-                    let pct = if total > 0 {
-                        (bytes as f32 / total as f32) * 100.0
-                    } else {
-                        0.0
-                    };
-                    if last_emit.elapsed() >= PROGRESS_THROTTLE || (pct - last_pct).abs() >= 1.0 {
-                        last_emit = Instant::now();
-                        last_pct = pct;
-                        self.emit_local(LocalEvent::TransferProgress {
-                            id: transfer_id.to_string(),
-                            bytes,
-                        });
-                        if reported {
-                            self.inner.reports.send_now(ClientMsg::TransferProgress {
-                                transfer_id: transfer_id.to_string(),
-                                percent: pct,
-                                bytes_transferred: bytes,
-                                bytes_total: Some(total),
-                            });
-                        }
-                    }
-                    if bytes > received {
-                        space.spend(bytes - received)?;
-                        received = bytes;
-                        deadline = tokio::time::Instant::now() + stall_limit;
-                    }
+        loop {
+            let bytes = tokio::select! {
+                biased;
+                Some(bytes) = arrived.recv() => bytes,
+                result = &mut fetching, if fetched.is_none() => {
+                    fetched = Some(result);
+                    continue;
                 }
-                iroh_blobs::api::remote::GetProgressItem::Done(_) => return Ok(space),
-                iroh_blobs::api::remote::GetProgressItem::Error(e) => {
-                    return Err(ReceiveError::Download(anyhow::anyhow!("{e}")));
+                () = tokio::time::sleep_until(deadline), if fetched.is_none() => {
+                    return Err(ReceiveError::Stalled);
+                }
+                else => break,
+            };
+            if bytes > most {
+                return Err(ReceiveError::MoreThanOffered);
+            }
+            let reported = self.update_progress(transfer_id, bytes, total);
+            let pct = if total > 0 {
+                (bytes as f32 / total as f32) * 100.0
+            } else {
+                0.0
+            };
+            if last_emit.elapsed() >= PROGRESS_THROTTLE || (pct - last_pct).abs() >= 1.0 {
+                last_emit = Instant::now();
+                last_pct = pct;
+                self.emit_local(LocalEvent::TransferProgress {
+                    id: transfer_id.to_string(),
+                    bytes,
+                });
+                if reported {
+                    self.inner.reports.send_now(ClientMsg::TransferProgress {
+                        transfer_id: transfer_id.to_string(),
+                        percent: pct,
+                        bytes_transferred: bytes,
+                        bytes_total: Some(total),
+                    });
                 }
             }
+            if bytes > received {
+                space.spend(bytes - received)?;
+                received = bytes;
+                deadline = tokio::time::Instant::now() + stall_limit;
+            }
         }
-        Err(ReceiveError::Download(anyhow::anyhow!(
-            "download stream ended without result"
-        )))
+        let fetched = fetched.context("the download was dropped");
+        fetched
+            .and_then(|result| result)
+            .map_err(ReceiveError::Download)?;
+        Ok(space)
     }
 
     async fn export_to_inbox(
@@ -1173,7 +1184,7 @@ impl SendManager {
         if is_collection(offer) {
             let collection = Collection::load(hash, self.inner.store.as_ref())
                 .await
-                .map_err(|e| ReceiveError::Save(anyhow::anyhow!("load collection: {e}")))?;
+                .map_err(|e| ReceiveError::Save(Unreadable::new(e).into()))?;
             for (name, _) in collection.iter() {
                 ensure_safe_name(name)?;
             }
@@ -1195,7 +1206,8 @@ impl SendManager {
     async fn content_size(&self, offer: &TransferOffer, hash: Hash) -> Result<u64, ReceiveError> {
         let store = &self.inner.store;
         let files = if is_collection(offer) {
-            let listing = store.get_bytes(hash).await.map_err(anyhow::Error::from);
+            let listing = store.get_bytes(hash).await;
+            let listing = listing.map_err(|e| anyhow::Error::from(Unreadable::new(e)));
             let listing = listing.and_then(|hashes| Ok(HashSeq::try_from(hashes)?));
             // The first is that of the names.
             listing
@@ -1302,7 +1314,7 @@ impl SendManager {
                 .store
                 .get_bytes(hash)
                 .await
-                .map_err(|e| anyhow::anyhow!("get encrypted blob: {e}"))?;
+                .map_err(Unreadable::new)?;
             let plain = crate::direct::grants::decrypt_content(&key, &enc)?;
             file.write_all(&plain).await?;
         } else {
@@ -1316,8 +1328,8 @@ impl SendManager {
                     Some(EncodedItem::Leaf(leaf)) => file.write_all(&leaf.data).await?,
                     Some(EncodedItem::Size(_) | EncodedItem::Parent(_)) => {}
                     Some(EncodedItem::Done) => break,
-                    Some(EncodedItem::Error(e)) => bail!("read blob: {e}"),
-                    None => bail!("the store does not have the whole blob"),
+                    Some(EncodedItem::Error(e)) => bail!(Unreadable::new(e)),
+                    None => bail!(Unreadable::new("it does not have the whole blob")),
                 }
             }
         }
@@ -1333,26 +1345,17 @@ impl SendManager {
             .unwrap_or_else(|| "file".into());
         let content_key = self.content_key();
 
+        let content = &self.inner.content;
         if meta.is_dir() {
-            let mut collection = Collection::default();
-            let mut total_size = 0u64;
-            collect_dir(
-                path,
-                path,
-                &self.inner.store,
-                &mut collection,
-                &mut total_size,
-                content_key.as_deref(),
-            )
-            .await?;
-            self.import_collection(collection, file_name, total_size)
-                .await
+            let mut files = Vec::new();
+            let mut size = 0u64;
+            let key = content_key.as_deref();
+            collect_dir(path, path, content, &mut files, &mut size, key).await?;
+            self.import_directory(files, file_name, size).await
         } else {
             let scratch = std::env::temp_dir();
-            let hash = add_file(&self.inner.store, path, content_key.as_deref(), &scratch).await?;
             Ok(ImportedBlob {
-                hash,
-                format: SendBlobFormat::Blob,
+                content: add_file(content, path, content_key.as_deref(), &scratch).await?,
                 file_name,
                 size: meta.len(),
                 is_directory: false,
@@ -1360,19 +1363,14 @@ impl SendManager {
         }
     }
 
-    async fn import_collection(
+    async fn import_directory(
         &self,
-        collection: Collection,
+        files: Vec<(String, Held)>,
         file_name: String,
         size: u64,
     ) -> anyhow::Result<ImportedBlob> {
-        let tag = collection
-            .store(self.inner.store.as_ref())
-            .await
-            .map_err(|e| anyhow::anyhow!("store collection: {e}"))?;
         Ok(ImportedBlob {
-            hash: tag.hash(),
-            format: SendBlobFormat::HashSeq,
+            content: self.inner.content.import_directory(files).await?,
             file_name,
             size,
             is_directory: true,
@@ -1404,55 +1402,33 @@ impl SendManager {
     ) -> Result<ImportedBlob, UploadError> {
         let content_key = self.content_key();
         let names = std::mem::take(&mut upload.names);
-        let import = async |index| -> Result<Hash, UploadError> {
+        let import = async |index| -> Result<Held, UploadError> {
             let path = upload.file_path(index);
-            let store = &self.inner.store;
-            let hash = add_file(store, &path, content_key.as_deref(), upload.dir())
+            let content = &self.inner.content;
+            let added = add_file(content, &path, content_key.as_deref(), upload.dir())
                 .await
                 .map_err(UploadError::Daemon)?;
             let _ = tokio::fs::remove_file(&path).await;
-            Ok(hash)
+            Ok(added)
         };
         match content {
             SendContent::File { size } => Ok(ImportedBlob {
-                hash: import(0).await?,
-                format: SendBlobFormat::Blob,
+                content: import(0).await?,
                 file_name,
                 size,
                 is_directory: false,
             }),
             SendContent::Directory { .. } => {
-                let mut collection = Collection::default();
+                let mut files = Vec::with_capacity(names.len());
                 let mut total_size = 0;
                 for (name, file) in names {
-                    collection.push(name.0, import(file.index).await?);
+                    files.push((name.0, import(file.index).await?));
                     total_size += file.size;
                 }
-                self.import_collection(collection, file_name, total_size)
+                self.import_directory(files, file_name, total_size)
                     .await
                     .map_err(UploadError::Daemon)
             }
-        }
-    }
-
-    async fn gc_retained_tags(&self) {
-        let now = Instant::now();
-        let expired: Vec<String> = {
-            let mut guard = self.inner.retained_tags.lock();
-            let mut keep = Vec::new();
-            let mut expired = Vec::new();
-            for (tag, until) in guard.drain(..) {
-                if until <= now {
-                    expired.push(tag);
-                } else {
-                    keep.push((tag, until));
-                }
-            }
-            *guard = keep;
-            expired
-        };
-        for tag in expired {
-            let _ = self.inner.store.tags().delete(tag.as_bytes()).await;
         }
     }
 
@@ -1464,17 +1440,13 @@ impl SendManager {
             conn.close(1u32.into(), b"not_member");
             return;
         }
-        if let Err(e) = self.inner.blobs.accept(conn).await {
-            tracing::debug!(?e, "blobs accept ended");
-        }
+        self.serve(conn, EventSender::DEFAULT).await;
     }
 
     /// Direct-mode docs bootstrap: blobs must sync before ACL/AuthCache exist.
     /// Content is still encrypted with the per-network content key.
     pub async fn handle_blobs_connection_bootstrap(&self, conn: Connection) {
-        if let Err(e) = self.inner.blobs.accept(conn).await {
-            tracing::debug!(?e, "blobs accept ended");
-        }
+        self.serve(conn, EventSender::DEFAULT).await;
     }
 }
 
@@ -1484,8 +1456,7 @@ fn is_collection(offer: &TransferOffer) -> bool {
 }
 
 struct ImportedBlob {
-    hash: Hash,
-    format: SendBlobFormat,
+    content: Held,
     file_name: String,
     size: u64,
     is_directory: bool,
@@ -1494,8 +1465,8 @@ struct ImportedBlob {
 async fn collect_dir(
     root: &Path,
     dir: &Path,
-    store: &FsStore,
-    collection: &mut Collection,
+    content: &TransferContent,
+    files: &mut Vec<(String, Held)>,
     total_size: &mut u64,
     content_key: Option<&str>,
 ) -> anyhow::Result<()> {
@@ -1507,8 +1478,8 @@ async fn collect_dir(
             Box::pin(collect_dir(
                 root,
                 &path,
-                store,
-                collection,
+                content,
+                files,
                 total_size,
                 content_key,
             ))
@@ -1517,8 +1488,8 @@ async fn collect_dir(
             let rel = slash_separated(path.strip_prefix(root).unwrap_or(&path));
             let meta = entry.metadata().await?;
             *total_size += meta.len();
-            let hash = add_file(store, &path, content_key, &std::env::temp_dir()).await?;
-            collection.push(rel, hash);
+            let file = add_file(content, &path, content_key, &std::env::temp_dir()).await?;
+            files.push((rel, file));
         }
     }
     Ok(())
@@ -1527,24 +1498,21 @@ async fn collect_dir(
 /// Adds a file to the store, encrypted if there is a key. The encrypted copy is
 /// kept in `scratch` meanwhile.
 async fn add_file(
-    store: &FsStore,
+    content: &TransferContent,
     path: &Path,
     content_key: Option<&str>,
     scratch: &Path,
-) -> anyhow::Result<Hash> {
-    let added = if let Some(key) = content_key {
-        let plain = tokio::fs::read(path).await?;
-        let enc = crate::direct::grants::encrypt_content(key, &plain)?;
-        let tmp = scratch.join(format!("tunnet-send-{}", Uuid::new_v4()));
-        tokio::fs::write(&tmp, &enc).await?;
-        let added = store.add_path(&tmp).await;
-        let _ = tokio::fs::remove_file(&tmp).await;
-        added
-    } else {
-        store.add_path(path).await
+) -> anyhow::Result<Held> {
+    let Some(key) = content_key else {
+        return content.import(path).await;
     };
-    let tag = added.map_err(|e| anyhow::anyhow!("add {}: {e}", path.display()))?;
-    Ok(tag.hash)
+    let plain = tokio::fs::read(path).await?;
+    let enc = crate::direct::grants::encrypt_content(key, &plain)?;
+    let tmp = scratch.join(format!("tunnet-send-{}", Uuid::new_v4()));
+    tokio::fs::write(&tmp, &enc).await?;
+    let added = content.import(&tmp).await;
+    let _ = tokio::fs::remove_file(&tmp).await;
+    added
 }
 
 /// Joins the components of a relative path with `/`, whatever separator the

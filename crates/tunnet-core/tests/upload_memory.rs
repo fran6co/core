@@ -100,7 +100,7 @@ async fn an_uploaded_directory_is_not_held_in_memory() {
         network: "test".into(),
     };
     let send = SendManager::open(
-        paths.blobs_dir(),
+        paths.transfers_dir(),
         ConnPool::new(endpoint, SEND_ALPN),
         routes.clone(),
         AclEngine::new(identity, routes, PolicyBundle::default()),

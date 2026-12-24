@@ -63,15 +63,15 @@ impl IncomingSpace {
     pub(super) fn new(node: &SendInner, inbox: &Path, offered: u64) -> Self {
         // It may not have been created yet.
         let inbox = inbox.ancestors().find(|dir| dir.exists());
-        let inbox = inbox.unwrap_or(&node.blobs_dir).to_path_buf();
-        let inbox_disk = if is_one_disk(&node.blobs_dir, &inbox) {
+        let inbox = inbox.unwrap_or(&node.store_dir).to_path_buf();
+        let inbox_disk = if is_one_disk(&node.store_dir, &inbox) {
             &node.disk
         } else {
             &node.inbox_disk
         };
         Self {
             look: *node.disk_space.lock(),
-            store: node.blobs_dir.clone(),
+            store: node.store_dir.clone(),
             store_disk: node.disk.clone(),
             inbox,
             inbox_disk: inbox_disk.clone(),
