@@ -949,6 +949,10 @@ impl OpenedParts {
         if let Some(blobs) = self.blobs {
             blobs.shutdown().await.ok();
         }
+        #[cfg(feature = "send")]
+        if let Some(send) = self.send {
+            send.shutdown().await;
+        }
         if let Some(endpoint) = self.endpoint {
             endpoint.close().await;
         }
