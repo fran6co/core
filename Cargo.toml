@@ -17,7 +17,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.10.5"
+version = "0.11.0"
 edition = "2024"
 rust-version = "1.97"
 license = "MPL-2.0"
@@ -154,12 +154,12 @@ napi-derive = "3"
 napi-build = "2"
 
 # Local
-tunnet-common = { version = "0.10.5", path = "crates/tunnet-common", default-features = false }
-tunnet-client = { version = "0.10.5", path = "crates/tunnet-client", default-features = false }
-tunnet-service = { version = "0.10.5", path = "crates/tunnet-service" }
-tunnet-update = { version = "0.10.5", path = "crates/tunnet-update" }
-tunnet-posture = { version = "0.10.5", path = "crates/tunnet-posture" }
-tunnet-policy-engine = { version = "0.10.5", path = "crates/tunnet-policy-engine" }
+tunnet-common = { version = "0.11.0", path = "crates/tunnet-common", default-features = false }
+tunnet-client = { version = "0.11.0", path = "crates/tunnet-client", default-features = false }
+tunnet-service = { version = "0.11.0", path = "crates/tunnet-service" }
+tunnet-update = { version = "0.11.0", path = "crates/tunnet-update" }
+tunnet-posture = { version = "0.11.0", path = "crates/tunnet-posture" }
+tunnet-policy-engine = { version = "0.11.0", path = "crates/tunnet-policy-engine" }
 yaml_serde = "0.10.7"
 hcl-rs = "0.19"
 
