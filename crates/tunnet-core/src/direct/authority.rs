@@ -25,11 +25,13 @@ use crate::state::StatePaths;
 
 /// Finds a pending peer by endpoint id, or by hostname when exactly one pending
 /// peer has it: hostnames are chosen by the joining device and need not be
-/// unique.
+/// unique. One can even be the endpoint id of someone else.
 fn pending_index(pending: &[PendingJoin], key: &str) -> anyhow::Result<usize> {
     if let Some(idx) = pending.iter().position(|p| p.endpoint_id == key) {
         return Ok(idx);
     }
+    let is_id = key.parse::<iroh::EndpointId>().is_ok();
+    anyhow::ensure!(!is_id, "pending peer not found");
     let mut named = pending
         .iter()
         .enumerate()
