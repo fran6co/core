@@ -10,6 +10,7 @@ use std::time::Duration;
 use anyhow::Context;
 use clap::Parser;
 use tokio_util::sync::CancellationToken;
+use tunnet_common::installation::Installation;
 use tunnet_core::StatePaths;
 use windows_service::define_windows_service;
 use windows_service::service::{
@@ -135,7 +136,7 @@ fn run_service() -> anyhow::Result<()> {
     });
 
     if let Err(ref e) = exit {
-        let _ = append_service_log(&StatePaths::system_dir(), &format!("FATAL: {e:#}"));
+        log(&format!("FATAL: {e:#}"));
     }
 
     let win32_exit = if exit.is_ok() { 0 } else { 1 };
@@ -162,6 +163,24 @@ async fn run_agent_service(
     // Do not pass `--service` here: main already routed us into the SCM path.
     // Parsing only daemon options avoids clap aborting before Local API binds.
     let cli = DaemonCli::parse_from(std::env::args().filter(|a| a != "--service"));
+    if correct_service(&cli)? {
+        log(
+            "An older program, such as a desktop app, had the service run a copy of Tunnet in \
+             another directory. The service starts again from its own directory now. If you \
+             chose a state directory, set it again with `tunnet service install`",
+        );
+        // Whoever starts the service looks ten times a second whether it runs, and
+        // then waits until it answers. The app would start it from the copy again
+        // and again if it only saw it end.
+        let _ = on_ready.send(());
+        let seen = tokio::time::sleep(Duration::from_secs(1));
+        if shutdown.run_until_cancelled(seen).await.is_none() {
+            return Ok(());
+        }
+        // Windows starts a service again if it ends without saying so, and then
+        // runs the program that it is registered with by now.
+        std::process::exit(1);
+    }
     // Own the log worker guard past daemon shutdown so the error below flushes.
     let _log_guard = crate::daemon::prepare(&cli)?;
 
@@ -174,9 +193,26 @@ async fn run_agent_service(
     .await;
     if let Err(ref e) = result {
         tracing::error!(error = %e, "agent service exiting with error");
-        let _ = append_service_log(&StatePaths::system_dir(), &format!("FATAL: {e:#}"));
+        log(&format!("FATAL: {e:#}"));
     }
     result
+}
+
+/// Whether the service has to start again, because it ran a copy of the installed
+/// program.
+fn correct_service(cli: &DaemonCli) -> anyhow::Result<bool> {
+    let paths = StatePaths::resolve(cli.state_dir.as_deref());
+    let service = tunnet_service::InstalledService::new(paths.root());
+    let running = std::env::current_exe()?;
+    Installation::system().correct_service(&service, paths.root(), &running)
+}
+
+/// Writes to the log of the service, or to that of an earlier version if this one
+/// has no state directory yet.
+fn log(line: &str) {
+    let Installation { old_dir, .. } = Installation::system();
+    let _ = append_service_log(&StatePaths::system_dir(), line)
+        .or_else(|_| append_service_log(&old_dir, line));
 }
 
 /// Writes to the log in `dir` without the logger, which may not have started.

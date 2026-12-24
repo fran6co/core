@@ -263,20 +263,68 @@ impl Installation {
             && is_trusted)
     }
 
-    /// Whether the service, whose program is `running`, was registered with another
-    /// one instead and has to start again.
+    /// Makes the service run the installed program if it runs `running`, a copy in
+    /// the old directory. The desktop app 0.2.1 makes and registers one when it
+    /// starts the service. Returns whether that was so, and the service has to start
+    /// again.
+    ///
+    /// Fails for any other program: this version serves from its own directory only.
     pub fn correct_service(
         &self,
-        _service: &dyn Service,
-        _state_dir: &Path,
-        _running: &Path,
+        service: &dyn Service,
+        state_dir: &Path,
+        running: &Path,
     ) -> Result<bool> {
-        Ok(false)
+        if is_same_place(running, &self.daemon()) {
+            return Ok(false);
+        }
+        let registered = service.program()?;
+        let is_copy = registered.is_some_and(|program| is_same_place(&program, running))
+            && runs_from(running, &self.old_dir)
+            && self.daemon().is_file();
+        let has_earlier_networks = self.earlier_version(service, state_dir)?.is_some()
+            && (has_state(&self.old_dir) || self.can_go_back());
+        ensure!(is_copy && !has_earlier_networks, self.how_to_serve(running));
+        self.note_copy(running)?;
+        service.use_program(&self.daemon())?;
+        Ok(true)
+    }
+
+    /// Lets [`Self::finish`] delete the program `copy` and what is not needed next to
+    /// it. Nobody knows whose the rest is, so it stays.
+    fn note_copy(&self, copy: &Path) -> Result<()> {
+        let state_dir = self.state_dir();
+        require_closed(&state_dir)?;
+        let note = state_dir.join(LEFT_BEHIND);
+        if note.try_exists()? {
+            return Ok(());
+        }
+        let names = names_in(old_root(copy))?.into_iter().map(PathBuf::from);
+        let left_behind = MovedFrom {
+            program: copy.into(),
+            not_used: names
+                .filter(|name| !stays_behind(name))
+                .map(|name| name_of(&name))
+                .collect(),
+        };
+        step()?;
+        crate::persistence::atomic_write(note, serde_json::to_vec(&left_behind)?)?;
+        Ok(())
     }
 
     /// What to tell a person whose service does not run the installed program.
-    pub fn runs_elsewhere(&self, _service: &dyn Service) -> Option<String> {
-        None
+    pub fn runs_elsewhere(&self, service: &dyn Service) -> Option<String> {
+        let program = service.program().ok()??;
+        (!is_same_place(&program, &self.daemon())).then(|| self.how_to_serve(&program))
+    }
+
+    fn how_to_serve(&self, program: &Path) -> String {
+        format!(
+            "The service runs {}, but this version serves only from {}. Run `tunnet service \
+             install` as an administrator, which also keeps the networks of an earlier version",
+            shown(program),
+            shown(&self.programs())
+        )
     }
 
     /// Whether the earlier version can still run in place of this one.
@@ -688,12 +736,12 @@ fn old_root(program: &Path) -> &Path {
 
 /// Whether an earlier version had this program in the state directory `dir`.
 pub fn runs_from(program: &Path, dir: &Path) -> bool {
-    is_same_dir(old_root(program), dir)
+    is_same_place(old_root(program), dir)
 }
 
-/// Whether two paths lead to the same directory. `%ProgramData%\tunnet` can be a
-/// link that an administrator made.
-fn is_same_dir(a: &Path, b: &Path) -> bool {
+/// Whether two paths lead to the same file or directory. `%ProgramData%\tunnet` can
+/// be a link that an administrator made.
+fn is_same_place(a: &Path, b: &Path) -> bool {
     match (a.canonicalize(), b.canonicalize()) {
         (Ok(a), Ok(b)) => a == b,
         _ => is_same_name(a, b),

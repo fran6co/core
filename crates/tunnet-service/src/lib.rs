@@ -191,6 +191,13 @@ pub fn state_not_taken_over() -> Option<String> {
     installation.state_not_taken_over(&InstalledService::new(&installation.state_dir()))
 }
 
+/// What to tell a person whose service does not run the installed program.
+#[cfg(windows)]
+pub fn runs_elsewhere() -> Option<String> {
+    let installation = tunnet_common::installation::Installation::system();
+    installation.runs_elsewhere(&InstalledService::new(&installation.state_dir()))
+}
+
 pub fn uninstall() -> anyhow::Result<()> {
     #[cfg(windows)]
     win_service::ensure_elevated()?;
