@@ -19,7 +19,7 @@ use iroh_blobs::{BlobFormat, Hash, HashAndFormat};
 use parking_lot::Mutex;
 use tokio::sync::{Notify, RwLock, RwLockWriteGuard};
 
-use super::{MAX_NAMES_BYTES, ReceiveError};
+use super::{MAX_NAMES_BYTES, MOST_CREATED, ReceiveError, count_created};
 use crate::blob_store::{CollectedStore, MAX_LIST_BYTES, PIN_PREFIX};
 
 /// How long what a failed download has brought stays, for another try.
@@ -33,10 +33,8 @@ const PAUSE_CHECK_INTERVAL: Duration = Duration::from_secs(1);
 /// How long imports that overlap can put off a deletion, besides the last one.
 const LONGEST_WAIT: Duration = Duration::from_secs(60);
 
-/// How long the lists of all unfinished directories may be together. Each
-/// deletion holds them in memory.
-const MAX_LISTS_BYTES: u64 = 2 * MAX_LIST_BYTES;
-/// A list up to this length, about a thousand files, does not count.
+/// Each peer has at most one unfinished directory with a longer list than this,
+/// about a thousand files. A deletion reads all of them, one after the other.
 const SHORT_LIST_BYTES: u64 = 32 * 1024;
 
 const PARTIAL_PREFIX: &str = "partial-";
@@ -49,24 +47,29 @@ pub(super) struct TransferContent {
     pub(super) taking: RwLock<()>,
     released: Arc<Notify>,
     offered: Mutex<HashMap<HashAndFormat, Weak<Held>>>,
-    /// The downloads with a tag that outlasts a crash.
-    unfinished: Mutex<HashMap<HashAndFormat, Unfinished>>,
+    /// What each peer has begun to bring. Each has a tag that outlasts a crash.
+    unfinished: Mutex<HashMap<Brought, Unfinished>>,
+    /// While a deletion runs, tags for the files that arrive. It may have looked
+    /// at the store before.
+    pub(super) arrived_meanwhile: Mutex<Option<Vec<TempTag>>>,
     /// [`RETENTION`], except in tests.
     pub(super) retention: Mutex<Duration>,
 }
 
-#[derive(Default)]
+/// Content and who brings it. Several peers may bring the same.
+type Brought = (EndpointId, HashAndFormat);
+
 struct Unfinished {
-    /// When to give up on what a failed download has brought. `None` while the
-    /// download runs.
-    until: Option<Instant>,
-    /// How long the list is, if it is a directory.
-    list_bytes: u64,
+    /// How many downloads run.
+    running: usize,
+    /// When to give up on what was brought, once none runs.
+    until: Instant,
+    has_long_list: bool,
 }
 
 impl Unfinished {
     fn has_expired(&self) -> bool {
-        self.until.is_some_and(|until| until <= Instant::now())
+        self.running == 0 && self.until <= Instant::now()
     }
 }
 
@@ -98,14 +101,22 @@ impl TransferContent {
         let mut unfinished = HashMap::new();
         let mut tags = store.store().tags().list_prefix(PARTIAL_PREFIX).await?;
         while let Some(tag) = tags.next().await {
-            let content = tag?.hash_and_format();
-            unfinished.insert(
-                content,
-                Unfinished {
-                    until: Some(Instant::now() + RETENTION),
-                    list_bytes: 0,
-                },
-            );
+            let tag = tag?;
+            let content = tag.hash_and_format();
+            let name = String::from_utf8_lossy(tag.name.as_ref());
+            let from = name.strip_prefix(PARTIAL_PREFIX);
+            let from = from.and_then(|name| name.split('-').next()?.parse().ok());
+            let Some(from) = from else {
+                // It would stay for good.
+                store.store().tags().delete(&tag.name).await?;
+                continue;
+            };
+            let begun = Unfinished {
+                running: 0,
+                until: Instant::now() + RETENTION,
+                has_long_list: content.format.is_hash_seq(),
+            };
+            unfinished.insert((from, content), begun);
         }
         let released = Arc::new(Notify::new());
         // For what was in use when the node last stopped.
@@ -116,9 +127,9 @@ impl TransferContent {
             released: released.clone(),
             offered: Mutex::default(),
             unfinished: Mutex::new(unfinished),
+            arrived_meanwhile: Mutex::new(None),
             retention: Mutex::new(RETENTION),
         });
-        content.follow_what_fits().await?;
         tokio::spawn(delete_what_is_released(Arc::downgrade(&content), released));
         Ok(content)
     }
@@ -151,10 +162,9 @@ impl TransferContent {
         &self,
         files: Vec<(String, Held)>,
     ) -> anyhow::Result<Held> {
-        let names: usize = files.iter().map(|(name, _)| name.len()).sum();
-        // The names take a place in the list as well.
-        let list_bytes = (files.len() as u64 + 1) * size_of::<Hash>() as u64;
-        if list_bytes > MAX_LIST_BYTES || names as u64 > MAX_NAMES_BYTES {
+        let names = files.iter().map(|(name, _)| name.as_str());
+        let names_bytes: usize = names.clone().map(str::len).sum();
+        if names_bytes as u64 > MAX_NAMES_BYTES || count_created(names) > MOST_CREATED {
             return Err(ReceiveError::TooManyFiles.into());
         }
         let list: Collection = files
@@ -189,25 +199,35 @@ impl TransferContent {
             .collect()
     }
 
-    /// Takes content into use that is about to arrive, or is here already.
+    /// Takes content into use that `from` is about to bring, or that is here
+    /// already.
     pub(super) async fn download(
         self: &Arc<Self>,
-        _from: EndpointId,
+        from: EndpointId,
         content: HashAndFormat,
     ) -> anyhow::Result<Download> {
-        let held = {
-            let _taking = self.taking.read().await;
-            self.held(self.store().tags().temp_tag(content).await?)
+        let _taking = self.taking.read().await;
+        let held = self.held(self.store().tags().temp_tag(content).await?);
+        let brought = (from, content);
+        {
+            let mut unfinished = self.unfinished.lock();
+            let begun = unfinished.entry(brought).or_insert(Unfinished {
+                running: 0,
+                until: Instant::now(),
+                has_long_list: false,
+            });
+            begun.running += 1;
+        }
+        let download = Download {
+            all: self.clone(),
+            brought,
+            keep: Some(*self.retention.lock()),
+            held,
         };
         // Outlasts a crash.
-        let tag = tag_name(PARTIAL_PREFIX, content);
+        let tag = partial_tag(brought);
         self.store().tags().set(tag, content).await?;
-        self.unfinished.lock().entry(content).or_default().until = None;
-        Ok(Download {
-            keep: Some(*self.retention.lock()),
-            all: self.clone(),
-            held,
-        })
+        Ok(download)
     }
 
     /// How much of some content is here, or a little more.
@@ -216,72 +236,62 @@ impl TransferContent {
     }
 
     /// Notes how long the list of a directory is, before it arrives or is read.
-    /// Fails if there is no room for it beside the other unfinished ones. What
-    /// failed downloads have brought gives way.
+    /// A long one takes the place of what the same peer failed to bring before,
+    /// and is refused while the peer still brings another one. No peer has any
+    /// effect on what others bring.
     pub(super) fn take_list(
         &self,
-        _from: EndpointId,
+        from: EndpointId,
         directory: HashAndFormat,
         list_bytes: u64,
     ) -> Result<(), ReceiveError> {
         if list_bytes > MAX_LIST_BYTES {
             return Err(ReceiveError::TooManyFiles);
         }
-        let mut unfinished = self.unfinished.lock();
-        unfinished.entry(directory).or_default().list_bytes = 0;
         if list_bytes <= SHORT_LIST_BYTES {
             return Ok(());
         }
-        let has_room = |unfinished: &HashMap<_, Unfinished>| {
-            let others: u64 = unfinished.values().map(|other| other.list_bytes).sum();
-            others + list_bytes <= MAX_LISTS_BYTES
-        };
-        if !has_room(&unfinished) {
-            for failed in unfinished.values_mut().filter(|one| one.until.is_some()) {
-                *failed = Unfinished {
-                    until: Some(Instant::now()),
-                    list_bytes: 0,
-                };
+        let mut unfinished = self.unfinished.lock();
+        let own = unfinished.iter_mut().filter(|((by, _), _)| *by == from);
+        let mut failed = Vec::new();
+        for ((_, content), begun) in own {
+            if !begun.has_long_list {
+                continue;
+            }
+            let itself = usize::from(*content == directory);
+            if begun.running > itself {
+                return Err(ReceiveError::Busy);
+            }
+            if begun.running == 0 {
+                failed.push(begun);
             }
         }
-        if !has_room(&unfinished) {
-            return Err(ReceiveError::Crowded);
+        let soon = Instant::now() + SETTLE_TIME.min(*self.retention.lock());
+        for begun in failed {
+            begun.until = begun.until.min(soon);
         }
-        unfinished.entry(directory).or_default().list_bytes = list_bytes;
+        if let Some(begun) = unfinished.get_mut(&(from, directory)) {
+            begun.has_long_list = true;
+        }
         Ok(())
     }
 
-    /// Gives up on the unfinished directories of an earlier run that do not fit
-    /// together. Their lists have not been read yet.
-    async fn follow_what_fits(&self) -> anyhow::Result<()> {
-        let contents: Vec<_> = self.unfinished.lock().keys().copied().collect();
-        let mut listed = 0;
-        for content in contents {
-            if !content.format.is_hash_seq() {
-                continue;
-            }
-            let list_bytes = self.stored_bytes(content.hash).await?;
-            let mut unfinished = self.unfinished.lock();
-            let entry = unfinished.entry(content).or_default();
-            if listed + list_bytes <= MAX_LISTS_BYTES {
-                listed += list_bytes;
-                entry.list_bytes = list_bytes;
-            } else {
-                entry.until = Some(Instant::now());
-            }
+    /// Keeps a file that has just arrived until no deletion can take it for
+    /// unneeded. `tag` is from before it was stored.
+    pub(super) fn note_arrival(&self, tag: TempTag) {
+        if let Some(tags) = self.arrived_meanwhile.lock().as_mut() {
+            tags.push(tag);
         }
-        Ok(())
     }
 
     async fn drop_expired(&self) -> anyhow::Result<()> {
         let expired: Vec<_> = {
             let mut unfinished = self.unfinished.lock();
             let expired = unfinished.extract_if(|_, one| one.has_expired());
-            expired.map(|(content, _)| content).collect()
+            expired.map(|(brought, _)| brought).collect()
         };
-        for content in expired {
-            let tag = tag_name(PARTIAL_PREFIX, content);
-            self.store().tags().delete(tag).await?;
+        for brought in expired {
+            self.store().tags().delete(partial_tag(brought)).await?;
         }
         Ok(())
     }
@@ -302,10 +312,12 @@ impl TransferContent {
     pub(super) async fn delete_unused(&self) -> anyhow::Result<()> {
         let mut after = None;
         loop {
-            // Each time, because the lists of what has expired are not counted.
-            self.drop_expired().await?;
             let _nobody_takes = self.wait_for_pause().await;
-            after = self.store.delete_unneeded(HashSet::new(), after).await?;
+            self.drop_expired().await?;
+            *self.arrived_meanwhile.lock() = Some(Vec::new());
+            let deleted = self.store.delete_unneeded(HashSet::new(), after).await;
+            *self.arrived_meanwhile.lock() = None;
+            after = deleted?;
             if after.is_none() {
                 return Ok(());
             }
@@ -345,9 +357,11 @@ async fn delete_what_is_released(content: Weak<TransferContent>, released: Arc<N
 /// arrived stays for another try.
 pub(super) struct Download {
     all: Arc<TransferContent>,
-    held: Held,
-    /// `None` once it is finished.
+    brought: Brought,
+    /// How long the content stays after this. `None` if this changes nothing.
     keep: Option<Duration>,
+    // Last, so that it is released after the rest is noted.
+    held: Held,
 }
 
 impl Download {
@@ -360,6 +374,12 @@ impl Download {
         self.keep = self.keep.map(|keep| keep.min(SETTLE_TIME));
     }
 
+    /// The download was refused before anything arrived. What an earlier one has
+    /// brought stays as long as before.
+    pub(super) fn refuse(&mut self) {
+        self.keep = None;
+    }
+
     /// Keeps the content for good.
     pub(super) async fn pin(&self) -> anyhow::Result<()> {
         let content = self.held.content;
@@ -369,24 +389,25 @@ impl Download {
     }
 
     /// The transfer needs its content no more.
-    pub(super) async fn finish(mut self) {
-        self.keep = None;
-        self.all.unfinished.lock().remove(&self.held.content);
-        let tag = tag_name(PARTIAL_PREFIX, self.held.content);
-        if let Err(error) = self.all.store().tags().delete(tag).await {
-            tracing::debug!(%error, "cannot release the content of a transfer");
-        }
+    pub(super) fn finish(mut self) {
+        self.keep = Some(Duration::ZERO);
     }
 }
 
 impl Drop for Download {
     fn drop(&mut self) {
-        if let Some(keep) = self.keep {
-            let mut unfinished = self.all.unfinished.lock();
-            let entry = unfinished.entry(self.held.content).or_default();
-            entry.until = Some(Instant::now() + keep);
+        let mut unfinished = self.all.unfinished.lock();
+        if let Some(begun) = unfinished.get_mut(&self.brought) {
+            begun.running -= 1;
+            if let Some(keep) = self.keep {
+                begun.until = Instant::now() + keep;
+            }
         }
     }
+}
+
+fn partial_tag((from, content): Brought) -> String {
+    tag_name(&format!("{PARTIAL_PREFIX}{from}-"), content)
 }
 
 /// Named after the content, because a peer chooses the id of its transfer and

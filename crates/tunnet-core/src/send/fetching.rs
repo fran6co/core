@@ -22,6 +22,7 @@ use iroh_blobs::hashseq::HashSeq;
 use iroh_blobs::protocol::GetRequest;
 use tokio::sync::mpsc;
 
+use super::content::TransferContent;
 use super::{ReceiveError, Unreadable};
 
 /// The most of a file that is held in memory, one at a time.
@@ -31,15 +32,17 @@ const SMALL_FILE_BYTES: u64 = 16 * 1024;
 /// list of a directory arrives, `take_list` decides on its size. Dropping the
 /// future ends the download.
 pub(super) async fn fetch(
-    store: &Store,
+    content: &TransferContent,
     conn: Connection,
     request: GetRequest,
     progress: mpsc::Sender<u64>,
     take_list: impl FnOnce(u64) -> Result<(), ReceiveError>,
 ) -> anyhow::Result<()> {
+    let store = content.store();
     let root = request.hash;
     let is_directory = !request.ranges.is_blob();
     let mut fetch = Fetch {
+        all: content,
         store,
         progress,
         arrived: 0,
@@ -82,6 +85,7 @@ pub(super) async fn fetch(
 }
 
 struct Fetch<'a> {
+    all: &'a TransferContent,
     store: &'a Store,
     progress: mpsc::Sender<u64>,
     arrived: u64,
@@ -99,6 +103,7 @@ impl Fetch<'_> {
         let is_whole = header.ranges().is_all();
         let (mut content, size) = header.next().await?;
         check(size)?;
+        let arriving = self.store.tags().temp_tag(hash).await?;
         if is_whole && size <= SMALL_FILE_BYTES {
             // The library checks each piece against the hash and `size`.
             let (end, file) = content.concatenate_into_vec().await?;
@@ -106,6 +111,7 @@ impl Fetch<'_> {
             self.progress.send(self.arrived).await?;
             let added = self.store.add_bytes(file).temp_tag().await?;
             ensure!(added.hash() == hash, "the peer sent another file");
+            self.all.note_arrival(arriving);
             return Ok(end);
         }
         let size = NonZeroU64::new(size).filter(|_| hash != Hash::EMPTY);
@@ -130,6 +136,7 @@ impl Fetch<'_> {
         let stored = async { anyhow::Ok(import.rx.await??) };
         // First, because its error is the cause if both fail.
         let ((), end) = tokio::try_join!(stored, received)?;
+        self.all.note_arrival(arriving);
         Ok(end)
     }
 }

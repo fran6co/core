@@ -68,6 +68,9 @@ pub use tasks::TransferTasks;
 use upload::StagedUpload;
 pub use upload::{UploadArea, UploadError};
 
+/// The most files and directories that a transfer creates: as many files as the
+/// longest list has.
+const MOST_CREATED: usize = MAX_LIST_BYTES as usize / size_of::<Hash>() - 1;
 /// The most that the names of the files in a directory may take: a million paths
 /// of about 130 bytes.
 const MAX_NAMES_BYTES: u64 = 128 * 1024 * 1024;
@@ -94,8 +97,8 @@ enum ReceiveError {
     MoreThanOffered,
     #[error("the directory has too many files, or too long names")]
     TooManyFiles,
-    #[error("too many files in directories that are arriving; try again later")]
-    Crowded,
+    #[error("another large directory of this sender is still arriving; try again later")]
+    Busy,
     #[error("not enough free disk space for the transfer")]
     DiskFull,
     #[error("the download stalled: no new data arrived for too long")]
@@ -133,12 +136,11 @@ impl ReceiveError {
     /// Whether another try may go on with what has arrived.
     fn leaves_hope(&self) -> bool {
         match self {
-            Self::InvalidHash
-            | Self::MoreThanOffered
-            | Self::TooManyFiles
-            | Self::Crowded
-            | Self::DiskFull => false,
+            Self::InvalidHash | Self::MoreThanOffered | Self::TooManyFiles | Self::DiskFull => {
+                false
+            }
             Self::Answer(_)
+            | Self::Busy
             | Self::Download(_)
             | Self::Stalled
             | Self::UnsafeName { .. }
@@ -992,7 +994,7 @@ impl SendManager {
                 self.emit_local(LocalEvent::TransferCompleted {
                     id: transfer_id.clone(),
                 });
-                download.finish().await;
+                download.finish();
                 let done = TransferDone {
                     transfer_id,
                     status: "completed".into(),
@@ -1065,7 +1067,9 @@ impl SendManager {
             Err(error) => {
                 if error.is_damage() {
                     // Another try has to download it again.
-                    download.finish().await;
+                    download.finish();
+                } else if matches!(error, ReceiveError::Busy) {
+                    download.refuse();
                 } else if !error.leaves_hope() {
                     download.give_up();
                 }
@@ -1135,7 +1139,7 @@ impl SendManager {
             .map_err(ReceiveError::Download)?;
 
         let (progress, mut arrived) = mpsc::channel(32);
-        let store = self.inner.store.as_ref();
+        let store = &self.inner.content;
         let mut fetching = std::pin::pin!(fetch(store, conn, local.missing(), progress, take_list));
         let mut fetched = None;
         let mut deadline = tokio::time::Instant::now() + stall_limit;
@@ -1208,6 +1212,9 @@ impl SendManager {
             for (name, _) in collection.iter() {
                 ensure_safe_name(name)?;
             }
+            if count_created(collection.iter().map(|(name, _)| name.as_str())) > MOST_CREATED {
+                return Err(ReceiveError::TooManyFiles);
+            }
             let inbox = self.prepare_inbox()?;
             self.save_collection(&collection, &inbox, &safe_name)
                 .await
@@ -1234,7 +1241,7 @@ impl SendManager {
             return Err(ReceiveError::TooManyFiles);
         }
         let names = store.get_bytes(names).await.map_err(unreadable)?;
-        if count_names(&names) > MAX_LIST_BYTES / size_of::<Hash>() as u64 {
+        if count_names(&names) > MOST_CREATED as u64 {
             return Err(ReceiveError::TooManyFiles);
         }
         Ok(())
@@ -1531,6 +1538,9 @@ async fn collect_dir(
             .await?;
         } else if ft.is_file() {
             let rel = slash_separated(path.strip_prefix(root).unwrap_or(&path));
+            if files.len() == MOST_CREATED {
+                bail!(ReceiveError::TooManyFiles);
+            }
             let meta = entry.metadata().await?;
             *total_size += meta.len();
             let file = add_file(content, &path, content_key, &std::env::temp_dir()).await?;
@@ -1582,6 +1592,27 @@ fn ensure_safe_name(name: &str) -> Result<(), ReceiveError> {
         name: shortened(name),
         reason,
     })
+}
+
+/// How many files and directories a directory with files of these names consists
+/// of. Stops counting above [`MOST_CREATED`].
+fn count_created<'a>(names: impl Iterator<Item = &'a str>) -> usize {
+    // Each by its name and the number of the one it is in.
+    let mut directories: HashMap<(usize, &str), usize> = HashMap::new();
+    let mut files = 0;
+    for name in names {
+        files += 1;
+        let mut within = 0;
+        let (parents, _) = name.rsplit_once('/').unwrap_or_default();
+        for directory in parents.split_terminator('/') {
+            let number = directories.len() + 1;
+            within = *directories.entry((within, directory)).or_insert(number);
+            if files + directories.len() > MOST_CREATED {
+                return files + directories.len();
+            }
+        }
+    }
+    files + directories.len()
 }
 
 /// How many names the names of a directory say they are: seven bits in each byte

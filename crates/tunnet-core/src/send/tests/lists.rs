@@ -204,10 +204,9 @@ async fn a_peer_brings_one_large_directory_at_a_time() {
     assert!(alice.keeps(first).await);
 
     // Its own next one takes the place.
-    let running = alice.bring(second, LONGEST).await.unwrap();
+    *alice.content.retention.lock() = Duration::ZERO;
+    let _running = alice.bring(second, LONGEST).await.unwrap();
     assert!(!alice.keeps(first).await);
-    drop(running);
-    assert!(alice.keeps(second).await);
 }
 
 /// Directories take a place on the disk too, and one byte of a name can make one.

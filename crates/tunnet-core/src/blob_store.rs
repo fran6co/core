@@ -4,7 +4,7 @@
 //! The loop is made to wait here for a [`Run`], so that the owner of the store
 //! decides when something is deleted, and what.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::io::ErrorKind;
 use std::path::Path;
 use std::sync::Arc;
@@ -13,7 +13,6 @@ use std::time::{Duration, Instant};
 
 use anyhow::Context;
 use futures_util::StreamExt;
-use iroh_blobs::api::Tag;
 use iroh_blobs::api::blobs::BlobStatus;
 use iroh_blobs::hashseq::HashSeq;
 use iroh_blobs::store::fs::FsStore;
@@ -72,22 +71,14 @@ struct Plan {
 }
 
 impl Plan {
-    /// Everything else that is in the store by now, and what has come into use
-    /// since the plan was made.
+    /// What the run must not delete. The library looks at no list that it is told
+    /// to keep, so its own look at the tags adds only what came after this one.
     async fn kept(&self, contents: &Contents) -> anyhow::Result<HashSet<Hash>> {
-        // Before the tags: every list among it has its tag already.
+        let mut unneeded = self.unneeded.clone();
+        let mut kept = contents.spare_tagged(&mut unneeded).await?;
+        // Last, because reading the lists takes time and more may arrive.
         let stored = contents.store.list().hashes().await?;
-        let Tagged {
-            content, arriving, ..
-        } = contents.tagged().await?;
-        let mut kept = content;
-        kept.extend(
-            stored
-                .into_iter()
-                .filter(|hash| !self.unneeded.contains(hash)),
-        );
-        // The loop skips the files of a list that it is told to keep.
-        kept.retain(|hash| !arriving.contains(hash));
+        kept.extend(stored.into_iter().filter(|hash| !unneeded.contains(hash)));
         Ok(kept)
     }
 }
@@ -158,31 +149,21 @@ impl CollectedStore {
     /// Returns `None` if there is nothing to delete.
     async fn plan(
         &self,
-        mut needed: HashSet<Hash>,
+        needed: HashSet<Hash>,
         after: Option<Hash>,
     ) -> anyhow::Result<Option<Plan>> {
-        let mut tagged = self.contents.tagged().await?;
-        if !tagged.too_long.is_empty() {
-            for tag in tagged.too_long {
-                tracing::warn!(%tag, "deleting a directory with too many files");
-                self.store().tags().delete(tag).await?;
-            }
-            tagged = self.contents.tagged().await?;
-        }
-        let Tagged {
-            content, arriving, ..
-        } = tagged;
-        needed.extend(content);
+        self.untag_too_long_lists().await?;
         let started = Instant::now();
-        let mut unneeded = self.store().list().hashes().await?;
+        let mut unneeded: HashSet<Hash> = self.store().list().hashes().await?.into_iter().collect();
         let listing = started.elapsed();
-        unneeded.retain(|hash| !needed.contains(hash) && !arriving.contains(hash));
         // The library may keep some of it, so a run does not begin there again.
-        unneeded.retain(|hash| Some(*hash) > after);
-        unneeded.sort_unstable();
+        unneeded.retain(|hash| Some(*hash) > after && !needed.contains(hash));
+        self.contents.spare_tagged(&mut unneeded).await?;
         if unneeded.is_empty() {
             return Ok(None);
         }
+        let mut unneeded: Vec<Hash> = unneeded.into_iter().collect();
+        unneeded.sort_unstable();
         let batch = self.batch.load(Ordering::Relaxed);
         let is_all = unneeded.len() <= batch;
         unneeded.truncate(batch);
@@ -192,6 +173,19 @@ impl CollectedStore {
             listing,
             next,
         }))
+    }
+
+    /// No peer can send such a list any more, but an earlier version took it.
+    async fn untag_too_long_lists(&self) -> anyhow::Result<()> {
+        let mut tags = self.store().tags().list_hash_seq().await?;
+        while let Some(tag) = tags.next().await {
+            let tag = tag?;
+            if self.contents.stored_bytes(tag.hash).await? > MAX_LIST_BYTES {
+                tracing::warn!(tag = %tag.name, "deleting a directory with too many files");
+                self.store().tags().delete(tag.name).await?;
+            }
+        }
+        Ok(())
     }
 
     async fn run(&self, plan: Plan) -> anyhow::Result<()> {
@@ -306,19 +300,6 @@ async fn end_loop() -> ProtectOutcome {
     std::future::pending().await
 }
 
-/// What tags keep.
-#[derive(Default)]
-struct Tagged {
-    content: HashSet<Hash>,
-    /// Lists of directories that are not complete yet, so their files are not
-    /// known. The loop looks at their tags again when it begins, and keeps by
-    /// itself what arrives after that.
-    arriving: HashSet<Hash>,
-    /// The lasting tags of directories whose list is above [`MAX_LIST_BYTES`].
-    /// `content` has the list as well, so that the loop does not read it.
-    too_long: Vec<Tag>,
-}
-
 /// A store, and where it keeps its files.
 #[derive(Clone)]
 struct Contents {
@@ -329,33 +310,32 @@ struct Contents {
 }
 
 impl Contents {
-    /// The library follows tags too, but goes on without the files of a directory
-    /// whenever it cannot read the list.
-    async fn tagged(&self) -> anyhow::Result<Tagged> {
-        let mut roots: HashMap<HashAndFormat, Vec<Tag>> = HashMap::new();
+    /// Takes from `unneeded` what a tag keeps, the files of directories included,
+    /// and returns all that has a tag itself. Holds one list at a time, so any
+    /// number of directories needs no more memory than the largest.
+    async fn spare_tagged(&self, unneeded: &mut HashSet<Hash>) -> anyhow::Result<HashSet<Hash>> {
+        let mut roots = HashSet::new();
         let mut tags = self.store.tags().list().await?;
         while let Some(tag) = tags.next().await {
-            let tag = tag?;
-            let root = roots.entry(tag.hash_and_format()).or_default();
-            root.push(tag.name);
+            roots.insert(tag?.hash_and_format());
         }
         let mut temporary = self.store.tags().list_temp_tags().await?;
         while let Some(content) = temporary.next().await {
-            roots.entry(content).or_default();
+            roots.insert(content);
         }
-        let mut tagged = Tagged::default();
-        for (HashAndFormat { hash, format }, tags) in roots {
-            let status = self.store.status(hash).await?;
-            if !format.is_hash_seq() {
-                tagged.content.insert(hash);
-            } else if self.stored_bytes(hash).await? > MAX_LIST_BYTES {
-                tagged.content.insert(hash);
-                tagged.too_long.extend(tags);
-            } else if let BlobStatus::Complete { size } = status {
-                tagged.content.insert(hash);
-                tagged.content.extend(self.read_list(hash, size).await?);
-            } else {
-                tagged.arriving.insert(hash);
+        let mut tagged = HashSet::new();
+        for HashAndFormat { hash, format } in roots {
+            tagged.insert(hash);
+            unneeded.remove(&hash);
+            // Without the whole list, none of its files has been asked for.
+            if format.is_hash_seq()
+                && let BlobStatus::Complete { size } = self.store.status(hash).await?
+                && size <= MAX_LIST_BYTES
+            {
+                let files = self.read_list(hash, size).await?;
+                for file in files.into_iter().flatten() {
+                    unneeded.remove(&file);
+                }
             }
         }
         Ok(tagged)
@@ -376,7 +356,7 @@ impl Contents {
 
     /// The files of a directory, or none if its list is damaged: without it, they
     /// are of no use. Fails if the list may be in order.
-    async fn read_list(&self, hash: Hash, size: u64) -> anyhow::Result<Vec<Hash>> {
+    async fn read_list(&self, hash: Hash, size: u64) -> anyhow::Result<Option<HashSeq>> {
         let list = match self.store.get_bytes(hash).await {
             Ok(list) => list,
             Err(error) => {
@@ -388,14 +368,14 @@ impl Contents {
                 };
                 if is_damaged {
                     tracing::warn!(%hash, "the list of a directory is damaged; its files are deleted");
-                    return Ok(Vec::new());
+                    return Ok(None);
                 }
                 let unknown = || format!("read the directory {hash}: {error}");
                 list.with_context(unknown)?.into()
             }
         };
         // A peer may have sent anything as a list.
-        Ok(HashSeq::try_from(list).into_iter().flatten().collect())
+        Ok(HashSeq::new(list))
     }
 }
 
