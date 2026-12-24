@@ -892,6 +892,32 @@ mod tests {
         assert_eq!(inbox.waiting(), waiting);
     }
 
+    /// Before there was a limit, the list could grow above it.
+    #[tokio::test]
+    async fn someone_who_waits_can_ask_again_when_the_list_is_overfull() {
+        let inbox = Inbox::new();
+        let waiting: Vec<_> = std::iter::repeat_with(someone).take(200).collect();
+        let requests = waiting.iter().map(|id| ConnectPending {
+            contact_id: contact_id_from_endpoint(id),
+            endpoint_id: id.to_string(),
+            hostname: "peer".into(),
+            received_at: Timestamp::now(),
+        });
+        change_pending(&inbox.paths, |list| {
+            list.extend(requests);
+            Ok(())
+        })
+        .unwrap();
+        let newcomer = someone();
+
+        assert_eq!(inbox.ask(newcomer, newcomer, "new").await, "denied");
+        assert_eq!(inbox.waiting(), waiting);
+        assert_eq!(inbox.ask(waiting[0], waiting[0], "a").await, "pending");
+
+        let still: HashSet<_> = inbox.waiting().into_iter().collect();
+        assert_eq!(still, waiting.into_iter().collect());
+    }
+
     #[tokio::test]
     async fn a_waiting_request_takes_little_space() {
         let inbox = Inbox::new();
