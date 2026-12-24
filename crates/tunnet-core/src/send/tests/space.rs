@@ -280,6 +280,29 @@ async fn small_files_leave_no_file_behind(#[case] is_directory: bool) {
     assert!(left.is_empty(), "{left:?}");
 }
 
+/// Each side has the list, and the sender only the file that is missing.
+#[tokio::test]
+async fn a_directory_of_small_files_goes_on_with_what_is_there() {
+    let (sender, receiver) = Node::spawn_pair().await;
+    let stores = [&sender, &receiver].map(|node| &node.mgr.inner.store);
+    let mut lists = Vec::new();
+    for (store, here) in stores.into_iter().zip(["2.txt", "1.txt"]) {
+        store.add_bytes(here).await.unwrap();
+        let files = ["1.txt", "2.txt"].map(|name| (name.to_string(), Hash::new(name)));
+        let list = Collection::from_iter(files).store(store).await.unwrap();
+        lists.push(list);
+    }
+    let HashAndFormat { hash, format } = lists[1].hash_and_format();
+    let peer = sender.router.endpoint().id();
+
+    let mgr = &receiver.mgr;
+    let download = mgr.download_from_peer(peer, hash, format, 10, "t").await;
+
+    download.unwrap();
+    let local = stores[1].remote().local(lists[1].hash_and_format()).await;
+    assert!(local.unwrap().is_complete());
+}
+
 /// A power cut can do this to small files, which are not written through.
 #[rstest]
 #[case::cut_short(false)]
