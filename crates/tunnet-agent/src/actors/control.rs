@@ -682,8 +682,8 @@ impl ControlPlaneActor {
                     inbox: inbox_path.map(Into::into),
                     pin_blobs: Some(pin_blobs),
                 };
-                if let Err(error) = node.send.change_config(change) {
-                    tracing::warn!(%error, "SetSendConsent refused: cannot use the inbox");
+                if let Err(error) = node.send.follow_control_plane(change) {
+                    tracing::warn!(%error, "cannot use the inbox of SetSendConsent; a looser consent sent with it is ignored too");
                 }
             }
             ServerMsg::PostureRecheck =>

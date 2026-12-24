@@ -154,6 +154,13 @@ pub struct SendConfig {
     pub pin_blobs: bool,
 }
 
+impl SendConfig {
+    fn set(&mut self, consent: Option<SendConsentMode>, pin_blobs: Option<bool>) {
+        self.consent = consent.unwrap_or(self.consent);
+        self.pin_blobs = pin_blobs.unwrap_or(self.pin_blobs);
+    }
+}
+
 /// New values for some of the send settings. `None` keeps the current one.
 #[derive(Debug, Clone, Default)]
 pub struct SendConfigChange {
@@ -345,16 +352,28 @@ impl SendManager {
             .map(|inbox| self.inner.inbox_policy.choose(inbox))
             .transpose()?;
         let mut config = self.inner.config.lock();
-        if let Some(consent) = change.consent {
-            config.consent = consent;
-        }
+        config.set(change.consent, change.pin_blobs);
         if let Some(inbox) = inbox {
             config.inbox = inbox;
         }
-        if let Some(pin_blobs) = change.pin_blobs {
-            config.pin_blobs = pin_blobs;
-        }
         Ok(())
+    }
+
+    /// Applies a change from the control plane, which never learns of a refusal.
+    ///
+    /// If only the inbox cannot be used, the rest applies all the same. The
+    /// exception is a consent that accepts more: whoever sent it meant those
+    /// files for that inbox, and not for the one in force.
+    pub fn follow_control_plane(&self, change: SendConfigChange) -> Result<(), InboxError> {
+        let SendConfigChange {
+            consent, pin_blobs, ..
+        } = change;
+        self.change_config(change).inspect_err(|_| {
+            let mut config = self.inner.config.lock();
+            if consent.is_none_or(|consent| consent >= config.consent) {
+                config.set(consent, pin_blobs);
+            }
+        })
     }
 
     pub fn set_content_key(&self, key: Option<String>) {

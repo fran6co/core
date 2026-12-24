@@ -773,10 +773,10 @@ pub fn spawn_managed_driver(
                                     inbox: inbox_path.map(Into::into),
                                     pin_blobs: Some(pin_blobs),
                                 };
-                                match mgr.change_config(change) {
+                                match mgr.follow_control_plane(change) {
                                     Ok(()) => tracing::info!(%mode, "SetSendConsent applied"),
                                     Err(error) => {
-                                        tracing::warn!(%error, "SetSendConsent refused: cannot use the inbox");
+                                        tracing::warn!(%error, "cannot use the inbox of SetSendConsent; a looser consent sent with it is ignored too");
                                     }
                                 }
                             }
