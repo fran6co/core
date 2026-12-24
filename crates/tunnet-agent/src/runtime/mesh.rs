@@ -660,6 +660,7 @@ async fn compose_mesh(
         let ssh_deps = crate::ssh::SshServeDeps {
             routes: node.routes.clone(),
             acl: node.acl.clone(),
+            direct_auth: node.direct_auth.clone(),
             sessions: ssh_registry.clone(),
             #[cfg(feature = "local-api")]
             cp_tx: node.serves.client_tx(),

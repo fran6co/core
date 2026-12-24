@@ -59,7 +59,7 @@ async fn a_removal_ends_the_shells_of_one_member_and_of_nobody_else() {
     let members = [alice, bob.clone()];
     let mut ssh = mesh.start_with(&members, &[USER], |_, _| {}).await.unwrap();
     let (alice, _) = mesh.log_in_as(USER, HERE).await;
-    let (_unread, shell) = Shell::run(&alice, &mesh.stubborn("echo more")).await;
+    let (unread, shell) = Shell::run(&alice, &mesh.stubborn("echo more")).await;
     let session = ssh.next_session().await;
     let (bob_client, _) = mesh.log_in_as(USER, elsewhere).await;
     let (bobs_channel, bobs_shell) = Shell::run(&bob_client, &mesh.idle()).await;
@@ -70,6 +70,7 @@ async fn a_removal_ends_the_shells_of_one_member_and_of_nobody_else() {
     shell.ends().await;
     let reason = reason_of_next_end(&mut ssh, &session).await;
     assert!(reason.unwrap().contains("member"));
+    drop(unread);
     gets_no_shell(&alice).await;
     let (_channel, another) = Shell::run(&bob_client, &mesh.idle()).await;
     ssh.next_session().await;
@@ -209,6 +210,7 @@ mod managed {
             let recordings = RecordingStore::open(mesh.dir.path().join("recordings")).unwrap();
             let start = mesh.start_with(members, &[], |deps, binding| {
                 binding.policy = BindingPolicy::Managed;
+                deps.direct_auth = None;
                 deps.signed = signed;
                 deps.store = Some(Arc::new(recordings));
             });

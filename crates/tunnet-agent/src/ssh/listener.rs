@@ -11,6 +11,7 @@ use russh::{MethodKind, MethodSet};
 use tokio::net::{TcpListener, TcpStream};
 use tokio_util::sync::CancellationToken;
 
+use super::access::Access;
 use super::authorize::BindingPolicy;
 use super::host_key::load_or_create_host_key;
 use super::intercept::SshIntercept;
@@ -97,10 +98,18 @@ async fn accept_connections(
             methods,
             ..Default::default()
         });
-        let handler = SshHandler::new(deps.clone(), binding.clone(), peer, local, tasks.clone());
+        let access = Access::new(&deps, binding.clone(), peer);
+        let handler = SshHandler::new(
+            deps.clone(),
+            binding.clone(),
+            access.clone(),
+            peer,
+            local,
+            tasks.clone(),
+        );
         let stopping = tasks.stopping();
         tasks.spawn_finishing(async move {
-            if let Err(e) = serve_connection(config, socket, handler, stopping).await {
+            if let Err(e) = serve_connection(config, socket, handler, access, stopping).await {
                 tracing::debug!(?e, %peer, "ssh connection ended");
             }
         });
@@ -112,6 +121,7 @@ async fn serve_connection(
     config: Arc<Config>,
     socket: TcpStream,
     handler: SshHandler,
+    access: Access,
     stopping: CancellationToken,
 ) -> Result<(), russh::Error> {
     let socket = socket.into_std()?;
@@ -124,10 +134,10 @@ async fn serve_connection(
     };
     let mut serve = pin!(serve);
     tokio::select! {
-        ended = &mut serve => ended,
-        () = stopping.cancelled() => {
-            closer.shutdown(Shutdown::Both)?;
-            serve.await
-        }
+        ended = &mut serve => return ended,
+        () = stopping.cancelled() => {}
+        () = access.enforce() => {}
     }
+    closer.shutdown(Shutdown::Both)?;
+    serve.await
 }

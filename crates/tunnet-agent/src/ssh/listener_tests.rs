@@ -15,6 +15,7 @@ use tunnet_common::policy::PolicyBundle;
 use tunnet_common::ws::ClientMsg;
 use tunnet_common::{DnsConfig, PeerEntry};
 use tunnet_core::agent_config::DirectSshSection;
+use tunnet_core::direct::AuthCache;
 use tunnet_core::handle_shortage::{Shortage, run_alone};
 use tunnet_core::stream::TUNNEL_STREAM_ALPN;
 use tunnet_core::{AclEngine, ConnPool, RoutingTable, SelfIdentity, StatePaths};
@@ -95,11 +96,13 @@ impl Mesh {
                 settings: settings.subscribe(),
             },
         };
+        let auth = AuthCache::new();
         let sessions = SshRegistryActor::spawn(());
         let (reporter, reports) = mpsc::channel(64);
         let mut deps = SshServeDeps {
             acl: AclEngine::new(own, routes.clone(), PolicyBundle::default()),
             routes,
+            direct_auth: Some(auth.clone()),
             sessions: sessions.clone(),
             cp_tx: Some(reporter),
             pool: ConnPool::new(self.endpoint.clone(), TUNNEL_STREAM_ALPN),
@@ -118,6 +121,7 @@ impl Mesh {
             reports,
             routes,
             acl,
+            auth,
             settings,
         };
         started.set_members(members);
@@ -195,12 +199,17 @@ pub(crate) struct Started {
     reports: mpsc::Receiver<ClientMsg>,
     pub(super) routes: RoutingTable,
     pub(super) acl: AclEngine,
+    pub(super) auth: AuthCache,
     pub(super) settings: watch::Sender<DirectSshSection>,
 }
 
 impl Started {
     /// As a Direct node does with every change of its membership.
     pub(super) fn set_members(&self, members: &[PeerEntry]) {
+        self.auth.forget_network(NETWORK);
+        for member in members {
+            self.auth.insert(member.endpoint_id.clone(), NETWORK);
+        }
         let (dns, own_id) = (DnsConfig::default(), &self.acl.self_id.load().endpoint_hex);
         let version = self.routes.version() + 1;
         self.routes

@@ -5,6 +5,7 @@
 //! already established. Policy then authorizes a destination OS account, and
 //! the platform backend runs the session as that account.
 
+mod access;
 mod account;
 mod authorize;
 mod capabilities;

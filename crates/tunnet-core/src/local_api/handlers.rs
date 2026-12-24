@@ -122,6 +122,16 @@ pub(crate) async fn reload_config(state: &LocalApiState) -> anyhow::Result<Strin
         engine.reload_local(&fw_cfg);
     }
 
+    let mut without_ssh_server = Vec::new();
+    for network in state.node.direct.values() {
+        let name = &network.state.network_name;
+        let ssh = cfg.ssh_for_network(name);
+        if ssh.enabled && network.ssh.receiver_count() == 0 {
+            without_ssh_server.push(name.clone());
+        }
+        network.ssh.send_replace(ssh);
+    }
+
     // DNS into membership + routes
     let dns = cfg.dns_for_network(&network);
     if let Some(docs) = state.node.primary_docs() {
@@ -161,10 +171,17 @@ pub(crate) async fn reload_config(state: &LocalApiState) -> anyhow::Result<Strin
         state.node.pool.set_keep_alive(net.keep_alive);
     }
 
-    Ok(format!(
-        "reloaded firewall, dns (suffix={}), keep-alive from tunnet.toml; logging.level={}",
+    let mut message = format!(
+        "reloaded firewall, SSH users, dns (suffix={}), keep-alive from tunnet.toml; logging.level={}",
         dns.suffix, cfg.logging.level
-    ))
+    );
+    if !without_ssh_server.is_empty() {
+        message += &format!(
+            "; the SSH server of {} starts when the daemon restarts",
+            without_ssh_server.join(", ")
+        );
+    }
+    Ok(message)
 }
 
 pub(crate) fn transfer_info(r: crate::send::TransferRecord) -> TransferInfo {
