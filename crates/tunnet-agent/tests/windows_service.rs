@@ -97,6 +97,19 @@ fn until(limit: Duration, mut condition: impl FnMut() -> bool) -> bool {
     true
 }
 
+/// Copies the built daemon to `bin` in `dir`. Returns the command of a service that
+/// runs it.
+fn install_in(dir: &Path) -> String {
+    let bin = dir.join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    let program = bin.join("tunnetd.exe");
+    std::fs::copy(env!("CARGO_BIN_EXE_tunnetd"), &program).unwrap();
+    format!(
+        "\"{}\" --service --no-mdns --metrics-bind 127.0.0.1:0",
+        program.display()
+    )
+}
+
 /// Fails if a service would see other directories than the given ones: the daemon
 /// would then use the real ones. No service of ours has run until then.
 fn check_environment(dirs: [&Path; 2], dir: &Path) {
@@ -148,10 +161,7 @@ fn the_service_uses_nothing_that_an_ordinary_account_planted() {
         let update = previous.parent().unwrap();
         std::fs::write(update.join("pending.json"), record.to_string()).unwrap();
     });
-    let command = format!(
-        "\"{}\" --service --no-mdns --metrics-bind 127.0.0.1:0",
-        env!("CARGO_BIN_EXE_tunnetd")
-    );
+    let command = install_in(&program_files.join("Tunnet"));
     let service = TestService::create(&command, dirs);
     let log = |dir: &Path| std::fs::read_to_string(dir.join("service.log")).unwrap_or_default();
     let details = || {
@@ -172,4 +182,34 @@ fn the_service_uses_nothing_that_an_ordinary_account_planted() {
     let added = user.act(|| std::fs::write(state_dir.join("added"), ""));
     assert!(added.is_err(), "{}", describe(&state_dir));
     assert!(service.stop(), "it does not stop: {}", details());
+}
+
+/// The desktop app 0.2.1 copies the installed daemon there. Here it is not the
+/// registered service of the machine, so that is not changed.
+#[test]
+fn a_service_does_not_serve_from_the_directory_of_an_earlier_version() {
+    let Some(user) = OrdinaryAccount::create() else {
+        return;
+    };
+    let _turn = one_daemon_at_a_time();
+    assert!(!daemon_answers(), "another daemon runs on this machine");
+    let dir = tempfile::tempdir().unwrap();
+    let program_data = program_data(dir.path());
+    let program_files = program_files(dir.path());
+    let dirs = [program_data.as_path(), &program_files];
+    check_environment(dirs, dir.path());
+    install_in(&program_files.join("Tunnet"));
+    let old_dir = program_data.join("tunnet");
+    let command = install_in(&old_dir);
+    user.act(|| std::fs::write(old_dir.join("bin").join("version.dll"), "planted").unwrap());
+    let service = TestService::create(&command, dirs);
+    let log = || std::fs::read_to_string(old_dir.join("service.log")).unwrap_or_default();
+    let details = || format!("{}\nlog: {}", service.state(), log());
+
+    let started = service.sc("start", &[]);
+    assert!(started.status.success(), "{started:?}");
+    let up = wait_for_daemon(|| service.has_stopped(), details);
+
+    assert!(!up, "it serves from there: {}", details());
+    assert!(log().contains("tunnet service install"), "{}", details());
 }

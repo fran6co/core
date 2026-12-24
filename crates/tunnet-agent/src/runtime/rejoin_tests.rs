@@ -34,6 +34,9 @@ use tunnet_core::{
     StatePaths, TunnetConfig, leave_direct_network, load_agent, persist_agent,
 };
 
+#[cfg(feature = "updater")]
+mod v0_10_5;
+
 use super::handle::Phase;
 use super::mesh::MeshSession;
 use super::{AgentConfig, AgentLifecycle, AgentRuntime, DataPlaneMode};

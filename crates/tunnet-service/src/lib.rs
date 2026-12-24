@@ -136,6 +136,13 @@ fn install_inner(state_dir: Option<&str>, announce: bool) -> anyhow::Result<()> 
             service.use_program(&installation.daemon())?;
         } else {
             let put_programs = paths::stage_programs;
+            if !installation.daemon().is_file() {
+                // With these two, a registered program that is the same is known as
+                // a copy, and not taken for an earlier version.
+                std::fs::create_dir_all(installation.programs())?;
+                require_closed(&installation.state_dir())?;
+                put_programs()?;
+            }
             warn_about(installation.change_over(&service, &state_dir, put_programs)?);
         }
         if let Some(message) = state_not_taken_over() {
@@ -189,6 +196,13 @@ fn install_inner(state_dir: Option<&str>, announce: bool) -> anyhow::Result<()> 
 pub fn state_not_taken_over() -> Option<String> {
     let installation = tunnet_common::installation::Installation::system();
     installation.state_not_taken_over(&InstalledService::new(&installation.state_dir()))
+}
+
+/// What to tell a person whose service does not run the installed program.
+#[cfg(windows)]
+pub fn runs_elsewhere() -> Option<String> {
+    let installation = tunnet_common::installation::Installation::system();
+    installation.runs_elsewhere(&InstalledService::new(&installation.state_dir()))
 }
 
 pub fn uninstall() -> anyhow::Result<()> {

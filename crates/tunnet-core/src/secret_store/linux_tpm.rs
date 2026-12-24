@@ -77,11 +77,13 @@ fn probe_with_transport<T: Read + Write>(tpm: &mut T) -> bool {
     }
 }
 
+#[cfg(not(test))]
 pub fn wrap_dek(dek: &[u8]) -> anyhow::Result<Vec<u8>> {
     let mut dev = open_tpm()?;
     wrap_dek_with_transport(&mut dev, dek)
 }
 
+#[cfg(not(test))]
 pub fn unwrap_dek(wrapped: &[u8]) -> anyhow::Result<[u8; 32]> {
     let mut dev = open_tpm()?;
     unwrap_dek_with_transport(&mut dev, wrapped)

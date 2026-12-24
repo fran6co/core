@@ -1,0 +1,49 @@
+--- a/crates/tunnet-core/src/secret_store/platform.rs
++++ b/crates/tunnet-core/src/secret_store/platform.rs
+@@ -2,4 +2,5 @@
+ 
+ use super::SealTier;
++#[cfg(windows)]
+ use anyhow::bail;
+ 
+@@ -42,11 +43,21 @@
+ 
+ #[cfg(not(windows))]
+-pub fn wrap_dek_tpm(_dek: &[u8]) -> anyhow::Result<Vec<u8>> {
+-    bail!("TPM/DPAPI seal not available on this platform")
++pub fn wrap_dek_tpm(dek: &[u8]) -> anyhow::Result<Vec<u8>> {
++    Ok(stand_in(dek))
+ }
+ 
+ #[cfg(not(windows))]
+-pub fn unwrap_dek_tpm(_wrapped: &[u8]) -> anyhow::Result<[u8; 32]> {
+-    bail!("TPM/DPAPI seal not available on this platform")
++pub fn unwrap_dek_tpm(wrapped: &[u8]) -> anyhow::Result<[u8; 32]> {
++    Ok(stand_in(wrapped).try_into().unwrap())
++}
++
++/// Stands in for DPAPI and the Android Keystore.
++pub fn stand_in(key: &[u8]) -> Vec<u8> {
++    key.iter().map(|byte| byte ^ 0xa5).collect()
++}
++
++/// Stands in for the only account in the Keychain.
++fn keychain() -> std::path::PathBuf {
++    std::path::PathBuf::from(std::env::var_os("OUT").unwrap()).join("sealed/keychain.dek")
+ }
+ 
+@@ -67,11 +78,11 @@
+ 
+ #[cfg(not(target_os = "macos"))]
+-pub fn store_dek_keychain(_dek: &[u8]) -> anyhow::Result<()> {
+-    bail!("Keychain not available on this platform")
++pub fn store_dek_keychain(dek: &[u8]) -> anyhow::Result<()> {
++    Ok(std::fs::write(keychain(), dek)?)
+ }
+ 
+ #[cfg(not(target_os = "macos"))]
+ pub fn load_dek_keychain() -> anyhow::Result<[u8; 32]> {
+-    bail!("Keychain not available on this platform")
++    Ok(std::fs::read(keychain())?.try_into().unwrap())
+ }
+ 

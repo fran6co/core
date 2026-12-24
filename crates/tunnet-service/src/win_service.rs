@@ -11,10 +11,13 @@ use anyhow::Context;
 use tunnet_common::installation::Service;
 use tunnet_common::windows_security::system_program;
 use windows_service::service::{
-    ServiceAccess, ServiceErrorControl, ServiceInfo, ServiceStartType, ServiceState, ServiceType,
+    ServiceAccess, ServiceAction, ServiceActionType, ServiceErrorControl, ServiceFailureActions,
+    ServiceFailureResetPeriod, ServiceInfo, ServiceStartType, ServiceState, ServiceType,
 };
 use windows_service::service_manager::{ServiceManager, ServiceManagerAccess};
-use windows_sys::Win32::Foundation::{ERROR_SERVICE_DOES_NOT_EXIST, WAIT_OBJECT_0};
+use windows_sys::Win32::Foundation::{
+    ERROR_PROCESS_ABORTED, ERROR_SERVICE_DOES_NOT_EXIST, WAIT_OBJECT_0,
+};
 use windows_sys::Win32::System::Threading::{
     OpenProcess, PROCESS_SYNCHRONIZE, WaitForSingleObject,
 };
@@ -141,13 +144,17 @@ fn set_state_dir_variable(state_dir: &Path) {
 }
 
 fn install(exe: &Path, state_dir: &Path) -> anyhow::Result<()> {
+    ensure_elevated()?;
+    set_state_dir_variable(state_dir);
+    register(SERVICE_NAME, exe)
+}
+
+/// Registers the service `name`, or changes what it runs.
+fn register(name: &str, exe: &Path) -> anyhow::Result<()> {
     let manager =
         open_scm_admin(ServiceManagerAccess::CONNECT | ServiceManagerAccess::CREATE_SERVICE)?;
-
-    set_state_dir_variable(state_dir);
-
     let service_info = ServiceInfo {
-        name: OsString::from(SERVICE_NAME),
+        name: OsString::from(name),
         display_name: OsString::from(SERVICE_DISPLAY_NAME),
         service_type: SERVICE_TYPE,
         start_type: ServiceStartType::AutoStart,
@@ -159,33 +166,32 @@ fn install(exe: &Path, state_dir: &Path) -> anyhow::Result<()> {
         account_password: None,
     };
 
-    match manager.open_service(
-        SERVICE_NAME,
-        ServiceAccess::CHANGE_CONFIG | ServiceAccess::START,
-    ) {
+    // Windows wants the right to start a service from whoever has it restarted.
+    let access = ServiceAccess::CHANGE_CONFIG | ServiceAccess::START;
+    let service = match manager.open_service(name, access) {
         Ok(service) => {
             service
                 .change_config(&service_info)
                 .context("update existing tunnet service config")?;
-            let _ = service.set_description("Tunnet mesh agent");
+            service
         }
-        Err(_) => {
-            let service = manager
-                .create_service(
-                    &service_info,
-                    ServiceAccess::CHANGE_CONFIG | ServiceAccess::START,
-                )
-                .context("create tunnet service")?;
-            let _ = service.set_description("Tunnet mesh agent");
-        }
-    }
-
-    let _ = std::process::Command::new(system_program("sc.exe"))
-        .args(["failure", SERVICE_NAME, "reset= 0", "actions= restart/2000"])
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .status();
-
+        Err(_) => manager
+            .create_service(&service_info, access)
+            .context("create tunnet service")?,
+    };
+    let _ = service.set_description("Tunnet mesh agent");
+    // For a daemon that crashes. Nothing else depends on it, so what registers the
+    // service goes on without it.
+    let restart = ServiceAction {
+        action_type: ServiceActionType::Restart,
+        delay: Duration::from_secs(2),
+    };
+    let _ = service.update_failure_actions(ServiceFailureActions {
+        reset_period: ServiceFailureResetPeriod::After(Duration::ZERO),
+        reboot_msg: None,
+        command: None,
+        actions: Some(vec![restart]),
+    });
     Ok(())
 }
 
@@ -269,8 +275,15 @@ fn wait_for_running(
                     ServiceExitCode::ServiceSpecific(c) => c,
                 };
                 let log = service_log_path();
+                let why = match win32 {
+                    ERROR_PROCESS_ABORTED => {
+                        " Its process ended without a word, which Windows notes in the \
+                         Application log of the Event Viewer."
+                    }
+                    _ => "",
+                };
                 anyhow::bail!(
-                    "tunnet service exited during startup (win32={win32}).\n\
+                    "tunnet service exited during startup (win32={win32}).{why}\n\
                      Check {} or run interactively:\n\
                        tunnetd\n",
                     log.display()
@@ -610,4 +623,30 @@ fn take_elevation_output_path(args: &mut Vec<String>) -> Option<String> {
         i += 1;
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn windows_starts_the_service_again_if_it_ends() {
+        if !crate::is_admin() {
+            assert!(std::env::var_os("CI").is_none(), "run this elevated");
+            return;
+        }
+        let name = format!("tunnet-test-{}", std::process::id());
+        // Changes it the second time.
+        let registered = [(); 2].map(|()| register(&name, &system_program("hostname.exe")));
+        let manager = ServiceManager::local_computer(None::<&str>, ServiceManagerAccess::CONNECT);
+        let access = ServiceAccess::QUERY_CONFIG | ServiceAccess::DELETE;
+        let service = manager.unwrap().open_service(&name, access).unwrap();
+        let actions = service.get_failure_actions();
+        service.delete().unwrap();
+
+        assert!(registered.iter().all(Result::is_ok), "{registered:?}");
+        let actions = actions.unwrap().actions.unwrap_or_default();
+        let kinds: Vec<_> = actions.iter().map(|action| action.action_type).collect();
+        assert_eq!(kinds, [ServiceActionType::Restart]);
+    }
 }
