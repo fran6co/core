@@ -71,6 +71,26 @@ impl ApiFixture {
     pub(crate) async fn with_rights(rights: ProcessRights) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let node = coordinator_node(&dir, rights).await;
+        Self::over(node, dir, rights)
+    }
+
+    /// Its node was restarted, and waits for `member`, who never answers.
+    pub(crate) async fn catching_up(member: EndpointId) -> Self {
+        let api = Self::new().await;
+        api.admit(member, api.address(1)).await;
+        let Self { state, _dir: dir } = api;
+        state.node.shutdown().await;
+        let paths = StatePaths::from_dir(dir.path().join("state"));
+        let policy = SealPolicy {
+            allow_encrypt: false,
+        };
+        let (identity, persisted, _) = load_agent(&paths, policy).unwrap();
+        let rights = ProcessRights::Ordinary;
+        let node = start_node(&dir, identity, persisted, paths, rights).await;
+        Self::over(node, dir, rights)
+    }
+
+    fn over(node: CoreNode, dir: tempfile::TempDir, rights: ProcessRights) -> Self {
         assert!(node.paths.root().starts_with(dir.path()));
         assert!(node.send.inbox_path().starts_with(dir.path()));
         let state = Arc::new(LocalApiState {
@@ -246,6 +266,16 @@ async fn coordinator_node(dir: &tempfile::TempDir, rights: ProcessRights) -> Cor
         allow_encrypt: false,
     };
     persist_agent(&paths, &identity, persisted.clone(), policy).unwrap();
+    start_node(dir, identity, persisted, paths, rights).await
+}
+
+async fn start_node(
+    dir: &tempfile::TempDir,
+    identity: AgentIdentity,
+    persisted: PersistedState,
+    paths: StatePaths,
+    rights: ProcessRights,
+) -> CoreNode {
     let config = offline_config(dir, rights);
     let started = CoreNode::bootstrap(identity, persisted, paths, config).await;
     #[cfg(feature = "managed")]

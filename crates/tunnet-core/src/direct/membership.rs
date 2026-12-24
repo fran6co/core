@@ -2966,6 +2966,51 @@ mod tests {
         assert_eq!(bobs.grant.network_epoch, 1);
     }
 
+    /// A sync that this node dialled at `started`, and that took a second.
+    fn dialled(started: u64, result: Result<(), ConnectError>) -> SyncEvent {
+        let at = |seconds| SystemTime::UNIX_EPOCH + Duration::from_secs(seconds);
+        SyncEvent {
+            peer: endpoint(7),
+            origin: Origin::Connect(iroh_docs::engine::SyncReason::DirectJoin),
+            started: at(started),
+            finished: at(started + 1),
+            result: match result {
+                Ok(()) => {
+                    let nothing = r#"{"entries_received":0,"entries_sent":0}"#;
+                    Ok(serde_json::from_str(nothing).unwrap())
+                }
+                Err(error) => Err(error.to_string()),
+            },
+        }
+    }
+
+    #[test]
+    fn a_dial_that_fails_to_close_counts_once_the_peers_own_dial_is_over() {
+        let error = || anyhow::anyhow!("closed stream");
+        let to_close = || Err(ConnectError::Close { error: error() });
+        let to_connect = || Err(ConnectError::Connect { error: error() });
+        let answer = |syncs: Vec<SyncEvent>| {
+            let next = |earlier, sync: &SyncEvent| Answer::after(earlier, sync);
+            syncs.iter().fold(None, next)
+        };
+
+        assert_eq!(answer(vec![dialled(0, to_connect())]), None);
+        assert_eq!(answer(vec![dialled(0, Ok(()))]), Some(Answer::Complete));
+        let unclear = answer(vec![dialled(0, to_close())]);
+        assert!(matches!(unclear, Some(Answer::Unclear(_))));
+        // The peer may still turn these away for the same reason.
+        let soon = answer(vec![dialled(0, to_close()), dialled(1, to_close())]);
+        assert_eq!(soon, unclear);
+        let failed = answer(vec![dialled(0, to_close()), dialled(9, to_connect())]);
+        assert_eq!(failed, unclear);
+        let settled = answer(vec![
+            dialled(0, to_close()),
+            dialled(1, to_close()),
+            dialled(4, to_close()),
+        ]);
+        assert_eq!(settled, Some(Answer::Complete));
+    }
+
     fn endpoint(seed: u8) -> EndpointId {
         let sk = SigningKey::from_bytes(&[seed; 32]);
         EndpointId::from_bytes(sk.verifying_key().as_bytes()).expect("verifying key")

@@ -909,6 +909,107 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_join_waits_while_the_coordinator_catches_up_and_keeps_its_invite() {
+        let (dir, auth, g) = tmp_auth();
+        let catching_up = JoinSnapshot {
+            catching_up: true,
+            ..empty_snap()
+        };
+        let ask = async |auth: &DirectAuthority, id: &str, invite: &InviteCode, snap| {
+            auth.decide(id, "h".into(), &invite.invite_secret, snap)
+                .await
+        };
+        let one_time = issue_now(&auth, false, false).await;
+        let waits = ask(&auth, "endpoint-a", &one_time, &catching_up).await;
+        assert!(matches!(waits, JoinDecision::CatchingUp), "{waits:?}");
+        assert!(auth.pending().await.is_empty(), "nobody has to decide");
+        assert!(auth.inner.lock().await.disk.reservations.is_empty());
+
+        // Someone who needs a person is listed at once, and waits all the same.
+        let reusable = issue_now(&auth, true, true).await;
+        let listed = ask(&auth, "endpoint-b", &reusable, &catching_up).await;
+        assert!(matches!(listed, JoinDecision::Pending));
+        auth.approve("endpoint-b").await.unwrap();
+        let waits = ask(&auth, "endpoint-b", &reusable, &catching_up).await;
+        assert!(matches!(waits, JoinDecision::CatchingUp));
+
+        // As does a member: its new record could replace a newer one.
+        let member = MembershipEntry {
+            endpoint_id: "endpoint-c".into(),
+            ..admit(&auth, "endpoint-d", &reusable, &empty_snap()).await
+        };
+        let rejoins = JoinSnapshot {
+            catching_up: true,
+            ..members(&[&member])
+        };
+        let own_invite = issue_now(&auth, false, false).await;
+        let waits = ask(&auth, "endpoint-c", &own_invite, &rejoins).await;
+        assert!(matches!(waits, JoinDecision::CatchingUp));
+
+        let (auth, caught_up) = (load(&dir, &g), empty_snap());
+        let other = ask(&auth, "endpoint-e", &one_time, &caught_up).await;
+        let expected = "invite_claimed";
+        assert!(matches!(other, JoinDecision::Denied { reason } if reason == expected));
+        for (id, invite) in [("endpoint-a", &one_time), ("endpoint-b", &reusable)] {
+            let joined = ask(&auth, id, invite, &caught_up).await;
+            assert!(matches!(joined, JoinDecision::Admit { .. }), "{joined:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn someone_removed_does_not_use_up_an_invite_while_the_coordinator_catches_up() {
+        let (_d, auth, _) = tmp_auth();
+        let invite = issue_now(&auth, false, false).await;
+        let secret = &invite.invite_secret;
+        let catching_up = JoinSnapshot {
+            catching_up: true,
+            ..empty_snap()
+        };
+        auth.decide("endpoint-a", "a".into(), secret, &catching_up)
+            .await;
+        let caught_up = JoinSnapshot {
+            revoked: HashSet::from(["endpoint-a".into()]),
+            ..empty_snap()
+        };
+
+        let joined = auth
+            .decide("endpoint-b", "b".into(), secret, &caught_up)
+            .await;
+
+        assert!(matches!(joined, JoinDecision::Admit { .. }), "{joined:?}");
+    }
+
+    #[tokio::test]
+    async fn only_invites_from_before_a_restore_need_approval() {
+        let (dir, auth, g) = tmp_auth();
+        let before = issue_now(&auth, false, false).await;
+        auth.distrust_invites_before(Timestamp::now())
+            .await
+            .unwrap();
+        let after = issue_now(&auth, false, false).await;
+
+        let auth = load(&dir, &g);
+        let asked = auth
+            .decide(
+                "endpoint-a",
+                "a".into(),
+                &before.invite_secret,
+                &empty_snap(),
+            )
+            .await;
+        assert!(matches!(asked, JoinDecision::Pending), "{asked:?}");
+        let doubt = auth.pending().await[0].doubt;
+        assert_eq!(doubt, Some(JoinDoubt::InviteFromBeforeRestore));
+        auth.approve("endpoint-a").await.unwrap();
+        for (id, invite) in [("endpoint-a", &before), ("endpoint-b", &after)] {
+            let joined = auth
+                .decide(id, "h".into(), &invite.invite_secret, &empty_snap())
+                .await;
+            assert!(matches!(joined, JoinDecision::Admit { .. }), "{joined:?}");
+        }
+    }
+
+    #[tokio::test]
     async fn one_time_retry_same_endpoint_reuses_ip() {
         let (_d, auth, _) = tmp_auth();
         let inv = issue_now(&auth, false, false).await;
