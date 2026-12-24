@@ -163,7 +163,8 @@ async fn run_agent_service(
     // Do not pass `--service` here: main already routed us into the SCM path.
     // Parsing only daemon options avoids clap aborting before Local API binds.
     let cli = DaemonCli::parse_from(std::env::args().filter(|a| a != "--service"));
-    if correct_service(&cli)? {
+    let paths = StatePaths::resolve(cli.state_dir.as_deref());
+    if correct_service(&paths)? {
         log(
             "An older program, such as a desktop app, had the service run a copy of Tunnet in \
              another directory. The service starts again from its own directory now. If you \
@@ -177,9 +178,7 @@ async fn run_agent_service(
         if shutdown.run_until_cancelled(seen).await.is_none() {
             return Ok(());
         }
-        // Windows starts a service again if it ends without saying so, and then
-        // runs the program that it is registered with by now.
-        std::process::exit(1);
+        return crate::core_update::start_service_again(&paths, shutdown).await;
     }
     // Own the log worker guard past daemon shutdown so the error below flushes.
     let _log_guard = crate::daemon::prepare(&cli)?;
@@ -200,8 +199,7 @@ async fn run_agent_service(
 
 /// Whether the service has to start again, because it ran a copy of the installed
 /// program.
-fn correct_service(cli: &DaemonCli) -> anyhow::Result<bool> {
-    let paths = StatePaths::resolve(cli.state_dir.as_deref());
+fn correct_service(paths: &StatePaths) -> anyhow::Result<bool> {
     let service = tunnet_service::InstalledService::new(paths.root());
     let running = std::env::current_exe()?;
     let installation = Installation::system();

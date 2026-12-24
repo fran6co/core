@@ -178,8 +178,7 @@ fn register(name: &str, exe: &Path) -> anyhow::Result<()> {
             .context("create tunnet service")?,
     };
     let _ = service.set_description("Tunnet mesh agent");
-    // This is done whenever the process ends without saying that it has stopped,
-    // and always the same way.
+    // For a daemon that crashes. Nothing else depends on it.
     let restart = ServiceAction {
         action_type: ServiceActionType::Restart,
         delay: Duration::from_secs(2),

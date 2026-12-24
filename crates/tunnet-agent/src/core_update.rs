@@ -354,7 +354,11 @@ async fn run_worker(
             }
             reverted
         }
-        WorkerTask::StartAgain => Ok(()),
+        WorkerTask::StartAgain => {
+            let stopped = host.service.stop();
+            // Also if its process does not end.
+            host.service.start().and(stopped.map(drop))
+        }
     };
     if let Err(error) = &done {
         log(host, &format!("the update worker failed: {error:#}"));
@@ -512,6 +516,26 @@ pub fn schedule_rollback(worker: &Path, paths: &StatePaths) -> anyhow::Result<()
         .creation_flags(0x08000000)
         .spawn()?;
     Ok(())
+}
+
+/// Has the installed program stop the service, which this process runs, and start
+/// it again. Returns once this process has been told to stop.
+#[cfg(windows)]
+pub async fn start_service_again(
+    paths: &StatePaths,
+    told_to_stop: tokio_util::sync::CancellationToken,
+) -> anyhow::Result<()> {
+    let mut worker = tokio::process::Command::new(Installation::system().daemon())
+        .arg("--start-service-again")
+        .arg(paths.root())
+        .arg(std::process::id().to_string())
+        .creation_flags(0x08000000)
+        .spawn()
+        .context("start the program that starts the service again")?;
+    tokio::select! {
+        () = told_to_stop.cancelled() => Ok(()),
+        status = worker.wait() => anyhow::bail!("the service was not started again ({})", status?),
+    }
 }
 
 /// Deletes what an earlier version left where every account can read it.
