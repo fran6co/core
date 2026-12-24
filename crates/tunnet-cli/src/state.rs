@@ -25,10 +25,6 @@ impl StatePaths {
         }
     }
 
-    pub fn system_dir() -> PathBuf {
-        system_state_dir()
-    }
-
     pub fn state_file(&self) -> PathBuf {
         self.dir.join("state.json")
     }

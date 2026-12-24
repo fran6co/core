@@ -320,15 +320,16 @@ if [ "$INSTALL_SERVICE" -eq 1 ] && [ -x "${INSTALL_DIR}/tunnet" ]; then
     set -- "$@" --operator "$op"
     OP_FLAGS="${OP_FLAGS} --operator ${op}"
   done
+  # What the client says next does not fit an upgrade. The end of this script does.
   if [ "$OS" = "linux" ] && command -v systemctl >/dev/null 2>&1 && [ -d /run/systemd/system ]; then
-    if $SUDO "${INSTALL_DIR}/tunnet" service install "$@" 2>/dev/null; then
-      info "systemd service installed"
+    if $SUDO "${INSTALL_DIR}/tunnet" service install "$@" >/dev/null 2>&1; then
+      info "systemd service installed${OPERATORS:+, operators:${OPERATORS}}"
     else
       warn "could not install systemd service (run: sudo tunnet service install${OP_FLAGS})"
     fi
   elif [ "$OS" = "darwin" ]; then
-    if $SUDO "${INSTALL_DIR}/tunnet" service install "$@" 2>/dev/null; then
-      info "launchd service installed"
+    if $SUDO "${INSTALL_DIR}/tunnet" service install "$@" >/dev/null 2>&1; then
+      info "launchd service installed${OPERATORS:+, operators:${OPERATORS}}"
     else
       warn "could not install launchd service (run: sudo tunnet service install${OP_FLAGS})"
     fi

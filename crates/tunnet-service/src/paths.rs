@@ -175,9 +175,6 @@ pub fn wipe_state_dir(dir: &Path) -> anyhow::Result<()> {
         if let Err(error) = installation.finish(&crate::InstalledService::new(dir)) {
             eprintln!("warning: {error:#}");
         }
-        installation
-            .wipe_earlier_states()
-            .map_err(|e| anyhow::anyhow!("wipe {}: {e}", installation.dir.display()))?;
     }
     for entry in
         std::fs::read_dir(dir).map_err(|e| anyhow::anyhow!("read {}: {e}", dir.display()))?
@@ -201,9 +198,20 @@ pub fn wipe_state_dir(dir: &Path) -> anyhow::Result<()> {
             })?;
         }
     }
-    // A daemon that starts deletes it, but there may be no service.
+    // Last, so that the state in use is wiped also if one of these cannot be.
+    #[cfg(windows)]
+    if dir == system_state_dir() {
+        let installation = Installation::system();
+        installation
+            .wipe_earlier_states()
+            .map_err(|e| anyhow::anyhow!("wipe {}: {e}", installation.dir.display()))?;
+    }
+    // A daemon that starts deletes it, but there may be no service. That of a service
+    // with another state directory still needs it.
     #[cfg(target_os = "macos")]
-    if dir == system_state_dir()
+    if crate::state_dirs_to_reset(None)
+        .last()
+        .is_some_and(|used| used == dir)
         && let Some(programs) = std::env::current_exe()?.parent()
     {
         let _ = std::fs::remove_file(programs.join(crate::DAEMON_OF_V0_10_5));

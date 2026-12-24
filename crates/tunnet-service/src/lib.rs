@@ -193,9 +193,16 @@ fn install_inner(state_dir: Option<&str>, announce: bool) -> anyhow::Result<std:
 /// For the commands that a person is told to run.
 const SUDO: &str = if cfg!(windows) { "" } else { "sudo " };
 
-fn installed_message(state_dir: &std::path::Path, _is_active: bool) -> String {
+fn installed_message(state_dir: &std::path::Path, is_active: bool) -> String {
     let dir = state_dir.display();
-    format!("Service installed (state dir {dir}). Start with `{SUDO}tunnet service start`.")
+    let next = if is_active {
+        format!(
+            "It runs already, as it was before. Replace it with `{SUDO}tunnet service restart`."
+        )
+    } else {
+        format!("Start with `{SUDO}tunnet service start`.")
+    };
+    format!("Service installed (state dir {dir}). {next}")
 }
 
 /// What a person asked for before the daemon answered.
@@ -206,8 +213,20 @@ enum Asked {
 }
 
 /// `daemon` and `client` are their versions.
-fn running_message(_asked: Asked, _daemon: &str, _client: &str) -> String {
-    "Service is running.".into()
+fn running_message(asked: Asked, daemon: &str, client: &str) -> String {
+    if daemon == client {
+        return format!("Service is running (v{daemon}).");
+    }
+    let advice = match asked {
+        Asked::Start => {
+            format!("If you upgraded, replace the running one: `{SUDO}tunnet service restart`")
+        }
+        Asked::Restart => format!(
+            "The service starts another program. To have it start the one next to this client, \
+             run `{SUDO}tunnet service install` and then `{SUDO}tunnet service restart`"
+        ),
+    };
+    format!("Service is running v{daemon}, but this client is v{client}. {advice}")
 }
 
 /// Waits until the daemon answers, and says so.
@@ -218,7 +237,8 @@ fn report_running(asked: Asked) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// The state directories that a reset wipes.
+/// The state directories that a reset wipes: the chosen one, or else that of the
+/// system and the one that the service uses.
 pub fn state_dirs_to_reset(chosen: Option<&str>) -> Vec<std::path::PathBuf> {
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     let of_service = service_state_dir(None, installed_registration().as_deref());
@@ -228,8 +248,14 @@ pub fn state_dirs_to_reset(chosen: Option<&str>) -> Vec<std::path::PathBuf> {
     dirs_to_reset(chosen, of_service.as_deref())
 }
 
-fn dirs_to_reset(chosen: Option<&str>, _of_service: Option<&str>) -> Vec<std::path::PathBuf> {
-    vec![resolve_state_dir(chosen)]
+fn dirs_to_reset(chosen: Option<&str>, of_service: Option<&str>) -> Vec<std::path::PathBuf> {
+    if let Some(chosen) = chosen.filter(|dir| !dir.is_empty()) {
+        return vec![resolve_state_dir(Some(chosen))];
+    }
+    let mut dirs = vec![system_state_dir()];
+    let of_service = of_service.map(std::path::PathBuf::from);
+    dirs.extend(of_service.filter(|dir| *dir != system_state_dir()));
+    dirs
 }
 
 /// What to tell a person whose networks were not taken over from an earlier
@@ -400,7 +426,11 @@ pub fn restart(state_dir: Option<&str>) -> anyhow::Result<()> {
     }
     #[cfg(not(windows))]
     {
-        let Some(manager) = ServiceManager::installed().filter(|_| is_root()) else {
+        anyhow::ensure!(
+            is_root(),
+            "restarting the service needs root: sudo tunnet service restart"
+        );
+        let Some(manager) = ServiceManager::installed() else {
             return start(state_dir);
         };
         #[cfg(target_os = "linux")]
@@ -681,11 +711,19 @@ fn systemd_unit_presence() -> SystemdUnitPresence {
 /// `installed`, its present unit or plist.
 #[cfg(any(test, target_os = "linux", target_os = "macos"))]
 fn service_state_dir(chosen: Option<&str>, installed: Option<&str>) -> Option<String> {
+    // The quotes can be around the whole assignment or around the value.
     let in_unit = |line: &str| {
-        let variable = line.trim().strip_prefix("Environment=")?.trim_matches('"');
-        variable
-            .strip_prefix("TUNNET_STATE_DIR=")
-            .map(str::to_owned)
+        let variables = line.trim().strip_prefix("Environment=")?;
+        let (before, value) = variables.rsplit_once("TUNNET_STATE_DIR=")?;
+        let is_quote = |c: &char| ['"', '\''].contains(c);
+        let around = before.chars().last().filter(is_quote);
+        let inside = value.chars().next().filter(is_quote);
+        let value = match (around, inside) {
+            (Some(quote), _) => value.split(quote).next(),
+            (None, Some(quote)) => value.split(quote).nth(1),
+            (None, None) => value.split_whitespace().next(),
+        };
+        value.map(str::to_owned)
     };
     let in_plist = |plist: &str| {
         let (_, after) = plist.split_once("<key>TUNNET_STATE_DIR</key>")?;
@@ -695,6 +733,8 @@ fn service_state_dir(chosen: Option<&str>, installed: Option<&str>) -> Option<St
     let kept = || {
         installed?
             .lines()
+            // The last one counts for systemd.
+            .rev()
             .find_map(in_unit)
             .or_else(|| in_plist(installed?))
     };
@@ -724,7 +764,7 @@ pub fn render_systemd_unit(exe: &str, state_dir: Option<&str>) -> String {
          StateDirectoryMode=0711\n\
          RuntimeDirectory=tunnet\n\
          RuntimeDirectoryMode=0755\n\
-         Environment=TUNNET_STATE_DIR={dir}\n\
+         Environment=\"TUNNET_STATE_DIR={dir}\"\n\
          Environment=TUNNET_RUNTIME_DIR=/run/tunnet\n\
          Environment=TUNNET_SERVICE_MODE=1\n\
          \n\
@@ -902,8 +942,10 @@ mod tests {
         let both = [system.clone(), chosen.clone()];
         assert_eq!(dirs_to_reset(None, Some("/srv/tunnet")), both);
         assert_eq!(dirs_to_reset(Some(""), Some("/srv/tunnet")), both);
-        assert_eq!(dirs_to_reset(None, None), [system.clone()]);
-        assert_eq!(dirs_to_reset(None, system.to_str()), [system]);
+        for of_service in [None, system.to_str()] {
+            let dirs = dirs_to_reset(None, of_service);
+            assert_eq!(dirs, std::slice::from_ref(&system));
+        }
         assert_eq!(dirs_to_reset(Some("/srv/tunnet"), Some("/other")), [chosen]);
     }
 
