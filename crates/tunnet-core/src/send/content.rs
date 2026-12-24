@@ -10,6 +10,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::Context;
 use futures_util::StreamExt;
+use iroh::EndpointId;
 use iroh_blobs::api::TempTag;
 use iroh_blobs::format::collection::Collection;
 use iroh_blobs::store::fs::FsStore;
@@ -18,7 +19,8 @@ use iroh_blobs::{BlobFormat, Hash, HashAndFormat};
 use parking_lot::Mutex;
 use tokio::sync::{Notify, RwLock, RwLockWriteGuard};
 
-use crate::blob_store::{CollectedStore, PIN_PREFIX};
+use super::{MAX_NAMES_BYTES, MOST_CREATED, ReceiveError, count_created};
+use crate::blob_store::{CollectedStore, MAX_LIST_BYTES, PIN_PREFIX};
 
 /// How long what a failed download has brought stays, for another try.
 const RETENTION: Duration = Duration::from_secs(60 * 60);
@@ -31,6 +33,10 @@ const PAUSE_CHECK_INTERVAL: Duration = Duration::from_secs(1);
 /// How long imports that overlap can put off a deletion, besides the last one.
 const LONGEST_WAIT: Duration = Duration::from_secs(60);
 
+/// Each peer has at most one unfinished directory with a longer list than this,
+/// about a thousand files. A deletion reads all of them, one after the other.
+const SHORT_LIST_BYTES: u64 = 32 * 1024;
+
 const PARTIAL_PREFIX: &str = "partial-";
 
 pub(super) struct TransferContent {
@@ -41,10 +47,30 @@ pub(super) struct TransferContent {
     pub(super) taking: RwLock<()>,
     released: Arc<Notify>,
     offered: Mutex<HashMap<HashAndFormat, Weak<Held>>>,
-    /// When to give up on what failed downloads have brought.
-    partial: Mutex<HashMap<HashAndFormat, Instant>>,
+    /// What each peer has begun to bring. Each has a tag that outlasts a crash.
+    unfinished: Mutex<HashMap<Brought, Unfinished>>,
+    /// While a deletion runs, tags for the files that arrive. It may have looked
+    /// at the store before.
+    pub(super) arrived_meanwhile: Mutex<Option<Vec<TempTag>>>,
     /// [`RETENTION`], except in tests.
     pub(super) retention: Mutex<Duration>,
+}
+
+/// Content and who brings it. Several peers may bring the same.
+type Brought = (EndpointId, HashAndFormat);
+
+struct Unfinished {
+    /// How many downloads run.
+    running: usize,
+    /// When to give up on what was brought, once none runs.
+    until: Instant,
+    has_long_list: bool,
+}
+
+impl Unfinished {
+    fn has_expired(&self) -> bool {
+        self.running == 0 && self.until <= Instant::now()
+    }
 }
 
 /// Content that is in use, so it is not deleted.
@@ -72,10 +98,25 @@ impl TransferContent {
     pub(super) async fn open(dir: &Path) -> anyhow::Result<Arc<Self>> {
         // The database gives back little of its space, so no file is kept in it.
         let store = CollectedStore::open(dir, InlineOptions::NO_INLINE).await?;
-        let mut partial = HashMap::new();
+        let mut unfinished = HashMap::new();
         let mut tags = store.store().tags().list_prefix(PARTIAL_PREFIX).await?;
         while let Some(tag) = tags.next().await {
-            partial.insert(tag?.hash_and_format(), Instant::now() + RETENTION);
+            let tag = tag?;
+            let content = tag.hash_and_format();
+            let name = String::from_utf8_lossy(tag.name.as_ref());
+            let from = name.strip_prefix(PARTIAL_PREFIX);
+            let from = from.and_then(|name| name.split('-').next()?.parse().ok());
+            let Some(from) = from else {
+                // It would stay for good.
+                store.store().tags().delete(&tag.name).await?;
+                continue;
+            };
+            let begun = Unfinished {
+                running: 0,
+                until: Instant::now() + RETENTION,
+                has_long_list: content.format.is_hash_seq(),
+            };
+            unfinished.insert((from, content), begun);
         }
         let released = Arc::new(Notify::new());
         // For what was in use when the node last stopped.
@@ -85,7 +126,8 @@ impl TransferContent {
             taking: RwLock::new(()),
             released: released.clone(),
             offered: Mutex::default(),
-            partial: Mutex::new(partial),
+            unfinished: Mutex::new(unfinished),
+            arrived_meanwhile: Mutex::new(None),
             retention: Mutex::new(RETENTION),
         });
         tokio::spawn(delete_what_is_released(Arc::downgrade(&content), released));
@@ -120,6 +162,11 @@ impl TransferContent {
         &self,
         files: Vec<(String, Held)>,
     ) -> anyhow::Result<Held> {
+        let names = files.iter().map(|(name, _)| name.as_str());
+        let names_bytes: usize = names.clone().map(str::len).sum();
+        if names_bytes as u64 > MAX_NAMES_BYTES || count_created(names) > MOST_CREATED {
+            return Err(ReceiveError::TooManyFiles.into());
+        }
         let list: Collection = files
             .iter()
             .map(|(name, file)| (name.clone(), file.content.hash))
@@ -152,36 +199,99 @@ impl TransferContent {
             .collect()
     }
 
-    /// Takes content into use that is about to arrive, or is here already.
+    /// Takes content into use that `from` is about to bring, or that is here
+    /// already.
     pub(super) async fn download(
         self: &Arc<Self>,
+        from: EndpointId,
         content: HashAndFormat,
     ) -> anyhow::Result<Download> {
-        let held = {
-            let _taking = self.taking.read().await;
-            self.held(self.store().tags().temp_tag(content).await?)
+        let _taking = self.taking.read().await;
+        let held = self.held(self.store().tags().temp_tag(content).await?);
+        let brought = (from, content);
+        {
+            let mut unfinished = self.unfinished.lock();
+            let begun = unfinished.entry(brought).or_insert(Unfinished {
+                running: 0,
+                until: Instant::now(),
+                has_long_list: false,
+            });
+            begun.running += 1;
+        }
+        let download = Download {
+            all: self.clone(),
+            brought,
+            keep: Some(*self.retention.lock()),
+            held,
         };
         // Outlasts a crash.
-        let tag = tag_name(PARTIAL_PREFIX, content);
+        let tag = partial_tag(brought);
         self.store().tags().set(tag, content).await?;
-        self.partial.lock().remove(&content);
-        Ok(Download {
-            keep: Some(*self.retention.lock()),
-            all: self.clone(),
-            held,
-        })
+        Ok(download)
+    }
+
+    /// How much of some content is here, or a little more.
+    pub(super) async fn stored_bytes(&self, hash: Hash) -> anyhow::Result<u64> {
+        self.store.stored_bytes(hash).await
+    }
+
+    /// Notes how long the list of a directory is, before it arrives or is read.
+    /// A long one takes the place of what the same peer failed to bring before,
+    /// and is refused while the peer still brings another one. No peer has any
+    /// effect on what others bring.
+    pub(super) fn take_list(
+        &self,
+        from: EndpointId,
+        directory: HashAndFormat,
+        list_bytes: u64,
+    ) -> Result<(), ReceiveError> {
+        if list_bytes > MAX_LIST_BYTES {
+            return Err(ReceiveError::TooManyFiles);
+        }
+        if list_bytes <= SHORT_LIST_BYTES {
+            return Ok(());
+        }
+        let mut unfinished = self.unfinished.lock();
+        let own = unfinished.iter_mut().filter(|((by, _), _)| *by == from);
+        let mut failed = Vec::new();
+        for ((_, content), begun) in own {
+            if !begun.has_long_list {
+                continue;
+            }
+            let itself = usize::from(*content == directory);
+            if begun.running > itself {
+                return Err(ReceiveError::Busy);
+            }
+            if begun.running == 0 {
+                failed.push(begun);
+            }
+        }
+        let soon = Instant::now() + SETTLE_TIME.min(*self.retention.lock());
+        for begun in failed {
+            begun.until = begun.until.min(soon);
+        }
+        if let Some(begun) = unfinished.get_mut(&(from, directory)) {
+            begun.has_long_list = true;
+        }
+        Ok(())
+    }
+
+    /// Keeps a file that has just arrived until no deletion can take it for
+    /// unneeded. `tag` is from before it was stored.
+    pub(super) fn note_arrival(&self, tag: TempTag) {
+        if let Some(tags) = self.arrived_meanwhile.lock().as_mut() {
+            tags.push(tag);
+        }
     }
 
     async fn drop_expired(&self) -> anyhow::Result<()> {
-        let now = Instant::now();
         let expired: Vec<_> = {
-            let mut partial = self.partial.lock();
-            let expired = partial.extract_if(|_, until| *until <= now);
-            expired.map(|(content, _)| content).collect()
+            let mut unfinished = self.unfinished.lock();
+            let expired = unfinished.extract_if(|_, one| one.has_expired());
+            expired.map(|(brought, _)| brought).collect()
         };
-        for content in expired {
-            let tag = tag_name(PARTIAL_PREFIX, content);
-            self.store().tags().delete(tag).await?;
+        for brought in expired {
+            self.store().tags().delete(partial_tag(brought)).await?;
         }
         Ok(())
     }
@@ -200,11 +310,14 @@ impl TransferContent {
 
     /// Deletes what nobody uses, whenever no content is being taken into use.
     pub(super) async fn delete_unused(&self) -> anyhow::Result<()> {
-        self.drop_expired().await?;
         let mut after = None;
         loop {
             let _nobody_takes = self.wait_for_pause().await;
-            after = self.store.delete_unneeded(HashSet::new(), after).await?;
+            self.drop_expired().await?;
+            *self.arrived_meanwhile.lock() = Some(Vec::new());
+            let deleted = self.store.delete_unneeded(HashSet::new(), after).await;
+            *self.arrived_meanwhile.lock() = None;
+            after = deleted?;
             if after.is_none() {
                 return Ok(());
             }
@@ -223,9 +336,8 @@ async fn delete_what_is_released(content: Weak<TransferContent>, released: Arc<N
         tokio::select! {
             () = released.notified() => {}
             () = tokio::time::sleep(EXPIRY_CHECK_INTERVAL) => {
-                let now = Instant::now();
                 let Some(content) = content.upgrade() else { return };
-                if content.partial.lock().values().all(|until| *until > now) {
+                if !content.unfinished.lock().values().any(Unfinished::has_expired) {
                     continue;
                 }
             }
@@ -245,9 +357,11 @@ async fn delete_what_is_released(content: Weak<TransferContent>, released: Arc<N
 /// arrived stays for another try.
 pub(super) struct Download {
     all: Arc<TransferContent>,
-    held: Held,
-    /// `None` once it is finished.
+    brought: Brought,
+    /// How long the content stays after this. `None` if this changes nothing.
     keep: Option<Duration>,
+    // Last, so that it is released after the rest is noted.
+    held: Held,
 }
 
 impl Download {
@@ -260,6 +374,12 @@ impl Download {
         self.keep = self.keep.map(|keep| keep.min(SETTLE_TIME));
     }
 
+    /// The download was refused before anything arrived. What an earlier one has
+    /// brought stays as long as before.
+    pub(super) fn refuse(&mut self) {
+        self.keep = None;
+    }
+
     /// Keeps the content for good.
     pub(super) async fn pin(&self) -> anyhow::Result<()> {
         let content = self.held.content;
@@ -269,22 +389,25 @@ impl Download {
     }
 
     /// The transfer needs its content no more.
-    pub(super) async fn finish(mut self) {
-        self.keep = None;
-        let tag = tag_name(PARTIAL_PREFIX, self.held.content);
-        if let Err(error) = self.all.store().tags().delete(tag).await {
-            tracing::debug!(%error, "cannot release the content of a transfer");
-        }
+    pub(super) fn finish(mut self) {
+        self.keep = Some(Duration::ZERO);
     }
 }
 
 impl Drop for Download {
     fn drop(&mut self) {
-        if let Some(keep) = self.keep {
-            let until = Instant::now() + keep;
-            self.all.partial.lock().insert(self.held.content, until);
+        let mut unfinished = self.all.unfinished.lock();
+        if let Some(begun) = unfinished.get_mut(&self.brought) {
+            begun.running -= 1;
+            if let Some(keep) = self.keep {
+                begun.until = Instant::now() + keep;
+            }
         }
     }
+}
+
+fn partial_tag((from, content): Brought) -> String {
+    tag_name(&format!("{PARTIAL_PREFIX}{from}-"), content)
 }
 
 /// Named after the content, because a peer chooses the id of its transfer and

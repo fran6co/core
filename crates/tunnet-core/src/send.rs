@@ -30,6 +30,7 @@ use tunnet_common::ws::ClientMsg;
 use uuid::Uuid;
 
 use crate::acl::AclEngine;
+use crate::blob_store::MAX_LIST_BYTES;
 use crate::iroh_pool::ConnPool;
 use crate::routing::RoutingTable;
 use crate::transport_auth::TransportAuth;
@@ -67,6 +68,12 @@ pub use tasks::TransferTasks;
 use upload::StagedUpload;
 pub use upload::{UploadArea, UploadError};
 
+/// The most files and directories that a transfer creates: as many files as the
+/// longest list has.
+const MOST_CREATED: usize = MAX_LIST_BYTES as usize / size_of::<Hash>() - 1;
+/// The most that the names of the files in a directory may take: a million paths
+/// of about 130 bytes.
+const MAX_NAMES_BYTES: u64 = 128 * 1024 * 1024;
 const PROGRESS_THROTTLE: Duration = Duration::from_secs(1);
 const WRITE_BUFFER_BYTES: usize = 1024 * 1024;
 /// How long a sender may take to accept the blob connection, and then to send
@@ -88,6 +95,10 @@ enum ReceiveError {
     Download(#[source] anyhow::Error),
     #[error("the sender sent more than it offered")]
     MoreThanOffered,
+    #[error("the directory has too many files, or too long names")]
+    TooManyFiles,
+    #[error("another large directory of this sender is still arriving; try again later")]
+    Busy,
     #[error("not enough free disk space for the transfer")]
     DiskFull,
     #[error("the download stalled: no new data arrived for too long")]
@@ -125,8 +136,11 @@ impl ReceiveError {
     /// Whether another try may go on with what has arrived.
     fn leaves_hope(&self) -> bool {
         match self {
-            Self::InvalidHash | Self::MoreThanOffered | Self::DiskFull => false,
+            Self::InvalidHash | Self::MoreThanOffered | Self::TooManyFiles | Self::DiskFull => {
+                false
+            }
             Self::Answer(_)
+            | Self::Busy
             | Self::Download(_)
             | Self::Stalled
             | Self::UnsafeName { .. }
@@ -980,7 +994,7 @@ impl SendManager {
                 self.emit_local(LocalEvent::TransferCompleted {
                     id: transfer_id.clone(),
                 });
-                download.finish().await;
+                download.finish();
                 let done = TransferDone {
                     transfer_id,
                     status: "completed".into(),
@@ -1046,14 +1060,16 @@ impl SendManager {
             SendBlobFormat::HashSeq => BlobFormat::HashSeq,
         };
         let content = HashAndFormat { hash, format };
-        let download = self.inner.content.download(content).await;
+        let download = self.inner.content.download(peer, content).await;
         let mut download = download.map_err(ReceiveError::Save)?;
         match self.download_and_save(offer, peer, &download).await {
             Ok(inbox) => Ok((inbox, download)),
             Err(error) => {
                 if error.is_damage() {
                     // Another try has to download it again.
-                    download.finish().await;
+                    download.finish();
+                } else if matches!(error, ReceiveError::Busy) {
+                    download.refuse();
                 } else if !error.leaves_hope() {
                     download.give_up();
                 }
@@ -1092,9 +1108,16 @@ impl SendManager {
     ) -> Result<IncomingSpace, ReceiveError> {
         // A disk that is slow to tell what has arrived before is not the sender's
         // fault, so only what follows is timed.
+        let content = HashAndFormat { hash, format };
+        let take_list = |bytes| self.inner.content.take_list(peer, content, bytes);
+        if format.is_hash_seq() {
+            // Before the list is read, if it is here already.
+            let stored = self.inner.content.stored_bytes(hash).await;
+            take_list(stored.map_err(ReceiveError::Download)?)?;
+        }
         let remote = self.inner.store.remote();
         let local = remote
-            .local(HashAndFormat { hash, format })
+            .local(content)
             .await
             .map_err(|e| ReceiveError::Download(Unreadable::new(e).into()))?;
         let mut space = IncomingSpace::new(&self.inner, &self.inbox_path(), total);
@@ -1116,8 +1139,8 @@ impl SendManager {
             .map_err(ReceiveError::Download)?;
 
         let (progress, mut arrived) = mpsc::channel(32);
-        let store = self.inner.store.as_ref();
-        let mut fetching = std::pin::pin!(fetch(store, conn, local.missing(), progress));
+        let store = &self.inner.content;
+        let mut fetching = std::pin::pin!(fetch(store, conn, local.missing(), progress, take_list));
         let mut fetched = None;
         let mut deadline = tokio::time::Instant::now() + stall_limit;
         let mut received = 0;
@@ -1170,7 +1193,7 @@ impl SendManager {
         let fetched = fetched.context("the download was dropped");
         fetched
             .and_then(|result| result)
-            .map_err(ReceiveError::Download)?;
+            .map_err(|error| error.downcast().unwrap_or_else(ReceiveError::Download))?;
         Ok(space)
     }
 
@@ -1182,11 +1205,15 @@ impl SendManager {
         let safe_name = sanitize_file_name(&offer.file_name);
         ensure_safe_name(&safe_name)?;
         if is_collection(offer) {
+            self.check_names(hash).await?;
             let collection = Collection::load(hash, self.inner.store.as_ref())
                 .await
                 .map_err(|e| ReceiveError::Save(Unreadable::new(e).into()))?;
             for (name, _) in collection.iter() {
                 ensure_safe_name(name)?;
+            }
+            if count_created(collection.iter().map(|(name, _)| name.as_str())) > MOST_CREATED {
+                return Err(ReceiveError::TooManyFiles);
             }
             let inbox = self.prepare_inbox()?;
             self.save_collection(&collection, &inbox, &safe_name)
@@ -1200,12 +1227,37 @@ impl SendManager {
         }
     }
 
+    /// Checks the names of a directory before all of them are held in memory.
+    async fn check_names(&self, list: Hash) -> Result<(), ReceiveError> {
+        let unreadable = |e| ReceiveError::Save(Unreadable::new(e).into());
+        let store = &self.inner.store;
+        let list = store.get_bytes(list).await.map_err(unreadable)?;
+        // The first in the list is that of the names.
+        let Some(names) = HashSeq::new(list).and_then(|list| list.get(0)) else {
+            return Err(ReceiveError::Save(anyhow::anyhow!("the list has no names")));
+        };
+        let stored = self.inner.content.stored_bytes(names).await;
+        if stored.map_err(ReceiveError::Save)? > MAX_NAMES_BYTES {
+            return Err(ReceiveError::TooManyFiles);
+        }
+        let names = store.get_bytes(names).await.map_err(unreadable)?;
+        if count_names(&names) > MOST_CREATED as u64 {
+            return Err(ReceiveError::TooManyFiles);
+        }
+        Ok(())
+    }
+
     /// The size of all files of a transfer, if it is what `offer` said. The
     /// download does not tell: files may have been here before, or be listed more
     /// than once.
     async fn content_size(&self, offer: &TransferOffer, hash: Hash) -> Result<u64, ReceiveError> {
         let store = &self.inner.store;
         let files = if is_collection(offer) {
+            // A file can be offered as a directory too.
+            let stored = self.inner.content.stored_bytes(hash).await;
+            if stored.map_err(ReceiveError::Save)? > MAX_LIST_BYTES {
+                return Err(ReceiveError::TooManyFiles);
+            }
             let listing = store.get_bytes(hash).await;
             let listing = listing.map_err(|e| anyhow::Error::from(Unreadable::new(e)));
             let listing = listing.and_then(|hashes| Ok(HashSeq::try_from(hashes)?));
@@ -1486,6 +1538,9 @@ async fn collect_dir(
             .await?;
         } else if ft.is_file() {
             let rel = slash_separated(path.strip_prefix(root).unwrap_or(&path));
+            if files.len() == MOST_CREATED {
+                bail!(ReceiveError::TooManyFiles);
+            }
             let meta = entry.metadata().await?;
             *total_size += meta.len();
             let file = add_file(content, &path, content_key, &std::env::temp_dir()).await?;
@@ -1537,6 +1592,42 @@ fn ensure_safe_name(name: &str) -> Result<(), ReceiveError> {
         name: shortened(name),
         reason,
     })
+}
+
+/// How many files and directories a directory with files of these names consists
+/// of. Stops counting above [`MOST_CREATED`].
+fn count_created<'a>(names: impl Iterator<Item = &'a str>) -> usize {
+    // Each by its name and the number of the one it is in.
+    let mut directories: HashMap<(usize, &str), usize> = HashMap::new();
+    let mut files = 0;
+    for name in names {
+        files += 1;
+        let mut within = 0;
+        let (parents, _) = name.rsplit_once('/').unwrap_or_default();
+        for directory in parents.split_terminator('/') {
+            let number = directories.len() + 1;
+            within = *directories.entry((within, directory)).or_insert(number);
+            if files + directories.len() > MOST_CREATED {
+                return files + directories.len();
+            }
+        }
+    }
+    files + directories.len()
+}
+
+/// How many names the names of a directory say they are: seven bits in each byte
+/// after the header, the lowest first. To decode them takes 24 bytes for each,
+/// before the library compares their number with that of the files.
+fn count_names(names: &[u8]) -> u64 {
+    let mut count = 0;
+    let after_header = names.iter().skip(Collection::HEADER.len());
+    for (index, byte) in after_header.take(9).enumerate() {
+        count |= u64::from(byte & 0x7f) << (7 * index);
+        if byte & 0x80 == 0 {
+            return count;
+        }
+    }
+    u64::MAX
 }
 
 /// `Hash::from_str` also accepts base32, and panics on input of another length.

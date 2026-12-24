@@ -101,7 +101,13 @@ async fn the_names_in_a_directory_do_not_count_as_more_than_was_offered() {
 
     let format = BlobFormat::HashSeq;
     let content = HashAndFormat { hash, format };
-    let _in_use = receiver.mgr.inner.content.download(content).await.unwrap();
+    let _in_use = receiver
+        .mgr
+        .inner
+        .content
+        .download(peer, content)
+        .await
+        .unwrap();
     let downloaded = receiver
         .mgr
         .download_from_peer(peer, hash, format, offer.size, "t")

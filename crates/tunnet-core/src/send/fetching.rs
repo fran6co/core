@@ -22,28 +22,40 @@ use iroh_blobs::hashseq::HashSeq;
 use iroh_blobs::protocol::GetRequest;
 use tokio::sync::mpsc;
 
-use super::Unreadable;
+use super::content::TransferContent;
+use super::{ReceiveError, Unreadable};
 
 /// The most of a file that is held in memory, one at a time.
 const SMALL_FILE_BYTES: u64 = 16 * 1024;
 
-/// Sends to `progress` how much of the content has arrived in all. Dropping the
+/// Sends to `progress` how much of the content has arrived in all. Before the
+/// list of a directory arrives, `take_list` decides on its size. Dropping the
 /// future ends the download.
 pub(super) async fn fetch(
-    store: &Store,
+    content: &TransferContent,
     conn: Connection,
     request: GetRequest,
     progress: mpsc::Sender<u64>,
+    take_list: impl FnOnce(u64) -> Result<(), ReceiveError>,
 ) -> anyhow::Result<()> {
+    let store = content.store();
     let root = request.hash;
+    let is_directory = !request.ranges.is_blob();
     let mut fetch = Fetch {
+        all: content,
         store,
         progress,
         arrived: 0,
     };
     let started = fsm::start(conn, request, Default::default());
     let mut next = match started.next().await?.next().await? {
-        ConnectedNext::StartRoot(start) => fetch.file(start.next()).await?.next(),
+        ConnectedNext::StartRoot(start) => {
+            let check = |size| match is_directory {
+                true => take_list(size),
+                false => Ok(()),
+            };
+            fetch.file(start.next(), check).await?.next()
+        }
         ConnectedNext::StartChild(child) => EndBlobNext::MoreChildren(child),
         ConnectedNext::Closing(closing) => EndBlobNext::Closing(closing),
     };
@@ -66,23 +78,32 @@ pub(super) async fn fetch(
         // The root is number 0.
         let index = usize::try_from(child.offset() - 1)?;
         next = match files.get(index) {
-            Some(hash) => fetch.file(child.next(hash)).await?.next(),
+            Some(hash) => fetch.file(child.next(hash), |_| Ok(())).await?.next(),
             None => EndBlobNext::Closing(child.finish()),
         };
     }
 }
 
 struct Fetch<'a> {
+    all: &'a TransferContent,
     store: &'a Store,
     progress: mpsc::Sender<u64>,
     arrived: u64,
 }
 
 impl Fetch<'_> {
-    async fn file(&mut self, header: AtBlobHeader) -> anyhow::Result<AtEndBlob> {
+    /// `check` gets the size that the peer states, before any content is read. No
+    /// more than that is taken.
+    async fn file(
+        &mut self,
+        header: AtBlobHeader,
+        check: impl FnOnce(u64) -> Result<(), ReceiveError>,
+    ) -> anyhow::Result<AtEndBlob> {
         let hash = header.hash();
         let is_whole = header.ranges().is_all();
         let (mut content, size) = header.next().await?;
+        check(size)?;
+        let arriving = self.store.tags().temp_tag(hash).await?;
         if is_whole && size <= SMALL_FILE_BYTES {
             // The library checks each piece against the hash and `size`.
             let (end, file) = content.concatenate_into_vec().await?;
@@ -90,6 +111,7 @@ impl Fetch<'_> {
             self.progress.send(self.arrived).await?;
             let added = self.store.add_bytes(file).temp_tag().await?;
             ensure!(added.hash() == hash, "the peer sent another file");
+            self.all.note_arrival(arriving);
             return Ok(end);
         }
         let size = NonZeroU64::new(size).filter(|_| hash != Hash::EMPTY);
@@ -114,6 +136,7 @@ impl Fetch<'_> {
         let stored = async { anyhow::Ok(import.rx.await??) };
         // First, because its error is the cause if both fail.
         let ((), end) = tokio::try_join!(stored, received)?;
+        self.all.note_arrival(arriving);
         Ok(end)
     }
 }

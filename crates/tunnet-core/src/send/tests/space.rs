@@ -169,6 +169,10 @@ impl Node {
     }
 }
 
+fn peer() -> EndpointId {
+    iroh::SecretKey::generate().public()
+}
+
 async fn held_bytes(store: &FsStore, content: HashAndFormat) -> u64 {
     store.remote().local(content).await.unwrap().local_bytes()
 }
@@ -209,7 +213,8 @@ async fn an_interrupted_download_can_go_on_until_it_is_too_old() {
     assert!(held_bytes(next_start.store(), content).await > 0);
 
     *next_start.retention.lock() = Duration::ZERO;
-    drop(next_start.download(content).await.unwrap());
+    let sender = transfer.sender.router.endpoint().id();
+    drop(next_start.download(sender, content).await.unwrap());
     next_start.delete_unused().await.unwrap();
     assert_eq!(held_bytes(next_start.store(), content).await, 0);
 }
@@ -411,6 +416,58 @@ async fn only_the_right_small_file_counts_as_there(
     serving.abort();
 }
 
+/// A deletion may have looked at the store before they arrived.
+#[tokio::test(flavor = "multi_thread")]
+async fn files_that_arrive_during_a_deletion_are_kept() {
+    let (sender, receiver) = Node::spawn_pair().await;
+    let content = receiver.mgr.inner.content.clone();
+    let deleting = tokio::spawn(async move {
+        loop {
+            // Without anything to delete, there would be no run.
+            let unneeded = content.store().add_bytes("x").temp_tag().await;
+            drop(unneeded.unwrap());
+            content.delete_unused().await.unwrap();
+        }
+    });
+    for round in 0..5 {
+        let source = sender.tmp.path().join(format!("album {round}"));
+        std::fs::create_dir(&source).unwrap();
+        for index in 0..100 {
+            let text = format!("{round} {index}");
+            std::fs::write(source.join(index.to_string()), text).unwrap();
+        }
+
+        let ends = sender.send_to(&receiver, &source).await;
+
+        assert_eq!(ends, [TransferStatus::Completed; 2], "round {round}");
+    }
+    deleting.abort();
+}
+
+#[tokio::test]
+async fn a_file_that_arrives_during_a_deletion_has_a_tag_until_its_end() {
+    let (sender, receiver) = Node::spawn_pair().await;
+    let content = &receiver.mgr.inner.content;
+    // Before anything else, the node deletes what an earlier run has left.
+    content.delete_unused().await.unwrap();
+    let _taking = receiver.taking().await;
+    *content.arrived_meanwhile.lock() = Some(Vec::new());
+    let source = sender.tmp.path().join("album");
+    std::fs::create_dir(&source).unwrap();
+    for (name, size) in [("small", 100), ("large", 100_000)] {
+        std::fs::write(source.join(name), name.repeat(size)).unwrap();
+    }
+
+    let ends = sender.send_to(&receiver, &source).await;
+
+    assert_eq!(ends, [TransferStatus::Completed; 2]);
+    let tags = content.arrived_meanwhile.lock().take().unwrap();
+    for (name, size) in [("small", 100), ("large", 100_000)] {
+        let hash = Hash::new(name.repeat(size));
+        assert!(tags.iter().any(|tag| tag.hash() == hash), "{name}");
+    }
+}
+
 /// The two sides do not learn at the same time that a transfer has ended.
 #[tokio::test]
 async fn a_peer_can_finish_its_download_after_the_transfer_has_ended_here() {
@@ -460,7 +517,7 @@ async fn content_is_never_taken_into_use_while_some_is_deleted() {
     let expected = HashAndFormat::raw(Hash::new(std::fs::read(&source).unwrap()));
 
     let mut import = std::pin::pin!(content.import(&source));
-    let mut download = std::pin::pin!(content.download(expected));
+    let mut download = std::pin::pin!(content.download(peer(), expected));
     let wait = Duration::from_millis(200);
     assert!(tokio::time::timeout(wait, &mut import).await.is_err());
     assert!(tokio::time::timeout(wait, &mut download).await.is_err());

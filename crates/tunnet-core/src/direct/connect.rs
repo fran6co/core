@@ -111,16 +111,23 @@ fn install_peer_route(
         ssh_host_key: None,
     };
     change_route(&[route], &[]);
-    if let Some(auth) = &node.direct_auth {
+    let auth = node.direct_auth.as_ref();
+    let had_access = auth.is_some_and(|auth| auth.contains_network(&hex, network_id));
+    if let Some(auth) = auth {
         auth.insert(hex.clone(), network_id);
     }
     // In this order, so that a removal in the meantime wins.
-    if let Err(removed) = require_member(state, network, &endpoint) {
-        if let Some(auth) = &node.direct_auth {
+    if let Err(no_member) = require_member(state, network, &endpoint) {
+        let docs = node.docs_for(network_id);
+        let is_removed = docs.is_none_or(|docs| docs.revoked_snapshot().contains(&hex));
+        // The new record of a member may not have arrived yet.
+        if let Some(auth) = auth
+            && (is_removed || !had_access)
+        {
             auth.remove_network(&hex, network_id);
         }
         change_route(&[], &[hex]);
-        return Err(removed);
+        return Err(no_member);
     }
     Ok(())
 }
@@ -660,6 +667,25 @@ mod tests {
             .unwrap();
         install_peer_route(&api.state, contact.endpoint.id(), "contact", address).unwrap_err();
         resolved();
+    }
+
+    /// As when someone else was removed, and the new record of this member has not
+    /// arrived yet.
+    #[tokio::test]
+    async fn a_contact_without_a_record_loses_no_access_it_had() {
+        let api = ApiFixture::new().await;
+        let auth = api.state.node.direct_auth.as_ref().unwrap();
+        let network_id = api.state.node.persisted.primary_network_id().unwrap();
+        let [member, stranger] = [(); 2].map(|()| iroh::SecretKey::generate().public());
+        auth.insert(member.to_string(), network_id);
+
+        for (id, had_access) in [(member, true), (stranger, false)] {
+            let installed = install_peer_route(&api.state, id, "contact", api.address(1));
+
+            installed.unwrap_err();
+            assert_eq!(passes_the_transport_check(&api, id), had_access);
+            assert!(!has_a_route(&api, id));
+        }
     }
 
     /// The removal comes after the check that every caller makes first.

@@ -2,11 +2,13 @@
 
 use iroh::endpoint::Connection;
 use iroh_blobs::api::Store;
+use iroh_blobs::api::blobs::BlobStatus;
 use iroh_blobs::protocol::Request;
 use iroh_blobs::provider::events::EventSender;
 use iroh_blobs::provider::{StreamPair, handle_get};
 
 use super::SendManager;
+use crate::blob_store::MAX_LIST_BYTES;
 
 impl SendManager {
     /// Answers every request on `conn`, from the store that has the content.
@@ -33,6 +35,13 @@ impl SendManager {
             true => self.store_with(request.hash).await?,
             false => self.inner.content.store().as_ref().clone(),
         };
+        // The library reads all of it to look up the files.
+        let status = store.blobs().status(request.hash).await?;
+        let may_be_list = matches!(status, BlobStatus::Complete { size } if size <= MAX_LIST_BYTES);
+        anyhow::ensure!(
+            may_be_list || request.ranges.is_blob(),
+            "this is no directory"
+        );
         handle_get(stream, store, request).await?;
         Ok(())
     }

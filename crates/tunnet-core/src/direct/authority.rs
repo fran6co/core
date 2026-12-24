@@ -25,11 +25,13 @@ use crate::state::StatePaths;
 
 /// Finds a pending peer by endpoint id, or by hostname when exactly one pending
 /// peer has it: hostnames are chosen by the joining device and need not be
-/// unique.
+/// unique. One can even be the endpoint id of someone else.
 fn pending_index(pending: &[PendingJoin], key: &str) -> anyhow::Result<usize> {
     if let Some(idx) = pending.iter().position(|p| p.endpoint_id == key) {
         return Ok(idx);
     }
+    let is_id = key.parse::<iroh::EndpointId>().is_ok();
+    anyhow::ensure!(!is_id, "pending peer not found");
     let mut named = pending
         .iter()
         .enumerate()
@@ -412,6 +414,13 @@ impl DirectAuthority {
         Ok(())
     }
 
+    /// The endpoint id of whoever waits under `key`, their id or hostname.
+    #[cfg(feature = "local_api")]
+    pub(crate) async fn pending_id(&self, key: &str) -> anyhow::Result<String> {
+        let pending = &self.inner.lock().await.disk.pending;
+        Ok(pending[pending_index(pending, key)?].endpoint_id.clone())
+    }
+
     pub async fn approve(&self, endpoint_id: &str) -> anyhow::Result<PendingJoin> {
         let mut g = self.inner.lock().await;
         let idx = pending_index(&g.disk.pending, endpoint_id)?;
@@ -532,6 +541,11 @@ fn decide_locked(
         return Err("invite_expired");
     }
     if snapshot.revoked.contains(endpoint_id) {
+        let pending = inner.disk.pending.len();
+        inner.disk.pending.retain(|p| p.endpoint_id != endpoint_id);
+        if inner.disk.pending.len() < pending {
+            persist(inner).map_err(|_| "persist_failed")?;
+        }
         return Err("revoked");
     }
     if inner
@@ -1371,6 +1385,19 @@ mod tests {
 
         let doubts: Vec<_> = pending.iter().map(|p| p.doubt).collect();
         assert_eq!(doubts, [Some(JoinDoubt::MayHaveBeenRemoved), None]);
+    }
+
+    /// Whoever waits chooses the hostname.
+    #[tokio::test]
+    async fn approve_takes_an_endpoint_id_for_nobodys_hostname() {
+        let (_d, auth, _) = tmp_auth();
+        let inv = issue_now(&auth, true, true).await;
+        let alice = iroh::SecretKey::generate().public().to_string();
+        auth.decide("mallory", alice.clone(), &inv.invite_secret, &empty_snap())
+            .await;
+
+        assert!(auth.approve(&alice).await.is_err());
+        assert!(auth.approve("mallory").await.is_ok());
     }
 
     #[tokio::test]

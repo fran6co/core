@@ -139,32 +139,7 @@ pub(crate) async fn reload_config(state: &LocalApiState) -> anyhow::Result<Strin
         let policy = (**state.node.acl.bundle.load()).clone();
         docs.apply_to_routes(&state.node.routes, &state.node.acl, &policy);
     } else {
-        let peers: Vec<_> = state
-            .node
-            .routes
-            .peers()
-            .into_iter()
-            .map(|p| tunnet_common::PeerEntry {
-                ip: p.ip,
-                endpoint_id: p.endpoint_hex.clone(),
-                hostname: p.hostname.clone(),
-                tags: p.tags.clone(),
-                ssh_host_key: p.ssh_host_key.clone(),
-            })
-            .collect();
-        let version = state.node.routes.version() + 1;
-        state.node.routes.replace(
-            &peers,
-            &[],
-            &[],
-            &[],
-            &tunnet_common::DeviceProfile::default(),
-            &dns,
-            &network,
-            network_id,
-            &state.node.endpoint_id_hex(),
-            version,
-        );
+        state.node.routes.set_dns(network_id, &dns);
     }
 
     if let Some(net) = cfg.direct.get(&network) {
@@ -1178,8 +1153,10 @@ pub(crate) async fn direct_requests(
         .node
         .docs_for(direct.network_id)
         .map(JoinPublisher::snapshot);
+    let is_removed = |id: &str| membership.as_ref().is_some_and(|m| m.revoked.contains(id));
     Ok(list
         .into_iter()
+        .filter(|p| !is_removed(&p.endpoint_id))
         .map(|p| DirectPendingInfo {
             doubt: membership
                 .as_ref()
@@ -1199,7 +1176,12 @@ pub(crate) async fn direct_accept(
     let direct = require_direct_coord(state, network)?;
     let network_id = direct.network_id;
     let authority = authority_for(state, network_id)?;
-    let pending = authority.approve(peer_id).await?;
+    let peer_id = authority.pending_id(peer_id).await?;
+    let docs = state.node.docs_for(network_id);
+    if docs.is_some_and(|docs| docs.revoked_snapshot().contains(&peer_id)) {
+        anyhow::bail!("{peer_id} was removed from the network and cannot join it again");
+    }
+    let pending = authority.approve(&peer_id).await?;
     state.emit(LocalEvent::PeerOnline {
         network_id: network_id.to_string(),
         endpoint_id: pending.endpoint_id.clone(),

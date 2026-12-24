@@ -26,6 +26,11 @@ use tunnet_common::persistence::create_private_dir_all;
 /// Begins the name of a tag that keeps content for good. v0.10.5 does the same.
 pub(crate) const PIN_PREFIX: &str = "pin-";
 
+/// The longest list of the files of a directory that anything here reads, which is
+/// about a million files. A peer can send anything as a list, and it is held in
+/// memory. Whatever is longer never counts as a list.
+pub(crate) const MAX_LIST_BYTES: u64 = 32 * 1024 * 1024;
+
 /// Comes right after all names that begin with [`PIN_PREFIX`].
 const AFTER_PINS: &str = "pin.";
 /// How long a start may take to delete old transfers, besides one run. A new
@@ -66,20 +71,14 @@ struct Plan {
 }
 
 impl Plan {
-    /// Everything else that is in the store by now, and what has come into use
-    /// since the plan was made.
+    /// What the run must not delete. The library looks at no list that it is told
+    /// to keep, so its own look at the tags adds only what came after this one.
     async fn kept(&self, contents: &Contents) -> anyhow::Result<HashSet<Hash>> {
-        // Before the tags: every list among it has its tag already.
+        let mut unneeded = self.unneeded.clone();
+        let mut kept = contents.spare_tagged(&mut unneeded).await?;
+        // Last, because reading the lists takes time and more may arrive.
         let stored = contents.store.list().hashes().await?;
-        let Tagged { content, arriving } = contents.tagged().await?;
-        let mut kept = content;
-        kept.extend(
-            stored
-                .into_iter()
-                .filter(|hash| !self.unneeded.contains(hash)),
-        );
-        // The loop skips the files of a list that it is told to keep.
-        kept.retain(|hash| !arriving.contains(hash));
+        kept.extend(stored.into_iter().filter(|hash| !unneeded.contains(hash)));
         Ok(kept)
     }
 }
@@ -125,6 +124,12 @@ impl CollectedStore {
         &self.contents.store
     }
 
+    /// How much of some content is here, or a little more.
+    #[cfg(feature = "send")]
+    pub(crate) async fn stored_bytes(&self, hash: Hash) -> anyhow::Result<u64> {
+        self.contents.stored_bytes(hash).await
+    }
+
     /// Deletes some content that is neither in `needed` nor tagged, and returns
     /// what to pass as `after` to go on, or `None` at the end of the store.
     /// Nobody may start to use any meanwhile.
@@ -144,21 +149,21 @@ impl CollectedStore {
     /// Returns `None` if there is nothing to delete.
     async fn plan(
         &self,
-        mut needed: HashSet<Hash>,
+        needed: HashSet<Hash>,
         after: Option<Hash>,
     ) -> anyhow::Result<Option<Plan>> {
-        let Tagged { content, arriving } = self.contents.tagged().await?;
-        needed.extend(content);
+        self.untag_too_long_lists().await?;
         let started = Instant::now();
-        let mut unneeded = self.store().list().hashes().await?;
+        let mut unneeded: HashSet<Hash> = self.store().list().hashes().await?.into_iter().collect();
         let listing = started.elapsed();
-        unneeded.retain(|hash| !needed.contains(hash) && !arriving.contains(hash));
         // The library may keep some of it, so a run does not begin there again.
-        unneeded.retain(|hash| Some(*hash) > after);
-        unneeded.sort_unstable();
+        unneeded.retain(|hash| Some(*hash) > after && !needed.contains(hash));
+        self.contents.spare_tagged(&mut unneeded).await?;
         if unneeded.is_empty() {
             return Ok(None);
         }
+        let mut unneeded: Vec<Hash> = unneeded.into_iter().collect();
+        unneeded.sort_unstable();
         let batch = self.batch.load(Ordering::Relaxed);
         let is_all = unneeded.len() <= batch;
         unneeded.truncate(batch);
@@ -168,6 +173,19 @@ impl CollectedStore {
             listing,
             next,
         }))
+    }
+
+    /// No peer can send such a list any more, but an earlier version took it.
+    async fn untag_too_long_lists(&self) -> anyhow::Result<()> {
+        let mut tags = self.store().tags().list_hash_seq().await?;
+        while let Some(tag) = tags.next().await {
+            let tag = tag?;
+            if self.contents.stored_bytes(tag.hash).await? > MAX_LIST_BYTES {
+                tracing::warn!(tag = %tag.name, "deleting a directory with too many files");
+                self.store().tags().delete(tag.name).await?;
+            }
+        }
+        Ok(())
     }
 
     async fn run(&self, plan: Plan) -> anyhow::Result<()> {
@@ -282,16 +300,6 @@ async fn end_loop() -> ProtectOutcome {
     std::future::pending().await
 }
 
-/// What tags keep.
-#[derive(Default)]
-struct Tagged {
-    content: HashSet<Hash>,
-    /// Lists of directories that are not complete yet, so their files are not
-    /// known. The loop looks at their tags again when it begins, and keeps by
-    /// itself what arrives after that.
-    arriving: HashSet<Hash>,
-}
-
 /// A store, and where it keeps its files.
 #[derive(Clone)]
 struct Contents {
@@ -302,9 +310,10 @@ struct Contents {
 }
 
 impl Contents {
-    /// The library follows tags too, but goes on without the files of a directory
-    /// whenever it cannot read the list.
-    async fn tagged(&self) -> anyhow::Result<Tagged> {
+    /// Takes from `unneeded` what a tag keeps, the files of directories included,
+    /// and returns all that has a tag itself. Holds one list at a time, so any
+    /// number of directories needs no more memory than the largest.
+    async fn spare_tagged(&self, unneeded: &mut HashSet<Hash>) -> anyhow::Result<HashSet<Hash>> {
         let mut roots = HashSet::new();
         let mut tags = self.store.tags().list().await?;
         while let Some(tag) = tags.next().await {
@@ -314,24 +323,40 @@ impl Contents {
         while let Some(content) = temporary.next().await {
             roots.insert(content);
         }
-        let mut tagged = Tagged::default();
+        let mut tagged = HashSet::new();
         for HashAndFormat { hash, format } in roots {
-            let status = self.store.status(hash).await?;
-            if !format.is_hash_seq() {
-                tagged.content.insert(hash);
-            } else if let BlobStatus::Complete { size } = status {
-                tagged.content.insert(hash);
-                tagged.content.extend(self.read_list(hash, size).await?);
-            } else {
-                tagged.arriving.insert(hash);
+            tagged.insert(hash);
+            unneeded.remove(&hash);
+            // Without the whole list, none of its files has been asked for.
+            if format.is_hash_seq()
+                && let BlobStatus::Complete { size } = self.store.status(hash).await?
+                && size <= MAX_LIST_BYTES
+            {
+                let files = self.read_list(hash, size).await?;
+                for file in files.into_iter().flatten() {
+                    unneeded.remove(&file);
+                }
             }
         }
         Ok(tagged)
     }
 
+    /// See [`CollectedStore::stored_bytes`].
+    async fn stored_bytes(&self, hash: Hash) -> anyhow::Result<u64> {
+        Ok(match self.store.status(hash).await? {
+            BlobStatus::Complete { size } => size,
+            BlobStatus::NotFound => 0,
+            // The store knows the size only at the end.
+            BlobStatus::Partial { .. } => {
+                let file = tokio::fs::metadata(self.paths.data_path(&hash)).await;
+                file.map_or(0, |file| file.len())
+            }
+        })
+    }
+
     /// The files of a directory, or none if its list is damaged: without it, they
     /// are of no use. Fails if the list may be in order.
-    async fn read_list(&self, hash: Hash, size: u64) -> anyhow::Result<Vec<Hash>> {
+    async fn read_list(&self, hash: Hash, size: u64) -> anyhow::Result<Option<HashSeq>> {
         let list = match self.store.get_bytes(hash).await {
             Ok(list) => list,
             Err(error) => {
@@ -343,14 +368,14 @@ impl Contents {
                 };
                 if is_damaged {
                     tracing::warn!(%hash, "the list of a directory is damaged; its files are deleted");
-                    return Ok(Vec::new());
+                    return Ok(None);
                 }
                 let unknown = || format!("read the directory {hash}: {error}");
                 list.with_context(unknown)?.into()
             }
         };
         // A peer may have sent anything as a list.
-        Ok(HashSeq::try_from(list).into_iter().flatten().collect())
+        Ok(HashSeq::new(list))
     }
 }
 
@@ -599,6 +624,53 @@ mod tests {
 
         assert_eq!(deleted.unwrap(), None);
         assert_eq!(store.list().hashes().await.unwrap(), [pinned.list]);
+    }
+
+    /// To read it could end the process, now and at every later start.
+    #[rstest::rstest]
+    #[tokio::test]
+    async fn a_list_that_is_too_long_goes_without_being_read(
+        #[values("partial-directory-1", "pin-1")] tag: &str,
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        let collected = open(dir.path()).await;
+        let store = collected.store().clone();
+        let file = store.add_bytes("a file").temp_tag().await.unwrap().hash();
+        let list: HashSeq = std::iter::repeat_n(file, 1024 * 1024 + 1).collect();
+        let list = store.add_bytes(list).temp_tag().await.unwrap().hash();
+        let directory = HashAndFormat::hash_seq(list);
+        store.tags().set(tag, directory).await.unwrap();
+        collected.close().await;
+        drop((collected, store));
+        // Whoever reads it fails.
+        let list = dir.path().join(format!("data/{}.data", list.to_hex()));
+        std::fs::remove_file(&list).unwrap();
+        std::fs::create_dir(&list).unwrap();
+
+        let collected = open(dir.path()).await;
+
+        let deleted = collected.delete_unneeded(HashSet::new(), None).await;
+        assert_eq!(deleted.unwrap(), None);
+        assert_eq!(collected.store().list().hashes().await.unwrap(), []);
+    }
+
+    /// Only its running download keeps it, until that has failed.
+    #[tokio::test]
+    async fn a_list_that_is_too_long_is_not_read_while_it_is_in_use() {
+        let dir = tempfile::tempdir().unwrap();
+        let collected = open(dir.path()).await;
+        let store = collected.store().clone();
+        let file = store.add_bytes("a file").temp_tag().await.unwrap().hash();
+        let list: HashSeq = std::iter::repeat_n(file, 1024 * 1024 + 1).collect();
+        let list = store.add_bytes(list).temp_tag().await.unwrap().hash();
+        let in_use = store.tags().temp_tag(HashAndFormat::hash_seq(list)).await;
+
+        let deleted = collected.delete_unneeded(HashSet::new(), None).await;
+
+        assert_eq!(deleted.unwrap(), None);
+        // Whoever had read it would have kept the file.
+        assert_eq!(store.list().hashes().await.unwrap(), [list]);
+        drop(in_use);
     }
 
     /// The list may be in order, and the process only short of file handles.
