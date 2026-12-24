@@ -12,7 +12,7 @@ use tokio::task::JoinHandle;
 use tunnet_common::local_api::{MetaInfo, NetworkJoinRequest, NodeModeApi};
 
 use crate::TunnetClient;
-use crate::daemon::Daemon;
+use crate::daemon::{Daemon, is_same_pipe};
 use crate::listener::{ADMINISTRATORS, Caller, SYSTEM, may_serve};
 
 const SECRET: &str = "the plans";
@@ -346,4 +346,120 @@ fn only_administrators_and_the_caller_may_serve_a_pipe(
 ) {
     let judged = may_serve((owner, logon_session), (b"alice", 1));
     assert_eq!(judged.is_ok(), trusted, "{judged:?}");
+}
+
+#[rstest]
+#[case::itself(r"\\.\pipe\tunnetd", true)]
+#[case::in_capitals(r"\\.\PIPE\TUNNETD", true)]
+#[case::with_slashes("//./pipe/tunnetd", true)]
+#[case::another(r"\\.\pipe\tunnetd-test", false)]
+fn windows_knows_a_pipe_by_more_than_one_name(#[case] name: &str, #[case] is_usual: bool) {
+    assert_eq!(
+        is_same_pipe(name.as_ref(), r"\\.\pipe\tunnetd".as_ref()),
+        is_usual
+    );
+}
+
+#[cfg(windows)]
+mod windows {
+    use std::path::Path;
+    use std::time::Duration;
+
+    use tunnet_common::windows_test::OrdinaryAccount;
+
+    use super::*;
+
+    /// The name of a pipe in a file, as the daemon writes it for its clients.
+    fn file_with(name: &Path) -> tempfile::TempPath {
+        let file = tempfile::NamedTempFile::new().unwrap().into_temp_path();
+        std::fs::write(&file, name.to_str().unwrap()).unwrap();
+        file
+    }
+
+    /// Every daemon listens on the usual pipe, whatever path its clients name, and
+    /// anyone can take that one while the daemon is down.
+    #[rstest]
+    #[tokio::test]
+    async fn the_usual_pipe_is_checked_if_it_is_named(
+        #[values("in a file", "itself", "in capitals")] named: &str,
+        #[values(Asked::Send, Asked::Join, Asked::Events, Asked::IsRunning)] asked: Asked,
+    ) {
+        let impostor = Listener::start();
+        let usual = impostor.place();
+        let file = file_with(&usual);
+        let client = TunnetClient::of(Daemon {
+            named: Some(match named {
+                "in a file" => file.to_path_buf(),
+                "itself" => usual.clone(),
+                _ => {
+                    let name = usual.file_name().unwrap().to_str().unwrap();
+                    format!(r"\\.\pipe\{}", name.to_uppercase()).into()
+                }
+            }),
+            places: vec![usual],
+            caller: someone_else,
+        });
+
+        let answered = asked.of(&client).await;
+
+        assert_eq!(impostor.got(), "", "what the other account got");
+        let refusal = answered.expect_err("the client trusted it").to_string();
+        assert!(refusal.contains("refused to talk to"), "{refusal}");
+    }
+
+    /// The daemon that wrote the name there is gone.
+    #[rstest]
+    #[tokio::test]
+    async fn a_file_without_a_name_does_not_lead_to_the_usual_pipe(
+        #[values(true, false)] is_there: bool,
+    ) {
+        let other = Listener::start();
+        let file = file_with(Path::new("\n"));
+        if !is_there {
+            std::fs::remove_file(&file).unwrap();
+        }
+        let client = TunnetClient::of(Daemon {
+            named: Some(file.to_path_buf()),
+            places: vec![other.place()],
+            caller: Caller::current,
+        });
+
+        let refusal = Asked::Join.of(&client).await.expect_err("another daemon");
+
+        assert_eq!(other.got(), "", "what the other daemon got");
+        assert!(refusal.to_string().contains("not running"), "{refusal}");
+    }
+
+    #[tokio::test]
+    async fn the_pipe_of_the_administrators_is_used() {
+        if OrdinaryAccount::create().is_none() {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let _pipe = create_pipe(&place_for(&dir), "BA");
+        let client = client_as(someone_else, vec![place_for(&dir)]);
+
+        assert!(client.is_daemon_running().await.unwrap());
+    }
+
+    /// Without pretending who anyone is.
+    #[tokio::test]
+    async fn the_pipe_of_an_ordinary_account_gets_nothing_from_an_administrator() {
+        let Some(user) = OrdinaryAccount::create() else {
+            return;
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let mut pipe = user.act(|| create_pipe(&place_for(&dir), &user.sid()));
+        let client = client_as(Caller::current, vec![place_for(&dir)]);
+
+        let refusal = Asked::Join.of(&client).await.expect_err("it is trusted");
+
+        assert!(refusal.to_string().contains("belongs to"), "{refusal}");
+        // The client has left, so this ends at once, perhaps with an error.
+        let mut got = Vec::new();
+        let read = pipe.read_to_end(&mut got);
+        let read = tokio::time::timeout(Duration::from_secs(20), read).await;
+        read.expect("the client has left").ok();
+        assert_eq!(got, b"");
+    }
 }

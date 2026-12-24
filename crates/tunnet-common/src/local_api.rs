@@ -1384,6 +1384,25 @@ fn default_enroll_wait_secs() -> u64 {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(windows)]
+    #[test]
+    fn a_pipe_may_be_named_in_capitals_or_with_slashes() {
+        for name in [
+            r"\\.\pipe\tunnet-test",
+            r"\\.\PIPE\tunnet-test",
+            "//./pipe/tunnet-test",
+        ] {
+            assert_eq!(super::pipe_of(name.as_ref()), Some(name.into()));
+        }
+    }
+
+    #[test]
+    fn an_empty_variable_names_no_path() {
+        assert_eq!(super::path_in(None), None);
+        assert_eq!(super::path_in(Some("".into())), None);
+        assert_eq!(super::path_in(Some("a".into())), Some("a".into()));
+    }
+
     use super::*;
 
     #[test]

@@ -300,3 +300,51 @@ mod tests {
         assert_eq!(dir_mode, 0o755);
     }
 }
+
+#[cfg(all(test, windows))]
+mod windows_tests {
+    use tokio::net::windows::named_pipe::{ClientOptions, NamedPipeClient};
+
+    use super::*;
+
+    fn listener(dir: &tempfile::TempDir) -> ApiListener {
+        let pipe = format!(r"\\.\pipe\tunnet-test-{}", uuid::Uuid::new_v4());
+        let marker = dir.path().join("api.pipe");
+        ApiListener::bind_test(marker, &pipe).unwrap().0
+    }
+
+    fn connect_to(listener: &ApiListener) -> NamedPipeClient {
+        let client = ClientOptions::new().open(&listener.windows.pipe);
+        client.expect("the API has ended")
+    }
+
+    /// Any local account may do that as often as it likes.
+    #[tokio::test]
+    async fn a_client_that_leaves_at_once_does_not_end_the_api() {
+        let dir = tempfile::tempdir().unwrap();
+        let listener = listener(&dir);
+
+        for _ in 0..3 {
+            drop(connect_to(&listener));
+            listener.accept().await.ok();
+        }
+
+        let _client = connect_to(&listener);
+        listener.accept().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn the_api_goes_on_after_windows_could_not_make_another_pipe() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut listener = listener(&dir);
+        let _client = connect_to(&listener);
+        // Windows makes no pipe with this name, as if it had no handle left.
+        let pipe = std::mem::replace(&mut listener.windows.pipe, "not a pipe".into());
+        assert!(listener.accept().await.is_err());
+        listener.windows.pipe = pipe;
+
+        let _client = connect_to(&listener);
+
+        listener.accept().await.unwrap();
+    }
+}

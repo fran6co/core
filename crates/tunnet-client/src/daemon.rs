@@ -108,6 +108,12 @@ fn leads_nowhere_else(_: &Path) -> bool {
     true
 }
 
+/// Nothing asks this yet.
+#[cfg(test)]
+pub(crate) fn is_same_pipe(a: &Path, b: &Path) -> bool {
+    a == b
+}
+
 #[cfg(unix)]
 fn usual_places() -> Vec<PathBuf> {
     let chosen = std::env::var_os("TUNNET_RUNTIME_DIR").map(PathBuf::from);
