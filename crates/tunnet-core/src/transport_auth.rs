@@ -96,8 +96,11 @@ impl TransportAuth {
 
     /// Returns once `peer_hex` is not a member.
     pub async fn removal_of(&self, peer_hex: &str) {
-        // Every removal changes the routes. In a Direct network that comes last.
-        let mut changes = self.routes().subscribe_changes();
+        let mut changes = match &self.inner {
+            TransportAuthInner::Managed { routes } => routes.subscribe_changes(),
+            #[cfg(feature = "direct")]
+            TransportAuthInner::Direct { auth, .. } => auth.subscribe_changes(),
+        };
         while self.allows(peer_hex) {
             if changes.changed().await.is_err() {
                 return;
@@ -105,20 +108,18 @@ impl TransportAuth {
         }
     }
 
-    /// Returns once whoever has `address` now, at the call, is not a member.
-    /// Never, if no member has it.
-    pub fn removal_at(&self, address: SocketAddr) -> impl Future<Output = ()> + Send + use<> {
-        let peer = match address.ip() {
-            IpAddr::V4(ip) => self.routes().lookup_ip(&ip),
-            IpAddr::V6(_) => None,
+    /// Like [`Self::removal_of`], for whoever has `address` now. `None` if no
+    /// member has it.
+    pub fn removal_at(
+        &self,
+        address: SocketAddr,
+    ) -> Option<impl Future<Output = ()> + Send + use<>> {
+        let IpAddr::V4(ip) = address.ip() else {
+            return None;
         };
+        let peer = self.routes().lookup_ip(&ip)?;
         let members = self.clone();
-        async move {
-            match peer {
-                Some(peer) => members.removal_of(&peer.endpoint_hex).await,
-                None => std::future::pending().await,
-            }
-        }
+        Some(async move { members.removal_of(&peer.endpoint_hex).await })
     }
 
     /// Membership generation: local denials pin this value and retry only once

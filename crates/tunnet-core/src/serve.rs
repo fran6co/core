@@ -476,6 +476,11 @@ async fn run_tcp_proxy(
                     let _ = inbound.shutdown().await;
                     continue;
                 }
+                let Some(removal) = members.removal_at(peer) else {
+                    tracing::debug!(%peer, "no member has this address");
+                    let _ = inbound.shutdown().await;
+                    continue;
+                };
                 let (peer_endpoint_id, peer_hostname) = peer_identity(members.routes(), peer);
                 let serve_id = serve_id.clone();
                 let client_tx = client_tx.clone();
@@ -487,7 +492,6 @@ async fn run_tcp_proxy(
                         peer_hostname,
                     },
                 );
-                let removal = members.removal_at(peer);
                 connections.spawn(async move {
                     let result = tokio::select! {
                         () = removal => Ok((0, 0)),
@@ -547,6 +551,11 @@ async fn run_tls_proxy(
                     let _ = inbound.shutdown().await;
                     continue;
                 }
+                let Some(removal) = members.removal_at(peer) else {
+                    tracing::debug!(%peer, "no member has this address");
+                    let _ = inbound.shutdown().await;
+                    continue;
+                };
                 let (peer_endpoint_id, peer_hostname) = peer_identity(members.routes(), peer);
                 let serve_id = serve_id.clone();
                 let client_tx = client_tx.clone();
@@ -559,7 +568,6 @@ async fn run_tls_proxy(
                         peer_hostname,
                     },
                 );
-                let removal = members.removal_at(peer);
                 connections.spawn(async move {
                     let serve = async {
                         let tls = acceptor.accept(inbound).await.inspect_err(|e| {

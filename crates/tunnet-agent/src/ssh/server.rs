@@ -188,11 +188,10 @@ impl SshHandler {
         command: Option<String>,
         session: &mut Session,
     ) -> Result<(), russh::Error> {
-        let Some(authorized) = self.access.current() else {
+        let Some((authorized, permission)) = self.access.current() else {
             let _ = session.channel_failure(channel);
             return Ok(());
         };
-        let permission = &authorized.permission;
         // A channel is taken out once it has a session.
         if !self.channels.contains_key(&channel) {
             let _ = session.channel_failure(channel);
@@ -608,7 +607,7 @@ impl Handler for SshHandler {
         if !self
             .access
             .current()
-            .is_some_and(|s| s.permission.capabilities.env_forward)
+            .is_some_and(|(_, permission)| permission.capabilities.env_forward)
         {
             session.channel_success(channel)?;
             return Ok(());
@@ -624,11 +623,11 @@ impl Handler for SshHandler {
         name: &str,
         session: &mut Session,
     ) -> Result<(), Self::Error> {
-        let Some(authorized) = self.access.current() else {
+        let Some((authorized, permission)) = self.access.current() else {
             let _ = session.channel_failure(channel);
             return Ok(());
         };
-        if name != "sftp" || !authorized.permission.capabilities.sftp {
+        if name != "sftp" || !permission.capabilities.sftp {
             let _ = session.channel_failure(channel);
             return Ok(());
         }

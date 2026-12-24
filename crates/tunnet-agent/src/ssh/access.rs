@@ -6,7 +6,6 @@ use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 
 use tokio::sync::watch;
-use tunnet_core::agent_config::DirectSshSection;
 use tunnet_core::direct::AuthCache;
 use tunnet_core::{AclEngine, RoutingTable};
 
@@ -74,13 +73,14 @@ impl Access {
         self.login.send_replace(Login::In(Arc::new(session)));
     }
 
-    /// Who is logged in, if they still may be.
-    pub fn current(&self) -> Option<Arc<AuthorizedSession>> {
+    /// Who is logged in, and what they may do now, unless that is nothing.
+    pub fn current(&self) -> Option<(Arc<AuthorizedSession>, Permission)> {
         let session = match &*self.login.borrow() {
             Login::In(session) => session.clone(),
             Login::NotYet | Login::Withdrawn(_) => return None,
         };
-        self.still_allows(&session).is_ok().then_some(session)
+        let permission = self.ask_again(&session).ok()?;
+        Some((session, permission))
     }
 
     /// Returns once a login may not go on, and has ended it.
@@ -91,6 +91,7 @@ impl Access {
             BindingPolicy::Direct { settings } => Some(settings.clone()),
             BindingPolicy::Managed => None,
         };
+        let mut auth = self.direct_auth.as_ref().map(AuthCache::subscribe_changes);
         let mut login = self.login.subscribe();
         let session = loop {
             if let Login::In(session) = &*login.borrow_and_update() {
@@ -100,7 +101,7 @@ impl Access {
             let _ = login.changed().await;
         };
         loop {
-            if let Err(reason) = self.still_allows(&session) {
+            if let Err(reason) = self.ask_again(&session) {
                 tracing::info!(
                     peer = %session.source.endpoint,
                     user = %session.requested.name,
@@ -113,6 +114,7 @@ impl Access {
             }
             tokio::select! {
                 _ = routes.changed() => {}
+                () = next_change(auth.as_mut()) => {}
                 () = next_change(settings.as_mut()) => {}
             }
         }
@@ -130,13 +132,13 @@ impl Access {
         }
     }
 
-    fn still_allows(&self, session: &AuthorizedSession) -> Result<(), AuthzFailure> {
+    fn ask_again(&self, session: &AuthorizedSession) -> Result<Permission, AuthzFailure> {
         let (_, now) = self.decide(&session.requested, Some(&session.source))?;
         let was_checked = !matches!(session.permission.check, CheckState::None);
         if !was_checked && matches!(now.check, CheckState::Required { .. }) {
             return Err(AuthzFailure::CheckRequired);
         }
-        Ok(())
+        Ok(now)
     }
 
     /// `known` is who has logged in here, if someone has.
@@ -165,24 +167,26 @@ impl Access {
 
     fn source(&self, known: Option<&MeshSource>) -> Result<MeshSource, AuthzFailure> {
         let network = self.binding.network_id;
+        let is_member = |endpoint: &str| match &self.direct_auth {
+            Some(auth) => auth.contains_network(endpoint, network),
+            None => self.routes.lookup_endpoint_in(network, endpoint).is_some(),
+        };
         let found = identify_source(self.peer_addr, network, &self.routes);
         let Some(known) = known else {
-            return found;
+            let source = found?;
+            return if is_member(&source.endpoint) {
+                Ok(source)
+            } else {
+                Err(AuthzFailure::NotCurrentMember)
+            };
         };
+        if !is_member(&known.endpoint) {
+            return Err(AuthzFailure::NoLongerMember);
+        }
         if let Ok(source) = found
             && source.endpoint == known.endpoint
         {
-            return Ok(source);
-        }
-        let is_member = match &self.direct_auth {
-            Some(auth) => auth.contains_network(&known.endpoint, network),
-            None => self
-                .routes
-                .lookup_endpoint_in(network, &known.endpoint)
-                .is_some(),
-        };
-        if !is_member {
-            Err(AuthzFailure::NoLongerMember)
+            Ok(source)
         } else if self.awaits_record(&known.endpoint) {
             Ok(known.clone())
         } else {
@@ -207,10 +211,10 @@ impl Access {
     }
 }
 
-/// Never returns if there is nothing that could change them.
-async fn next_change(settings: Option<&mut watch::Receiver<DirectSshSection>>) {
-    if let Some(settings) = settings
-        && settings.changed().await.is_ok()
+/// Never returns if there is nothing that could change it.
+async fn next_change<T>(value: Option<&mut watch::Receiver<T>>) {
+    if let Some(value) = value
+        && value.changed().await.is_ok()
     {
         return;
     }
@@ -224,6 +228,7 @@ mod tests {
     use tunnet_common::policy::{PolicyBundle, Selector, SshAction, SshPolicyRule};
     use tunnet_common::{DnsConfig, PeerEntry};
     use tunnet_core::SelfIdentity;
+    use tunnet_core::agent_config::DirectSshSection;
     use uuid::Uuid;
 
     use super::*;

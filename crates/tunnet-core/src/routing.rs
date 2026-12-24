@@ -605,12 +605,8 @@ impl RoutingTable {
     fn rebuild(&self, version: Option<u64>) {
         self.change_seq
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let slices: Vec<(Uuid, NetworkSlice)> = {
-            let g = self.slices.lock();
-            let mut v: Vec<_> = g.iter().map(|(k, s)| (*k, s.clone())).collect();
-            v.sort_by_key(|(id, _)| *id);
-            v
-        };
+        // Held to the end, so that no older state is stored last.
+        let slices = self.slices.lock();
 
         let version = version.unwrap_or_else(|| self.inner.load().version.saturating_add(1));
         let mut by_ip: std::collections::HashMap<Ipv4Addr, Arc<PeerInfo>> =
@@ -632,7 +628,7 @@ impl RoutingTable {
         let mut dns_suffix = "tunnet".to_string();
         let mut primary_network_name = String::new();
 
-        for (network_id, slice) in &slices {
+        for (network_id, slice) in slices.iter() {
             if primary_network_name.is_empty() {
                 primary_network_name = slice.network_name.clone();
             }

@@ -40,9 +40,13 @@ pub async fn run_local_proxy(
                 let store = store.clone();
                 let tid = tunnel_id.clone();
                 let removal = members.as_ref().map(|members| members.removal_at(peer));
+                if matches!(removal, Some(None)) {
+                    tracing::debug!(%peer, "no member has this address");
+                    continue;
+                }
                 tasks.spawn(async move {
                     tokio::select! {
-                        Some(()) = OptionFuture::from(removal) => {}
+                        Some(()) = OptionFuture::from(removal.flatten()) => {}
                         proxied = proxy_one(client, upstream, store, tid) => {
                             if let Err(e) = proxied {
                                 tracing::debug!(?e, %peer, "inspect connection ended");
