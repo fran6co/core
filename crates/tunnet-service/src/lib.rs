@@ -154,6 +154,10 @@ fn install_inner(state_dir: Option<&str>, announce: bool) -> anyhow::Result<()> 
         let exe = paths::resolve_daemon_exe()?;
         exe.canonicalize().unwrap_or(exe).display().to_string()
     };
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    let state_dir = &service_state_dir(state_dir, installed_registration().as_deref());
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    let state_dir = state_dir.as_deref();
     #[cfg(target_os = "linux")]
     {
         if !is_root() {
@@ -640,6 +644,13 @@ fn systemd_unit_presence() -> SystemdUnitPresence {
     unit_presence_in_dirs(&dirs, &unit_file)
 }
 
+/// The state directory for the service: the chosen one, or else that in
+/// `installed`, its present unit or plist.
+#[cfg(any(test, target_os = "linux", target_os = "macos"))]
+fn service_state_dir(chosen: Option<&str>, _installed: Option<&str>) -> Option<String> {
+    chosen.map(str::to_owned)
+}
+
 #[cfg(any(test, target_os = "linux"))]
 pub fn render_systemd_unit(exe: &str, state_dir: Option<&str>) -> String {
     let dir = resolve_state_dir(state_dir).display().to_string();
@@ -672,10 +683,23 @@ pub fn render_systemd_unit(exe: &str, state_dir: Option<&str>) -> String {
 }
 
 #[cfg(target_os = "linux")]
+const INSTALLED_UNIT: &str = "/etc/systemd/system/tunnet.service";
+
+/// The unit or plist that this program writes, if it is there.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn installed_registration() -> Option<String> {
+    #[cfg(target_os = "linux")]
+    let path = INSTALLED_UNIT;
+    #[cfg(target_os = "macos")]
+    let path = launchd_plist_path();
+    std::fs::read_to_string(path).ok()
+}
+
+#[cfg(target_os = "linux")]
 fn install_systemd(exe: &str, state_dir: Option<&str>) -> anyhow::Result<()> {
     use anyhow::Context;
     let unit = render_systemd_unit(exe, state_dir);
-    let path = std::path::Path::new("/etc/systemd/system/tunnet.service");
+    let path = std::path::Path::new(INSTALLED_UNIT);
     tunnet_common::persistence::atomic_write_shared(path, unit)
         .with_context(|| format!("write {}", path.display()))?;
     run_cmd("systemctl", &["daemon-reload"])?;
@@ -685,7 +709,7 @@ fn install_systemd(exe: &str, state_dir: Option<&str>) -> anyhow::Result<()> {
 #[cfg(target_os = "linux")]
 fn uninstall_systemd() -> anyhow::Result<()> {
     let _ = run_cmd("systemctl", &["disable", SERVICE_NAME]);
-    let path = std::path::Path::new("/etc/systemd/system/tunnet.service");
+    let path = std::path::Path::new(INSTALLED_UNIT);
     if path.exists() {
         std::fs::remove_file(path)?;
         let _ = run_cmd("systemctl", &["daemon-reload"]);
@@ -709,11 +733,10 @@ fn loaded_launchd_service() -> Option<String> {
     is_loaded.then(|| String::from_utf8_lossy(&output.stdout).into_owned())
 }
 
-#[cfg(target_os = "macos")]
-fn install_launchd(exe: &str, state_dir: Option<&str>) -> anyhow::Result<()> {
-    use anyhow::Context;
+#[cfg(any(test, target_os = "macos"))]
+fn render_launchd_plist(exe: &str, state_dir: Option<&str>) -> String {
     let dir = resolve_state_dir(state_dir).display().to_string();
-    let plist = format!(
+    format!(
         r#"<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
@@ -738,7 +761,13 @@ fn install_launchd(exe: &str, state_dir: Option<&str>) -> anyhow::Result<()> {
 </dict>
 </plist>
 "#
-    );
+    )
+}
+
+#[cfg(target_os = "macos")]
+fn install_launchd(exe: &str, state_dir: Option<&str>) -> anyhow::Result<()> {
+    use anyhow::Context;
+    let plist = render_launchd_plist(exe, state_dir);
     let path = launchd_plist_path();
     tunnet_common::persistence::atomic_write_shared(&path, plist)
         .with_context(|| format!("write {}", path.display()))?;
@@ -784,6 +813,26 @@ mod tests {
         let unit = render_systemd_unit("/usr/bin/tunnetd", None);
         let expected = format!("TUNNET_STATE_DIR={}", system_state_dir().display());
         assert!(unit.contains(&expected), "unit missing {expected}: {unit}");
+    }
+
+    /// `sudo` drops `TUNNET_STATE_DIR`, and an installation by hand does not name the
+    /// directory again.
+    #[test]
+    fn a_new_registration_keeps_the_state_directory_of_the_service() {
+        let unit = render_systemd_unit("/usr/bin/tunnetd", Some("/srv/tunnet"));
+        let quoted = unit.replace(
+            "Environment=TUNNET_STATE_DIR=/srv/tunnet",
+            "Environment=\"TUNNET_STATE_DIR=/srv/tunnet\"",
+        );
+        let plist = render_launchd_plist("/usr/local/bin/tunnetd", Some("/srv/tunnet"));
+        for installed in [&unit, &quoted, &plist] {
+            let keep = |chosen| service_state_dir(chosen, Some(installed));
+            assert_eq!(keep(None).as_deref(), Some("/srv/tunnet"), "{installed}");
+            assert_eq!(keep(Some("")).as_deref(), Some("/srv/tunnet"));
+            assert_eq!(keep(Some("/other")).as_deref(), Some("/other"));
+        }
+        assert_eq!(service_state_dir(None, None), None);
+        assert_eq!(service_state_dir(None, Some("[Unit]\n")), None);
     }
 
     #[test]

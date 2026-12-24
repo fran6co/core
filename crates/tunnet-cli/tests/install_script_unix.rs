@@ -68,7 +68,11 @@ impl Mac {
             .args(["--version", version, "--no-verify"])
             .env(
                 "PATH",
-                format!("{}:{path}", self.path("commands").display()),
+                format!(
+                    "{}:{}:{path}",
+                    self.path("commands").display(),
+                    self.bin().display()
+                ),
             )
             .env("TEST_ARCHIVE", &archive)
             .env("TUNNET_INSTALL_DIR", self.bin())
@@ -152,4 +156,58 @@ fn nothing_is_kept_if_the_new_version_does_not_need_it() {
     mac.install("99.0.0");
 
     assert!(!mac.kept().exists());
+}
+
+/// The old daemon still runs, and `service start` would not replace it.
+#[test]
+fn an_upgrade_ends_with_a_restart() {
+    let mac = Mac::new("plaintext");
+
+    let output = mac.run_script("99.0.0");
+
+    let said = String::from_utf8_lossy(&output.stdout);
+    assert!(said.contains("sudo tunnet service restart"), "{said}");
+    assert!(said.contains("still runs"), "{said}");
+    assert!(!said.contains("tunnet service start"), "{said}");
+
+    // Whoever runs it again may have missed that.
+    let again = mac.run_script("99.0.0");
+    let said = String::from_utf8_lossy(&again.stdout);
+    assert!(said.contains("is already installed"), "{said}");
+    assert!(said.contains("sudo tunnet service restart"), "{said}");
+}
+
+#[test]
+fn a_first_installation_ends_with_a_start() {
+    let mac = Mac::new("plaintext");
+    std::fs::remove_dir_all(mac.bin()).unwrap();
+    // One that is installed on this machine does not count.
+    program(&mac.path("commands/tunnet"), "exit 1");
+
+    let output = mac.run_script("99.0.0");
+
+    let said = String::from_utf8_lossy(&output.stdout);
+    assert!(said.contains("sudo tunnet service start"), "{said}");
+    assert!(!said.contains("tunnet service restart"), "{said}");
+}
+
+/// The shell of the installer does not know what the service was given.
+#[test]
+fn the_daemon_is_kept_for_the_state_directory_of_the_service() {
+    let mac = Mac::new("plaintext");
+    let chosen = mac.path("chosen");
+    std::fs::create_dir(&chosen).unwrap();
+    std::fs::write(chosen.join("state.enc.meta"), r#"{"tier": "keychain"}"#).unwrap();
+    // Called with `-extract <key> xml1 -o - <plist>`.
+    let answer = format!(
+        "[ \"$2\" = EnvironmentVariables.TUNNET_STATE_DIR ] || exit 1\n\
+         [ \"$6\" = /Library/LaunchDaemons/com.tunnet.agent.plist ] || exit 1\n\
+         echo '<plist version=\"1.0\">'\necho '<string>{}</string>'\necho '</plist>'",
+        chosen.display()
+    );
+    program(&mac.path("commands/plutil"), &answer);
+
+    mac.install("99.0.0");
+
+    assert_eq!(read(&mac.kept()), "#!/bin/sh\necho tunnetd 0.10.5\n");
 }
