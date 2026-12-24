@@ -59,8 +59,8 @@ struct Run {
 struct Plan {
     /// What the run keeps, besides what has a tag.
     needed: HashSet<Hash>,
-    /// Whether nothing is left for another run.
-    is_all: bool,
+    /// Where another run goes on, if anything is left for it.
+    next: Option<Hash>,
 }
 
 /// Dropping it ends the loop. Nothing is deleted from the store after that.
@@ -98,17 +98,28 @@ impl CollectedStore {
         &self.store
     }
 
-    /// Deletes content that is neither in `needed` nor tagged, and returns
-    /// whether nothing of it is left. Nobody may start to use any meanwhile.
-    pub(crate) async fn delete_unneeded(&self, needed: HashSet<Hash>) -> anyhow::Result<bool> {
-        match self.plan(needed).await? {
-            Some(plan) => self.run(plan).await,
-            None => Ok(true),
-        }
+    /// Deletes some content that is neither in `needed` nor tagged, and returns
+    /// what to pass as `after` to go on, or `None` at the end of the store.
+    /// Nobody may start to use any meanwhile.
+    pub(crate) async fn delete_unneeded(
+        &self,
+        needed: HashSet<Hash>,
+        after: Option<Hash>,
+    ) -> anyhow::Result<Option<Hash>> {
+        let Some(plan) = self.plan(needed, after).await? else {
+            return Ok(None);
+        };
+        let next = plan.next;
+        self.run(plan).await?;
+        Ok(next)
     }
 
     /// Returns `None` if there is nothing to delete.
-    async fn plan(&self, mut needed: HashSet<Hash>) -> anyhow::Result<Option<Plan>> {
+    async fn plan(
+        &self,
+        mut needed: HashSet<Hash>,
+        _after: Option<Hash>,
+    ) -> anyhow::Result<Option<Plan>> {
         let Tagged { content, arriving } = tagged_content(&self.store).await?;
         needed.extend(content);
         // The loop skips the files of a list that it is told to keep.
@@ -119,14 +130,13 @@ impl CollectedStore {
             return Ok(None);
         }
         let later = unneeded.split_off(unneeded.len().min(self.batch.load(Ordering::Relaxed)));
-        let is_all = later.is_empty();
+        let next = unneeded.last().copied().filter(|_| !later.is_empty());
         needed.extend(later);
-        Ok(Some(Plan { needed, is_all }))
+        Ok(Some(Plan { needed, next }))
     }
 
-    /// Returns whether nothing is left for another run.
-    async fn run(&self, plan: Plan) -> anyhow::Result<bool> {
-        let Plan { needed, is_all } = plan;
+    async fn run(&self, plan: Plan) -> anyhow::Result<()> {
+        let Plan { needed, .. } = plan;
         let started = Instant::now();
         let (done, mut is_done) = oneshot::channel();
         self.runs.send(Run { needed, done }).await?;
@@ -137,7 +147,7 @@ impl CollectedStore {
                     let batch = self.batch.load(Ordering::Relaxed);
                     let batch = next_batch(batch, started.elapsed());
                     self.batch.store(batch, Ordering::Relaxed);
-                    return Ok(is_all);
+                    return Ok(());
                 }
                 // An error ends the loop without a word.
                 () = tokio::time::sleep(CHECK_INTERVAL) => {
@@ -155,7 +165,12 @@ impl CollectedStore {
         tags.delete_range(..PIN_PREFIX).await?;
         tags.delete_range(AFTER_PINS..).await?;
         let started = Instant::now();
-        while !self.delete_unneeded(needed.clone()).await? {
+        let mut after = None;
+        loop {
+            after = self.delete_unneeded(needed.clone(), after).await?;
+            if after.is_none() {
+                break;
+            }
             if started.elapsed() > START_LIMIT {
                 tracing::info!("the next start goes on deleting the files of old transfers");
                 break;
@@ -310,7 +325,8 @@ mod tests {
         added.clear();
 
         let needed = HashSet::from([hashes[0]]);
-        assert!(collected.delete_unneeded(needed).await.unwrap());
+        let next = collected.delete_unneeded(needed, None).await.unwrap();
+        assert_eq!(next, None);
 
         let mut left = Vec::new();
         for hash in &hashes {
@@ -337,7 +353,7 @@ mod tests {
         let directory = iroh_blobs::HashAndFormat::hash_seq(Hash::new(&list));
         let _downloading = store.tags().temp_tag(directory).await.unwrap();
 
-        let plan = collected.plan(HashSet::new()).await.unwrap().unwrap();
+        let plan = collected.plan(HashSet::new(), None).await.unwrap().unwrap();
         for content in [list, "a file".into()] {
             drop(store.add_bytes(content).temp_tag().await.unwrap());
         }
@@ -348,6 +364,47 @@ mod tests {
             left.push(store.has(hash).await.unwrap());
         }
         assert_eq!(left, [false, true, true]);
+    }
+
+    /// The library keeps the files in the part of a list that has arrived, so a
+    /// run may delete nothing.
+    #[tokio::test]
+    async fn a_deletion_ends_although_the_library_keeps_everything() {
+        const BATCH: usize = 4;
+        let dir = tempfile::tempdir().unwrap();
+        let collected = open(dir.path()).await;
+        let store = collected.store().clone();
+        let mut kept = Vec::new();
+        for index in 0..5 * BATCH {
+            kept.push(
+                store
+                    .add_bytes(vec![1; index + 1])
+                    .temp_tag()
+                    .await
+                    .unwrap(),
+            );
+        }
+        let hashes: Vec<_> = kept.iter().map(|tag| tag.hash()).collect();
+        kept.clear();
+
+        let mut after = None;
+        for _ in 0..5 {
+            collected.batch.store(BATCH, Ordering::Relaxed);
+            let plan = collected
+                .plan(HashSet::new(), after)
+                .await
+                .unwrap()
+                .unwrap();
+            for hash in &hashes {
+                kept.push(store.tags().temp_tag(*hash).await.unwrap());
+            }
+            after = plan.next;
+            collected.run(plan).await.unwrap();
+            kept.clear();
+        }
+
+        assert_eq!(after, None, "it goes round");
+        assert_eq!(store.list().hashes().await.unwrap().len(), hashes.len());
     }
 
     /// The loop would otherwise keep it open, with all its threads.
@@ -384,7 +441,8 @@ mod tests {
 
         let collected = open(dir.path()).await;
 
-        collected.delete_unneeded(HashSet::new()).await.unwrap_err();
+        let deleted = collected.delete_unneeded(HashSet::new(), None).await;
+        deleted.unwrap_err();
         assert!(collected.store().has(file).await.unwrap());
     }
 }

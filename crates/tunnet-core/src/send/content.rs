@@ -3,7 +3,7 @@
 //! It has a store of its own, apart from that of the documents of a Direct
 //! network: a mistake here can cost a transfer, but never the membership.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
@@ -201,9 +201,11 @@ impl TransferContent {
     /// Deletes what nobody uses, whenever no content is being taken into use.
     pub(super) async fn delete_unused(&self) -> anyhow::Result<()> {
         self.drop_expired().await?;
+        let mut after = None;
         loop {
             let _nobody_takes = self.wait_for_pause().await;
-            if self.store.delete_unneeded(Default::default()).await? {
+            after = self.store.delete_unneeded(HashSet::new(), after).await?;
+            if after.is_none() {
                 return Ok(());
             }
         }
