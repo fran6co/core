@@ -18,6 +18,7 @@ use iroh_blobs::{BlobFormat, Hash, HashAndFormat};
 use parking_lot::Mutex;
 use tokio::sync::{Notify, RwLock, RwLockWriteGuard};
 
+use super::ReceiveError;
 use crate::blob_store::{CollectedStore, PIN_PREFIX};
 
 /// How long what a failed download has brought stays, for another try.
@@ -170,6 +171,11 @@ impl TransferContent {
             all: self.clone(),
             held,
         })
+    }
+
+    /// Notes how long the list of an unfinished directory is.
+    pub(super) fn take_list(&self, _: HashAndFormat, _: u64) -> Result<(), ReceiveError> {
+        Ok(())
     }
 
     async fn drop_expired(&self) -> anyhow::Result<()> {

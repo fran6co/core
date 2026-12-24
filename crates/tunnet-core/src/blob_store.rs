@@ -601,6 +601,34 @@ mod tests {
         assert_eq!(store.list().hashes().await.unwrap(), [pinned.list]);
     }
 
+    /// To read it could end the process, now and at every later start.
+    #[rstest::rstest]
+    #[tokio::test]
+    async fn a_list_that_is_too_long_goes_without_being_read(
+        #[values("partial-directory-1", "pin-1")] tag: &str,
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        let collected = open(dir.path()).await;
+        let store = collected.store().clone();
+        let file = store.add_bytes("a file").temp_tag().await.unwrap().hash();
+        let list: HashSeq = std::iter::repeat_n(file, 1024 * 1024 + 1).collect();
+        let list = store.add_bytes(list).temp_tag().await.unwrap().hash();
+        let directory = HashAndFormat::hash_seq(list);
+        store.tags().set(tag, directory).await.unwrap();
+        collected.close().await;
+        drop((collected, store));
+        // Whoever reads it fails.
+        let list = dir.path().join(format!("data/{}.data", list.to_hex()));
+        std::fs::remove_file(&list).unwrap();
+        std::fs::create_dir(&list).unwrap();
+
+        let collected = open(dir.path()).await;
+
+        let deleted = collected.delete_unneeded(HashSet::new(), None).await;
+        assert_eq!(deleted.unwrap(), None);
+        assert_eq!(collected.store().list().hashes().await.unwrap(), []);
+    }
+
     /// The list may be in order, and the process only short of file handles.
     #[tokio::test]
     async fn nothing_is_deleted_if_a_list_cannot_be_read_for_another_reason() {

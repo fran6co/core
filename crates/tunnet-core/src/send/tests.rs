@@ -16,6 +16,7 @@ use crate::state::StatePaths;
 mod control;
 mod incoming;
 mod interrupted;
+mod lists;
 mod names;
 mod refusals;
 mod removals;
@@ -34,6 +35,8 @@ enum SendProtocol {
 #[derive(Debug, Clone)]
 enum Serving {
     Normally,
+    /// Without the checks of this crate.
+    AsTheLibrary,
     Never,
     /// Waits this long before each block of 16 KiB.
     Slowly(Duration),
@@ -44,7 +47,7 @@ enum Serving {
 impl Serving {
     async fn wait_before_block(&self) {
         match self {
-            Self::Normally => {}
+            Self::Normally | Self::AsTheLibrary => {}
             Self::Never => std::future::pending().await,
             Self::Slowly(delay) => tokio::time::sleep(*delay).await,
             Self::WhenAllowed(blocks) => blocks.acquire().await.unwrap().forget(),
@@ -69,6 +72,10 @@ impl ProtocolHandler for SendHandler {
         match &self.protocol {
             SendProtocol::Offers => self.mgr.handle_offer_connection(conn).await,
             SendProtocol::Blobs(Serving::Normally) => self.mgr.handle_blobs_connection(conn).await,
+            SendProtocol::Blobs(Serving::AsTheLibrary) => {
+                let blobs = iroh_blobs::BlobsProtocol::new(&self.mgr.inner.store, None);
+                blobs.accept(conn).await?;
+            }
             SendProtocol::Blobs(Serving::Never) => {
                 conn.closed().await;
             }
