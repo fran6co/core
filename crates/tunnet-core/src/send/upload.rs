@@ -17,6 +17,7 @@ use futures_util::{Stream, StreamExt};
 use serde::de::DeserializeOwned;
 use tokio::io::AsyncWriteExt;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+use tokio_util::sync::CancellationToken;
 use tunnet_common::upload::{MAX_UPLOAD_HEADER_BYTES, SendContent, SendFileRequest, UploadEntry};
 use uuid::Uuid;
 
@@ -62,6 +63,8 @@ pub enum UploadError {
     DiskFull,
     #[error("this daemon cannot take in files: {0}")]
     Area(#[from] InboxError),
+    #[error("this node was stopped or restarted meanwhile; try again")]
+    Stopped,
     #[error("{0}")]
     Target(#[source] anyhow::Error),
     #[error("could not take in the upload")]
@@ -107,6 +110,7 @@ pub struct UploadArea {
     pub(super) slots: Arc<Semaphore>,
     disk: Arc<DiskLedger>,
     pub(super) limits: Limits,
+    stopping: CancellationToken,
 }
 
 impl UploadArea {
@@ -128,7 +132,15 @@ impl UploadArea {
             slots: Arc::new(Semaphore::new(MAX_UPLOADS)),
             disk: Arc::default(),
             limits: Limits::default(),
+            stopping: CancellationToken::new(),
         }
+    }
+
+    /// Ends all uploads, those that are still to come included. Call this before
+    /// the node stops, or they fail one by one for reasons that mean nothing to
+    /// their clients.
+    pub fn stop(&self) {
+        self.stopping.cancel();
     }
 
     fn remove_leftovers(&self) {
@@ -160,6 +172,22 @@ impl UploadArea {
     /// it to its target once it is complete. Dropping the future drops the
     /// upload, until its last byte has arrived.
     pub async fn receive<S, E>(
+        &self,
+        send: &SendManager,
+        body: &mut S,
+    ) -> Result<Vec<TransferRecord>, UploadError>
+    where
+        S: Stream<Item = Result<Bytes, E>> + Unpin,
+        E: Display,
+    {
+        tokio::select! {
+            biased;
+            () = self.stopping.cancelled() => Err(UploadError::Stopped),
+            received = self.receive_and_offer(send, body) => received,
+        }
+    }
+
+    async fn receive_and_offer<S, E>(
         &self,
         send: &SendManager,
         body: &mut S,

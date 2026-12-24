@@ -66,6 +66,8 @@ impl MeshSession {
     }
 
     pub(crate) async fn drain(self) {
+        #[cfg(feature = "local-api")]
+        self.api_state.uploads.stop();
         #[cfg(feature = "ssh")]
         if let Some(ssh) = self.ssh {
             ssh.stop().await;
