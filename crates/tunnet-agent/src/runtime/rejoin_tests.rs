@@ -18,6 +18,7 @@ use tokio::task::{JoinHandle, JoinSet};
 use tokio_util::task::AbortOnDropHandle;
 use tunnet_common::ConnectivityRelayConfig;
 use tunnet_common::local_api::{ApiError, NetworkJoinRequest};
+use tunnet_common::send::SendConsentMode;
 use tunnet_core::direct::{
     DirectAuthority, DocsMembership, EffectiveRelayPolicy, Genesis, InviteAdmission, InviteCode,
     JOIN_ALPN, NetworkGrant, SignedMemberRecord, SignedRelayConfig, contact_id_from_endpoint,
@@ -26,8 +27,8 @@ use tunnet_core::direct::{
 };
 use tunnet_core::local_api::bootstrap::BootstrapOps;
 use tunnet_core::{
-    AgentIdentity, DirectState, PersistedState, SealPolicy, StatePaths, TunnetConfig,
-    leave_direct_network, load_agent, persist_agent,
+    AgentIdentity, DirectState, PersistedState, SealPolicy, SendConfigChange, StatePaths,
+    TunnetConfig, leave_direct_network, load_agent, persist_agent,
 };
 
 use super::handle::Phase;
@@ -1214,6 +1215,38 @@ async fn a_node_started_without_relays_is_told_how_to_join() {
     assert!(error.contains("join again"), "{error}");
     let member = member.stop().await.start_with(on_the_relay).await;
     member.join_command(&invite).await.unwrap();
+    member.stop().await;
+    coordinator.stop().await;
+}
+
+/// The settings are only in memory: an administrator or the control plane chose
+/// them after the start.
+#[rstest]
+#[case::on_the_new_state(0)]
+#[case::back_on_the_old_state(1)]
+#[case::down_until_the_next_join(2)]
+#[tokio::test(flavor = "multi_thread")]
+async fn the_send_settings_stay_when_a_member_joins_again(#[case] failed_starts: usize) {
+    let (coordinator, member) = network_of_two().await;
+    let change = SendConfigChange {
+        consent: Some(SendConsentMode::Deny),
+        inbox: Some(member.dir.0.path().join("elsewhere")),
+        pin_blobs: Some(true),
+    };
+    let send = member.mesh(|mesh| mesh.node.send.clone()).await;
+    send.change_config(change).unwrap();
+    let invite = coordinator.invite("home", Invite::OneTime).await;
+    member.damage_next_starts(failed_starts);
+
+    let joined = member.join_command(&invite).await;
+
+    assert_eq!(joined.is_ok(), failed_starts == 0, "{joined:?}");
+    if failed_starts == 2 {
+        member.join_command(&invite).await.unwrap();
+    }
+    let settings = member.mesh(|mesh| mesh.node.send.config()).await;
+    assert_eq!(settings, send.config());
+    assert_eq!(settings.consent, SendConsentMode::Deny);
     member.stop().await;
     coordinator.stop().await;
 }
