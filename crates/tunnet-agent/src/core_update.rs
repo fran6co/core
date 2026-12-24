@@ -284,6 +284,8 @@ pub async fn publish_complete() {
 
 #[cfg(windows)]
 use std::os::windows::process::CommandExt;
+#[cfg(windows)]
+use tunnet_common::installation::Installation;
 
 /// Runs this process as the update worker if its arguments say so. The daemon
 /// starts a copy of itself for this, because it cannot replace its own program
@@ -337,8 +339,7 @@ async fn run_worker(
     let done = match task {
         WorkerTask::Activate => replace_programs(host, staged, verify).await,
         WorkerTask::RollBack if host.can_go_back() => go_back(host).map(|said| {
-            let line = format!("the new version was taken back. It said last:\n{said}");
-            log(host, &line);
+            log(host, &format!("the new version was taken back. {said}"));
         }),
         // Another worker has already gone back.
         WorkerTask::RollBack if !unit_swap::has_saved_daemon(host) => Ok(()),
@@ -357,16 +358,22 @@ async fn run_worker(
     done
 }
 
-/// Makes the service run the earlier version again. Returns the last lines of the
-/// log of this one, which is deleted with its state.
+/// Makes the service run the earlier version again. Returns what this one wrote
+/// last to its log, which is deleted with its state.
 #[cfg(windows)]
 fn go_back(host: &UpdateHost) -> anyhow::Result<String> {
-    let log = std::fs::read(host.installation.state_dir().join("service.log"));
-    let log = String::from_utf8_lossy(&log.unwrap_or_default()).into_owned();
-    let mut said: Vec<_> = log.lines().rev().take(5).collect();
-    said.reverse();
+    let Installation { old_dir, .. } = &host.installation;
+    let [new, old] = [&host.installation.state_dir(), old_dir]
+        .map(|dir| std::fs::read(dir.join("service.log")).unwrap_or_default());
     host.installation.go_back(&*host.service)?;
-    Ok(said.join("\n"))
+    // It went on with a copy of the old log.
+    let log = String::from_utf8_lossy(new.strip_prefix(&old[..]).unwrap_or(&new));
+    let mut last: Vec<_> = log.lines().rev().take(5).collect();
+    last.reverse();
+    Ok(match last[..] {
+        [] => "It wrote nothing to its log.".into(),
+        _ => format!("It said last:\n{}", last.join("\n")),
+    })
 }
 
 #[cfg(windows)]
@@ -393,6 +400,8 @@ async fn replace_programs(
     let not_used = host
         .installation
         .change_over(&*host.service, state_dir, put_programs)?;
+    let started = start_new_version(host, &update);
+    // After what is quoted from the log if it does not start.
     for (entry, why) in not_used {
         let entry = entry.display();
         log(
@@ -400,14 +409,26 @@ async fn replace_programs(
             &format!("{entry} of the earlier version stays there and is not used: {why}"),
         );
     }
+    started
+}
+
+/// Starts the service with the programs of the update, or puts the version before
+/// back.
+#[cfg(windows)]
+fn start_new_version(host: &UpdateHost, update: &VerifiedUpdate) -> anyhow::Result<()> {
     let Err(error) = host.service.start() else {
+        // Whoever answers can be the version before, if the new one went back.
+        let runs = host.service.program()? == Some(host.installation.daemon());
+        ensure!(
+            runs && unit_swap::daemon_is(host, &update.payload()?)?,
+            "the new version took itself back; the one before runs again"
+        );
         return Ok(());
     };
     if host.can_go_back() {
         let said = go_back(host)?;
         return Err(error.context(format!(
-            "the new version does not start; the earlier one runs again. The new one said last:\n\
-             {said}"
+            "the new version does not start; the earlier one runs again. {said}"
         )));
     }
     let _ = host.service.stop();
@@ -1130,7 +1151,7 @@ mod disposable_machine_tests;
 #[cfg(all(test, windows))]
 mod worker_tests {
     use parking_lot::Mutex;
-    use tunnet_common::installation::{Installation, Service};
+    use tunnet_common::installation::Service;
     use tunnet_common::local_api::API_VERSION;
     use tunnet_common::windows_test::{OrdinaryAccount, create_dir, program_data, program_files};
 
@@ -1268,6 +1289,8 @@ mod worker_tests {
             return;
         };
         let host = &machine.host;
+        let old_log = machine.earlier.join("service.log");
+        std::fs::write(&old_log, "by the old version\n").unwrap();
 
         machine.activate(true).await.unwrap();
 
@@ -1285,7 +1308,9 @@ mod worker_tests {
         assert_eq!(machine.read(host.paths.state_file()), "networks");
         assert!(host.paths.update_pending_file().exists());
 
-        std::fs::write(host.paths.root().join("service.log"), "FATAL: why\n").unwrap();
+        let new_log = host.paths.root().join("service.log");
+        let content = machine.read(&new_log) + "FATAL: why\n";
+        std::fs::write(&new_log, content).unwrap();
         let staged = host.paths.update_staging_dir();
         let unused = async |_: &Path, _: &_, _: &_| anyhow::bail!("nothing to verify");
         run_worker(host, WorkerTask::RollBack, &staged, unused)
@@ -1303,8 +1328,9 @@ mod worker_tests {
         );
         assert_eq!(machine.calls().last(), Some(&Call::Start));
         assert!(!host.paths.root().exists());
-        let log = machine.read(machine.earlier.join("service.log"));
+        let log = machine.read(old_log);
         assert!(log.contains("FATAL: why"), "{log}");
+        assert_eq!(log.matches("by the old version").count(), 1, "{log}");
         assert_eq!(machine.read(machine.earlier.join("state.json")), "networks");
     }
 
@@ -1341,6 +1367,49 @@ mod worker_tests {
         let _ = run_worker(&machine.host, WorkerTask::RollBack, &staged, unused).await;
 
         assert_eq!(machine.calls(), before);
+    }
+
+    /// A service whose new daemon has gone back before anyone could ask it.
+    struct GoesBack {
+        program: Mutex<PathBuf>,
+        earlier: PathBuf,
+    }
+
+    impl Service for GoesBack {
+        fn program(&self) -> anyhow::Result<Option<PathBuf>> {
+            Ok(Some(self.program.lock().clone()))
+        }
+
+        fn stop(&self) -> anyhow::Result<bool> {
+            Ok(true)
+        }
+
+        fn use_program(&self, program: &Path) -> anyhow::Result<()> {
+            *self.program.lock() = program.into();
+            Ok(())
+        }
+
+        fn start(&self) -> anyhow::Result<()> {
+            *self.program.lock() = self.earlier.clone();
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn an_update_that_took_itself_back_is_not_a_success() {
+        let Some(mut machine) = Machine::new(true) else {
+            return;
+        };
+        let earlier = machine.host.service.program().unwrap().unwrap();
+        machine.host.service = Box::new(GoesBack {
+            program: Mutex::new(earlier.clone()),
+            earlier: earlier.clone(),
+        });
+
+        let updated = machine.activate(true).await;
+
+        assert!(updated.is_err());
+        assert_eq!(machine.host.service.program().unwrap(), Some(earlier));
     }
 
     #[tokio::test]

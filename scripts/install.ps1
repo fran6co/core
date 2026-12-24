@@ -76,14 +76,16 @@ function Get-Sha256([string]$Path) {
     return (Get-FileHash -Algorithm SHA256 -Path $Path).Hash.ToLowerInvariant()
 }
 
+# The service always runs from here. A 32-bit PowerShell has another directory in
+# ProgramFiles.
+$programFiles = if ($env:ProgramW6432) { $env:ProgramW6432 } else { $env:ProgramFiles }
+$serviceBin = Join-Path $programFiles "Tunnet\bin"
 if (-not $InstallDir) {
     if ($env:TUNNET_INSTALL_DIR) {
         $InstallDir = $env:TUNNET_INSTALL_DIR
     }
     else {
-        # A 32-bit PowerShell has another directory in ProgramFiles.
-        $programFiles = if ($env:ProgramW6432) { $env:ProgramW6432 } else { $env:ProgramFiles }
-        $InstallDir = Join-Path $programFiles "Tunnet\bin"
+        $InstallDir = $serviceBin
         if (-not (Test-IsAdmin)) {
             Die "only an administrator can install into $InstallDir; run this in an elevated PowerShell"
         }
@@ -118,24 +120,29 @@ function Test-ServiceRuns([string]$Daemon) {
     return (Get-Service -Name $SERVICE_NAME -ErrorAction SilentlyContinue).Status -eq 'Running'
 }
 
+function Test-HasVersion([string]$Program) {
+    if (-not (Test-Path $Program)) { return $false }
+    try {
+        $output = & $Program --version 2>&1
+    }
+    catch {
+        return $false
+    }
+    return ("$output" -match '(\d+\.\d+\.\d+)') -and ($Matches[1] -eq $versionBare)
+}
+
 # Whether every program that would be installed is there with this version.
 function Test-AllInstalled {
     foreach ($bin in $Bins) {
         $name = if ($bin.EndsWith(".exe")) { $bin } else { "$bin.exe" }
-        $program = Join-Path $InstallDir $name
-        if (-not (Test-Path $program)) { return $false }
-        try {
-            $output = & $program --version 2>&1
-        }
-        catch {
-            return $false
-        }
-        if (-not ("$output" -match '(\d+\.\d+\.\d+)') -or $Matches[1] -ne $versionBare) { return $false }
+        if (-not (Test-HasVersion (Join-Path $InstallDir $name))) { return $false }
     }
     return $true
 }
 
-if (($NoService -or (Test-ServiceRuns (Join-Path $InstallDir "tunnetd.exe"))) -and (Test-AllInstalled)) {
+$serviceDaemon = Join-Path $serviceBin "tunnetd.exe"
+$serviceIsCurrent = $NoService -or ((Test-ServiceRuns $serviceDaemon) -and (Test-HasVersion $serviceDaemon))
+if ($serviceIsCurrent -and (Test-AllInstalled)) {
     Write-Info "Tunnet v${versionBare} is already installed"
     foreach ($op in $Operator) {
         Write-Info "To add operator ${op}: tunnet service install --operator `"$op`""

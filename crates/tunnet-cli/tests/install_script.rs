@@ -232,10 +232,22 @@ impl FakeMachine {
     /// has this `status`. `service install` ends with `exit`. Returns whether the
     /// script succeeded, what it wrote, and what it did.
     fn install_with(&self, daemon: &Path, status: &str, exit: i32) -> (bool, String, Vec<String>) {
+        self.install_into(None, daemon, status, exit)
+    }
+
+    /// Like [`Self::install_with`], into a directory that a person chose.
+    fn install_into(
+        &self,
+        chosen: Option<&Path>,
+        daemon: &Path,
+        status: &str,
+        exit: i32,
+    ) -> (bool, String, Vec<String>) {
         let calls = self.dir.join("calls.txt");
         std::fs::write(&calls, "").unwrap();
         let wrapper = self.dir.join("wrapper.ps1");
         let output = script(&wrapper, "fake", &self.dir.join("programs"), "99.0.0")
+            .envs(chosen.map(|dir| ("TUNNET_INSTALL_DIR", dir)))
             .env("PROGRAMFILES", &self.program_files)
             .env("ProgramW6432", &self.program_files)
             .env("TEST_FAKES", self.dir.join("fakes.ps1"))
@@ -293,6 +305,30 @@ fn the_install_script_installs_again_if_the_service_does_not_run_or_is_half_repl
 
     std::fs::write(&daemon, "of another version").unwrap();
     let (_, written, calls) = machine.install(&daemon, 0);
+    assert!(calls.contains(&"service install".into()), "{written}");
+}
+
+/// The service runs from the usual directory all the same.
+#[test]
+fn the_install_script_knows_what_is_installed_in_a_chosen_directory() {
+    let Some(machine) = FakeMachine::new() else {
+        return;
+    };
+    let chosen = machine.dir.join("chosen");
+    let daemon = machine.bin().join("tunnetd.exe");
+    let install = || machine.install_into(Some(&chosen), &daemon, "Running", 0);
+    let (succeeded, written, _) = install();
+    assert!(succeeded, "{written}");
+    // The real client does this.
+    std::fs::create_dir_all(machine.bin()).unwrap();
+    std::fs::copy(chosen.join("tunnetd.exe"), &daemon).unwrap();
+
+    let (_, written, calls) = install();
+    assert!(calls.is_empty(), "{calls:?}\n{written}");
+    assert!(written.contains("already installed"), "{written}");
+
+    std::fs::write(&daemon, "of another version").unwrap();
+    let (_, written, calls) = install();
     assert!(calls.contains(&"service install".into()), "{written}");
 }
 

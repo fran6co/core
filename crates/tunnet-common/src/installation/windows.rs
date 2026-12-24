@@ -440,4 +440,38 @@ mod tests {
 
         assert_eq!(message, None);
     }
+
+    /// The cleanup closes what an update refused. That must not look like state of
+    /// an administrator afterwards.
+    #[test]
+    fn what_an_update_refused_leads_to_no_advice_later() {
+        let Some((user, machine)) = new() else {
+            return;
+        };
+        let old_dir = &machine.installation.old_dir;
+        for name in ["state.json", "state.enc", "tunnet.toml"] {
+            std::fs::remove_file(old_dir.join(name)).unwrap();
+        }
+        let open = "D:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;FA;;;BU)";
+        for name in ["state.json", "tunnet.toml"] {
+            let elsewhere = old_dir.with_file_name(format!("elsewhere-{name}"));
+            Forged::file(&user, &elsewhere, &old_dir.join(name), open);
+        }
+        assert_eq!(update(&machine).len(), 2);
+        machine.installation.finish(&machine).unwrap();
+
+        let message = machine.installation.state_not_taken_over(&machine);
+        let taken_over = machine.installation.take_over(&machine, || Ok(()));
+
+        let file = describe(&old_dir.join("state.json"));
+        assert_eq!(message, None, "{file}");
+        assert!(taken_over.is_err(), "{file}");
+        assert!(
+            !machine
+                .installation
+                .state_dir()
+                .join("tunnet.toml")
+                .exists()
+        );
+    }
 }

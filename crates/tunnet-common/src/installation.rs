@@ -21,8 +21,8 @@ use uuid::Uuid;
 
 use crate::send::INBOX_DIR_NAME;
 use crate::state_dir::{
-    ADMINISTRATORS, Before, Distrust, Kind, LEFT_BEHIND, MOVED_FROM, Readers, SYSTEM, readers,
-    stays_behind,
+    ADMINISTRATORS, Before, Distrust, Kind, LEFT_BEHIND, MOVED_FROM, Readers, SYSTEM, access,
+    readers, stays_behind,
 };
 
 #[cfg(windows)]
@@ -34,8 +34,8 @@ mod platform;
 
 const DAEMON: &str = "tunnetd.exe";
 
-/// Every daemon that has networks has one of these.
-const STATE_FILES: [&str; 2] = ["state.json", "state.enc"];
+/// Every daemon that has networks has this file. A login alone is in `state.enc`.
+const NETWORKS: &str = "state.json";
 
 /// Free space for the programs, besides the state.
 const ROOM_FOR_PROGRAMS: u64 = 256 << 20;
@@ -232,7 +232,8 @@ impl Installation {
         Some(format!(
             "{} has state of an earlier version. It is not used, because no service runs from \
              there. To keep its networks, run as an administrator:\n\
-             tunnet service install --take-over",
+             tunnet service install --take-over\n\
+             If you do not need them, delete that directory, which every account can read.",
             shown(&self.old_dir)
         ))
     }
@@ -247,16 +248,18 @@ impl Installation {
             Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
             dir => dir?,
         };
+        // The cleanup closed it, and what is still there was refused.
+        if dir.grants == Some(access(Readers::Everyone, Kind::Directory)) {
+            return Ok(false);
+        }
         let before = dir.before(&administrators);
-        let is_trusted = |name: &&str| {
-            look(&root.join(name)).is_ok_and(|file| {
-                let distrust = file.distrust(Path::new(name), before, &administrators);
-                distrust.is_none()
-            })
-        };
+        let is_trusted = look(&root.join(NETWORKS)).is_ok_and(|file| {
+            let distrust = file.distrust(Path::new(NETWORKS), before, &administrators);
+            distrust.is_none()
+        });
         Ok(dir.kind == Kind::Directory
             && dir.distrust_as_state_dir(&administrators).is_none()
-            && STATE_FILES.iter().any(is_trusted))
+            && is_trusted)
     }
 
     /// Whether the earlier version can still run in place of this one.
@@ -581,12 +584,10 @@ fn all_in(root: &Path, wanted: impl Fn(&Path) -> bool) -> Vec<PathBuf> {
     all
 }
 
-/// Whether a daemon has state in `dir`, as far as this account can tell.
+/// Whether a daemon has networks in `dir`, as far as this account can tell.
 fn has_state(dir: &Path) -> bool {
-    STATE_FILES.iter().any(|name| {
-        let found = std::fs::symlink_metadata(dir.join(name));
-        !found.is_err_and(|error| error.kind() == io::ErrorKind::NotFound)
-    })
+    let found = std::fs::symlink_metadata(dir.join(NETWORKS));
+    !found.is_err_and(|error| error.kind() == io::ErrorKind::NotFound)
 }
 
 /// How [`MovedFrom`] calls an entry. Others can choose names that are no text.
@@ -1199,6 +1200,23 @@ mod tests {
             stops += 1;
         }
         assert!(stops > STATE.len(), "only {stops} steps were tried");
+    }
+
+    /// `tunnet login` writes only this file.
+    #[test]
+    fn a_login_without_a_network_does_not_hide_old_networks() {
+        let Some(machine) = Machine::new() else {
+            return;
+        };
+        machine.program.replace(None);
+        machine.update().unwrap();
+        put(&machine.installation.state_dir(), "state.enc", "a login");
+
+        let message = machine.installation.state_not_taken_over(&machine);
+        assert!(message.is_some());
+        take_over(&machine).unwrap();
+
+        machine.assert_state("state.json");
     }
 
     #[test]

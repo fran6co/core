@@ -33,13 +33,16 @@ pub struct ServiceInstallArgs {
 /// What a person has to judge, because the program cannot.
 #[cfg(windows)]
 const BEFORE_TAKING_OVER: &str = "\
-No service shows that the state in %ProgramData%\\tunnet is yours. An account that \
-prepared that directory before Tunnet was installed can have put its own networks, \
-settings and scripts there, and the service would use them with full rights.\n\
-Take it over only if an earlier version of Tunnet ran on this machine and you know the \
-networks in its state.json. What belongs to ordinary accounts is not copied. Once this \
-version works, the rest is deleted there, except for the files you received.\n\
-If that is what you want, run: tunnet service install --take-over --yes";
+No service shows that the state in %ProgramData%\\tunnet is yours. Every account can \
+add a file that is missing there, at any time, and can make it look like one of an \
+administrator. The service would use it with full rights. So first check there:\n\
+- state.json: do you know every network in it?\n\
+- tunnet.toml: do you know every account in `admin_users`, and the other settings?\n\
+- posture.d: do you know every script in it?\n\
+Files that ordinary accounts own or can change are not copied. Once this version works, \
+what was copied is deleted there. The files you received stay.\n\
+If an earlier version ran on this machine and all of that is yours, run:\n\
+tunnet service install --take-over --yes";
 
 /// `tunnet service install`: install the service, then record `--operator`
 /// accounts in `tunnet.toml`. The running daemon picks the change up on the
@@ -59,6 +62,10 @@ pub fn run_service_install(
     #[cfg(windows)]
     if args.take_over {
         if !args.yes {
+            anyhow::ensure!(
+                tunnet_service::state_not_taken_over().is_some(),
+                "there is nothing to take over"
+            );
             println!("{BEFORE_TAKING_OVER}");
             return Ok(());
         }
