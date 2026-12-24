@@ -656,7 +656,8 @@ impl Handler for SshHandler {
                         None => return,
                     };
                     let (mut reader, mut writer) = tokio::io::split(stream);
-                    // Its input ends with that of the client.
+                    // Its input ends with that of the client, and it then ends
+                    // by itself.
                     let upload = async move {
                         let mut buf = [0u8; 8192];
                         loop {
@@ -679,11 +680,15 @@ impl Handler for SshHandler {
                         }
                         Ok::<_, std::io::Error>(())
                     };
-                    let transfer = async { tokio::try_join!(upload, download) };
+                    let upload = async {
+                        let _ = upload.await;
+                        std::future::pending().await
+                    };
                     tokio::select! {
                         _ = access.withdrawn() => {}
                         () = closed.cancelled() => {}
-                        _ = transfer => {}
+                        _ = download => {}
+                        () = upload => {}
                     }
                 });
             }
