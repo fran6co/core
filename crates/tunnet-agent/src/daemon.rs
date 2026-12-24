@@ -5,6 +5,7 @@ use std::sync::Arc;
 use anyhow::Context;
 use clap::Parser;
 use tokio::sync::Notify;
+use tokio_util::task::AbortOnDropHandle;
 use tunnet_core::{PersistedState, StatePaths};
 
 use crate::auto_update::PendingCheck;
@@ -212,10 +213,20 @@ async fn run_daemon(
     let installation = host.installation;
     let paths = host.paths;
     let loaded = Arc::new(Notify::new());
-    let agent = run_agent(config, paths.clone(), shutdown, on_ready, loaded.clone());
+    // In a task, because the thread that this runs on can have a small stack:
+    // Windows gives 1 MiB to that of a service. A load that blocks its thread
+    // cannot keep a trial from ending either.
+    let agent = {
+        let (paths, loaded) = (paths.clone(), loaded.clone());
+        || {
+            AbortOnDropHandle::new(tokio::spawn(run_agent(
+                config, paths, shutdown, on_ready, loaded,
+            )))
+        }
+    };
     match check {
         #[cfg(not(windows))]
-        PendingCheck::NothingPending => agent.await,
+        PendingCheck::NothingPending => agent().await.context("agent task")?,
         // As long as an update would be on trial after one by hand.
         #[cfg(windows)]
         PendingCheck::NothingPending => {
@@ -228,7 +239,7 @@ async fn run_daemon(
                 std::future::pending().await
             };
             tokio::select! {
-                result = agent => result,
+                result = agent() => result.context("agent task")?,
                 () = finish => unreachable!("it never ends"),
             }
         }
@@ -238,15 +249,9 @@ async fn run_daemon(
         PendingCheck::OnTrial(trial) => {
             // The runtime treats unreadable state as belonging to no network.
             PersistedState::try_load(&paths).context("read network state")?;
-            // A task of its own, so that a load that blocks its thread cannot
-            // keep the trial from ending.
-            let mut agent = tokio::spawn(agent);
             tokio::select! {
-                result = &mut agent => result.context("agent task")?,
-                failure = trial.failure(&loaded) => {
-                    agent.abort();
-                    Err(failure)
-                }
+                result = agent() => result.context("agent task")?,
+                failure = trial.failure(&loaded) => Err(failure),
             }
         }
     }
