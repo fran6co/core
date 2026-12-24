@@ -428,6 +428,13 @@ struct DocsInner {
     stopping: tokio_util::sync::CancellationToken,
 }
 
+#[cfg(test)]
+thread_local! {
+    /// The network that fails at the end of its start, on this thread.
+    pub(crate) static FAILS_TO_SYNC: std::cell::Cell<Option<Uuid>> =
+        const { std::cell::Cell::new(None) };
+}
+
 /// Inputs for [`DocsMembership::bootstrap`].
 pub struct DocsBootstrap<'a> {
     pub docs: Docs,
@@ -759,11 +766,14 @@ impl DocsMembership {
 
         // Last: the connection hook refuses to sync with a peer until
         // membership is projected, and nobody asks again.
-        replica
-            .doc
-            .start_sync(replica.ticket_peers)
-            .await
-            .context("start syncing the membership document")?;
+        let syncing = replica.doc.start_sync(replica.ticket_peers).await;
+        #[cfg(test)]
+        let syncing = syncing.and_then(|()| {
+            let fails = FAILS_TO_SYNC.get() == Some(membership.network_id());
+            anyhow::ensure!(!fails, "made to fail by a test");
+            Ok(())
+        });
+        syncing.context("start syncing the membership document")?;
         stop_if_this_fails.disarm();
         Ok((membership, replica.created_ticket, replica.namespace))
     }

@@ -1187,7 +1187,14 @@ mod tests {
 
         /// Starts on what [`Self::new`] saved.
         async fn start(&self, opened: &mut OpenedParts) -> anyhow::Result<CoreNode> {
-            let networks = self.networks.clone();
+            self.start_on(self.networks.clone(), opened).await
+        }
+
+        async fn start_on(
+            &self,
+            networks: Vec<DirectState>,
+            opened: &mut OpenedParts,
+        ) -> anyhow::Result<CoreNode> {
             let config = offline_config(&self.dir, ProcessRights::Ordinary);
             CoreNode::start_direct(
                 self.identity.clone(),
@@ -1258,6 +1265,62 @@ mod tests {
         let running = opened.memberships.iter().filter(|m| !is_stopped(m));
         let running: Vec<_> = running.map(DocsMembership::network_id).collect();
         assert_eq!(running, [home]);
+        started.shutdown().await;
+    }
+
+    /// Nothing would take them away if one of them was removed.
+    #[tokio::test]
+    async fn a_network_that_fails_late_leaves_nobody_with_access() {
+        let node = NewNode::new();
+        let [home, other] = [0, 1].map(|index| node.networks[index].network_id);
+        let member = AgentIdentity::generate().endpoint_id_hex();
+        let started = node.start(&mut OpenedParts::default()).await.unwrap();
+        for network_id in [home, other] {
+            let docs = started.docs_for(network_id).unwrap();
+            let plan = docs.genesis().unwrap().address_plan;
+            let entry = crate::direct::MembershipEntry {
+                endpoint_id: member.clone(),
+                hostname: "member".into(),
+                ipv4: plan.peer_cidr.hosts().nth(1).unwrap(),
+                tags: vec![],
+                joined_at: jiff::Timestamp::now(),
+                coordinator: false,
+                status: "active".into(),
+                ssh_host_key: None,
+            };
+            docs.admit_peer(&entry).await.unwrap();
+        }
+        started.shutdown().await;
+        let policy = SealPolicy::from_env_and_flag(false);
+        let (_, saved, _) = load_agent(&node.paths, policy).unwrap();
+
+        crate::direct::membership::FAILS_TO_SYNC.set(Some(other));
+        let mut opened = OpenedParts::default();
+        let networks = saved.direct_networks().to_vec();
+        let started = node.start_on(networks, &mut opened).await.unwrap();
+
+        assert!(started.direct.contains_key(&home) && !started.direct.contains_key(&other));
+        let auth = started.direct_auth.as_ref().unwrap();
+        assert_eq!(auth.networks_for(&member), [home]);
+        assert_eq!(auth.networks_for(&node.identity.endpoint_id_hex()), [home]);
+        assert!(started.routes.lookup_endpoint_in(home, &member).is_some());
+        assert!(started.routes.lookup_endpoint_in(other, &member).is_none());
+        started.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn the_coordinator_of_a_network_that_does_not_start_has_no_access() {
+        let node = NewNode::new();
+        let coordinator = AgentIdentity::generate().endpoint_id_hex();
+        let mut networks = node.networks.clone();
+        networks[1].coordinator_endpoint_id = Some(coordinator.clone());
+        networks[1].doc_ticket = Some("damaged".into());
+
+        let started = node.start_on(networks, &mut OpenedParts::default()).await;
+
+        let started = started.unwrap();
+        assert_eq!(started.direct.len(), 1);
+        assert!(!started.direct_auth.as_ref().unwrap().contains(&coordinator));
         started.shutdown().await;
     }
 }
