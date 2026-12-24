@@ -632,13 +632,15 @@ impl Handler for SshHandler {
             return Ok(());
         };
         match exec::spawn_sftp(&authorized.account) {
-            Ok(mut child) => {
+            Ok(child) => {
                 let closed = CancellationToken::new();
                 self.transfers.insert(channel, closed.clone().drop_guard());
                 let _ = session.channel_success(channel);
                 let stream = ch.into_stream();
                 self.tasks.spawn_finishing(async move {
                     use tokio::io::{AsyncReadExt, AsyncWriteExt};
+                    // All of it, not only its pipes: whoever drops it kills it.
+                    let mut child = child;
                     let mut stdin = match child.stdin.take() {
                         Some(s) => s,
                         None => return,
