@@ -11,6 +11,7 @@ use serde::{Deserialize, Serialize};
 
 #[cfg(feature = "local_api")]
 use crate::direct::CONNECT_ALPN;
+use crate::direct::contact::contact_id_from_hex;
 #[cfg(feature = "local_api")]
 use crate::direct::contact::{contact_id_from_endpoint, parse_contact_id};
 #[cfg(feature = "local_api")]
@@ -34,6 +35,15 @@ pub struct ConnectPending {
     pub received_at: Timestamp,
 }
 
+/// More than anyone goes through by hand. Each member has one request, and
+/// beyond this new ones are refused, so nobody pushes out that of another.
+const MAX_PENDING: usize = 128;
+/// In bytes. A longer hostname is not valid.
+const MAX_HOSTNAME_LEN: usize = 63;
+
+/// Held from reading the list of waiting requests until it is written back.
+static PENDING: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
+
 #[cfg(feature = "local_api")]
 fn load_allowlist(state: &LocalApiState) -> anyhow::Result<HashSet<String>> {
     Ok(crate::agent_config::load_connect_allowlist(
@@ -46,7 +56,6 @@ fn save_allowlist(state: &LocalApiState, set: &HashSet<String>) -> anyhow::Resul
     crate::agent_config::save_connect_allowlist(&state.node.paths, set.iter().cloned())
 }
 
-#[cfg(feature = "local_api")]
 fn load_pending(paths: &StatePaths) -> anyhow::Result<Vec<ConnectPending>> {
     let p = paths.connect_pending_file();
     if !p.exists() {
@@ -55,14 +64,21 @@ fn load_pending(paths: &StatePaths) -> anyhow::Result<Vec<ConnectPending>> {
     Ok(serde_json::from_slice(&std::fs::read(&p)?)?)
 }
 
-#[cfg(feature = "local_api")]
-fn save_pending(paths: &StatePaths, list: &[ConnectPending]) -> anyhow::Result<()> {
+/// Changes the list of waiting requests, unless `change` fails. A list that
+/// cannot be read counts as empty.
+fn change_pending<T>(
+    paths: &StatePaths,
+    change: impl FnOnce(&mut Vec<ConnectPending>) -> anyhow::Result<T>,
+) -> anyhow::Result<T> {
+    let _pending = PENDING.lock();
+    let mut list = load_pending(paths).unwrap_or_default();
+    let changed = change(&mut list)?;
     paths.ensure()?;
     tunnet_common::persistence::atomic_write(
         paths.connect_pending_file(),
-        serde_json::to_vec_pretty(list)?,
+        serde_json::to_vec_pretty(&list)?,
     )?;
-    Ok(())
+    Ok(changed)
 }
 
 /// Gives a member a route and lets it pass the transport check.
@@ -247,12 +263,11 @@ pub fn list_pending(state: &LocalApiState) -> anyhow::Result<Vec<DirectConnectPe
 #[cfg(feature = "local_api")]
 pub async fn accept_pending(state: &LocalApiState, contact_id: &str) -> anyhow::Result<String> {
     let direct = state.node.persisted.require_direct_network(None)?.clone();
-    let mut list = load_pending(&state.node.paths)?;
-    let Some(idx) = list.iter().position(|p| p.contact_id == contact_id) else {
-        anyhow::bail!("no pending connect from {contact_id}");
-    };
-    let pending = list.remove(idx);
-    save_pending(&state.node.paths, &list)?;
+    let pending = change_pending(&state.node.paths, |list| {
+        let idx = list.iter().position(|p| p.contact_id == contact_id);
+        let idx = idx.with_context(|| format!("no pending connect from {contact_id}"))?;
+        Ok(list.remove(idx))
+    })?;
 
     let peer: EndpointId = pending
         .endpoint_id
@@ -285,13 +300,12 @@ pub async fn accept_pending(state: &LocalApiState, contact_id: &str) -> anyhow::
 #[cfg(feature = "local_api")]
 pub fn deny_pending(state: &LocalApiState, contact_id: &str) -> anyhow::Result<String> {
     let _ = state.node.persisted.require_direct_network(None)?;
-    let mut list = load_pending(&state.node.paths)?;
-    let before = list.len();
-    list.retain(|p| p.contact_id != contact_id);
-    if list.len() == before {
-        anyhow::bail!("no pending connect from {contact_id}");
-    }
-    save_pending(&state.node.paths, &list)?;
+    change_pending(&state.node.paths, |list| {
+        let before = list.len();
+        list.retain(|p| p.contact_id != contact_id);
+        anyhow::ensure!(list.len() < before, "no pending connect from {contact_id}");
+        Ok(())
+    })?;
     Ok(format!("Denied {contact_id}"))
 }
 
@@ -316,6 +330,7 @@ pub async fn rotate_identity(state: &LocalApiState) -> anyhow::Result<String> {
 }
 
 /// Handle an inbound connect request (CONNECT_ALPN). Grant is verified by the caller.
+/// Whatever the request says, it is from `remote_hex`.
 pub async fn handle_inbound_connect(
     paths: &StatePaths,
     remote_hex: &str,
@@ -328,21 +343,13 @@ pub async fn handle_inbound_connect(
     if req.get("type").and_then(|v| v.as_str()) != Some("connect_request") {
         anyhow::bail!("not a connect request");
     }
-    let contact_id = req
-        .get("contact_id")
-        .and_then(|v| v.as_str())
-        .unwrap_or("")
-        .to_string();
-    let hostname = req
+    let contact_id = contact_id_from_hex(remote_hex)?;
+    let mut hostname = req
         .get("hostname")
         .and_then(|v| v.as_str())
         .unwrap_or("peer")
         .to_string();
-    let endpoint_id = req
-        .get("endpoint_id")
-        .and_then(|v| v.as_str())
-        .unwrap_or(remote_hex)
-        .to_string();
+    hostname.truncate(hostname.floor_char_boundary(MAX_HOSTNAME_LEN));
 
     if allowlist.contains(&contact_id) {
         let resp = serde_json::json!({
@@ -354,26 +361,29 @@ pub async fn handle_inbound_connect(
         return Ok((true, serde_json::to_vec(&resp)?));
     }
 
-    // Queue pending.
-    let pending_path = paths.connect_pending_file();
-    let mut list: Vec<ConnectPending> = if pending_path.exists() {
-        serde_json::from_slice(&std::fs::read(&pending_path)?).unwrap_or_default()
-    } else {
-        vec![]
-    };
-    list.retain(|p| p.contact_id != contact_id);
-    list.push(ConnectPending {
-        contact_id: contact_id.clone(),
-        endpoint_id,
-        hostname,
-        received_at: Timestamp::now(),
-    });
-    let _ =
-        tunnet_common::persistence::atomic_write(&pending_path, serde_json::to_vec_pretty(&list)?);
+    let waits = change_pending(paths, |list| {
+        list.retain(|p| p.endpoint_id != remote_hex);
+        let has_room = list.len() < MAX_PENDING;
+        if has_room {
+            list.push(ConnectPending {
+                contact_id,
+                endpoint_id: remote_hex.to_string(),
+                hostname,
+                received_at: Timestamp::now(),
+            });
+        }
+        Ok(has_room)
+    })?;
+    if !waits {
+        tracing::warn!(
+            peer = remote_hex,
+            "refused a connect request: too many are waiting"
+        );
+    }
 
     let resp = serde_json::json!({
         "type": "connect_response",
-        "status": "pending",
+        "status": if waits { "pending" } else { "denied" },
     });
     Ok((false, serde_json::to_vec(&resp)?))
 }
@@ -698,7 +708,11 @@ mod tests {
             hostname: "contact".into(),
             received_at: Timestamp::now(),
         };
-        save_pending(&api.state.node.paths, &[pending]).unwrap();
+        change_pending(&api.state.node.paths, |list| {
+            list.push(pending);
+            Ok(())
+        })
+        .unwrap();
         let path = format!("/v1/direct/connect/pending/{contact_id}/accept");
         let request = json_request(Method::POST, &path, json!({}));
         api.call(ApiRouter::Mesh, PeerIdentity::AdminUser, request)
