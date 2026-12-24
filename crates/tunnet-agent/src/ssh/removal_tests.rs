@@ -1,15 +1,14 @@
 //! What happens to someone who is logged in when the rules change.
 
 use std::net::Ipv4Addr;
-use std::time::Duration;
 
 use rstest::rstest;
 use russh::client::Handle;
+use russh_sftp::protocol::{FileAttributes, Init, Open, OpenFlags, Packet, Read};
 use tunnet_common::ws::ClientMsg;
 
-use super::exec::unix::SFTP_STAND_IN;
 use super::listener_tests::{
-    Client, Mesh, PATIENCE, Shell, Started, USER, member, program, ssh_settings,
+    Client, Mesh, PATIENCE, Shell, Started, USER, member, open_sftp, ssh_settings,
 };
 
 const HERE: Ipv4Addr = Ipv4Addr::LOCALHOST;
@@ -149,36 +148,59 @@ async fn a_tightened_list_of_users_ends_the_shells_of_those_it_leaves_out(
     ssh.server.stop().await;
 }
 
-/// The client takes nothing of what the process sends, which keeps the SSH
-/// library from noticing much else.
+/// The client takes none of the answers, which keeps the SSH library from
+/// noticing much else.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_removal_ends_an_sftp_session() {
     let mesh = Mesh::new().await;
-    let ssh = mesh.start(true, USER).await.unwrap();
-    let dir = mesh.dir.path().display().to_string();
-    let script = format!(
-        "echo $$ >'{dir}/new'; {} '{dir}/new' '{dir}/pid'; while [ -d '{dir}' ]; do echo more; done",
-        program("mv"),
-    );
-    SFTP_STAND_IN.set(script).unwrap();
-    let (client, _) = mesh.log_in().await;
-    let channel = client.channel_open_session().await.unwrap();
-    channel.request_subsystem(true, "sftp").await.unwrap();
-    let pid = async {
-        loop {
-            if let Ok(pid) = std::fs::read_to_string(mesh.dir.path().join("pid")) {
-                break pid.trim().parse().unwrap();
-            }
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
+    // Whoever reads this learns when the process that writes to it is gone.
+    let pipe = mesh.dir.path().join("pipe").display().to_string();
+    let c_pipe = std::ffi::CString::new(pipe.clone()).unwrap();
+    // SAFETY: the path outlives the call.
+    assert_eq!(unsafe { libc::mkfifo(c_pipe.as_ptr(), 0o600) }, 0);
+    let large = mesh.dir.path().join("large").display().to_string();
+    std::fs::write(&large, vec![7; 1 << 20]).unwrap();
+    let (ssh, _client, channel) = open_sftp(&mesh).await;
+    let open = |id, filename: &str, pflags| {
+        Packet::Open(Open {
+            id,
+            filename: filename.into(),
+            pflags,
+            attrs: FileAttributes::empty(),
+        })
     };
-    let pid = tokio::time::timeout(PATIENCE, pid).await;
-    let process = Shell::of(pid.expect("SFTP starts"));
-    assert!(process.is_there());
+    let mut requests = vec![
+        Packet::Init(Init::new()),
+        open(1, &pipe, OpenFlags::WRITE),
+        open(2, &large, OpenFlags::READ),
+    ];
+    // The handle of the second file.
+    requests.extend((3..200).map(|id| {
+        Packet::Read(Read {
+            id,
+            handle: "f2".into(),
+            offset: 0,
+            len: 1 << 17,
+        })
+    }));
+    let requests = requests.into_iter().map(bytes::Bytes::try_from);
+    let requests: Vec<_> = requests.map(Result::unwrap).collect();
+    let (events, mut happened) = tokio::sync::mpsc::unbounded_channel();
+    // Not a task, because the runtime would wait for it.
+    std::thread::spawn(move || {
+        let mut pipe = std::fs::File::open(pipe).unwrap();
+        events.send("opened").ok();
+        std::io::copy(&mut pipe, &mut std::io::sink()).unwrap();
+        events.send("gone").ok();
+    });
+    channel.data(&requests.concat()[..]).await.unwrap();
+    let opened = tokio::time::timeout(PATIENCE, happened.recv()).await;
+    assert_eq!(opened.expect("it answers"), Some("opened"));
 
     ssh.set_members(&[]);
 
-    process.ends().await;
+    let gone = tokio::time::timeout(PATIENCE, happened.recv()).await;
+    assert_eq!(gone.expect("the process goes on"), Some("gone"));
     ssh.server.stop().await;
 }
 

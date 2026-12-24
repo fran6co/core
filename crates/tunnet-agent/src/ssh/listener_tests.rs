@@ -9,7 +9,10 @@ use kameo::actor::{ActorRef, Spawn};
 use rstest::rstest;
 use russh::client::{AuthResult, Handle, Msg};
 use russh::{Channel, ChannelMsg, ChannelWriteHalf};
-use tokio::io::AsyncReadExt;
+use russh_sftp::client::SftpSession;
+#[cfg(target_os = "linux")]
+use russh_sftp::protocol::{Init, Packet, ReadLink};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::{mpsc, watch};
 use tunnet_common::policy::PolicyBundle;
 use tunnet_common::ws::ClientMsg;
@@ -22,7 +25,6 @@ use tunnet_core::{AclEngine, ConnPool, RoutingTable, SelfIdentity, StatePaths};
 use uuid::Uuid;
 
 use super::authorize::BindingPolicy;
-use super::exec::unix::SFTP_STAND_IN;
 use super::{SshBinding, SshIntercept, SshServeDeps, SshServer, start_ssh_server};
 use crate::actors::ssh_registry::{KillSession, SshRegistryActor};
 
@@ -449,27 +451,91 @@ async fn a_shell_ends_when_its_client_closes_the_channel(
     ssh.server.stop().await;
 }
 
-#[tokio::test(flavor = "multi_thread")]
-async fn an_sftp_process_runs_for_as_long_as_its_client_needs_it() {
-    let mesh = Mesh::new().await;
-    let ssh = mesh.start(true, USER).await.unwrap();
-    SFTP_STAND_IN.set(program("cat")).unwrap();
-    let (client, _) = mesh.log_in().await;
-    let mut channel = client.channel_open_session().await.unwrap();
+/// A client that has asked for SFTP, as the only user who needs no privileges.
+pub(super) async fn open_sftp(mesh: &Mesh) -> (Started, Handle<Client>, Channel<Msg>) {
+    let user = whoami::username().unwrap();
+    let ssh = mesh.start(true, &user).await.unwrap();
+    let (client, is_in) = mesh.log_in_as(&user, Ipv4Addr::LOCALHOST).await;
+    assert!(is_in);
+    let channel = client.channel_open_session().await.unwrap();
     channel.request_subsystem(true, "sftp").await.unwrap();
+    (ssh, client, channel)
+}
 
-    channel.data(&b"a request"[..]).await.unwrap();
+#[tokio::test(flavor = "multi_thread")]
+async fn an_sftp_client_gets_back_what_it_wrote() {
+    let mesh = Mesh::new().await;
+    let (ssh, _client, channel) = open_sftp(&mesh).await;
+    let content = vec![7; 3 * MIB];
+    let path = mesh.dir.path().join("file");
+    let path = path.to_str().unwrap();
 
-    let answer = async {
+    let session = async {
+        let sftp = SftpSession::new(channel.into_stream()).await.unwrap();
+        let mut file = sftp.create(path).await.unwrap();
+        file.write_all(&content).await.unwrap();
+        file.shutdown().await.unwrap();
+        let mut read = Vec::new();
+        let mut file = sftp.open(path).await.unwrap();
+        file.read_to_end(&mut read).await.unwrap();
+        read
+    };
+    let read = tokio::time::timeout(PATIENCE, session).await;
+
+    assert!(read.expect("it answers") == content);
+    ssh.server.stop().await;
+}
+
+/// Linux tells the client the id of the process.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread")]
+async fn an_sftp_session_ends_with_its_process() {
+    let mesh = Mesh::new().await;
+    let (ssh, client, channel) = open_sftp(&mesh).await;
+    let (mut output, input) = channel.split();
+    let question = [
+        Packet::Init(Init::new()),
+        Packet::ReadLink(ReadLink {
+            id: 1,
+            path: "/proc/self".into(),
+        }),
+    ];
+    for packet in question {
+        let packet = bytes::Bytes::try_from(packet).unwrap();
+        input.data(&packet[..]).await.unwrap();
+    }
+    let mut answers = Vec::new();
+    let process = async {
         loop {
-            match channel.wait().await.expect("the channel stays open") {
-                ChannelMsg::Data { data } => break data,
+            match output.wait().await.expect("the channel stays open") {
+                ChannelMsg::Data { data } => answers.extend_from_slice(&data),
                 _ => continue,
             }
+            // Each answer has its length in front.
+            let length = |at| Some(u32::from_be_bytes(*answers.get(at..)?.first_chunk()?) as usize);
+            let Some(second) = length(0).map(|first| 4 + first) else {
+                continue;
+            };
+            let end = length(second).map(|length| second + 4 + length);
+            let Some(mut answer) = end.and_then(|end| answers.get(second..end)) else {
+                continue;
+            };
+            answer = &answer[4..];
+            let answer = Packet::try_from(&mut bytes::Bytes::copy_from_slice(answer)).unwrap();
+            let Packet::Name(name) = answer else {
+                panic!("{answer:?}");
+            };
+            break name.files[0].filename.parse().unwrap();
         }
     };
-    let answer = tokio::time::timeout(PATIENCE, answer).await;
-    assert_eq!(&answer.expect("nothing answers")[..], b"a request");
+    let process = tokio::time::timeout(PATIENCE, process).await;
+
+    drop(Shell::of(process.expect("it answers")));
+
+    let closed = async { while output.wait().await.is_some() {} };
+    let closed = tokio::time::timeout(PATIENCE, closed).await;
+    closed.expect("the client still waits");
+    assert!(!client.is_closed());
     ssh.server.stop().await;
 }
 

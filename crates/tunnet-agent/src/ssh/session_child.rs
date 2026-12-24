@@ -179,6 +179,22 @@ mod tests {
     use std::ffi::OsStr;
 
     use super::is_handoff_var;
+    use crate::ssh::exec::unix::SFTP_OUTPUT;
+
+    /// Does nothing unless a server in another test started it.
+    #[test]
+    fn serves_sftp_for_another_test() {
+        if std::env::var_os("TUNNET_SSH_SFTP").is_none() {
+            return;
+        }
+        // SAFETY: the server has opened it for this process.
+        unsafe {
+            assert!(libc::dup2(SFTP_OUTPUT, libc::STDOUT_FILENO) >= 0);
+            libc::close(SFTP_OUTPUT);
+        }
+        super::run_unix().unwrap();
+        std::process::exit(0);
+    }
 
     #[test]
     fn handoff_vars_are_recognized() {
