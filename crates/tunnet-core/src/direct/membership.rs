@@ -289,10 +289,11 @@ enum CatchUp {
         /// The document is gone, so there is no telling who the members are.
         document_lost: bool,
     },
-    /// The limit has passed and no member has completed a sync. Joins go on, but
-    /// members are not signed again: that could replace newer records, and
-    /// nobody is there to miss it.
-    HeardFromNobody,
+    /// The limit has passed, so joins go on. Members are not signed again until
+    /// one of them has completed a sync and the content it announced is here, or
+    /// [`CATCH_UP_LIMIT`] has passed since: until then, this node may hold only
+    /// their old records, and signing those would replace the newer ones.
+    OnlyJoins,
     /// Also what every other node is.
     #[default]
     Done,
@@ -378,6 +379,8 @@ struct AppliedMembership {
     catch_up: CatchUp,
     /// What the peers it synced with since it started have shown.
     answers: HashMap<String, Answer>,
+    /// When the first of them had answered.
+    answered_at: Option<tokio::time::Instant>,
     /// The entries by this node's own author that it knows of. See
     /// [`DocsMembership::look_for_lost_entries`].
     own_entries: HashSet<(Bytes, Hash)>,
@@ -954,24 +957,30 @@ impl DocsMembership {
     async fn try_catch_up(&self, limit_passed: bool) {
         let document_lost = match self.catch_up() {
             CatchUp::CatchingUp { document_lost } => document_lost,
-            CatchUp::HeardFromNobody => false,
+            CatchUp::OnlyJoins => false,
             CatchUp::Done => return,
         };
         let members = self.peers();
-        let answered = {
-            let answers = &self.inner.applied.lock().answers;
-            let answered = |id: &&String| answers.get(*id) == Some(&Answer::Complete);
-            members.iter().filter(answered).count()
+        let (answered, answered_at) = {
+            let applied = &mut *self.inner.applied.lock();
+            let answered = |id: &&String| applied.answers.get(*id) == Some(&Answer::Complete);
+            let answered = members.iter().filter(answered).count();
+            if answered > 0 && applied.answered_at.is_none() {
+                applied.answered_at = Some(tokio::time::Instant::now());
+            }
+            (answered, applied.answered_at)
         };
-        let has_everything = answered == members.len()
-            && !document_lost
-            && matches!(self.missing_content().await, Ok(missing) if missing.is_empty());
-        if answered > 0 && (has_everything || limit_passed) {
+        let heard_enough = limit_passed || (answered == members.len() && !document_lost);
+        // Nobody can withhold content for longer.
+        let is_overdue = answered_at.is_some_and(|at| at.elapsed() >= CATCH_UP_LIMIT);
+        let has_content =
+            async || matches!(self.missing_content().await, Ok(missing) if missing.is_empty());
+        if answered > 0 && heard_enough && (is_overdue || has_content().await) {
             // Holds a rebuild, a repair and a removal, too much for the stack of
             // whoever starts a node.
             Box::pin(self.finish_catching_up()).await;
         } else if limit_passed {
-            self.change_membership(|applied| applied.catch_up = CatchUp::HeardFromNobody);
+            self.change_membership(|applied| applied.catch_up = CatchUp::OnlyJoins);
         }
     }
 
@@ -3080,6 +3089,30 @@ mod tests {
             assert_eq!(record.grant.network_epoch, 1);
             assert_eq!(record.ipv4, address(&coordinator.genesis, host));
         }
+    }
+
+    #[tokio::test]
+    async fn content_that_never_arrives_holds_up_a_removal_only_until_the_limit() {
+        let coordinator = OpenedCoordinator::new().await;
+        let docs = &coordinator.docs;
+        let alice = coordinator.admit("alice", 2).await;
+        let dave = endpoint(7).to_string();
+        coordinator.admit_endpoint(&dave, "dave", 3).await;
+        coordinator.start_catching_up();
+        docs.kick_peer(&alice).await.unwrap();
+        let member = docs.docs_protocol().author_create().await.unwrap();
+        announce_revocation(docs, member, "junk").await;
+        docs.note_answer(&dialled(0, Ok(())));
+        docs.try_catch_up(true).await;
+        assert!(!docs.has_caught_up());
+
+        tokio::time::pause();
+        tokio::time::advance(CATCH_UP_LIMIT).await;
+        tokio::time::resume();
+        docs.try_catch_up(true).await;
+
+        assert!(docs.has_caught_up());
+        assert_eq!(docs.current_record(&dave).unwrap().grant.network_epoch, 1);
     }
 
     fn endpoint(seed: u8) -> EndpointId {
