@@ -237,7 +237,7 @@ mod tests {
 
         for (clash, reason) in [
             (network("HOME", 2, "10.22.0.0/24"), "named 'home'"),
-            (network("office", 3, "10.21.0.0/24"), "overlaps"),
+            (network("office", 3, "10.21.0.0/24"), "overlaps 'home'"),
         ] {
             let error = saved.add_network(clash).expect_err("added a clash");
             assert!(error.to_string().contains(reason), "{error:#}");
