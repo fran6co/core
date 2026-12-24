@@ -91,7 +91,7 @@ async fn accept_connections(
             methods.push(MethodKind::KeyboardInteractive);
         }
         let config = Arc::new(Config {
-            inactivity_timeout: Some(Duration::from_secs(3600)),
+            inactivity_timeout: Some(deps.idle_limit),
             auth_rejection_time: Duration::from_secs(1),
             auth_rejection_time_initial: Some(Duration::from_secs(0)),
             keys: vec![host_key.clone()],

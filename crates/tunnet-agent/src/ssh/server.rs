@@ -4,6 +4,7 @@ use std::borrow::Cow;
 use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::sync::Arc;
+use std::time::Duration;
 
 use russh::server::{Auth, ChannelOpenHandle, Handler, Msg, Session};
 use russh::{Channel, ChannelId, MethodKind, MethodSet, Pty};
@@ -58,6 +59,8 @@ pub struct SshServeDeps {
     pub store: Option<Arc<RecordingStore>>,
     pub signed: Option<crate::managed::ControlClient>,
     pub hostname: String,
+    /// How long a client may do nothing before its connection ends.
+    pub idle_limit: Duration,
     #[allow(dead_code)]
     pub network_name: String,
 }

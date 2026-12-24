@@ -112,6 +112,7 @@ impl Mesh {
             store: None,
             signed: None,
             hostname: "node".into(),
+            idle_limit: super::IDLE_LIMIT,
             network_name: "home".into(),
         };
         change(&mut deps, &mut binding);

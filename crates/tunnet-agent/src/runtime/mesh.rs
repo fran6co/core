@@ -670,6 +670,7 @@ async fn compose_mesh(
             store: recording_store.clone(),
             signed: crate::managed::control_client(&node),
             hostname: hostname.clone(),
+            idle_limit: crate::ssh::IDLE_LIMIT,
             network_name: network_name.clone(),
         };
         let bindings = bindings_from_runtime(&node, is_direct, network_id, &network_name);

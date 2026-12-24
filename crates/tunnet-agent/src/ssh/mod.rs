@@ -30,9 +30,12 @@ pub use server::SshServeDeps;
 pub use session_child::maybe_run;
 
 use std::net::SocketAddrV4;
+use std::time::Duration;
 
 use intercept::SSH_INTERNAL_PORT;
 use tunnet_core::CoreNode;
+
+pub const IDLE_LIMIT: Duration = Duration::from_secs(3600);
 
 pub fn bindings_from_runtime(
     node: &CoreNode,

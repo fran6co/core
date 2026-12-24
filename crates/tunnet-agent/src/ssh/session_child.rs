@@ -114,19 +114,25 @@ fn run_sftp(user: String) -> anyhow::Result<()> {
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?;
-    rt.block_on(async {
-        let (process, client) = tokio::io::duplex(super::sftp::MAX_REQUEST as usize);
-        let handler = super::sftp::SftpSession::new(user);
-        // Only starts a task, which drops the stream at the end of its input.
-        russh_sftp::server::run(process, handler).await;
-        let (mut answers, requests) = tokio::io::split(client);
-        let mut output = tokio::io::stdout();
-        tokio::try_join!(
-            pass_on_requests(tokio::io::stdin(), requests),
-            tokio::io::copy(&mut answers, &mut output),
-        )?;
-        Ok(())
-    })
+    let handler = super::sftp::SftpSession::new(user);
+    rt.block_on(serve_sftp(handler, tokio::io::stdin(), tokio::io::stdout()))
+}
+
+#[cfg(unix)]
+async fn serve_sftp(
+    handler: impl russh_sftp::server::Handler + Send + 'static,
+    input: impl AsyncRead + Unpin,
+    mut output: impl AsyncWrite + Unpin,
+) -> anyhow::Result<()> {
+    let (process, client) = tokio::io::duplex(super::sftp::MAX_REQUEST as usize);
+    // Only starts a task, which drops the stream at the end of its input.
+    russh_sftp::server::run(process, handler).await;
+    let (mut answers, requests) = tokio::io::split(client);
+    tokio::try_join!(
+        pass_on_requests(input, requests),
+        tokio::io::copy(&mut answers, &mut output),
+    )?;
+    Ok(())
 }
 
 /// Until the end, or up to a request that is too long. The library would skip
