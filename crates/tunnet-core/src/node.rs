@@ -731,6 +731,7 @@ impl CoreNode {
             )
             .await
             .context("open send manager")?;
+            opened.send = Some(mgr.clone());
             mgr.serve_documents((*blobs).clone());
             if let Some(key) = primary.content_key.clone() {
                 mgr.set_content_key(Some(key));
@@ -930,6 +931,8 @@ struct OpenedParts {
     endpoint: Option<Endpoint>,
     blobs: Option<iroh_blobs::store::fs::FsStore>,
     docs: Option<Docs>,
+    #[cfg(feature = "send")]
+    send: Option<SendManager>,
     memberships: Vec<DocsMembership>,
 }
 
@@ -1242,15 +1245,37 @@ mod tests {
         membership.stopping().is_cancelled()
     }
 
-    #[tokio::test]
-    async fn a_start_that_fails_stops_the_memberships_it_opened() {
-        let node = NewNode::new();
+    /// Fails to start late, and returns what is still to be closed.
+    async fn fail_to_start(node: &NewNode) -> OpenedParts {
         // The tickets of the new documents cannot be saved.
         std::fs::remove_file(node.paths.state_file()).unwrap();
         std::fs::create_dir_all(node.paths.state_file().join("in the way")).unwrap();
 
         let mut opened = OpenedParts::default();
         assert!(node.start(&mut opened).await.is_err());
+        opened
+    }
+
+    /// The next start in this process would wait for them forever.
+    #[tokio::test]
+    async fn a_start_that_fails_closes_the_stores_it_opened() {
+        let node = NewNode::new();
+        let opened = fail_to_start(&node).await;
+        // A deletion or a connection may still hold on to it.
+        let _in_use = opened.send.clone().unwrap();
+
+        opened.close().await;
+
+        for dir in [node.paths.blobs_dir(), node.paths.transfers_dir()] {
+            let database = std::fs::File::open(dir.join("blobs.db")).unwrap();
+            assert!(database.try_lock().is_ok(), "{} is open", dir.display());
+        }
+    }
+
+    #[tokio::test]
+    async fn a_start_that_fails_stops_the_memberships_it_opened() {
+        let node = NewNode::new();
+        let opened = fail_to_start(&node).await;
         let memberships = opened.memberships.clone();
         opened.close().await;
 
