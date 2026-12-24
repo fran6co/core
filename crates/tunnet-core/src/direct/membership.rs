@@ -58,7 +58,7 @@ use crate::direct::relay_docs::{
     sign_relay_config, verify_relay_config,
 };
 use crate::routing::RoutingTable;
-use crate::state::{DirectState, SAVED_STATE, StatePaths};
+use crate::state::{DirectState, StatePaths};
 
 fn peers_for_sync(
     nodes: Vec<EndpointAddr>,
@@ -255,25 +255,21 @@ fn persist_adopted_self_record(
     if !paths.state_file().exists() || !paths.secrets_file().exists() {
         return Ok(());
     }
-    let _saved_state = SAVED_STATE.lock();
     let policy = crate::secret_store::SealPolicy::from_env_and_flag(false);
-    let (identity, mut persisted, _tier) = crate::secret_store::load_agent(paths, policy)?;
-    let Some(networks) = persisted.direct_networks_mut() else {
-        return Ok(());
-    };
-    let Some(direct) = networks.iter_mut().find(|d| d.network_id == network_id) else {
-        return Ok(());
-    };
-    if !is_newer_self_record(record, &direct.self_record)
-        && direct.network_epoch >= record.grant.network_epoch
-    {
-        return Ok(());
-    }
-    direct.self_record = record.clone();
-    direct.network_epoch = direct.network_epoch.max(record.grant.network_epoch);
-    direct.network_grant = Some(serde_json::to_string(&record.grant)?);
-    crate::secret_store::persist_agent(paths, &identity, persisted, policy)?;
-    Ok(())
+    crate::secret_store::change_agent(paths, policy, |saved| {
+        let Some(direct) = saved.network_mut(network_id) else {
+            return Ok(());
+        };
+        if !is_newer_self_record(record, &direct.self_record)
+            && direct.network_epoch >= record.grant.network_epoch
+        {
+            return Ok(());
+        }
+        direct.self_record = record.clone();
+        direct.network_epoch = direct.network_epoch.max(record.grant.network_epoch);
+        direct.network_grant = Some(serde_json::to_string(&record.grant)?);
+        Ok(())
+    })
 }
 
 /// Live Direct membership document (iroh-docs) plus protocol handlers for accept.

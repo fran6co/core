@@ -17,8 +17,8 @@ use tunnet_core::rejoin::{
     ReplaceError, ReplacedNetwork, check_replaceable, replace_direct_network,
 };
 use tunnet_core::{
-    AgentIdentity, DirectState, PersistedState, SealPolicy, StatePaths, TunnetConfig, load_agent,
-    persist_agent,
+    AgentIdentity, DirectState, PersistedState, SealPolicy, StatePaths, TunnetConfig, change_agent,
+    load_agent,
 };
 
 fn log_join_paths(conn: &iroh::endpoint::Connection) {
@@ -159,7 +159,7 @@ pub async fn persist_direct_create(
     let network_id = network_id_from_topic(&topic_hash);
     let policy = SealPolicy::from_env_and_flag(args.no_encrypt_state);
 
-    let (identity, mut networks) = match existing {
+    let (identity, networks) = match existing {
         Some(PersistedState::Direct { networks }) => {
             let (identity, _, _) = load_agent(&paths, policy)?;
             if networks
@@ -258,7 +258,7 @@ pub async fn persist_direct_create(
     )?;
     let grant_json = serde_json::to_string(&self_grant)?;
 
-    networks.push(DirectState {
+    let network = DirectState {
         network_name: network_name.clone(),
         join_secret: join_secret.clone(),
         topic_hash,
@@ -278,9 +278,8 @@ pub async fn persist_direct_create(
         content_key: Some(content_key),
         auto_accept_firewall: false,
         created_at,
-    });
-    let persisted = PersistedState::Direct { networks };
-    let tier = persist_agent(&paths, &identity, persisted, policy)?;
+    };
+    change_agent(&paths, policy, |saved| saved.add_network(network))?;
     {
         use tunnet_core::TunnetConfig;
         let mut cfg = TunnetConfig::from_persisted(&paths)?;
@@ -293,7 +292,6 @@ pub async fn persist_direct_create(
         endpoint_id = %my_id,
         ip = %self_ip,
         cidr = %address_plan.peer_cidr,
-        seal = %tier.as_str(),
         "created Direct network"
     );
 
@@ -425,7 +423,6 @@ struct PreparedJoin {
     identity: AgentIdentity,
     hostname: String,
     auto_accept_firewall: bool,
-    networks: Vec<DirectState>,
     /// What this node has of the network already.
     saved: Option<DirectState>,
     plan: JoinPlan,
@@ -492,7 +489,6 @@ fn prepare_join(args: &JoinArgs, paths: &StatePaths) -> anyhow::Result<PreparedJ
                 .is_some_and(|saved| saved.auto_accept_firewall),
         invite,
         identity,
-        networks,
         saved,
         plan,
     })
@@ -741,14 +737,8 @@ pub async fn persist_direct_join(
         return Ok(DirectJoinOutcome::of(replaced.current()));
     }
     let outcome = DirectJoinOutcome::of(&joined);
-    let mut networks = join.networks;
-    networks.push(joined);
-    persist_agent(
-        &paths,
-        &join.identity,
-        PersistedState::Direct { networks },
-        SealPolicy::from_env_and_flag(args.no_encrypt_state),
-    )?;
+    let policy = SealPolicy::from_env_and_flag(args.no_encrypt_state);
+    change_agent(&paths, policy, |saved| saved.add_network(joined))?;
     let mut cfg = TunnetConfig::from_persisted(&paths)?;
     cfg.upsert_direct(&outcome.network_name, &join.hostname, false, false);
     cfg.save(&paths)?;

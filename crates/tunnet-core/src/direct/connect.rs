@@ -24,9 +24,9 @@ use tunnet_common::local_api::DirectConnectPendingInfo;
 use crate::local_api::LocalApiState;
 #[cfg(feature = "local_api")]
 use crate::routing::PeerInfo;
-use crate::state::StatePaths;
 #[cfg(feature = "local_api")]
-use crate::state::{DirectState, PersistedState};
+use crate::state::DirectState;
+use crate::state::StatePaths;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ConnectPending {
@@ -312,18 +312,15 @@ pub fn deny_pending(state: &LocalApiState, contact_id: &str) -> anyhow::Result<S
 
 #[cfg(feature = "local_api")]
 pub async fn rotate_identity(state: &LocalApiState) -> anyhow::Result<String> {
-    let networks = state.node.persisted.direct_networks().to_vec();
-    if networks.is_empty() {
+    if state.node.persisted.direct_networks().is_empty() {
         anyhow::bail!("no Direct networks joined");
     }
     let new_id = AgentIdentity::generate();
-    let persisted = PersistedState::Direct { networks };
-    crate::secret_store::persist_agent(
-        &state.node.paths,
-        &new_id,
-        persisted,
-        crate::secret_store::SealPolicy::from_env_and_flag(false),
-    )?;
+    let policy = crate::secret_store::SealPolicy::from_env_and_flag(false);
+    crate::secret_store::change_agent(&state.node.paths, policy, |saved| {
+        saved.identity = new_id.clone();
+        Ok(())
+    })?;
     let contact = contact_id_from_endpoint(
         &new_id
             .endpoint_id_hex()

@@ -29,9 +29,9 @@ mod persist;
 mod platform;
 mod sealer;
 
+pub use persist::{SavedAgent, change_agent, load_agent, persist_agent, persist_new_agent};
 #[cfg(feature = "direct")]
-pub(crate) use persist::persist_joined_again;
-pub use persist::{load_agent, persist_agent};
+pub(crate) use persist::{persist_joined_again, write_agent};
 pub use sealer::{
     PlatformSealer, SealError, SealErrorKind, clear_platform_sealer, set_platform_sealer,
 };
@@ -47,7 +47,7 @@ use std::collections::BTreeMap;
 use uuid::Uuid;
 
 use crate::identity::AgentIdentity;
-use crate::state::{CliAuthTokens, StatePaths};
+use crate::state::{CliAuthTokens, SAVED_STATE, SavedStateLock, StatePaths};
 
 const PAYLOAD_VERSION: u32 = 2;
 
@@ -337,7 +337,8 @@ fn delete_unused_key(paths: &StatePaths, header: &SealHeader) {
 
 /// Save secrets, preserving the existing seal tier unless plaintext is
 /// explicitly requested.
-pub fn save_secrets(
+fn save_secrets(
+    _lock: &SavedStateLock,
     paths: &StatePaths,
     secrets: &AgentSecrets,
     policy: SealPolicy,
@@ -611,6 +612,7 @@ fn nonce_from_bytes(bytes: &[u8]) -> anyhow::Result<Nonce<aes_gcm::aead::consts:
 
 /// Delete the sealed secrets file and any platform-held DEK it owns.
 pub fn clear_secrets(paths: &StatePaths) -> anyhow::Result<()> {
+    let _saved_state = SAVED_STATE.lock();
     let previous = read_existing_header(paths);
     let path = paths.secrets_file();
     if path.exists() {
@@ -626,26 +628,40 @@ pub fn load_or_create_secrets(
     paths: &StatePaths,
     policy: SealPolicy,
 ) -> anyhow::Result<(AgentSecrets, SealTier)> {
+    load_or_create_locked(&SAVED_STATE.lock(), paths, policy)
+}
+
+fn load_or_create_locked(
+    lock: &SavedStateLock,
+    paths: &StatePaths,
+    policy: SealPolicy,
+) -> anyhow::Result<(AgentSecrets, SealTier)> {
     if secrets_exist(paths) {
         return load_secrets(paths);
     }
     let identity = AgentIdentity::generate();
     let secrets = AgentSecrets::from_identity(&identity);
-    let tier = save_secrets(paths, &secrets, policy)?;
+    let tier = save_secrets(lock, paths, &secrets, policy)?;
     Ok((secrets, tier))
+}
+
+/// Changes the secrets as they are at this moment, and creates them if there
+/// are none.
+fn change_secrets(
+    paths: &StatePaths,
+    change: impl FnOnce(&mut AgentSecrets),
+) -> anyhow::Result<()> {
+    let lock = SAVED_STATE.lock();
+    let policy = SealPolicy::from_env_and_flag(false);
+    let (mut secrets, _) = load_or_create_locked(&lock, paths, policy)?;
+    change(&mut secrets);
+    save_secrets(&lock, paths, &secrets, policy)?;
+    Ok(())
 }
 
 /// Store management OAuth tokens in `state.enc`.
 pub fn store_auth(paths: &StatePaths, auth: CliAuthTokens) -> anyhow::Result<()> {
-    let policy = SealPolicy::from_env_and_flag(false);
-    let (mut secrets, _) = if secrets_exist(paths) {
-        load_secrets(paths)?
-    } else {
-        load_or_create_secrets(paths, policy)?
-    };
-    secrets.auth = Some(auth);
-    save_secrets(paths, &secrets, policy)?;
-    Ok(())
+    change_secrets(paths, |secrets| secrets.auth = Some(auth))
 }
 
 pub fn load_auth(paths: &StatePaths) -> anyhow::Result<Option<CliAuthTokens>> {
@@ -660,11 +676,7 @@ pub fn clear_auth(paths: &StatePaths) -> anyhow::Result<()> {
     if !secrets_exist(paths) {
         return Ok(());
     }
-    let policy = SealPolicy::from_env_and_flag(false);
-    let (mut secrets, _) = load_secrets(paths)?;
-    secrets.auth = None;
-    save_secrets(paths, &secrets, policy)?;
-    Ok(())
+    change_secrets(paths, |secrets| secrets.auth = None)
 }
 
 pub fn load_relay_auth(paths: &StatePaths) -> anyhow::Result<BTreeMap<String, String>> {
@@ -677,32 +689,22 @@ pub fn load_relay_auth(paths: &StatePaths) -> anyhow::Result<BTreeMap<String, St
 
 /// Persist a Direct custom-relay auth token in `state.enc`, keyed by URL.
 pub fn store_relay_auth(paths: &StatePaths, url: &str, token: &str) -> anyhow::Result<()> {
-    let policy = SealPolicy::from_env_and_flag(false);
-    let (mut secrets, _) = if secrets_exist(paths) {
-        load_secrets(paths)?
-    } else {
-        load_or_create_secrets(paths, policy)?
-    };
-    if token.is_empty() {
-        secrets.relay_auth.remove(url);
-    } else {
-        secrets
-            .relay_auth
-            .insert(url.to_string(), token.to_string());
-    }
-    save_secrets(paths, &secrets, policy)?;
-    Ok(())
+    change_secrets(paths, |secrets| {
+        if token.is_empty() {
+            secrets.relay_auth.remove(url);
+        } else {
+            secrets
+                .relay_auth
+                .insert(url.to_string(), token.to_string());
+        }
+    })
 }
 
 pub fn clear_relay_auth(paths: &StatePaths) -> anyhow::Result<()> {
     if !secrets_exist(paths) {
         return Ok(());
     }
-    let policy = SealPolicy::from_env_and_flag(false);
-    let (mut secrets, _) = load_secrets(paths)?;
-    secrets.relay_auth.clear();
-    save_secrets(paths, &secrets, policy)?;
-    Ok(())
+    change_secrets(paths, |secrets| secrets.relay_auth.clear())
 }
 
 #[cfg(test)]
@@ -819,7 +821,7 @@ mod tests {
             allow_encrypt: false,
         };
         assert_eq!(
-            save_secrets(&paths, &secrets, policy).unwrap(),
+            save_secrets(&SAVED_STATE.lock(), &paths, &secrets, policy).unwrap(),
             SealTier::Plaintext
         );
         assert_single_sealed_file(&paths);
@@ -1189,7 +1191,7 @@ mod tests {
             allow_encrypt: false,
         };
         assert_eq!(
-            save_secrets(&paths, &secrets, plaintext).unwrap(),
+            save_secrets(&SAVED_STATE.lock(), &paths, &secrets, plaintext).unwrap(),
             SealTier::Plaintext
         );
 
@@ -1198,7 +1200,7 @@ mod tests {
             allow_encrypt: true,
         };
         assert_eq!(
-            save_secrets(&paths, &secrets, default).unwrap(),
+            save_secrets(&SAVED_STATE.lock(), &paths, &secrets, default).unwrap(),
             SealTier::Plaintext
         );
         let (_, tier) = load_secrets(&paths).unwrap();
@@ -1233,7 +1235,7 @@ mod tests {
             allow_encrypt: true,
         };
         assert_eq!(
-            save_secrets(&paths, &secrets, default).unwrap(),
+            save_secrets(&SAVED_STATE.lock(), &paths, &secrets, default).unwrap(),
             SealTier::Derived
         );
         assert_eq!(load_secrets(&paths).unwrap().1, SealTier::Derived);
@@ -1248,7 +1250,7 @@ mod tests {
                 SealTier::Keystore
             );
             assert_eq!(
-                save_secrets(&paths2, &secrets, default).unwrap(),
+                save_secrets(&SAVED_STATE.lock(), &paths2, &secrets, default).unwrap(),
                 SealTier::Keystore
             );
             assert_eq!(load_secrets(&paths2).unwrap().1, SealTier::Keystore);
@@ -1269,7 +1271,7 @@ mod tests {
             allow_encrypt: false,
         };
         assert_eq!(
-            save_secrets(&paths, &secrets, plaintext).unwrap(),
+            save_secrets(&SAVED_STATE.lock(), &paths, &secrets, plaintext).unwrap(),
             SealTier::Plaintext
         );
         assert_eq!(load_secrets(&paths).unwrap().1, SealTier::Plaintext);
@@ -1434,7 +1436,7 @@ mod tests {
 
     impl PlatformSealer for Interrupted {
         fn wrap(&self, plaintext: &[u8]) -> Result<Vec<u8>, SealError> {
-            if !crate::state::SAVED_STATE.is_locked() {
+            if !SAVED_STATE.is_locked() {
                 self.run_other();
             }
             self.sealer.wrap(plaintext)

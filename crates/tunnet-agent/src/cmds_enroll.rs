@@ -5,8 +5,8 @@ use anyhow::Context;
 use clap::Args;
 use tunnet_core::direct::MembershipEntry;
 use tunnet_core::{
-    AgentIdentity, ManagedState, PersistedState, SealPolicy, SealTier, StatePaths, load_agent,
-    persist_agent,
+    AgentIdentity, ManagedState, PersistedState, SealPolicy, SealTier, StatePaths, change_agent,
+    load_agent, persist_new_agent,
 };
 
 fn paths(cli_state_dir: Option<&str>) -> StatePaths {
@@ -59,7 +59,7 @@ fn save_enrollment(
     managed: PersistedState,
     policy: SealPolicy,
 ) -> anyhow::Result<SealTier> {
-    persist_agent(paths, identity, managed, policy)
+    persist_new_agent(paths, identity, managed, policy)
 }
 
 /// Saves the managed network that takes the place of a Direct one. The control
@@ -70,7 +70,16 @@ fn save_upgrade(
     managed: PersistedState,
     policy: SealPolicy,
 ) -> anyhow::Result<()> {
-    persist_agent(paths, identity, managed, policy).map(|_| ())
+    change_agent(paths, policy, |saved| {
+        anyhow::ensure!(
+            saved.identity.endpoint_id_hex() == identity.endpoint_id_hex(),
+            "the identity of this node was changed meanwhile"
+        );
+        let state = saved.state.as_ref().context("no Direct networks joined")?;
+        state.require_direct_network(None)?;
+        saved.state = Some(managed);
+        Ok(())
+    })
 }
 
 pub async fn run_enroll(args: EnrollArgs, state_dir: Option<&str>) -> anyhow::Result<()> {
@@ -363,6 +372,8 @@ pub async fn run_upgrade(args: UpgradeArgs, state_dir: Option<&str>) -> anyhow::
 
 #[cfg(test)]
 mod tests {
+    use tunnet_core::persist_agent;
+
     use super::*;
     use crate::cmds_direct::{CreateArgs, persist_direct_create};
 
@@ -407,7 +418,7 @@ mod tests {
 
         let saved = save_enrollment(&paths, &AgentIdentity::generate(), managed(), POLICY);
 
-        let error = saved.err().expect("the enrollment replaced the network");
+        let error = saved.expect_err("the enrollment replaced the network");
         assert!(error.to_string().contains("home"), "{error:#}");
         let (identity, state, _) = load_agent(&paths, POLICY).unwrap();
         assert_eq!(identity.endpoint_id_hex(), before.endpoint_id_hex());

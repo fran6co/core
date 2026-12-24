@@ -741,7 +741,7 @@ impl CoreNode {
         let mut direct_runtimes = HashMap::new();
         // Runtime networks that bootstrapped; persisted list keeps skipped ones so leave works.
         let mut persisted_networks = Vec::new();
-        let mut any_secret_update = false;
+        let mut new_documents = Vec::new();
         let mut skipped = Vec::new();
 
         for mut direct in networks.into_iter() {
@@ -769,8 +769,8 @@ impl CoreNode {
             .await
             {
                 Ok(parts) => {
-                    if parts.secret_updated {
-                        any_secret_update = true;
+                    if parts.new_document {
+                        new_documents.push(direct.clone());
                     }
                     direct_runtimes.insert(
                         direct.network_id,
@@ -821,15 +821,17 @@ impl CoreNode {
         // persisted one the endpoint was built with.
         direct_relay.reapply().await;
 
-        if any_secret_update {
-            crate::secret_store::persist_agent(
-                &paths,
-                &identity,
-                PersistedState::Direct {
-                    networks: persisted_networks.clone(),
-                },
-                crate::secret_store::SealPolicy::from_env_and_flag(false),
-            )?;
+        if !new_documents.is_empty() {
+            let policy = crate::secret_store::SealPolicy::from_env_and_flag(false);
+            crate::secret_store::change_agent(&paths, policy, |saved| {
+                for started in new_documents {
+                    if let Some(network) = saved.network_mut(started.network_id) {
+                        network.doc_ticket = started.doc_ticket;
+                        network.namespace_id = started.namespace_id;
+                    }
+                }
+                Ok(())
+            })?;
         }
 
         let contact = crate::direct::contact_id_from_endpoint(&endpoint.id());
@@ -994,7 +996,8 @@ struct BootstrappedNetwork {
     firewall: crate::direct::FirewallEngine,
     spoof_tracker: crate::direct::SpoofTracker,
     discovery: crate::direct::DiscoveryHandle,
-    secret_updated: bool,
+    /// Whether the ticket or the namespace of the document has yet to be saved.
+    new_document: bool,
     authority: Option<Arc<DirectAuthority>>,
 }
 
@@ -1086,15 +1089,16 @@ async fn bootstrap_one_direct_network(
         )
     })?;
 
-    let mut secret_updated = false;
+    let mut new_document = false;
     if let Some(ticket) = new_ticket {
         direct.doc_ticket = Some(ticket);
-        secret_updated = true;
+        new_document = true;
     }
     if direct.namespace_id.as_ref() != Some(&namespace) {
         direct.namespace_id = Some(namespace);
-        secret_updated = true;
+        new_document = true;
     }
+    // The membership has saved it.
     let live_record = docs.self_record();
     if live_record.grant.network_epoch > direct.self_record.grant.network_epoch
         || (live_record.grant.network_epoch == direct.self_record.grant.network_epoch
@@ -1103,7 +1107,6 @@ async fn bootstrap_one_direct_network(
         direct.network_epoch = direct.network_epoch.max(live_record.grant.network_epoch);
         direct.network_grant = Some(serde_json::to_string(&live_record.grant)?);
         direct.self_record = live_record;
-        secret_updated = true;
     }
 
     let discovery = spawn_discovery(
@@ -1129,7 +1132,7 @@ async fn bootstrap_one_direct_network(
         firewall,
         spoof_tracker,
         discovery,
-        secret_updated,
+        new_document,
         authority,
     })
 }
