@@ -20,6 +20,7 @@ use iroh_blobs::store::fs::options::{InlineOptions, Options};
 use iroh_blobs::store::{GcConfig, ProtectCb, ProtectOutcome};
 use tokio::sync::{mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
+use tunnet_common::persistence::create_private_dir_all;
 
 /// Begins the name of a tag that keeps content for good. v0.10.5 does the same.
 pub(crate) const PIN_PREFIX: &str = "pin-";
@@ -50,7 +51,7 @@ pub(crate) struct CollectedStore {
 
 impl CollectedStore {
     pub(crate) async fn open(dir: &Path, inline: InlineOptions) -> anyhow::Result<Self> {
-        std::fs::create_dir_all(dir).with_context(|| format!("mkdir {}", dir.display()))?;
+        create_private_dir_all(dir).with_context(|| format!("mkdir {}", dir.display()))?;
         let (runs, waiting) = mpsc::channel(1);
         let ended = CancellationToken::new();
         let mut options = Options::new(dir);

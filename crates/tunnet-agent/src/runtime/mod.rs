@@ -9,6 +9,8 @@ mod handle;
 mod mesh;
 #[cfg(feature = "local-api")]
 mod observe;
+#[cfg(all(test, unix))]
+mod private_state_tests;
 mod rejoin;
 #[cfg(all(test, feature = "local-api"))]
 mod rejoin_tests;
@@ -122,6 +124,7 @@ impl AgentRuntime {
         paths
             .ensure()
             .with_context(|| format!("create state dir {}", paths.root().display()))?;
+        paths.close_to_others();
 
         let shutdown = shutdown.unwrap_or_default();
         let handle = AgentHandle {

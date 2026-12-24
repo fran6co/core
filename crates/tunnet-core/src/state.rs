@@ -3,8 +3,12 @@ use std::path::PathBuf;
 use anyhow::Context;
 use jiff::{SignedDuration, Timestamp};
 use serde::{Deserialize, Serialize};
+use tunnet_common::persistence::create_private_dir_all;
 use uuid::Uuid;
 use zeroize::{Zeroize, ZeroizeOnDrop};
+
+#[cfg(unix)]
+mod closing;
 
 /// Held from reading the saved state until it is written back with a change, so
 /// that no change made meanwhile is lost. Whatever writes takes it as proof.
@@ -185,9 +189,26 @@ impl StatePaths {
     }
 
     pub fn ensure(&self) -> anyhow::Result<()> {
-        std::fs::create_dir_all(&self.dir)
+        tunnet_common::persistence::create_state_dir(&self.dir)
             .with_context(|| format!("mkdir {}", self.dir.display()))?;
         Ok(())
+    }
+
+    /// Takes from other accounts what an earlier version let them read. Whoever
+    /// runs a node calls this before the node opens its state.
+    ///
+    /// Goes on if that fails: a node that does not start would not hide what was
+    /// readable until now, and may be the only way to reach this computer. On
+    /// Windows, `require_closed` of the installation does this for the service.
+    pub fn close_to_others(&self) {
+        #[cfg(unix)]
+        for closing::StillOpen { path, error } in closing::close(&self.dir) {
+            tracing::error!(
+                path = %path.display(),
+                %error,
+                "other accounts of this computer may be able to read the state of Tunnet"
+            );
+        }
     }
 
     pub fn ensure_network_dirs(&self, network_id: Uuid) -> anyhow::Result<()> {
@@ -199,7 +220,7 @@ impl StatePaths {
             self.pending_dir(),
             self.pending_kick_dir(),
         ] {
-            std::fs::create_dir_all(&sub).with_context(|| format!("mkdir {}", sub.display()))?;
+            create_private_dir_all(&sub).with_context(|| format!("mkdir {}", sub.display()))?;
         }
         Ok(())
     }

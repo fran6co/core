@@ -20,7 +20,7 @@ pub fn load_or_create_host_key(paths: &StatePaths) -> anyhow::Result<PrivateKey>
     let encoded = key
         .to_openssh(russh::keys::ssh_key::LineEnding::LF)
         .context("encode host key")?;
-    tunnet_common::persistence::atomic_write_private(&path, encoded.as_bytes())
+    tunnet_common::persistence::atomic_write(&path, encoded.as_bytes())
         .with_context(|| format!("write host key {}", path.display()))?;
     tracing::info!(path = %path.display(), "generated SSH host key");
     Ok(key)

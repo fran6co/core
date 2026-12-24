@@ -711,7 +711,7 @@ impl CoreNode {
 
         let gossip = iroh_gossip::net::Gossip::builder().spawn(endpoint.clone());
         let docs_dir = paths.docs_root_dir();
-        std::fs::create_dir_all(&docs_dir)?;
+        tunnet_common::persistence::create_private_dir_all(&docs_dir)?;
         let docs_engine = Docs::persistent(docs_dir)
             .spawn(endpoint.clone(), (*blobs).clone(), gossip.clone())
             .await
