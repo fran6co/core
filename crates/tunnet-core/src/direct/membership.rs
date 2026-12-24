@@ -3160,6 +3160,24 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn a_removal_is_queued_before_anything_of_it_is_filed() {
+        let coordinator = OpenedCoordinator::new().await;
+        let docs = &coordinator.docs;
+        let alice = coordinator.admit("alice", 2).await;
+        coordinator.start_catching_up();
+
+        // The node stops as the document is about to be written.
+        {
+            let mut removal = std::pin::pin!(docs.kick_peer(&alice));
+            assert!(futures_util::poll!(&mut removal).is_pending());
+        }
+
+        let queue = docs.inner.paths.pending_kick_file(docs.inner.network_id);
+        let queued = std::fs::read_to_string(queue).unwrap_or_default();
+        assert!(queued.contains(&alice), "forgot the removal: {queued:?}");
+    }
+
     /// She has left, but her daemon still runs for another network.
     #[tokio::test]
     async fn a_peer_that_refuses_this_node_has_not_answered() {
