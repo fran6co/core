@@ -7,6 +7,7 @@ use std::collections::HashMap;
 use std::ffi::CString;
 use std::fs::{self, File, FileTimes, Metadata, OpenOptions, Permissions, ReadDir};
 use std::io::{self, Read, Seek, SeekFrom, Write};
+use std::os::fd::IntoRawFd;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{
     DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt, chown, fchown, symlink,
@@ -109,6 +110,17 @@ fn set_times(path: &Path, attrs: &FileAttributes) -> io::Result<()> {
     }
 }
 
+/// Unlike when it is dropped, this tells whether the content could be stored:
+/// a network file system may find out only now.
+fn close(file: File) -> io::Result<()> {
+    // SAFETY: nothing else has the descriptor any more.
+    if unsafe { libc::close(file.into_raw_fd()) } == 0 {
+        Ok(())
+    } else {
+        Err(io::Error::last_os_error())
+    }
+}
+
 /// What a client is told about an operation that failed.
 fn refusal(error: io::Error) -> StatusReply {
     let code = match error.kind() {
@@ -125,15 +137,38 @@ fn no_such_handle() -> StatusReply {
 
 /// Names are taken as they are. Only an empty one stands for the directory that
 /// relative ones start from.
-fn local(path: &str) -> &Path {
-    Path::new(if path.is_empty() { "." } else { path })
+///
+/// The library puts U+FFFD in place of what is not UTF-8, which makes it the
+/// name of another file. So a name that really has one is refused as well.
+fn local(path: &str) -> Result<&Path, StatusReply> {
+    if path.contains(char::REPLACEMENT_CHARACTER) {
+        return Err(StatusCode::Failure.with_message("the name is not UTF-8"));
+    }
+    Ok(Path::new(if path.is_empty() { "." } else { path }))
+}
+
+/// The answer that is only `path`.
+fn answer_path(id: u32, path: PathBuf) -> Result<Name, StatusReply> {
+    let Ok(path) = path.into_os_string().into_string() else {
+        return Err(StatusCode::Failure.with_message("the path is not UTF-8"));
+    };
+    let files = vec![SftpFile::dummy(path)];
+    Ok(Name { id, files })
 }
 
 fn attributes(metadata: &Metadata) -> FileAttributes {
+    // The library would make a regular file of a device, and panic at a time that
+    // is too far away.
+    let time = |seconds: i64| Some(seconds.clamp(0, u32::MAX.into()) as u32);
     FileAttributes {
-        // The library makes a regular file of everything but a directory.
+        size: Some(metadata.len()),
+        uid: Some(metadata.uid()),
+        gid: Some(metadata.gid()),
         permissions: Some(metadata.mode()),
-        ..FileAttributes::from(metadata)
+        atime: time(metadata.atime()),
+        mtime: time(metadata.mtime()),
+        user: None,
+        group: None,
     }
 }
 
@@ -168,8 +203,12 @@ fn resolve(path: &Path) -> io::Result<PathBuf> {
     let (Some(parent), Some(name)) = (path.parent(), path.file_name()) else {
         return Err(error);
     };
-    let parent = local(parent.to_str().unwrap_or_default()).canonicalize()?;
-    Ok(parent.join(name))
+    let parent = if parent.as_os_str().is_empty() {
+        Path::new(".")
+    } else {
+        parent
+    };
+    Ok(parent.canonicalize()?.join(name))
 }
 
 impl SftpSession {
@@ -216,16 +255,18 @@ impl SftpSession {
         if flags.contains(OpenFlags::APPEND) {
             opts.append(true);
         }
-        if flags.contains(OpenFlags::CREATE) {
-            if flags.contains(OpenFlags::EXCLUDE) {
-                opts.create_new(true);
-            } else {
-                opts.create(true);
+        // The standard library refuses some combinations that OpenSSH takes.
+        let mut others = 0;
+        for (flag, of_the_system) in [
+            (OpenFlags::CREATE, libc::O_CREAT),
+            (OpenFlags::EXCLUDE, libc::O_EXCL),
+            (OpenFlags::TRUNCATE, libc::O_TRUNC),
+        ] {
+            if flags.contains(flag) {
+                others |= of_the_system;
             }
         }
-        if flags.contains(OpenFlags::TRUNCATE) {
-            opts.truncate(true);
-        }
+        opts.custom_flags(others);
         // Opening with neither read nor write is invalid for std; default to read.
         if !flags.contains(OpenFlags::READ)
             && !flags.contains(OpenFlags::WRITE)
@@ -264,13 +305,15 @@ impl Handler for SftpSession {
         attrs: FileAttributes,
     ) -> Result<Handle, Self::Error> {
         let handle = self.new_handle("f")?;
-        let file = Self::open_options(pflags, &attrs).open(local(&filename));
+        let file = Self::open_options(pflags, &attrs).open(local(&filename)?);
         self.files.insert(handle.clone(), file.map_err(refusal)?);
         Ok(Handle { id, handle })
     }
 
     async fn close(&mut self, id: u32, handle: String) -> Result<Status, Self::Error> {
-        if self.files.remove(&handle).is_none() && self.dirs.remove(&handle).is_none() {
+        if let Some(file) = self.files.remove(&handle) {
+            close(file).map_err(refusal)?;
+        } else if self.dirs.remove(&handle).is_none() {
             return Err(no_such_handle());
         }
         Ok(Self::ok(id))
@@ -308,7 +351,7 @@ impl Handler for SftpSession {
     }
 
     async fn lstat(&mut self, id: u32, path: String) -> Result<Attrs, Self::Error> {
-        let metadata = fs::symlink_metadata(local(&path)).map_err(refusal)?;
+        let metadata = fs::symlink_metadata(local(&path)?).map_err(refusal)?;
         let attrs = attributes(&metadata);
         Ok(Attrs { id, attrs })
     }
@@ -325,7 +368,7 @@ impl Handler for SftpSession {
         path: String,
         attrs: FileAttributes,
     ) -> Result<Status, Self::Error> {
-        let target = Target::Path(local(&path));
+        let target = Target::Path(local(&path)?);
         target.change(&attrs).map_err(refusal)?;
         Ok(Self::ok(id))
     }
@@ -344,7 +387,7 @@ impl Handler for SftpSession {
     async fn opendir(&mut self, id: u32, path: String) -> Result<Handle, Self::Error> {
         let handle = self.new_handle("d")?;
         let dir = DirState {
-            entries: fs::read_dir(local(&path)).map_err(refusal)?,
+            entries: fs::read_dir(local(&path)?).map_err(refusal)?,
             links: Some(path),
         };
         self.dirs.insert(handle.clone(), dir);
@@ -364,7 +407,7 @@ impl Handler for SftpSession {
         };
         if let Some(path) = dir.links.take() {
             for name in [".", ".."] {
-                add(name.into(), fs::symlink_metadata(local(&path).join(name)));
+                add(name.into(), fs::symlink_metadata(local(&path)?.join(name)));
             }
         }
         for entry in dir.entries.by_ref().take(MAX_NAMES) {
@@ -379,7 +422,7 @@ impl Handler for SftpSession {
     }
 
     async fn remove(&mut self, id: u32, filename: String) -> Result<Status, Self::Error> {
-        fs::remove_file(local(&filename)).map_err(refusal)?;
+        fs::remove_file(local(&filename)?).map_err(refusal)?;
         Ok(Self::ok(id))
     }
 
@@ -392,23 +435,21 @@ impl Handler for SftpSession {
         let mut builder = fs::DirBuilder::new();
         // Less the umask.
         builder.mode(attrs.permissions.unwrap_or(0o777) & 0o777);
-        builder.create(local(&path)).map_err(refusal)?;
+        builder.create(local(&path)?).map_err(refusal)?;
         Ok(Self::ok(id))
     }
 
     async fn rmdir(&mut self, id: u32, path: String) -> Result<Status, Self::Error> {
-        fs::remove_dir(local(&path)).map_err(refusal)?;
+        fs::remove_dir(local(&path)?).map_err(refusal)?;
         Ok(Self::ok(id))
     }
 
     async fn realpath(&mut self, id: u32, path: String) -> Result<Name, Self::Error> {
-        let resolved = resolve(local(&path)).map_err(refusal)?;
-        let files = vec![SftpFile::dummy(resolved.to_string_lossy())];
-        Ok(Name { id, files })
+        answer_path(id, resolve(local(&path)?).map_err(refusal)?)
     }
 
     async fn stat(&mut self, id: u32, path: String) -> Result<Attrs, Self::Error> {
-        let attrs = attributes(&fs::metadata(local(&path)).map_err(refusal)?);
+        let attrs = attributes(&fs::metadata(local(&path)?).map_err(refusal)?);
         Ok(Attrs { id, attrs })
     }
 
@@ -418,14 +459,12 @@ impl Handler for SftpSession {
         oldpath: String,
         newpath: String,
     ) -> Result<Status, Self::Error> {
-        rename_to_new(local(&oldpath), local(&newpath)).map_err(refusal)?;
+        rename_to_new(local(&oldpath)?, local(&newpath)?).map_err(refusal)?;
         Ok(Self::ok(id))
     }
 
     async fn readlink(&mut self, id: u32, path: String) -> Result<Name, Self::Error> {
-        let target = fs::read_link(local(&path)).map_err(refusal)?;
-        let files = vec![SftpFile::dummy(target.to_string_lossy())];
-        Ok(Name { id, files })
+        answer_path(id, fs::read_link(local(&path)?).map_err(refusal)?)
     }
 
     /// OpenSSH and those who follow it send the target first, against the draft
@@ -436,7 +475,8 @@ impl Handler for SftpSession {
         target: String,
         link: String,
     ) -> Result<Status, Self::Error> {
-        symlink(target, local(&link)).map_err(refusal)?;
+        local(&target)?;
+        symlink(target, local(&link)?).map_err(refusal)?;
         Ok(Self::ok(id))
     }
 
@@ -451,7 +491,7 @@ impl Handler for SftpSession {
         }
         let paths = russh_sftp::de::from_bytes::<PosixRename>(&mut data.into());
         let PosixRename { from, to } = paths.map_err(|_| StatusCode::BadMessage)?;
-        fs::rename(local(&from), local(&to)).map_err(refusal)?;
+        fs::rename(local(&from)?, local(&to)?).map_err(refusal)?;
         Ok(Self::ok(id).into())
     }
 }
