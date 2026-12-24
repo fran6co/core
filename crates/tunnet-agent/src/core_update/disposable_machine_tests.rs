@@ -60,10 +60,9 @@ async fn update(
 }
 
 #[tokio::test]
+#[ignore = "replaces the Tunnet of this machine"]
 async fn an_update_keeps_the_networks_on_a_disposable_machine() {
-    let Some(earlier) = EarlierRelease::install() else {
-        return;
-    };
+    let earlier = EarlierRelease::install();
 
     let built = |name: &str| std::fs::read(earlier.built.join(name)).unwrap();
     update(&earlier, API_VERSION, built).await.unwrap();
@@ -73,10 +72,9 @@ async fn an_update_keeps_the_networks_on_a_disposable_machine() {
 
 /// Its daemon ends at once, as with a library that is missing.
 #[tokio::test]
+#[ignore = "replaces the Tunnet of this machine"]
 async fn a_version_that_does_not_start_is_taken_back_on_a_disposable_machine() {
-    let Some(earlier) = EarlierRelease::install() else {
-        return;
-    };
+    let earlier = EarlierRelease::install();
     let other = tunnet_common::windows_security::system_program("hostname.exe");
 
     let updated = update(&earlier, API_VERSION, |_| std::fs::read(&other).unwrap()).await;
@@ -87,13 +85,12 @@ async fn a_version_that_does_not_start_is_taken_back_on_a_disposable_machine() {
 
 /// Its daemon starts, and takes itself back because it is not what was announced.
 #[tokio::test]
+#[ignore = "replaces the Tunnet of this machine"]
 async fn a_version_that_takes_itself_back_does_so_on_a_disposable_machine() {
-    let Some(earlier) = EarlierRelease::install() else {
-        return;
-    };
+    let earlier = EarlierRelease::install();
 
     let built = |name: &str| std::fs::read(earlier.built.join(name)).unwrap();
-    // The worker and the daemon both go back, in any order.
+    // This worker goes back, and so does the one that the daemon starts.
     let updated = update(&earlier, API_VERSION + 1, built).await;
 
     assert!(updated.is_err());

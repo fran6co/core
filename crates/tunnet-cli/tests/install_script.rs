@@ -319,10 +319,9 @@ fn the_install_script_starts_the_service_again_if_it_cannot_copy_a_program() {
 }
 
 #[test]
+#[ignore = "replaces the Tunnet of this machine"]
 fn an_installation_by_hand_keeps_the_networks_on_a_disposable_machine() {
-    let Some(earlier) = EarlierRelease::install() else {
-        return;
-    };
+    let earlier = EarlierRelease::install();
     let dir = tempfile::tempdir().unwrap();
     let programs = dir.path().join("programs");
     std::fs::create_dir(&programs).unwrap();

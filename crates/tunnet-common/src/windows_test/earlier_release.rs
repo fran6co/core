@@ -16,8 +16,8 @@ use crate::windows_security::system_program;
 const ENVIRONMENT: &str = r"SYSTEM\CurrentControlSet\Control\Session Manager\Environment";
 
 /// v0.10.5 with a network, installed as its install script does. This changes the
-/// service, the search path and the directories of the machine, so it only runs
-/// where these variables are set:
+/// service, the search path and the directories of the machine, so the tests that
+/// use it are ignored by default, and need these variables:
 ///
 /// - `TUNNET_TEST_DISPOSABLE_MACHINE`: `yes`, if nobody needs this machine later.
 /// - `TUNNET_TEST_EARLIER_RELEASE`: a directory with the programs of v0.10.5.
@@ -32,11 +32,12 @@ pub struct EarlierRelease {
 }
 
 impl EarlierRelease {
-    /// `None` where the variables are not set.
-    pub fn install() -> Option<Self> {
-        if std::env::var_os("TUNNET_TEST_DISPOSABLE_MACHINE")? != "yes" {
-            return None;
-        }
+    pub fn install() -> Self {
+        let is_disposable = std::env::var_os("TUNNET_TEST_DISPOSABLE_MACHINE");
+        assert!(
+            is_disposable.is_some_and(|value| value == "yes"),
+            "this replaces the Tunnet of this machine"
+        );
         let dir =
             |name| PathBuf::from(std::env::var_os(name).unwrap_or_else(|| panic!("no {name}")));
         let released = dir("TUNNET_TEST_EARLIER_RELEASE");
@@ -71,7 +72,7 @@ impl EarlierRelease {
         std::fs::create_dir_all(photo.parent().unwrap()).unwrap();
         std::fs::write(photo, "received").unwrap();
         earlier.node = wait_for("a network", || node(&client).filter(|node| node.len() == 2));
-        Some(earlier)
+        earlier
     }
 
     fn old_bin(&self) -> PathBuf {
