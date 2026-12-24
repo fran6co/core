@@ -41,8 +41,8 @@ const MOST_DELETED_AT_ONCE: usize = 5000;
 const CHECK_INTERVAL: Duration = Duration::from_secs(5);
 
 /// How many files the next run may delete, after one of `batch` that `took` so
-/// long.
-fn next_batch(batch: usize, took: Duration) -> usize {
+/// long. To list the store takes `listing`, which every run does as well.
+fn next_batch(batch: usize, took: Duration, _listing: Duration) -> usize {
     if took < SHORT_RUN {
         (batch * 2).min(MOST_DELETED_AT_ONCE)
     } else {
@@ -59,6 +59,7 @@ struct Run {
 struct Plan {
     /// What the run keeps, besides what has a tag.
     needed: HashSet<Hash>,
+    listing: Duration,
     /// Where another run goes on, if anything is left for it.
     next: Option<Hash>,
 }
@@ -124,7 +125,9 @@ impl CollectedStore {
         needed.extend(content);
         // The loop skips the files of a list that it is told to keep.
         needed.retain(|hash| !arriving.contains(hash));
+        let started = Instant::now();
         let mut unneeded = self.store.list().hashes().await?;
+        let listing = started.elapsed();
         unneeded.retain(|hash| !needed.contains(hash) && !arriving.contains(hash));
         // The library may keep some of it, so a run does not begin there again.
         unneeded.retain(|hash| Some(*hash) > after);
@@ -135,11 +138,17 @@ impl CollectedStore {
         let later = unneeded.split_off(unneeded.len().min(self.batch.load(Ordering::Relaxed)));
         let next = unneeded.last().copied().filter(|_| !later.is_empty());
         needed.extend(later);
-        Ok(Some(Plan { needed, next }))
+        Ok(Some(Plan {
+            needed,
+            listing,
+            next,
+        }))
     }
 
     async fn run(&self, plan: Plan) -> anyhow::Result<()> {
-        let Plan { needed, .. } = plan;
+        let Plan {
+            needed, listing, ..
+        } = plan;
         let started = Instant::now();
         let (done, mut is_done) = oneshot::channel();
         self.runs.send(Run { needed, done }).await?;
@@ -148,7 +157,7 @@ impl CollectedStore {
                 done = &mut is_done => {
                     done.context("the blob store was closed")?;
                     let batch = self.batch.load(Ordering::Relaxed);
-                    let batch = next_batch(batch, started.elapsed());
+                    let batch = next_batch(batch, started.elapsed(), listing);
                     self.batch.store(batch, Ordering::Relaxed);
                     return Ok(());
                 }
@@ -290,17 +299,19 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_run_deletes_as_many_files_as_the_disk_can_in_a_short_time() {
+    fn the_next_batch_depends_on_how_long_the_last_one_took_to_delete() {
+        const MOST: usize = MOST_DELETED_AT_ONCE;
+        let none = Duration::ZERO;
         let quick = Duration::from_millis(1);
         let slow = Duration::from_secs(10);
 
-        assert_eq!(next_batch(16, quick), 32);
-        assert_eq!(
-            next_batch(MOST_DELETED_AT_ONCE, quick),
-            MOST_DELETED_AT_ONCE
-        );
-        assert_eq!(next_batch(16, slow), 8);
-        assert_eq!(next_batch(1, slow), 1);
+        assert_eq!(next_batch(FIRST_BATCH, quick, none), 2 * FIRST_BATCH);
+        assert_eq!(next_batch(MOST, quick, none), MOST);
+        assert_eq!(next_batch(MOST, slow, none), MOST / 2);
+        // A slow disk still gets somewhere,
+        assert_eq!(next_batch(FIRST_BATCH, slow, none), FIRST_BATCH);
+        // and so does a store that takes long to list.
+        assert_eq!(next_batch(FIRST_BATCH, slow, slow), 2 * FIRST_BATCH);
     }
 
     async fn open(dir: &Path) -> CollectedStore {
