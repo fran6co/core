@@ -9,11 +9,13 @@ use super::{AgentConfig, AgentLifecycle, AgentRuntime, CreateRequest, DataPlaneM
 
 /// What may be at the top of a state directory, and whether others may read it.
 /// Whoever adds a name decides that here.
-const NAMES: [(&str, bool); 29] = [
+const NAMES: [(&str, bool); 31] = [
     ("inbox", true),
     ("known_hosts", true),
     // Where a client may be installed.
     ("bin", true),
+    // Scripts of an administrator, who also says who may read them.
+    ("posture.d", true),
     ("blobs", false),
     ("connect_pending.json", false),
     ("direct_approved.json", false),
@@ -40,9 +42,10 @@ const NAMES: [(&str, bool); 29] = [
     ("update", false),
     ("uploads", false),
     ("upgrade_notice.json", false),
+    ("v0.10.5-key", false),
 ];
 
-const DIRECTORIES: [&str; 15] = [
+const DIRECTORIES: [&str; 17] = [
     "bin",
     "blobs",
     "direct_authority",
@@ -53,15 +56,17 @@ const DIRECTORIES: [&str; 15] = [
     "docs",
     "firewall_pending",
     "inbox",
+    "posture.d",
     "recordings",
     "runtime",
     "transfers",
     "update",
     "uploads",
+    "v0.10.5-key",
 ];
 
 /// No version up to 0.10.5 has these, so they are closed from the start.
-const NEW: [&str; 2] = ["transfers", "uploads"];
+const NEW: [&str; 3] = ["transfers", "uploads", "v0.10.5-key"];
 
 fn mode(path: &Path) -> u32 {
     std::fs::symlink_metadata(path).unwrap().mode() & 0o7777
@@ -207,8 +212,10 @@ async fn others_cannot_read_what_a_new_daemon_makes() {
 async fn a_start_closes_what_an_earlier_version_left_open() {
     let machine = Machine::new();
     machine.create_network().await;
-    for name in NEW {
-        std::fs::remove_dir_all(machine.path(name)).unwrap();
+    for path in NEW.map(|name| machine.path(name)) {
+        if path.exists() {
+            std::fs::remove_dir_all(path).unwrap();
+        }
     }
     for (name, _) in NAMES {
         if NEW.contains(&name) || machine.path(name).exists() {
