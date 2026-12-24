@@ -185,19 +185,51 @@ fn install_inner(state_dir: Option<&str>, announce: bool) -> anyhow::Result<std:
     }
     let state_dir = resolve_state_dir(state_dir);
     if announce {
-        let dir = state_dir.display();
-        #[cfg(windows)]
-        {
-            println!("Service installed (state dir {dir}). Start with `tunnet service start`.");
-        }
-        #[cfg(not(windows))]
-        {
-            println!(
-                "Service installed (state dir {dir}). Start with `sudo tunnet service start`."
-            );
-        }
+        println!("{}", installed_message(&state_dir, probe().active));
     }
     Ok(state_dir)
+}
+
+/// For the commands that a person is told to run.
+const SUDO: &str = if cfg!(windows) { "" } else { "sudo " };
+
+fn installed_message(state_dir: &std::path::Path, _is_active: bool) -> String {
+    let dir = state_dir.display();
+    format!("Service installed (state dir {dir}). Start with `{SUDO}tunnet service start`.")
+}
+
+/// What a person asked for before the daemon answered.
+#[derive(Debug, Clone, Copy)]
+enum Asked {
+    Start,
+    Restart,
+}
+
+/// `daemon` and `client` are their versions.
+fn running_message(_asked: Asked, _daemon: &str, _client: &str) -> String {
+    "Service is running.".into()
+}
+
+/// Waits until the daemon answers, and says so.
+fn report_running(asked: Asked) -> anyhow::Result<()> {
+    let daemon = wait_for_local_api(std::time::Duration::from_secs(60))?;
+    let message = running_message(asked, &daemon, env!("CARGO_PKG_VERSION"));
+    println!("{message}");
+    Ok(())
+}
+
+/// The state directories that a reset wipes.
+pub fn state_dirs_to_reset(chosen: Option<&str>) -> Vec<std::path::PathBuf> {
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    let of_service = service_state_dir(None, installed_registration().as_deref());
+    // There every process is told a chosen one by `TUNNET_STATE_DIR`.
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    let of_service = None::<String>;
+    dirs_to_reset(chosen, of_service.as_deref())
+}
+
+fn dirs_to_reset(chosen: Option<&str>, _of_service: Option<&str>) -> Vec<std::path::PathBuf> {
+    vec![resolve_state_dir(chosen)]
 }
 
 /// What to tell a person whose networks were not taken over from an earlier
@@ -255,8 +287,7 @@ pub fn start(state_dir: Option<&str>) -> anyhow::Result<()> {
         // Best effort: a unit owned by the system config (NixOS) is enabled
         // there and may live on a read-only path.
         let _ = run_cmd("systemctl", &["enable", SERVICE_NAME]);
-        wait_for_local_api(std::time::Duration::from_secs(60))?;
-        println!("Service is running.");
+        report_running(Asked::Start)?;
     }
     #[cfg(target_os = "macos")]
     {
@@ -280,8 +311,7 @@ pub fn start(state_dir: Option<&str>) -> anyhow::Result<()> {
             &["bootstrap", "system", &plist.display().to_string()],
         )
         .or_else(|_| run_cmd("launchctl", &["load", "-w", &plist.display().to_string()]))?;
-        wait_for_local_api(std::time::Duration::from_secs(60))?;
-        println!("Service is running.");
+        report_running(Asked::Start)?;
     }
     #[cfg(windows)]
     {
@@ -291,8 +321,7 @@ pub fn start(state_dir: Option<&str>) -> anyhow::Result<()> {
         })?;
         println!("Starting tunnet service…");
         win_service::start_and_wait()?;
-        wait_for_local_api(std::time::Duration::from_secs(60))?;
-        println!("Service is running.");
+        report_running(Asked::Start)?;
     }
     Ok(())
 }
@@ -366,8 +395,7 @@ pub fn restart(state_dir: Option<&str>) -> anyhow::Result<()> {
             win_service::stop_and_wait()?;
         }
         win_service::start_and_wait()?;
-        wait_for_local_api(std::time::Duration::from_secs(60))?;
-        println!("Service is running.");
+        report_running(Asked::Restart)?;
         Ok(())
     }
     #[cfg(not(windows))]
@@ -401,8 +429,7 @@ pub fn restart(state_dir: Option<&str>) -> anyhow::Result<()> {
              without it: connect again in a moment."
         );
         manager::replace_daemon(manager, ServiceCommand::run_to_end)?;
-        wait_for_local_api(std::time::Duration::from_secs(60))?;
-        println!("Service is running.");
+        report_running(Asked::Restart)?;
         Ok(())
     }
 }
@@ -839,6 +866,47 @@ mod tests {
         assert!(unit.contains(&expected), "unit missing {expected}: {unit}");
     }
 
+    /// `service start` does not replace a running daemon.
+    #[test]
+    fn nobody_takes_a_running_earlier_version_for_the_new_one() {
+        let restart = format!("`{SUDO}tunnet service restart`");
+        let start = format!("`{SUDO}tunnet service start`");
+
+        let dir = std::path::Path::new("/srv/tunnet");
+        let installed = installed_message(dir, true);
+        assert!(installed.contains(&restart), "{installed}");
+        assert!(!installed.contains(&start), "{installed}");
+        let installed = installed_message(dir, false);
+        assert!(installed.contains(&start), "{installed}");
+
+        let started = running_message(Asked::Start, "0.10.5", "0.11.0");
+        for part in ["0.10.5", "0.11.0", &restart] {
+            assert!(started.contains(part), "{started}");
+        }
+        // Another restart would not help: the service starts another program.
+        let restarted = running_message(Asked::Restart, "0.10.5", "0.11.0");
+        for part in ["0.10.5", "0.11.0", "tunnet service install`"] {
+            assert!(restarted.contains(part), "{restarted}");
+        }
+        for asked in [Asked::Start, Asked::Restart] {
+            let same = running_message(asked, "0.11.0", "0.11.0");
+            assert_eq!(same, "Service is running (v0.11.0).");
+        }
+    }
+
+    #[test]
+    fn a_reset_wipes_the_state_that_the_service_uses() {
+        let system = system_state_dir();
+        let chosen = std::path::PathBuf::from("/srv/tunnet");
+
+        let both = [system.clone(), chosen.clone()];
+        assert_eq!(dirs_to_reset(None, Some("/srv/tunnet")), both);
+        assert_eq!(dirs_to_reset(Some(""), Some("/srv/tunnet")), both);
+        assert_eq!(dirs_to_reset(None, None), [system.clone()]);
+        assert_eq!(dirs_to_reset(None, system.to_str()), [system]);
+        assert_eq!(dirs_to_reset(Some("/srv/tunnet"), Some("/other")), [chosen]);
+    }
+
     /// `sudo` drops `TUNNET_STATE_DIR`, and an installation by hand does not name the
     /// directory again.
     #[test]
@@ -855,6 +923,30 @@ mod tests {
             assert_eq!(keep(Some("")).as_deref(), Some("/srv/tunnet"));
             assert_eq!(keep(Some("/other")).as_deref(), Some("/other"));
         }
+        // As in a unit that a person changed. The last one counts for systemd.
+        let of = |lines: &str| service_state_dir(None, Some(lines));
+        for (lines, dir) in [
+            ("Environment=TUNNET_STATE_DIR=\"/srv/x\"", "/srv/x"),
+            ("Environment=TUNNET_STATE_DIR='/srv/x y'", "/srv/x y"),
+            ("Environment=A=1 TUNNET_STATE_DIR=/srv/x B=2", "/srv/x"),
+            (
+                "Environment=A=1 'TUNNET_STATE_DIR=/srv/x y' B=2",
+                "/srv/x y",
+            ),
+            (
+                "Environment=TUNNET_STATE_DIR=/a\nEnvironment=TUNNET_STATE_DIR=/b",
+                "/b",
+            ),
+        ] {
+            assert_eq!(of(lines).as_deref(), Some(dir), "{lines}");
+        }
+        // systemd takes only the first word if there are no quotes.
+        let unit = render_systemd_unit("/usr/bin/tunnetd", Some("/srv/my dir"));
+        assert!(
+            unit.contains("\nEnvironment=\"TUNNET_STATE_DIR=/srv/my dir\"\n"),
+            "{unit}"
+        );
+        assert_eq!(of(&unit).as_deref(), Some("/srv/my dir"));
         assert_eq!(service_state_dir(None, None), None);
         assert_eq!(service_state_dir(None, Some("[Unit]\n")), None);
     }

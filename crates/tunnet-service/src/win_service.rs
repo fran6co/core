@@ -91,7 +91,7 @@ impl Service for InstalledService {
     /// Returns once it answers.
     fn start(&self) -> anyhow::Result<()> {
         start_and_wait()?;
-        crate::wait_for_local_api(Duration::from_secs(60))
+        crate::wait_for_local_api(Duration::from_secs(60)).map(|_| ())
     }
 }
 

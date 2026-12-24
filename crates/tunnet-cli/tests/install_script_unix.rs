@@ -51,7 +51,13 @@ impl Mac {
         let name = format!("tunnet-headless-{version}-aarch64-apple-darwin");
         for program_name in ["tunnet", "tunnetd"] {
             let path = self.path(&name).join(program_name);
-            program(&path, &format!("echo {program_name} {version}"));
+            // As the client does if no service runs.
+            let installed = "Service installed (state dir /var/lib/tunnet). \
+                             Start with `sudo tunnet service start`.";
+            let script = format!(
+                "[ \"$1\" = service ] && echo '{installed}' || echo {program_name} {version}"
+            );
+            program(&path, &script);
         }
         let archive = self.path("archive.tar.gz");
         let packed = Command::new("tar")
