@@ -38,8 +38,8 @@ async fn a_coordinator_keeps_its_network_and_what_waits_for_it() {
     let member = member.iter().find(|m| m.hostname == "member").unwrap();
     assert!(member.ssh_host_key.is_some());
     assert!(docs.read_suggested_policy().await.unwrap().is_some());
-    eventually("a removal from before the update is done", || async {
-        docs.revoked_snapshot().contains(&removed[0]) && !kicks.exists()
+    eventually("a removal from before the update takes effect", || async {
+        docs.revoked_snapshot().contains(&removed[0])
     })
     .await;
     let asks_to_connect = coordinator
@@ -54,6 +54,9 @@ async fn a_coordinator_keeps_its_network_and_what_waits_for_it() {
     let newcomer = StateDir::new();
     let invite = coordinator.invite("home", Invite::OneTime).await;
     newcomer.join(Some("newcomer"), &invite).await.unwrap();
+    // The others are signed again once a member has answered.
+    let _newcomer = newcomer.start().await;
+    eventually("the removal is done", || async { !kicks.exists() }).await;
 
     let coordinator = coordinator.stop().await.start().await;
     let members = coordinator.docs("home").await.snapshot_members();
