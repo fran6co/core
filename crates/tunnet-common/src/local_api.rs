@@ -1061,6 +1061,8 @@ pub enum JoinDoubt {
     /// The network has a removal by part of an endpoint id, which this one
     /// starts with. Up to v0.10.5 that deleted the removal of the full id.
     MayHaveBeenRemoved,
+    /// The coordinator was restored from a backup since it issued the invite.
+    InviteFromBeforeRestore,
 }
 
 impl std::fmt::Display for JoinDoubt {
@@ -1069,6 +1071,10 @@ impl std::fmt::Display for JoinDoubt {
             Self::MayHaveBeenRemoved => f.write_str(
                 "may have been removed from this network: an earlier removal names only the \
                  start of this endpoint id",
+            ),
+            Self::InviteFromBeforeRestore => f.write_str(
+                "this coordinator was restored from a backup after it issued the invite, which \
+                 may have been used or revoked in the meantime",
             ),
         }
     }

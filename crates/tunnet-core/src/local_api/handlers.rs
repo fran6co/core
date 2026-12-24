@@ -1187,7 +1187,15 @@ pub(crate) async fn direct_accept(
         network_id: network_id.to_string(),
         endpoint_id: pending.endpoint_id.clone(),
     });
-    Ok(format!("Approved {}.", pending.endpoint_id))
+    let wait = match state.node.docs_for(network_id) {
+        Some(docs) if docs.is_catching_up() => format!(
+            " This coordinator has just started: they get in once it has caught up with the \
+             members, {} seconds after its start at the latest.",
+            crate::direct::CATCH_UP_LIMIT.as_secs()
+        ),
+        _ => String::new(),
+    };
+    Ok(format!("Approved {}.{wait}", pending.endpoint_id))
 }
 
 pub(crate) async fn direct_deny(
@@ -1211,7 +1219,7 @@ pub(crate) async fn direct_kick(
     let network_id = direct.network_id;
     let peer_id = &crate::direct::admin::canonical_endpoint_id(peer_id)?;
     let result = if let Some(rt) = state.node.direct.get(&network_id) {
-        rt.docs.kick_peer(peer_id).await?;
+        let removal = rt.docs.kick_peer(peer_id).await?;
         if let Some(auth) = &state.node.direct_auth {
             let policy = (**state.node.acl.bundle.load()).clone();
             rt.docs
@@ -1228,7 +1236,18 @@ pub(crate) async fn direct_kick(
             state.node.tunnel_pool.revoke_peer(ep).await;
         }
         rt.docs.rebuild_from_doc().await.ok();
-        format!("Kicked {peer_id}")
+        match removal {
+            crate::direct::Removal::Complete => format!("Kicked {peer_id}"),
+            crate::direct::Removal::RecordsFollow => format!(
+                "Kicked {peer_id}: they are out. The members learn of it as this coordinator \
+                 reaches them, and get new records once it has caught up with one of them."
+            ),
+            crate::direct::Removal::RecordsNotQueued => format!(
+                "Kicked {peer_id}: they are out. The members learn of it as this coordinator \
+                 reaches them, but that they need new records could not be saved. Once it has \
+                 caught up with one of them, kick {peer_id} again."
+            ),
+        }
     } else {
         crate::direct::admin::queue_kick(&state.node.paths, network_id, peer_id)?;
         format!("Queued kick for {peer_id} (docs not ready; will apply shortly)")

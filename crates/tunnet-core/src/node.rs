@@ -1103,6 +1103,8 @@ async fn bootstrap_one_direct_network(
         dns: crate::load_dns(args.paths),
         relay_config: args.relay_config,
         relay_runtime: Some(args.relay_runtime.clone()),
+        authority: authority.as_deref().cloned(),
+        catch_up_limits: Default::default(),
     })
     .await
     .with_context(|| {
@@ -1269,6 +1271,33 @@ mod tests {
         let running = opened.memberships.iter().filter(|m| !is_stopped(m));
         let running: Vec<_> = running.map(DocsMembership::network_id).collect();
         assert_eq!(running, [home]);
+        started.shutdown().await;
+    }
+
+    /// An administrator may write there all the same, so this proves nothing as root.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_coordinator_starts_although_it_cannot_save_its_join_state() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let node = NewNode::new();
+        let started = node.start(&mut OpenedParts::default()).await.unwrap();
+        started.shutdown().await;
+        let policy = SealPolicy::from_env_and_flag(false);
+        let (_, saved, _) = load_agent(&node.paths, policy).unwrap();
+        let authority = node.paths.authority_file(node.networks[0].network_id);
+        let dir = authority.parent().unwrap();
+        let set_mode = |mode| {
+            std::fs::set_permissions(dir, std::fs::Permissions::from_mode(mode)).unwrap();
+        };
+
+        set_mode(0o500);
+        let networks = saved.direct_networks().to_vec();
+        let started = node.start_on(networks, &mut OpenedParts::default()).await;
+        set_mode(0o700);
+
+        let started = started.unwrap();
+        assert_eq!(started.direct.len(), 2);
         started.shutdown().await;
     }
 

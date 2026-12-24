@@ -14,7 +14,7 @@ use std::collections::{HashMap, HashSet};
 use std::net::Ipv4Addr;
 use std::str::FromStr;
 use std::sync::Arc;
-use std::time::SystemTime;
+use std::time::{Duration, SystemTime};
 
 use anyhow::Context;
 use arc_swap::ArcSwap;
@@ -23,12 +23,15 @@ use ed25519_dalek::{SigningKey, VerifyingKey};
 use futures_util::StreamExt;
 use iroh::protocol::ProtocolHandler;
 use iroh::{EndpointAddr, EndpointId};
+use iroh_blobs::Hash;
 use iroh_blobs::store::fs::FsStore;
 use iroh_docs::api::Doc;
 use iroh_docs::api::protocol::{AddrInfoOptions, ShareMode};
-use iroh_docs::engine::LiveEvent;
+use iroh_docs::engine::{LiveEvent, Origin, SyncEvent};
+use iroh_docs::net::ConnectError;
 use iroh_docs::protocol::Docs;
 use iroh_docs::store::Query;
+use iroh_docs::sync::Entry;
 use iroh_docs::{AuthorId, DocTicket, NamespaceId};
 use iroh_gossip::net::Gossip;
 use jiff::Timestamp;
@@ -38,13 +41,14 @@ use tunnet_common::DnsConfig;
 use uuid::Uuid;
 
 use crate::acl::AclEngine;
-use crate::direct::admin::canonical_endpoint_id;
+use crate::direct::admin::{canonical_endpoint_id, queue_kick};
 use crate::direct::auth::AuthCache;
-use crate::direct::authority::JoinSnapshot;
+use crate::direct::authority::{DirectAuthority, JoinSnapshot};
 use crate::direct::document_reader::{DocumentReader, MAX_CONTENT_LEN};
 use crate::direct::effective_membership::{
     EPOCH_KEY, EffectiveMembership, EntryKey, EntryRejection, HeldMembership, LeftOutMember,
-    MembershipDerivation, PEERS_PREFIX, REVOCATIONS_PREFIX, parse_content, verify_metadata_entry,
+    MembershipDerivation, PEERS_PREFIX, REVOCATIONS_PREFIX, may_have_been_removed, parse_content,
+    verify_metadata_entry,
 };
 use crate::direct::grants::{
     EpochRecord, Genesis, MEMBER_METADATA_SCHEMA_VERSION, MEMBER_SCHEMA_VERSION, MemberRole,
@@ -177,6 +181,11 @@ fn decides_membership(key: &[u8]) -> bool {
     EntryKey::parse(key).is_ok_and(|key| !matches!(key, EntryKey::Metadata(_)))
 }
 
+fn key_and_hash(entry: &Entry) -> (Bytes, Hash) {
+    let key = Bytes::copy_from_slice(entry.key());
+    (key, entry.content_hash())
+}
+
 fn genesis_key() -> Bytes {
     Bytes::from("meta/genesis")
 }
@@ -272,6 +281,109 @@ fn persist_adopted_self_record(
     })
 }
 
+/// How long joins wait for the members to answer after a start.
+pub const CATCH_UP_LIMIT: Duration = Duration::from_secs(30);
+
+/// How long the coordinator waits for its members after a start.
+#[derive(Debug, Clone, Copy)]
+pub struct CatchUpLimits {
+    /// Until joins go on.
+    pub answers: Duration,
+    /// For the content of what they have, from the first answer on.
+    pub content: Duration,
+}
+
+impl Default for CatchUpLimits {
+    fn default() -> Self {
+        Self {
+            answers: CATCH_UP_LIMIT,
+            content: CATCH_UP_LIMIT,
+        }
+    }
+}
+
+/// Whether the coordinator may still lack what it signed itself. It cannot tell
+/// an ordinary start from one on a backup, so after each it asks its members.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+enum CatchUp {
+    /// Until every member it knows of has completed a sync, or
+    /// [`CATCH_UP_LIMIT`] has passed. One is not enough: it may be the very
+    /// person who was removed.
+    CatchingUp {
+        /// The document is gone, so there is no telling who the members are.
+        document_lost: bool,
+    },
+    /// The limit has passed, so joins go on. Members are not signed again until
+    /// one of them has completed a sync and the content it announced is here, or
+    /// [`CATCH_UP_LIMIT`] has passed since: until then, this node may hold only
+    /// their old records, and signing those would replace the newer ones.
+    OnlyJoins,
+    /// Also what every other node is.
+    #[default]
+    Done,
+}
+
+/// How long after an [`Answer::Unclear`] the peer's own dial is surely over.
+const CLASH_OF_DIALS: Duration = Duration::from_secs(3);
+
+/// What a sync says about whether this node now has all entries of a peer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Answer {
+    Complete,
+    /// This node dialled, and iroh-docs reported a failure to close. It does so
+    /// if both held the same, but also if the peer turned the dial away because
+    /// it was dialling itself, or refused it, or the connection broke. The first
+    /// dial to end like this did so at the time given.
+    Unclear(SystemTime),
+}
+
+impl Answer {
+    /// The answer after `sync`, when `earlier` was the one before.
+    ///
+    /// Another unclear end counts if the peer had accepted this node's grant in
+    /// between. So it is there, it takes part in the network, and nobody signed
+    /// a newer epoch that it knows of.
+    fn after(
+        earlier: Option<Self>,
+        sync: &SyncEvent,
+        accepted_at: Option<SystemTime>,
+    ) -> Option<Self> {
+        let failed_to_close = ConnectError::Close {
+            error: anyhow::anyhow!("already ended"),
+        };
+        match (&sync.result, earlier) {
+            (Ok(_), _) | (_, Some(Self::Complete)) => Some(Self::Complete),
+            (Err(error), earlier)
+                if matches!(sync.origin, Origin::Connect(_))
+                    && *error == failed_to_close.to_string() =>
+            {
+                Some(match earlier {
+                    Some(Self::Unclear(ended))
+                        if sync.started >= ended + CLASH_OF_DIALS
+                            && accepted_at.is_some_and(|at| ended <= at && at <= sync.started) =>
+                    {
+                        Self::Complete
+                    }
+                    Some(unclear) => unclear,
+                    None => Self::Unclear(sync.finished),
+                })
+            }
+            (Err(_), earlier) => earlier,
+        }
+    }
+}
+
+/// How far a removal has got. Whoever it names is out in either case.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Removal {
+    Complete,
+    /// The others get new records once this node has caught up with a member.
+    RecordsFollow,
+    /// The others get none, because that part could not be saved. Removing the
+    /// same peer once more, after this node has caught up, makes up for it.
+    RecordsNotQueued,
+}
+
 /// Live Direct membership document (iroh-docs) plus protocol handlers for accept.
 #[derive(Clone)]
 pub struct DocsMembership {
@@ -303,6 +415,18 @@ struct AppliedMembership {
     left_out: HashMap<String, LeftOutMember>,
     /// See [`EffectiveMembership::left_behind`].
     left_behind: HashMap<String, SignedMemberRecord>,
+    catch_up: CatchUp,
+    /// What the peers it synced with since it started have shown.
+    answers: HashMap<String, Answer>,
+    /// The signature of the grant that each peer accepted last, and when.
+    accepted: HashMap<String, (String, SystemTime)>,
+    /// Whose answer is [`Answer::Complete`], and since when.
+    answered: HashMap<String, tokio::time::Instant>,
+    /// The entries by this node's own author that it knows of. See
+    /// [`DocsMembership::look_for_lost_entries`].
+    own_entries: HashSet<(Bytes, Hash)>,
+    /// Whether it is known to have been restored from a backup.
+    is_restored: bool,
 }
 
 impl AppliedMembership {
@@ -384,6 +508,11 @@ struct DocsInner {
     doc: Doc,
     reader: DocumentReader,
     author: AuthorId,
+    started: Timestamp,
+    /// See [`CatchUpLimits::content`].
+    content_limit: Duration,
+    /// The coordinator's. Not used while a lock of this struct is held.
+    authority: Option<DirectAuthority>,
     applied: Mutex<AppliedMembership>,
     /// Never locked while `applied` is: adopting a record writes it to disk.
     self_record: Mutex<SignedMemberRecord>,
@@ -457,6 +586,9 @@ pub struct DocsBootstrap<'a> {
     pub relay_config: RelayConfigCell,
     /// Relay runtime to re-apply when the relay config changes.
     pub relay_runtime: Option<Arc<crate::direct::DirectRelayRuntime>>,
+    /// The coordinator's.
+    pub authority: Option<DirectAuthority>,
+    pub catch_up_limits: CatchUpLimits,
 }
 
 /// Non-owning handle to a [`DocsMembership`].
@@ -615,6 +747,9 @@ impl DocsMembership {
                 doc: replica.doc.clone(),
                 reader: DocumentReader::new(replica.doc.clone(), cfg.blobs.clone()),
                 author,
+                started: Timestamp::now(),
+                content_limit: cfg.catch_up_limits.content,
+                authority: cfg.authority.clone(),
                 applied: Mutex::new(AppliedMembership {
                     epoch: direct.network_epoch,
                     ..AppliedMembership::default()
@@ -650,6 +785,21 @@ impl DocsMembership {
 
         if replica.created_ticket.is_some() {
             membership.publish_genesis(&direct.genesis).await?;
+        } else if direct.coordinator {
+            let own = Query::author(author).build();
+            let own = membership.inner.reader.entries(own).await?;
+            let document_lost = own.is_empty();
+            let mut is_restored = document_lost;
+            if let Some(authority) = &cfg.authority {
+                let written: Vec<u64> = own.iter().map(Entry::timestamp).collect();
+                is_restored = authority
+                    .start_catching_up(&written, membership.inner.started)
+                    .await;
+            }
+            let mut applied = membership.inner.applied.lock();
+            applied.own_entries.extend(own.iter().map(key_and_hash));
+            applied.is_restored = is_restored;
+            applied.catch_up = CatchUp::CatchingUp { document_lost };
         }
         membership.rebuild_from_doc().await?;
         // Publish the admitted self record unless the doc already holds a
@@ -667,10 +817,11 @@ impl DocsMembership {
                 .context("publish admitted self record")?;
             membership.rebuild_from_doc().await?;
         }
-        if direct.coordinator
-            && let Err(error) = membership.repair().await
-        {
-            tracing::warn!(?error, "repair membership");
+        let nobody_to_ask = CatchUp::CatchingUp {
+            document_lost: false,
+        };
+        if membership.catch_up() == nobody_to_ask && membership.peers().is_empty() {
+            Box::pin(membership.finish_catching_up()).await;
         }
         Ok((membership, replica))
     }
@@ -690,6 +841,7 @@ impl DocsMembership {
             acl,
             auth,
             policy,
+            catch_up_limits,
             ..
         } = cfg;
         membership.project_runtime(&auth, &routes, &acl, &policy);
@@ -705,12 +857,31 @@ impl DocsMembership {
         let cancel = membership.inner.stopping.clone();
         let content_requests = membership.content_requests();
         let background = tokio::spawn(async move {
-            let mut kick_tick = tokio::time::interval(std::time::Duration::from_secs(5));
+            let mut kick_tick = tokio::time::interval(Duration::from_secs(5));
+            let mut catch_up_limit = std::pin::pin!(tokio::time::sleep(catch_up_limits.answers));
+            let mut limit_passed = false;
+            let apply = async |bg: &Self, limit_passed| {
+                bg.resync(&auth, &routes, &acl, &policy).await;
+                // Before joins go on.
+                if let Err(error) = bg.look_for_lost_entries().await {
+                    tracing::warn!(?error, "look for entries lost with a backup");
+                }
+                bg.try_catch_up(limit_passed).await;
+            };
             tokio::pin!(events);
             loop {
                 tokio::select! {
                     biased;
                     _ = cancel.cancelled() => break,
+                    // Before the events, which members can keep coming.
+                    () = &mut catch_up_limit, if !limit_passed => {
+                        limit_passed = true;
+                        let Some(bg) = bg.upgrade() else { break };
+                        tokio::select! {
+                            _ = cancel.cancelled() => break,
+                            () = apply(&bg, limit_passed) => {}
+                        }
+                    }
                     ev = events.next() => {
                         if let Some(Ok(LiveEvent::SyncFinished(sync))) = &ev
                             && let Some(bg) = bg.upgrade()
@@ -718,6 +889,7 @@ impl DocsMembership {
                             if sync.result.is_ok() {
                                 bg.note_sync(&sync.peer, sync.started);
                             }
+                            bg.note_answer(sync);
                             // One that failed may have brought entries as well.
                             bg.inner.content_requests.ask(sync.peer);
                         }
@@ -730,7 +902,7 @@ impl DocsMembership {
                                 let Some(bg) = bg.upgrade() else { break };
                                 tokio::select! {
                                     _ = cancel.cancelled() => break,
-                                    () = bg.resync(&auth, &routes, &acl, &policy) => {}
+                                    () = apply(&bg, limit_passed) => {}
                                 }
                             }
                             Some(Ok(LiveEvent::NeighborUp(pk))) => {
@@ -750,14 +922,17 @@ impl DocsMembership {
                         let Some(bg) = bg.upgrade() else { break };
                         tokio::select! {
                             _ = cancel.cancelled() => break,
-                            () = bg.resync(&auth, &routes, &acl, &policy) => {}
+                            () = apply(&bg, limit_passed) => {}
                         }
                     }
                     _ = kick_tick.tick() => {
                         let Some(bg) = bg.upgrade() else { break };
                         tokio::select! {
                             _ = cancel.cancelled() => break,
-                            _ = bg.apply_pending_kicks() => {}
+                            _ = async {
+                                bg.try_catch_up(limit_passed).await;
+                                bg.apply_pending_kicks().await
+                            } => {}
                         }
                     }
                 }
@@ -801,6 +976,129 @@ impl DocsMembership {
         }
     }
 
+    fn catch_up(&self) -> CatchUp {
+        self.inner.applied.lock().catch_up
+    }
+
+    /// Whether joins wait for this node to catch up with its members.
+    pub fn is_catching_up(&self) -> bool {
+        matches!(self.catch_up(), CatchUp::CatchingUp { .. })
+    }
+
+    /// Whether this node signs whatever it is asked to, and has done what it put off.
+    pub fn has_caught_up(&self) -> bool {
+        self.catch_up() == CatchUp::Done
+    }
+
+    fn note_answer(&self, sync: &SyncEvent) {
+        let peer = sync.peer.to_string();
+        let current = self.current_grant().map(|grant| grant.sig);
+        let applied = &mut *self.inner.applied.lock();
+        let accepted = applied.accepted.get(&peer);
+        let accepted_at = accepted
+            .filter(|(grant, _)| current.as_ref() == Some(grant))
+            .map(|(_, at)| *at);
+        let earlier = applied.answers.get(&peer).copied();
+        if let Some(answer) = Answer::after(earlier, sync, accepted_at) {
+            if answer == Answer::Complete {
+                let now = tokio::time::Instant::now();
+                applied.answered.entry(peer.clone()).or_insert(now);
+            }
+            applied.answers.insert(peer, answer);
+        }
+    }
+
+    /// `peer` has just accepted `grant` from this node.
+    pub(crate) fn note_accepted(&self, peer: &str, grant: &NetworkGrant) {
+        let accepted = (grant.sig.clone(), SystemTime::now());
+        let accepts = &mut self.inner.applied.lock().accepted;
+        accepts.insert(peer.to_string(), accepted);
+    }
+
+    /// Replaces a grant below the network epoch while this node catches up.
+    /// Everyone refuses such a grant, so nobody with nothing new would count as
+    /// having answered. Nothing is filed: the record waits for a repair.
+    fn renew_outdated_grant(&self) {
+        let epoch = self.network_epoch();
+        if self.has_caught_up() {
+            return;
+        }
+        self.inner.grant_tx.send_if_modified(|grant| {
+            if grant
+                .as_ref()
+                .is_some_and(|grant| grant.network_epoch >= epoch)
+            {
+                return false;
+            }
+            let id = &self.inner.self_endpoint_id;
+            match self.issue_grant(id, MemberRole::Coordinator, epoch) {
+                Ok(renewed) => {
+                    *grant = Some(renewed);
+                    true
+                }
+                Err(error) => {
+                    tracing::warn!(?error, "renew the coordinator's own grant");
+                    false
+                }
+            }
+        });
+    }
+
+    /// Moves on if enough members have answered, or `limit_passed`.
+    async fn try_catch_up(&self, limit_passed: bool) {
+        let document_lost = match self.catch_up() {
+            CatchUp::CatchingUp { document_lost } => document_lost,
+            CatchUp::OnlyJoins => false,
+            CatchUp::Done => return,
+        };
+        let members = self.peers();
+        let answered: Vec<_> = {
+            let answered = &self.inner.applied.lock().answered;
+            members
+                .iter()
+                .filter_map(|id| answered.get(id))
+                .copied()
+                .collect()
+        };
+        let heard_enough = limit_passed || (answered.len() == members.len() && !document_lost);
+        // Nobody can withhold content for longer.
+        let is_overdue = answered
+            .iter()
+            .any(|at| at.elapsed() >= self.inner.content_limit);
+        let has_content =
+            async || matches!(self.missing_content().await, Ok(missing) if missing.is_empty());
+        if !answered.is_empty() && heard_enough && (is_overdue || has_content().await) {
+            // Holds a rebuild, a repair and a removal, too much for the stack of
+            // whoever starts a node.
+            Box::pin(self.finish_catching_up()).await;
+        } else if limit_passed {
+            self.change_membership(|applied| applied.catch_up = CatchUp::OnlyJoins);
+        }
+    }
+
+    /// Lets joins and removals sign again, after what the last ones left undone.
+    async fn finish_catching_up(&self) {
+        let finished = self.sign_exclusively(async {
+            // More may have arrived since the last rebuild began.
+            self.rebuild_from_doc().await?;
+            if let Err(error) = self.repair().await {
+                tracing::warn!(?error, "repair membership");
+            }
+            self.change_membership(|applied| applied.catch_up = CatchUp::Done);
+            Ok(())
+        });
+        let finished = async {
+            finished.await?;
+            if let Some(authority) = &self.inner.authority {
+                authority.finish_catching_up().await?;
+            }
+            self.apply_pending_kicks().await
+        };
+        if let Err(error) = finished.await {
+            tracing::warn!(?error, "catch up with the members");
+        }
+    }
+
     pub async fn publish_genesis(&self, genesis: &Genesis) -> anyhow::Result<()> {
         let coord_vk = verifying_key_from_hex(&self.inner.coordinator_verifying_key)
             .context("coordinator verifying key")?;
@@ -808,18 +1106,13 @@ impl DocsMembership {
         if genesis.network_id != self.inner.network_id {
             anyhow::bail!("genesis network_id mismatch");
         }
-        set_json(&self.inner.doc, self.inner.author, genesis_key(), genesis).await?;
+        self.set_json(genesis_key(), genesis).await?;
 
         self.publish_epoch(0).await?;
         self.inner.applied.lock().epoch = 0;
 
-        set_str(
-            &self.inner.doc,
-            self.inner.author,
-            meta_key("name"),
-            &self.inner.network_name,
-        )
-        .await?;
+        self.set_str(meta_key("name"), &self.inner.network_name)
+            .await?;
         *self.inner.genesis.write() = Some(genesis.clone());
         Ok(())
     }
@@ -879,14 +1172,69 @@ impl DocsMembership {
         sign_member_record(sk, record)
     }
 
+    async fn set_str(&self, key: Bytes, value: &str) -> anyhow::Result<()> {
+        self.set_content(key, Bytes::copy_from_slice(value.as_bytes()))
+            .await
+    }
+
+    async fn set_json<T: Serialize>(&self, key: Bytes, value: &T) -> anyhow::Result<()> {
+        self.set_content(key, Bytes::from(serde_json::to_vec(value)?))
+            .await
+    }
+
+    /// The only way this node writes to the document. Refuses what
+    /// [`DocumentReader`] would skip on every other node.
+    async fn set_content(&self, key: Bytes, content: Bytes) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            content.len() as u64 <= MAX_CONTENT_LEN,
+            "{} is {} bytes; a membership document entry holds at most {MAX_CONTENT_LEN}",
+            key.escape_ascii(),
+            content.len()
+        );
+        // First, so that nobody finds the entry before it is known.
+        let entry = (key.clone(), Hash::new(&content));
+        self.inner.applied.lock().own_entries.insert(entry);
+        self.inner
+            .doc
+            .set_bytes(self.inner.author, key, content)
+            .await
+            .context("doc set_bytes")?;
+        Ok(())
+    }
+
+    /// Finds out whether this node was restored from a backup: only it writes as
+    /// its own author, so an entry of that author which it neither held when it
+    /// started nor wrote since is one it had lost. Members cannot fake one.
+    async fn look_for_lost_entries(&self) -> anyhow::Result<()> {
+        let Some(authority) = &self.inner.authority else {
+            return Ok(());
+        };
+        if self.inner.applied.lock().is_restored {
+            return Ok(());
+        }
+        let own = Query::author(self.inner.author).build();
+        let own = self.inner.reader.entries(own).await?;
+        let has_lost = {
+            let known = &self.inner.applied.lock().own_entries;
+            own.iter()
+                .any(|entry| !known.contains(&key_and_hash(entry)))
+        };
+        if has_lost {
+            authority
+                .distrust_invites_before(self.inner.started)
+                .await?;
+            self.inner.applied.lock().is_restored = true;
+            tracing::warn!(
+                network = %self.inner.network_name,
+                "this coordinator lacked entries that it wrote itself, so it was restored from a \
+                 backup; invites from before this start need approval from now on"
+            );
+        }
+        Ok(())
+    }
+
     async fn write_member_record(&self, record: &SignedMemberRecord) -> anyhow::Result<()> {
-        set_json(
-            &self.inner.doc,
-            self.inner.author,
-            record_key(&record.endpoint_id),
-            record,
-        )
-        .await
+        self.set_json(record_key(&record.endpoint_id), record).await
     }
 
     /// Runs `change` while no other admission, removal or repair is under way, so that
@@ -986,6 +1334,7 @@ impl DocsMembership {
             members: applied.members.values().map(StoredMember::entry).collect(),
             also_held,
             revoked: applied.revoked.clone(),
+            catching_up: matches!(applied.catch_up, CatchUp::CatchingUp { .. }),
         }
     }
 
@@ -1035,6 +1384,13 @@ impl DocsMembership {
                 auth.insert(member.endpoint_id.clone(), network_id);
             }
         }
+        if !self.has_caught_up() {
+            // They may refuse this node's outdated grant, and a sync with them
+            // is what brings the new one.
+            for peer in self.peers() {
+                auth.insert(peer, network_id);
+            }
+        }
         self.evict_revoked_from_auth(auth);
         self.apply_to_routes(routes, acl, policy);
     }
@@ -1075,13 +1431,8 @@ impl DocsMembership {
                 sig: String::new(),
             },
         )?;
-        set_json(
-            &self.inner.doc,
-            self.inner.author,
-            metadata_key(&record.endpoint_id),
-            &record,
-        )
-        .await?;
+        self.set_json(metadata_key(&record.endpoint_id), &record)
+            .await?;
         self.change_membership(|applied| {
             if let Some(member) = applied.members.get_mut(&record.endpoint_id) {
                 member.ssh_host_key = Some(key.to_string());
@@ -1114,7 +1465,7 @@ impl DocsMembership {
 
     /// Coordinator revokes one peer: bumps epoch once and re-issues grants for
     /// all surviving members.
-    pub async fn kick_peer(&self, endpoint_id: &str) -> anyhow::Result<()> {
+    pub async fn kick_peer(&self, endpoint_id: &str) -> anyhow::Result<Removal> {
         self.kick_peers(&[endpoint_id.to_string()]).await
     }
 
@@ -1123,11 +1474,14 @@ impl DocsMembership {
     /// everyone else who is admitted (including the coordinator and members
     /// left out by an address clash), then publishes the new epoch record.
     /// Writes nothing unless every id is a full endpoint id.
-    pub async fn kick_peers(&self, endpoint_ids: &[String]) -> anyhow::Result<()> {
+    ///
+    /// Until this node has caught up, only the revocations go out: they count
+    /// whatever their epoch. The peers are queued for the rest.
+    pub async fn kick_peers(&self, endpoint_ids: &[String]) -> anyhow::Result<Removal> {
         self.sign_exclusively(self.remove(endpoint_ids)).await
     }
 
-    async fn remove(&self, endpoint_ids: &[String]) -> anyhow::Result<()> {
+    async fn remove(&self, endpoint_ids: &[String]) -> anyhow::Result<Removal> {
         let mut targets = endpoint_ids
             .iter()
             .map(|id| canonical_endpoint_id(id))
@@ -1135,34 +1489,36 @@ impl DocsMembership {
         targets.sort_unstable();
         targets.dedup();
         if targets.is_empty() {
-            return Ok(());
+            return Ok(Removal::Complete);
         }
 
-        let Some(sk) = &self.inner.coordinator_signing_key else {
-            anyhow::bail!("coordinator signing key not configured");
-        };
+        if !self.has_caught_up() {
+            // First, so that a stop in between loses nothing. If it fails, they
+            // still have to get out.
+            let mut removal = Removal::RecordsFollow;
+            for endpoint_id in &targets {
+                if let Err(error) =
+                    queue_kick(&self.inner.paths, self.inner.network_id, endpoint_id)
+                {
+                    tracing::warn!(?error, peer = %endpoint_id, "queue the rest of a removal");
+                    removal = Removal::RecordsNotQueued;
+                }
+            }
+            // At the epoch it knows: a higher one would look like a removal
+            // that repair has to finish.
+            self.file_revocations(&targets, self.network_epoch())
+                .await?;
+            self.change_membership(|applied| {
+                for endpoint_id in &targets {
+                    applied.remove(endpoint_id.clone());
+                }
+            });
+            return Ok(removal);
+        }
 
         let new_epoch = self.network_epoch().saturating_add(1);
         let kicked_set: HashSet<&str> = targets.iter().map(String::as_str).collect();
-
-        for endpoint_id in &targets {
-            let revocation = sign_revocation(
-                sk,
-                Revocation {
-                    endpoint_id: endpoint_id.clone(),
-                    network_epoch: new_epoch,
-                    reason: "kicked".into(),
-                    sig: String::new(),
-                },
-            )?;
-            set_json(
-                &self.inner.doc,
-                self.inner.author,
-                revocation_key(endpoint_id),
-                &revocation,
-            )
-            .await?;
-        }
+        self.file_revocations(&targets, new_epoch).await?;
 
         self.apply_filed_revocations(self.own_revocations()).await?;
         let survivors: Vec<SignedMemberRecord> = {
@@ -1207,6 +1563,26 @@ impl DocsMembership {
             self.adopt_self_record(&record);
         }
         self.expect_everyone_to_sync();
+        Ok(Removal::Complete)
+    }
+
+    async fn file_revocations(&self, endpoint_ids: &[String], epoch: u64) -> anyhow::Result<()> {
+        let Some(sk) = &self.inner.coordinator_signing_key else {
+            anyhow::bail!("coordinator signing key not configured");
+        };
+        for endpoint_id in endpoint_ids {
+            let revocation = sign_revocation(
+                sk,
+                Revocation {
+                    endpoint_id: endpoint_id.clone(),
+                    network_epoch: epoch,
+                    reason: "kicked".into(),
+                    sig: String::new(),
+                },
+            )?;
+            self.set_json(revocation_key(endpoint_id), &revocation)
+                .await?;
+        }
         Ok(())
     }
 
@@ -1241,71 +1617,70 @@ impl DocsMembership {
             sig: String::new(),
         };
         let epoch = sign_epoch(sk, epoch)?;
-        set_json(&self.inner.doc, self.inner.author, epoch_key(), &epoch).await
+        self.set_json(epoch_key(), &epoch).await
     }
 
     /// Completes what past removals left undone: signs a new record for
     /// everyone genuinely admitted whose newest one is below the epoch, and
     /// publishes the epoch of a removal that stopped half-way.
     ///
-    /// Only on what the local store held before syncing. A store restored from
-    /// an old backup receives an epoch and the revocations that go with it in
-    /// any order, and would bring back the people they removed.
+    /// Only once this node has caught up, and inside [`Self::sign_exclusively`].
+    /// An epoch and the revocations that go with it arrive in any order, and
+    /// without them this would bring back the people they removed.
     async fn repair(&self) -> anyhow::Result<()> {
-        self.sign_exclusively(async {
-            let unread = self.unread_revocations().await?;
-            if unread > 0 {
-                tracing::warn!(
-                    network = %self.inner.network_name,
-                    unread,
-                    "own revocations cannot be read; members left behind by a removal stay out"
-                );
-                return Ok(());
-            }
-            let coordinator = verifying_key_from_hex(&self.inner.coordinator_verifying_key)
-                .context("coordinator verifying key")?;
-            let genesis = self.genesis().context("missing genesis")?;
-            let unfinished = self
-                .derive_membership(&genesis, &coordinator)
-                .await?
-                .unfinished_removal();
-            for peer in &unfinished.doubtful {
-                tracing::warn!(
-                    network = %self.inner.network_name,
-                    %peer,
-                    "a member may have been removed: a removal by part of an id may have \
-                     deleted theirs; they stay out until they are admitted again"
-                );
-            }
-            if unfinished.left_behind.is_empty() && unfinished.epoch_is_published {
-                return Ok(());
-            }
-            for record in unfinished.left_behind {
-                let record = self.reissue_record(record, unfinished.epoch).await?;
-                tracing::info!(
-                    network = %self.inner.network_name,
-                    peer = %record.endpoint_id,
-                    epoch = unfinished.epoch,
-                    "signed a new record for a member left behind by a removal"
-                );
-            }
-            if !unfinished.epoch_is_published {
-                self.publish_epoch(unfinished.epoch).await?;
-            }
-            self.rebuild_from_doc().await
-        })
-        .await
+        let unread = self.unread_revocations().await?;
+        if unread > 0 {
+            tracing::warn!(
+                network = %self.inner.network_name,
+                unread,
+                "own revocations cannot be read; members left behind by a removal stay out"
+            );
+            return Ok(());
+        }
+        let coordinator = verifying_key_from_hex(&self.inner.coordinator_verifying_key)
+            .context("coordinator verifying key")?;
+        let genesis = self.genesis().context("missing genesis")?;
+        let unfinished = self
+            .derive_membership(&genesis, &coordinator)
+            .await?
+            .unfinished_removal();
+        for peer in &unfinished.doubtful {
+            tracing::warn!(
+                network = %self.inner.network_name,
+                %peer,
+                "a member may have been removed: a removal by part of an id may have \
+                 deleted theirs; they stay out until they are admitted again"
+            );
+        }
+        if unfinished.left_behind.is_empty() && unfinished.epoch_is_published {
+            return Ok(());
+        }
+        for record in unfinished.left_behind {
+            let record = self.reissue_record(record, unfinished.epoch).await?;
+            tracing::info!(
+                network = %self.inner.network_name,
+                peer = %record.endpoint_id,
+                epoch = unfinished.epoch,
+                "signed a new record for a member left behind by a removal"
+            );
+        }
+        if !unfinished.epoch_is_published {
+            self.publish_epoch(unfinished.epoch).await?;
+        }
+        self.rebuild_from_doc().await
     }
 
     /// The ids under which this node filed a revocation, readable or not. On the
     /// coordinator that alone proves a removal, since nobody else can write as
     /// its author.
     async fn filed_revocations(&self, query: impl Into<Query>) -> anyhow::Result<HashSet<String>> {
-        let keys = self.inner.reader.keys(query).await?;
-        let ids = keys.iter().filter_map(|key| match EntryKey::parse(key) {
-            Ok(EntryKey::Revocation(id)) => Some(id.to_string()),
-            _ => None,
-        });
+        let entries = self.inner.reader.entries(query).await?;
+        let ids = entries
+            .iter()
+            .filter_map(|entry| match EntryKey::parse(entry.key()) {
+                Ok(EntryKey::Revocation(id)) => Some(id.to_string()),
+                _ => None,
+            });
         Ok(ids.collect())
     }
 
@@ -1529,6 +1904,7 @@ impl DocsMembership {
         if let Some(record) = own_record {
             self.adopt_self_record(&record);
         }
+        self.renew_outdated_grant();
         true
     }
 
@@ -1613,13 +1989,8 @@ impl DocsMembership {
         };
         let sequence = next_sequence(self.relay_config().map_or(0, |current| current.sequence));
         let record = sign_relay_config(sk, self.inner.network_id, sequence, policy)?;
-        set_json(
-            &self.inner.doc,
-            self.inner.author,
-            Bytes::from(RELAY_CONFIG_KEY),
-            &record,
-        )
-        .await?;
+        self.set_json(Bytes::from(RELAY_CONFIG_KEY), &record)
+            .await?;
         self.store_relay_config(record.clone());
         Ok(record)
     }
@@ -1688,12 +2059,20 @@ impl DocsMembership {
     }
 
     /// The endpoints this node keeps itself authenticated with: everyone
-    /// admitted, whether or not a clash left them out.
+    /// admitted, whether or not a clash left them out. While it catches up, also
+    /// those whom only a repair makes members again.
     pub fn peers(&self) -> Vec<String> {
         let mut peers: HashSet<String> = {
             let applied = self.inner.applied.lock();
             let admitted = applied.records().map(|record| record.endpoint_id.clone());
-            admitted.collect()
+            let mut peers: HashSet<String> = admitted.collect();
+            if applied.catch_up != CatchUp::Done {
+                let left_behind = applied.left_behind.keys();
+                let repairable =
+                    left_behind.filter(|id| !may_have_been_removed(&applied.revoked, id));
+                peers.extend(repairable.cloned());
+            }
+            peers
         };
         peers.extend(self.inner.coordinator_endpoint_id.clone());
         peers.remove(&self.inner.self_endpoint_id);
@@ -1770,15 +2149,27 @@ impl DocsMembership {
         if !kick_path.exists() {
             return Ok(());
         }
-        let kicks: Vec<String> = serde_json::from_slice(&std::fs::read(&kick_path)?)?;
-        let (kicks, invalid): (Vec<String>, Vec<String>) = kicks
-            .into_iter()
-            .partition(|id| canonical_endpoint_id(id).is_ok());
-        for peer in invalid {
-            tracing::warn!(%peer, "dropping a queued removal that names no full endpoint id");
-        }
-        self.kick_peers(&kicks).await?;
-        let _ = std::fs::remove_file(&kick_path);
+        // A removal while this node catches up adds to the queue.
+        self.sign_exclusively(async {
+            let kicks: Vec<String> = serde_json::from_slice(&std::fs::read(&kick_path)?)?;
+            let (kicks, invalid): (Vec<String>, Vec<String>) = kicks
+                .into_iter()
+                .partition(|id| canonical_endpoint_id(id).is_ok());
+            if !self.has_caught_up() {
+                let revoked = self.revoked_snapshot();
+                if kicks.iter().all(|id| revoked.contains(id)) {
+                    return Ok(());
+                }
+            }
+            for peer in invalid {
+                tracing::warn!(%peer, "dropping a queued removal that names no full endpoint id");
+            }
+            if self.remove(&kicks).await? == Removal::Complete {
+                let _ = std::fs::remove_file(&kick_path);
+            }
+            Ok(())
+        })
+        .await?;
         // Gives an address that a removal freed to the member left out of it.
         self.rebuild_from_doc().await
     }
@@ -1868,9 +2259,7 @@ impl DocsMembership {
         let timestamp = now;
         let bundle = sign_policy_bundle(sk, version, timestamp, global, by_hostname)?;
 
-        set_str(
-            &self.inner.doc,
-            self.inner.author,
+        self.set_str(
             Bytes::from(POLICY_BUNDLE_KEY),
             &serde_json::to_string(&bundle)?,
         )
@@ -1881,13 +2270,7 @@ impl DocsMembership {
     pub async fn clear_firewall_policy(&self) -> anyhow::Result<()> {
         use crate::direct::policy_docs::POLICY_BUNDLE_KEY;
 
-        set_str(
-            &self.inner.doc,
-            self.inner.author,
-            Bytes::from(POLICY_BUNDLE_KEY),
-            "",
-        )
-        .await?;
+        self.set_str(Bytes::from(POLICY_BUNDLE_KEY), "").await?;
         if let Some(fw) = &self.inner.firewall {
             fw.clear_suggested();
         }
@@ -1905,38 +2288,6 @@ impl DocsMembership {
             tracing::debug!(?e, "gossip accept ended");
         }
     }
-}
-
-async fn set_str(doc: &Doc, author: AuthorId, key: Bytes, value: &str) -> anyhow::Result<()> {
-    set_content(doc, author, key, Bytes::copy_from_slice(value.as_bytes())).await
-}
-
-async fn set_json<T: Serialize>(
-    doc: &Doc,
-    author: AuthorId,
-    key: Bytes,
-    value: &T,
-) -> anyhow::Result<()> {
-    set_content(doc, author, key, Bytes::from(serde_json::to_vec(value)?)).await
-}
-
-/// Refuses what [`DocumentReader`] would skip on every other node.
-async fn set_content(
-    doc: &Doc,
-    author: AuthorId,
-    key: Bytes,
-    content: Bytes,
-) -> anyhow::Result<()> {
-    anyhow::ensure!(
-        content.len() as u64 <= MAX_CONTENT_LEN,
-        "{} is {} bytes; a membership document entry holds at most {MAX_CONTENT_LEN}",
-        key.escape_ascii(),
-        content.len()
-    );
-    doc.set_bytes(author, key, content)
-        .await
-        .context("doc set_bytes")?;
-    Ok(())
 }
 
 impl crate::direct::join::JoinPublisher for DocsMembership {
@@ -1969,7 +2320,7 @@ mod tests {
     use super::*;
     use crate::acl::SelfIdentity;
     use crate::direct::addrplan::{allocate_peer_ip, select_peer_cidr};
-    use crate::direct::authority::{DirectAuthority, JoinDecision};
+    use crate::direct::authority::JoinDecision;
     use crate::direct::grants::{
         GENESIS_SCHEMA_VERSION, generate_coordinator_keypair, sign_genesis,
     };
@@ -2106,6 +2457,8 @@ mod tests {
                 dns: DnsConfig::default(),
                 relay_config: Arc::new(parking_lot::RwLock::new(KnownRelayConfig::Unpublished)),
                 relay_runtime: None,
+                authority: None,
+                catch_up_limits: CatchUpLimits::default(),
             })
             .await
             .unwrap();
@@ -2720,6 +3073,235 @@ mod tests {
         assert!(coordinator.docs.revoked_snapshot().contains(&alice));
         let bobs = coordinator.docs.current_record(&bob).unwrap();
         assert_eq!(bobs.grant.network_epoch, 1);
+    }
+
+    /// A sync that this node dialled at `started`, and that took a second.
+    fn dialled(started: u64, result: Result<(), ConnectError>) -> SyncEvent {
+        let at = |seconds| SystemTime::UNIX_EPOCH + Duration::from_secs(seconds);
+        SyncEvent {
+            peer: endpoint(7),
+            origin: Origin::Connect(iroh_docs::engine::SyncReason::DirectJoin),
+            started: at(started),
+            finished: at(started + 1),
+            result: match result {
+                Ok(()) => {
+                    let nothing = r#"{"entries_received":0,"entries_sent":0}"#;
+                    Ok(serde_json::from_str(nothing).unwrap())
+                }
+                Err(error) => Err(error.to_string()),
+            },
+        }
+    }
+
+    #[test]
+    fn a_dial_that_fails_to_close_counts_once_the_peers_own_dial_is_over() {
+        let error = || anyhow::anyhow!("closed stream");
+        let to_close = || Err(ConnectError::Close { error: error() });
+        let to_connect = || Err(ConnectError::Connect { error: error() });
+        let answer = |syncs: Vec<SyncEvent>| {
+            let next = |earlier, sync: &SyncEvent| {
+                Answer::after(earlier, sync, Some(accepted_just_before(sync)))
+            };
+            syncs.iter().fold(None, next)
+        };
+
+        assert_eq!(answer(vec![dialled(0, to_connect())]), None);
+        assert_eq!(answer(vec![dialled(0, Ok(()))]), Some(Answer::Complete));
+        let unclear = answer(vec![dialled(0, to_close())]);
+        assert!(matches!(unclear, Some(Answer::Unclear(_))));
+        // The peer may still turn these away for the same reason.
+        let soon = answer(vec![dialled(0, to_close()), dialled(1, to_close())]);
+        assert_eq!(soon, unclear);
+        let failed = answer(vec![dialled(0, to_close()), dialled(9, to_connect())]);
+        assert_eq!(failed, unclear);
+        let settled = answer(vec![
+            dialled(0, to_close()),
+            dialled(1, to_close()),
+            dialled(4, to_close()),
+        ]);
+        assert_eq!(settled, Some(Answer::Complete));
+
+        // The peer refused, or its last acceptance is from before the first dial.
+        let second = dialled(9, to_close());
+        assert_eq!(Answer::after(unclear, &second, None), unclear);
+        let before = accepted_just_before(&dialled(0, to_close()));
+        assert_eq!(Answer::after(unclear, &second, Some(before)), unclear);
+    }
+
+    fn accepted_just_before(sync: &SyncEvent) -> SystemTime {
+        sync.started - Duration::from_millis(1)
+    }
+
+    impl OpenedCoordinator {
+        /// As if it had just started on a document that it had before.
+        fn start_catching_up(&self) {
+            self.docs.inner.applied.lock().catch_up = CatchUp::CatchingUp {
+                document_lost: false,
+            };
+        }
+
+        /// Files a record as a sync does before its content is downloaded.
+        /// Returns the content.
+        async fn announce_record(&self, endpoint_id: &str, host: u32) -> Vec<u8> {
+            let docs = &self.docs;
+            let entry = entry(&self.genesis, endpoint_id, host);
+            let grant = docs.issue_grant(endpoint_id, MemberRole::Member, docs.network_epoch());
+            let sequence = next_sequence(0) + 1;
+            let record = docs.build_record(&entry, grant.unwrap(), sequence).unwrap();
+            let content = serde_json::to_vec(&record).unwrap();
+            let (hash, len) = (Hash::new(&content), content.len() as u64);
+            let (doc, author) = (&docs.inner.doc, docs.inner.author);
+            doc.set_hash(author, record_key(endpoint_id), hash, len)
+                .await
+                .unwrap();
+            docs.rebuild_from_doc().await.unwrap();
+            content
+        }
+
+        async fn filed_record(&self, endpoint_id: &str) -> Hash {
+            let own = Query::author(self.docs.inner.author).key_exact(record_key(endpoint_id));
+            let entry = self.docs.inner.doc.get_one(own).await.unwrap();
+            entry.unwrap().content_hash()
+        }
+    }
+
+    /// Dave was given another address since the backup, and erin has joined.
+    #[tokio::test]
+    async fn a_removal_waits_for_the_records_that_a_sync_announced() {
+        let coordinator = OpenedCoordinator::new().await;
+        let docs = &coordinator.docs;
+        let alice = coordinator.admit("alice", 2).await;
+        let dave = endpoint(7).to_string();
+        coordinator.admit_endpoint(&dave, "dave", 3).await;
+        coordinator.start_catching_up();
+        docs.kick_peer(&alice).await.unwrap();
+        let erin = endpoint(8).to_string();
+        let mut late = Vec::new();
+        for (endpoint_id, host) in [(&dave, 9), (&erin, 10)] {
+            late.push(coordinator.announce_record(endpoint_id, host).await);
+        }
+        let announced = coordinator.filed_record(&dave).await;
+
+        docs.note_answer(&dialled(0, Ok(())));
+        docs.try_catch_up(true).await;
+
+        assert_eq!(
+            coordinator.filed_record(&dave).await,
+            announced,
+            "signed dave from an old record"
+        );
+        assert!(!docs.is_catching_up(), "joins go on after the limit");
+        for content in late {
+            docs.blobs().add_bytes(content).await.unwrap();
+        }
+        docs.try_catch_up(true).await;
+        assert!(docs.has_caught_up());
+        for (endpoint_id, host) in [(&dave, 9), (&erin, 10)] {
+            let record = docs.current_record(endpoint_id).unwrap();
+            assert_eq!(record.grant.network_epoch, 1);
+            assert_eq!(record.ipv4, address(&coordinator.genesis, host));
+        }
+    }
+
+    #[tokio::test]
+    async fn a_removal_is_queued_before_anything_of_it_is_filed() {
+        let coordinator = OpenedCoordinator::new().await;
+        let docs = &coordinator.docs;
+        let alice = coordinator.admit("alice", 2).await;
+        coordinator.start_catching_up();
+
+        // The node stops as the document is about to be written.
+        {
+            let mut removal = std::pin::pin!(docs.kick_peer(&alice));
+            assert!(futures_util::poll!(&mut removal).is_pending());
+        }
+
+        let queue = docs.inner.paths.pending_kick_file(docs.inner.network_id);
+        let queued = std::fs::read_to_string(queue).unwrap_or_default();
+        assert!(queued.contains(&alice), "forgot the removal: {queued:?}");
+    }
+
+    /// She has left, but her daemon still runs for another network.
+    #[tokio::test]
+    async fn a_peer_that_refuses_this_node_has_not_answered() {
+        let coordinator = OpenedCoordinator::new().await;
+        let docs = &coordinator.docs;
+        let erin = endpoint(7).to_string();
+        coordinator.admit_endpoint(&erin, "erin", 2).await;
+        coordinator.start_catching_up();
+
+        // What iroh-docs makes of a refused connection.
+        for started in [0, 9, 18] {
+            let error = anyhow::anyhow!("connection lost");
+            docs.note_answer(&dialled(started, Err(ConnectError::Close { error })));
+        }
+        docs.try_catch_up(true).await;
+
+        assert!(!docs.has_caught_up(), "took a refusal for an answer");
+    }
+
+    #[tokio::test]
+    async fn the_answer_of_someone_removed_uses_up_no_time_of_the_next() {
+        let coordinator = OpenedCoordinator::new().await;
+        let docs = &coordinator.docs;
+        let [alice, dave] = [8, 7].map(endpoint);
+        coordinator
+            .admit_endpoint(&alice.to_string(), "alice", 2)
+            .await;
+        coordinator
+            .admit_endpoint(&dave.to_string(), "dave", 3)
+            .await;
+        coordinator.start_catching_up();
+        docs.note_answer(&SyncEvent {
+            peer: alice,
+            ..dialled(0, Ok(()))
+        });
+        docs.try_catch_up(false).await;
+        docs.kick_peer(&alice.to_string()).await.unwrap();
+        tokio::time::pause();
+        tokio::time::advance(CATCH_UP_LIMIT).await;
+        tokio::time::resume();
+
+        // Dave was given another address since the backup.
+        let late = coordinator.announce_record(&dave.to_string(), 9).await;
+        let announced = coordinator.filed_record(&dave.to_string()).await;
+        docs.note_answer(&dialled(0, Ok(())));
+        docs.try_catch_up(true).await;
+
+        assert_eq!(
+            coordinator.filed_record(&dave.to_string()).await,
+            announced,
+            "signed dave from an old record"
+        );
+        docs.blobs().add_bytes(late).await.unwrap();
+        docs.try_catch_up(true).await;
+        let record = docs.current_record(&dave.to_string()).unwrap();
+        assert_eq!(record.ipv4, address(&coordinator.genesis, 9));
+        assert_eq!(record.grant.network_epoch, 1);
+    }
+
+    #[tokio::test]
+    async fn content_that_never_arrives_holds_up_a_removal_only_until_the_limit() {
+        let coordinator = OpenedCoordinator::new().await;
+        let docs = &coordinator.docs;
+        let alice = coordinator.admit("alice", 2).await;
+        let dave = endpoint(7).to_string();
+        coordinator.admit_endpoint(&dave, "dave", 3).await;
+        coordinator.start_catching_up();
+        docs.kick_peer(&alice).await.unwrap();
+        let member = docs.docs_protocol().author_create().await.unwrap();
+        announce_revocation(docs, member, "junk").await;
+        docs.note_answer(&dialled(0, Ok(())));
+        docs.try_catch_up(true).await;
+        assert!(!docs.has_caught_up());
+
+        tokio::time::pause();
+        tokio::time::advance(CATCH_UP_LIMIT).await;
+        tokio::time::resume();
+        docs.try_catch_up(true).await;
+
+        assert!(docs.has_caught_up());
+        assert_eq!(docs.current_record(&dave).unwrap().grant.network_epoch, 1);
     }
 
     fn endpoint(seed: u8) -> EndpointId {
