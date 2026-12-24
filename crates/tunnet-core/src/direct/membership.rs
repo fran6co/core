@@ -3011,6 +3011,77 @@ mod tests {
         assert_eq!(settled, Some(Answer::Complete));
     }
 
+    impl OpenedCoordinator {
+        /// As if it had just started on a document that it had before.
+        fn start_catching_up(&self) {
+            self.docs.inner.applied.lock().catch_up = CatchUp::CatchingUp {
+                document_lost: false,
+            };
+        }
+
+        /// Files a record as a sync does before its content is downloaded.
+        /// Returns the content.
+        async fn announce_record(&self, endpoint_id: &str, host: u32) -> Vec<u8> {
+            let docs = &self.docs;
+            let entry = entry(&self.genesis, endpoint_id, host);
+            let grant = docs.issue_grant(endpoint_id, MemberRole::Member, docs.network_epoch());
+            let sequence = next_sequence(0) + 1;
+            let record = docs.build_record(&entry, grant.unwrap(), sequence).unwrap();
+            let content = serde_json::to_vec(&record).unwrap();
+            let (hash, len) = (Hash::new(&content), content.len() as u64);
+            let (doc, author) = (&docs.inner.doc, docs.inner.author);
+            doc.set_hash(author, record_key(endpoint_id), hash, len)
+                .await
+                .unwrap();
+            docs.rebuild_from_doc().await.unwrap();
+            content
+        }
+
+        async fn filed_record(&self, endpoint_id: &str) -> Hash {
+            let own = Query::author(self.docs.inner.author).key_exact(record_key(endpoint_id));
+            let entry = self.docs.inner.doc.get_one(own).await.unwrap();
+            entry.unwrap().content_hash()
+        }
+    }
+
+    /// Dave was given another address since the backup, and erin has joined.
+    #[tokio::test]
+    async fn a_removal_waits_for_the_records_that_a_sync_announced() {
+        let coordinator = OpenedCoordinator::new().await;
+        let docs = &coordinator.docs;
+        let alice = coordinator.admit("alice", 2).await;
+        let dave = endpoint(7).to_string();
+        coordinator.admit_endpoint(&dave, "dave", 3).await;
+        coordinator.start_catching_up();
+        docs.kick_peer(&alice).await.unwrap();
+        let erin = endpoint(8).to_string();
+        let mut late = Vec::new();
+        for (endpoint_id, host) in [(&dave, 9), (&erin, 10)] {
+            late.push(coordinator.announce_record(endpoint_id, host).await);
+        }
+        let announced = coordinator.filed_record(&dave).await;
+
+        docs.note_answer(&dialled(0, Ok(())));
+        docs.try_catch_up(true).await;
+
+        assert_eq!(
+            coordinator.filed_record(&dave).await,
+            announced,
+            "signed dave from an old record"
+        );
+        assert!(!docs.is_catching_up(), "joins go on after the limit");
+        for content in late {
+            docs.blobs().add_bytes(content).await.unwrap();
+        }
+        docs.try_catch_up(true).await;
+        assert!(docs.has_caught_up());
+        for (endpoint_id, host) in [(&dave, 9), (&erin, 10)] {
+            let record = docs.current_record(endpoint_id).unwrap();
+            assert_eq!(record.grant.network_epoch, 1);
+            assert_eq!(record.ipv4, address(&coordinator.genesis, host));
+        }
+    }
+
     fn endpoint(seed: u8) -> EndpointId {
         let sk = SigningKey::from_bytes(&[seed; 32]);
         EndpointId::from_bytes(sk.verifying_key().as_bytes()).expect("verifying key")
