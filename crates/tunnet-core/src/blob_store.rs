@@ -34,9 +34,9 @@ const START_LIMIT: Duration = Duration::from_secs(5);
 
 /// Whoever adds content waits for one run, so a run should not take longer. The
 /// time depends on the disk and the size of the files, so the first is small. No
-/// run is smaller than that, or a slow disk would fill faster than it empties.
+/// run is smaller than that: each also takes some time for nothing but looking.
 const SHORT_RUN: Duration = Duration::from_millis(500);
-const FIRST_BATCH: usize = 16;
+const FIRST_BATCH: usize = 256;
 const MOST_DELETED_AT_ONCE: usize = 5000;
 /// How often to check that the store still works while it deletes.
 const CHECK_INTERVAL: Duration = Duration::from_secs(5);
@@ -45,7 +45,7 @@ const CHECK_INTERVAL: Duration = Duration::from_secs(5);
 /// long. To list the store takes `listing`, and every run does so twice.
 fn next_batch(batch: usize, took: Duration, listing: Duration) -> usize {
     if took.saturating_sub(2 * listing) < SHORT_RUN {
-        (batch * 2).min(MOST_DELETED_AT_ONCE)
+        (batch * 4).min(MOST_DELETED_AT_ONCE)
     } else {
         (batch / 2).max(FIRST_BATCH)
     }
