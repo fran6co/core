@@ -39,8 +39,8 @@ administrator. The service would use it with full rights. So first check there:\
 - state.json: do you know every network in it?\n\
 - tunnet.toml: do you know every account in `admin_users`, and the other settings?\n\
 - posture.d: do you know every script in it?\n\
-Files that ordinary accounts own or can change are not copied. Once this version works, \
-what was copied is deleted there. The files you received stay.\n\
+Files that ordinary accounts own are not copied, but some that they could change may be. \
+Once this version works, what was copied is deleted there. The files you received stay.\n\
 If an earlier version ran on this machine and all of that is yours, run:\n\
 tunnet service install --take-over --yes";
 
