@@ -308,13 +308,22 @@ enum Answer {
     Complete,
     /// This node dialled, and iroh-docs reported a failure to close. It does so
     /// if both held the same, but also if the peer turned the dial away because
-    /// it was dialling itself. A dial ended like this at the time given.
+    /// it was dialling itself, or refused it, or the connection broke. The first
+    /// dial to end like this did so at the time given.
     Unclear(SystemTime),
 }
 
 impl Answer {
     /// The answer after `sync`, when `earlier` was the one before.
-    fn after(earlier: Option<Self>, sync: &SyncEvent) -> Option<Self> {
+    ///
+    /// Another unclear end counts if the peer had accepted this node's grant in
+    /// between. So it is there, it takes part in the network, and nobody signed
+    /// a newer epoch that it knows of.
+    fn after(
+        earlier: Option<Self>,
+        sync: &SyncEvent,
+        accepted_at: Option<SystemTime>,
+    ) -> Option<Self> {
         let failed_to_close = ConnectError::Close {
             error: anyhow::anyhow!("already ended"),
         };
@@ -325,7 +334,10 @@ impl Answer {
                     && *error == failed_to_close.to_string() =>
             {
                 Some(match earlier {
-                    Some(Self::Unclear(ended)) if sync.started >= ended + CLASH_OF_DIALS => {
+                    Some(Self::Unclear(ended))
+                        if sync.started >= ended + CLASH_OF_DIALS
+                            && accepted_at.is_some_and(|at| ended <= at && at <= sync.started) =>
+                    {
                         Self::Complete
                     }
                     Some(unclear) => unclear,
@@ -379,6 +391,8 @@ struct AppliedMembership {
     catch_up: CatchUp,
     /// What the peers it synced with since it started have shown.
     answers: HashMap<String, Answer>,
+    /// The signature of the grant that each peer accepted last, and when.
+    accepted: HashMap<String, (String, SystemTime)>,
     /// When the first of them had answered.
     answered_at: Option<tokio::time::Instant>,
     /// The entries by this node's own author that it knows of. See
@@ -947,10 +961,52 @@ impl DocsMembership {
 
     fn note_answer(&self, sync: &SyncEvent) {
         let peer = sync.peer.to_string();
-        let answers = &mut self.inner.applied.lock().answers;
-        if let Some(answer) = Answer::after(answers.get(&peer).copied(), sync) {
-            answers.insert(peer, answer);
+        let current = self.current_grant().map(|grant| grant.sig);
+        let applied = &mut *self.inner.applied.lock();
+        let accepted = applied.accepted.get(&peer);
+        let accepted_at = accepted
+            .filter(|(grant, _)| current.as_ref() == Some(grant))
+            .map(|(_, at)| *at);
+        let earlier = applied.answers.get(&peer).copied();
+        if let Some(answer) = Answer::after(earlier, sync, accepted_at) {
+            applied.answers.insert(peer, answer);
         }
+    }
+
+    /// `peer` has just accepted `grant` from this node.
+    pub(crate) fn note_accepted(&self, peer: &str, grant: &NetworkGrant) {
+        let accepted = (grant.sig.clone(), SystemTime::now());
+        let accepts = &mut self.inner.applied.lock().accepted;
+        accepts.insert(peer.to_string(), accepted);
+    }
+
+    /// Replaces a grant below the network epoch while this node catches up.
+    /// Everyone refuses such a grant, so nobody with nothing new would count as
+    /// having answered. Nothing is filed: the record waits for a repair.
+    fn renew_outdated_grant(&self) {
+        let epoch = self.network_epoch();
+        if self.has_caught_up() {
+            return;
+        }
+        self.inner.grant_tx.send_if_modified(|grant| {
+            if grant
+                .as_ref()
+                .is_some_and(|grant| grant.network_epoch >= epoch)
+            {
+                return false;
+            }
+            let id = &self.inner.self_endpoint_id;
+            match self.issue_grant(id, MemberRole::Coordinator, epoch) {
+                Ok(renewed) => {
+                    *grant = Some(renewed);
+                    true
+                }
+                Err(error) => {
+                    tracing::warn!(?error, "renew the coordinator's own grant");
+                    false
+                }
+            }
+        });
     }
 
     /// Moves on if enough members have answered, or `limit_passed`.
@@ -1805,6 +1861,7 @@ impl DocsMembership {
         if let Some(record) = own_record {
             self.adopt_self_record(&record);
         }
+        self.renew_outdated_grant();
         true
     }
 
@@ -2999,7 +3056,9 @@ mod tests {
         let to_close = || Err(ConnectError::Close { error: error() });
         let to_connect = || Err(ConnectError::Connect { error: error() });
         let answer = |syncs: Vec<SyncEvent>| {
-            let next = |earlier, sync: &SyncEvent| Answer::after(earlier, sync);
+            let next = |earlier, sync: &SyncEvent| {
+                Answer::after(earlier, sync, Some(accepted_just_before(sync)))
+            };
             syncs.iter().fold(None, next)
         };
 
@@ -3018,6 +3077,16 @@ mod tests {
             dialled(4, to_close()),
         ]);
         assert_eq!(settled, Some(Answer::Complete));
+
+        // The peer refused, or its last acceptance is from before the first dial.
+        let second = dialled(9, to_close());
+        assert_eq!(Answer::after(unclear, &second, None), unclear);
+        let before = accepted_just_before(&dialled(0, to_close()));
+        assert_eq!(Answer::after(unclear, &second, Some(before)), unclear);
+    }
+
+    fn accepted_just_before(sync: &SyncEvent) -> SystemTime {
+        sync.started - Duration::from_millis(1)
     }
 
     impl OpenedCoordinator {

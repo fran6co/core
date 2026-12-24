@@ -930,11 +930,17 @@ impl SharedDocument {
 
     /// The same, and lets it catch up with `member`.
     async fn restart_answered_by(self, member: &NodeFixture) -> NodeFixture {
-        let coord = self
-            .coord
-            .restart_on(&self.disco, self.transport, Some(self.coord_sk), |_| {})
-            .await;
+        let disco = self.disco.clone();
+        let coord = self.restart_reaching(&disco).await;
         catch_up(&coord, member).await;
+        coord
+    }
+
+    /// The same, see [`catch_up_despite_junk`].
+    async fn restart_answered_despite_junk(self, member: &NodeFixture) -> NodeFixture {
+        let disco = self.disco.clone();
+        let coord = self.restart_reaching(&disco).await;
+        catch_up_despite_junk(&coord, member).await;
         coord
     }
 
@@ -1023,13 +1029,31 @@ impl SharedDocument {
     }
 }
 
+/// The member dials: without a grant that it accepted, the coordinator takes
+/// its own dials for an answer only if they bring something.
 async fn catch_up(coord: &NodeFixture, member: &NodeFixture) {
-    wait_while_syncing(
-        "the coordinator to catch up",
-        &[(coord, member)],
-        async || coord.docs.has_caught_up(),
-    )
+    let pairs = [(member, coord)];
+    wait_while_syncing("the coordinator to catch up", &pairs, async || {
+        coord.docs.has_caught_up()
+    })
     .await;
+}
+
+/// The same with an entry whose content nobody has, so that the time in which it
+/// may arrive has to pass. Only on one thread.
+async fn catch_up_despite_junk(coord: &NodeFixture, member: &NodeFixture) {
+    let (doc, _) = open_as_member(member).await;
+    for _ in 0..30 {
+        doc.start_sync(vec![coord.endpoint.id().into()])
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        pass(CATCH_UP_LIMIT).await;
+        if coord.docs.has_caught_up() {
+            return;
+        }
+    }
+    panic!("the coordinator never caught up");
 }
 
 fn member_at(genesis: &Genesis, hostname: &str, offset: u32) -> MembershipEntry {
@@ -1972,6 +1996,36 @@ async fn a_coordinator_left_behind_by_a_removal_is_a_member_again_after_a_restar
     alice_node.shutdown().await;
 }
 
+/// Everyone refuses the grant that it saved, and has nothing new for it.
+async fn a_coordinator_left_behind_by_a_removal_catches_up_by_itself() {
+    let net = SharedDocument::between(Transport::Authenticated).await;
+    let alice = net.start_alice().await;
+    wait_until("every member at alice", || member_ids(&alice).len() == 3).await;
+    let author = CoordinatorAuthor::new(&net).await;
+    author.remove_bob_leaving_behind(&net.coord.self_id).await;
+    wait_while_syncing(
+        "the removal at alice",
+        &[(&alice, &net.coord)],
+        async || alice.docs.network_epoch() == 1,
+    )
+    .await;
+
+    let mut stopped = net.coord.stop().await;
+    stopped.catch_up_limit = NEVER;
+    let coord_sk = Some(net.coord_sk);
+    let coord = stopped
+        .start_on(&net.disco, Transport::Authenticated, coord_sk, |_| {})
+        .await;
+
+    wait_until("the end of catching up", || coord.docs.has_caught_up()).await;
+    let expected = sorted(vec![coord.self_id.clone(), alice.self_id.clone()]);
+    for node in [&coord, &alice] {
+        wait_until("both members", || member_ids(node) == expected).await;
+    }
+    alice.shutdown().await;
+    coord.shutdown().await;
+}
+
 #[tokio::test]
 async fn someone_removed_stays_removed_after_a_restart() {
     let net = SharedDocument::new().await;
@@ -2195,7 +2249,7 @@ async fn an_interrupted_removal_is_finished_whatever_a_member_filed_as_the_epoch
     interrupt_removal_of_bob(&net).await;
     announce_without_content(&net.doc, net.member_author, "meta/epoch".into()).await;
 
-    let restarted = net.restart_answered_by(&alice_node).await;
+    let restarted = net.restart_answered_despite_junk(&alice_node).await;
 
     assert_removal_of_bob_was_finished(&restarted, &alice, &bob).await;
     restarted.shutdown().await;
@@ -2212,7 +2266,7 @@ async fn nobody_is_repaired_while_a_revocation_by_the_coordinator_is_unread() {
     let key = format!("revocations/{alice}");
     announce_without_content(&net.doc, author.author, key).await;
 
-    let restarted = net.restart_answered_by(&dave).await;
+    let restarted = net.restart_answered_despite_junk(&dave).await;
 
     assert!(!member_ids(&restarted).contains(&alice));
     let record = signed_record(&restarted, &alice).await;
@@ -2231,7 +2285,7 @@ async fn an_unread_revocation_filed_by_a_member_does_not_prevent_a_repair() {
     let key = format!("revocations/{alice}");
     announce_without_content(&net.doc, net.member_author, key).await;
 
-    let restarted = net.restart_answered_by(&alice_node).await;
+    let restarted = net.restart_answered_despite_junk(&alice_node).await;
 
     assert!(member_ids(&restarted).contains(&alice));
     restarted.shutdown().await;
@@ -3651,6 +3705,7 @@ on_both_runtimes! {
     a_removal_reaches_a_member_after_another_member_wrote_hostile_entries,
     a_restarted_coordinator_delivers_a_repair_and_then_a_removal,
     a_removal_reaches_a_member_once_the_restarted_coordinator_can,
+    a_coordinator_left_behind_by_a_removal_catches_up_by_itself,
     a_removal_takes_effect_where_the_removed_person_withheld_its_content,
     a_revocation_the_coordinator_cannot_read_is_fetched_and_no_longer_blocks_a_repair,
     a_coordinator_restored_from_a_backup_catches_up_with_its_members,
