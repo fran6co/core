@@ -699,3 +699,24 @@ fn spawn_stream_acceptor(
     tracing::info!("SDK unified ALPN acceptor started");
     builder.spawn()
 }
+
+#[cfg(all(test, unix))]
+mod tests {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+    use super::*;
+
+    #[tokio::test]
+    async fn a_start_closes_the_state_to_other_accounts() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path().join("state.json");
+        std::fs::write(&state, "{}").unwrap();
+        std::fs::set_permissions(&state, PermissionsExt::from_mode(0o644)).unwrap();
+
+        let builder = TunnetNode::builder().state_dir(dir.path().to_str().unwrap());
+        let started = builder.start().await;
+
+        assert!(started.is_err(), "it belongs to no network");
+        assert_eq!(state.metadata().unwrap().mode() & 0o777, 0o600);
+    }
+}

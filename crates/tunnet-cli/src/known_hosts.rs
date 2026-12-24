@@ -99,6 +99,21 @@ mod tests {
         assert!(written.is_err());
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn others_cannot_list_a_state_directory_that_a_client_makes() {
+        use std::os::unix::fs::MetadataExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let state_dir = dir.path().join("lib").join("tunnet");
+
+        create_state_dir(&state_dir).unwrap();
+
+        let mode = |dir: &Path| dir.metadata().unwrap().mode() & 0o777;
+        assert_eq!(mode(&state_dir), 0o711);
+        assert_ne!(mode(state_dir.parent().unwrap()), 0o711);
+    }
+
     #[test]
     fn formats_known_hosts_line() {
         let line = known_hosts_line(

@@ -86,6 +86,19 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn only_its_owner_reads_what_is_written() {
+        use std::os::unix::fs::MetadataExt;
+
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("state.json");
+
+        atomic_write(&path, b"secret").unwrap();
+
+        assert_eq!(std::fs::metadata(path).unwrap().mode() & 0o777, 0o600);
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn private_write_replaces_symlink_with_mode_0600() {
         use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
 

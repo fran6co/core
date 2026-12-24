@@ -713,6 +713,8 @@ mod tests {
         assert!(unit.contains("ExecReload=/bin/kill -HUP $MAINPID"));
         assert!(unit.contains("TUNNET_STATE_DIR=/var/lib/tunnet"));
         assert!(unit.contains("StateDirectory=tunnet"));
+        // Others can open what is for them by its name, and cannot list the rest.
+        assert!(unit.contains("StateDirectoryMode=0711"));
         assert!(unit.contains("RuntimeDirectory=tunnet"));
         assert!(unit.contains("RuntimeDirectoryMode=0755"));
         assert!(unit.contains("TUNNET_RUNTIME_DIR=/run/tunnet"));

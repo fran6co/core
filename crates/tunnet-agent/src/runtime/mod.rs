@@ -9,6 +9,8 @@ mod handle;
 mod mesh;
 #[cfg(feature = "local-api")]
 mod observe;
+#[cfg(all(test, unix))]
+mod private_state_tests;
 mod rejoin;
 #[cfg(all(test, feature = "local-api"))]
 mod rejoin_tests;
