@@ -5,14 +5,13 @@
 
 use std::ffi::OsStr;
 use std::fs::File;
-use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command};
 use std::time::{Duration, Instant};
 
 use tunnet_common::windows_test::{
     CLOSED_STATE_DIR, Forged, OrdinaryAccount, create_dir, daemon_answers, describe,
-    one_daemon_at_a_time, program_data, program_files, wait_for_daemon,
+    one_daemon_at_a_time, program_data, program_files, run_suggested, wait_for_daemon,
 };
 
 const TUNNETD: &str = env!("CARGO_BIN_EXE_tunnetd");
@@ -85,6 +84,8 @@ impl Machine {
             .args(args)
             .env("PROGRAMDATA", &self.program_data)
             .env("PROGRAMFILES", &self.program_files)
+            // Windows sets the first one to this for every new process.
+            .env("ProgramW6432", &self.program_files)
             .env_remove("TUNNET_STATE_DIR")
             .env_remove("TUNNET_API_PATH")
             .current_dir(self.dir.path())
@@ -132,6 +133,7 @@ impl Machine {
         let env = [
             ("PROGRAMDATA", self.program_data.as_os_str()),
             ("PROGRAMFILES", self.program_files.as_os_str()),
+            ("ProgramW6432", self.program_files.as_os_str()),
             ("TEMP", home.as_os_str()),
             ("TMP", home.as_os_str()),
         ];
@@ -155,11 +157,12 @@ impl Machine {
 
     /// Fails if the ordinary account can add something to the state directory.
     fn assert_state_is_closed(&self, daemon: &Daemon) {
-        let dir = if self.state_dir().exists() {
-            self.state_dir()
-        } else {
-            self.old_dir()
-        };
+        let dir = self.state_dir();
+        assert!(
+            dir.exists(),
+            "the daemon uses another:\n{}",
+            daemon.output()
+        );
         let (file, subdirectory) = self.user.act(|| {
             (
                 std::fs::write(dir.join("added-by-user"), ""),
@@ -256,23 +259,11 @@ fn a_chosen_state_directory_that_others_can_use_is_refused_until_it_is_closed() 
         Start::Ended(output) => output,
         Start::Up(daemon) => panic!("the daemon uses {}\n{}", describe(&chosen), daemon.output()),
     };
-    let commands: Vec<_> = refusal
-        .lines()
-        .map(str::trim)
-        .filter(|line| line.starts_with("icacls "))
-        .collect();
-    assert!(!commands.is_empty(), "{refusal}");
-    for command in commands {
-        let output = Command::new("cmd")
-            .raw_arg(format!("/d /s /c \"{command}\""))
-            .output()
-            .unwrap();
-        assert!(output.status.success(), "{command}: {output:?}");
-    }
+    let written = run_suggested(&refusal);
 
     let daemon = match start() {
         Start::Up(daemon) => daemon,
-        Start::Ended(output) => panic!("{}\n{output}", describe(&chosen)),
+        Start::Ended(output) => panic!("{}\n{output}\n{written}", describe(&chosen)),
     };
     let changed = machine
         .user

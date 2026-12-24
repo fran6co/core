@@ -231,6 +231,7 @@ mod windows {
         let output = machine.status(&[
             ("PROGRAMDATA", program_data.as_os_str()),
             ("PROGRAMFILES", program_files.as_os_str()),
+            ("ProgramW6432", program_files.as_os_str()),
         ]);
 
         let status: serde_json::Value = serde_json::from_str(&output).unwrap();

@@ -66,12 +66,14 @@ impl Installation {
     /// The one of this machine.
     #[cfg(windows)]
     pub fn system() -> Self {
-        let dir = |variable, usual: &str| {
-            std::env::var_os(variable).map_or_else(|| PathBuf::from(usual), PathBuf::from)
-        };
+        let variable = |name| std::env::var_os(name).map(PathBuf::from);
+        // For a 32-bit process, `ProgramFiles` is another directory.
+        let program_files = variable("ProgramW6432").or_else(|| variable("ProgramFiles"));
+        let program_files = program_files.unwrap_or_else(|| r"C:\Program Files".into());
+        let program_data = variable("ProgramData").unwrap_or_else(|| r"C:\ProgramData".into());
         Self {
-            dir: dir("PROGRAMFILES", r"C:\Program Files").join("Tunnet"),
-            old_dir: dir("PROGRAMDATA", r"C:\ProgramData").join("tunnet"),
+            dir: program_files.join("Tunnet"),
+            old_dir: program_data.join("tunnet"),
         }
     }
 

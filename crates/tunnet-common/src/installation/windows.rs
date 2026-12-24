@@ -142,14 +142,13 @@ fn wide(path: &Path) -> Vec<u16> {
 #[cfg(test)]
 mod tests {
     use std::io::Write;
-    use std::os::windows::process::CommandExt;
     use std::process::Command;
 
     use super::super::tests::{Machine, RECEIVED, STATE, put};
     use super::super::{NotUsed, require_closed};
     use super::*;
     use crate::state_dir::Distrust;
-    use crate::windows_test::{CLOSED, Forged, OrdinaryAccount, describe};
+    use crate::windows_test::{CLOSED, Forged, OrdinaryAccount, describe, run_suggested};
 
     fn new() -> Option<(OrdinaryAccount, Machine)> {
         Some((OrdinaryAccount::create()?, Machine::new()?))
@@ -159,22 +158,6 @@ mod tests {
         let mut not_used = machine.update().unwrap();
         not_used.sort_by(|a, b| a.0.cmp(&b.0));
         not_used
-    }
-
-    /// Runs what a message tells an administrator to run.
-    fn run_commands(message: &str) {
-        let commands: Vec<_> = message
-            .lines()
-            .filter(|line| line.starts_with("icacls "))
-            .collect();
-        assert!(!commands.is_empty(), "{message}");
-        for command in commands {
-            let output = Command::new("cmd")
-                .raw_arg(format!("/d /s /c \"{command}\""))
-                .output()
-                .unwrap();
-            assert!(output.status.success(), "{command}: {output:?}");
-        }
     }
 
     #[test]
@@ -274,16 +257,16 @@ mod tests {
         assert!(changed.is_err(), "{}", describe(&copy));
     }
 
-    /// Every account can read the state of an earlier version, and so keep others
-    /// from reading it.
+    /// Every account can read the state of an earlier version, and so lock it. To
+    /// open it without sharing it does not keep others from reading it.
     #[test]
     fn a_file_that_cannot_be_read_leaves_the_earlier_version_running() {
         let Some((user, machine)) = new() else {
             return;
         };
         let state = machine.installation.old_dir.join("state.json");
-        let open = user.act(|| OpenOptions::new().read(true).share_mode(0).open(&state));
-        let open = open.unwrap();
+        let open = user.act(|| File::open(&state)).unwrap();
+        open.lock().unwrap();
 
         let error = format!("{:#}", machine.update().unwrap_err());
 
@@ -310,7 +293,7 @@ mod tests {
 
         let error = machine.update().unwrap_err().to_string();
         assert!(machine.runs.get() && !machine.has_new_version());
-        run_commands(&error);
+        run_suggested(&error);
 
         assert_eq!(update(&machine), []);
         machine.assert_state("state.json");
@@ -326,7 +309,7 @@ mod tests {
         put(&chosen, "state.json", "networks");
 
         let error = require_closed(&chosen).unwrap_err().to_string();
-        run_commands(&error);
+        run_suggested(&error);
 
         require_closed(&chosen).unwrap();
         let state = chosen.join("state.json");

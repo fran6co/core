@@ -32,7 +32,7 @@ impl TestService {
         // v0.10.5 sets the last one for the whole machine. `reg`
         // reads `\0` as the separator.
         let variables = format!(
-            r"PROGRAMDATA={0}\0PROGRAMFILES={1}\0TUNNET_STATE_DIR={0}\tunnet",
+            r"PROGRAMDATA={0}\0PROGRAMFILES={1}\0ProgramW6432={1}\0TUNNET_STATE_DIR={0}\tunnet",
             program_data.display(),
             program_files.display()
         );
@@ -103,7 +103,7 @@ fn check_environment(dirs: [&Path; 2], dir: &Path) {
     let answer = dir.join("environment.txt");
     // With `!`, so that no variable is expanded before the command runs.
     let command = format!(
-        "cmd.exe /d /v:on /s /c \"echo !PROGRAMDATA!;!PROGRAMFILES!> \"{}\"\"",
+        "cmd.exe /d /v:on /s /c \"echo !PROGRAMDATA!;!ProgramW6432!> \"{}\"\"",
         answer.display()
     );
     let probe = TestService::create(&command, dirs);

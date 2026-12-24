@@ -5,6 +5,7 @@ use std::ffi::{OsStr, OsString};
 use std::fs::{File, OpenOptions};
 use std::os::windows::ffi::OsStrExt;
 use std::os::windows::fs::OpenOptionsExt;
+use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
@@ -81,6 +82,37 @@ pub fn describe(path: &Path) -> String {
     let entry = crate::windows_security::open_itself(path, Default::default())
         .and_then(|file| crate::windows_security::look_at(&file));
     format!("{}: {entry:#x?}", path.display())
+}
+
+/// Runs the `icacls` commands in a message, as a person would: again if a program
+/// that has something open makes one fail. Returns what they wrote.
+pub fn run_suggested(message: &str) -> String {
+    let commands = message.lines().map(str::trim);
+    let commands: Vec<_> = commands
+        .filter(|line| line.starts_with("icacls "))
+        .collect();
+    assert!(!commands.is_empty(), "no commands in: {message}");
+    let mut written = String::new();
+    for command in commands {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let output = Command::new("cmd")
+                .raw_arg(format!("/d /s /c \"{command}\""))
+                .output()
+                .unwrap();
+            written += &format!("{command}\n{output:?}\n");
+            let said = String::from_utf8_lossy(&output.stdout);
+            let has_worked = output.status.success()
+                && said.contains("Failed processing 0 files")
+                && !said.contains("Successfully processed 0 files");
+            if has_worked {
+                break;
+            }
+            assert!(Instant::now() < deadline, "{written}");
+            std::thread::sleep(Duration::from_millis(500));
+        }
+    }
+    written
 }
 
 /// The access lists that the daemon gives the state directory and what is in it.
