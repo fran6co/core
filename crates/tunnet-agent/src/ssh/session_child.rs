@@ -165,6 +165,10 @@ where
 #[cfg(all(test, unix))]
 mod tests {
     use std::ffi::OsStr;
+    use std::time::Duration;
+
+    use russh_sftp::protocol::{Packet, Stat};
+    use tokio::io::AsyncWriteExt;
 
     use super::is_handoff_var;
     use crate::ssh::exec::unix::SFTP_OUTPUT;
@@ -182,6 +186,34 @@ mod tests {
         }
         super::run_unix().unwrap();
         std::process::exit(0);
+    }
+
+    struct Panics;
+
+    impl russh_sftp::server::Handler for Panics {
+        type Error = russh_sftp::protocol::StatusCode;
+
+        fn unimplemented(&self) -> Self::Error {
+            panic!("as the library can");
+        }
+    }
+
+    /// Its client is still there, and would wait for an answer.
+    #[tokio::test]
+    async fn sftp_ends_when_the_library_panics() {
+        let (mut client, input) = tokio::io::duplex(1024);
+        let request = Packet::Stat(Stat {
+            id: 1,
+            path: ".".into(),
+        });
+        let request = bytes::Bytes::try_from(request).unwrap();
+        client.write_all(&request).await.unwrap();
+
+        let served = super::serve_sftp(Panics, input, tokio::io::sink());
+
+        let served = tokio::time::timeout(Duration::from_secs(10), served).await;
+        served.expect("it goes on").unwrap_err();
+        drop(client);
     }
 
     #[test]

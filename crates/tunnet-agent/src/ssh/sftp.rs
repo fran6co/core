@@ -455,3 +455,58 @@ impl Handler for SftpSession {
         Ok(Self::ok(id).into())
     }
 }
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use std::os::fd::AsRawFd;
+
+    use super::*;
+
+    /// From now on, `close` fails for `file` on this thread, as on a network
+    /// file system that only then finds out that a quota is exceeded.
+    fn exceed_quota_at_close(file: &File) {
+        let load = |offset| {
+            let absolute = (libc::BPF_LD | libc::BPF_W | libc::BPF_ABS) as u16;
+            // SAFETY: this and those below only build a value.
+            unsafe { libc::BPF_STMT(absolute, offset) }
+        };
+        let is_equal = (libc::BPF_JMP | libc::BPF_JEQ | libc::BPF_K) as u16;
+        let answer =
+            |answer| unsafe { libc::BPF_STMT((libc::BPF_RET | libc::BPF_K) as u16, answer) };
+        let mut filter = [
+            // The number of the call, and then the low half of its argument.
+            load(0),
+            unsafe { libc::BPF_JUMP(is_equal, libc::SYS_close as u32, 0, 3) },
+            load(16),
+            unsafe { libc::BPF_JUMP(is_equal, file.as_raw_fd() as u32, 0, 1) },
+            answer(libc::SECCOMP_RET_ERRNO | libc::EDQUOT as u32),
+            answer(libc::SECCOMP_RET_ALLOW),
+        ];
+        let program = libc::sock_fprog {
+            len: filter.len() as u16,
+            filter: filter.as_mut_ptr(),
+        };
+        let filter_mode = libc::SECCOMP_MODE_FILTER;
+        // SAFETY: `program` and what it points to outlive the calls.
+        let failed = unsafe {
+            libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0
+                || libc::prctl(libc::PR_SET_SECCOMP, filter_mode, &program) != 0
+        };
+        assert!(!failed, "{}", io::Error::last_os_error());
+    }
+
+    #[tokio::test]
+    async fn an_error_of_the_close_is_answered() {
+        let mut session = SftpSession::new("alice".into());
+        let file = tempfile::tempfile().unwrap();
+        exceed_quota_at_close(&file);
+        session.files.insert("f1".into(), file);
+
+        let closed = session.close(1, "f1".into()).await;
+
+        let refused = closed.unwrap_err();
+        assert_eq!(refused.status_code, StatusCode::Failure);
+        assert!(refused.error_message.unwrap().contains("uota"));
+        assert!(session.files.is_empty());
+    }
+}

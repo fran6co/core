@@ -463,9 +463,16 @@ async fn a_shell_ends_when_its_client_closes_the_channel(
 }
 
 /// A client that has asked for SFTP, as the only user who needs no privileges.
-pub(super) async fn open_sftp(mesh: &Mesh) -> (Started, Handle<Client>, Channel<Msg>) {
+pub(super) async fn open_sftp(
+    mesh: &Mesh,
+    idle_limit: Duration,
+) -> (Started, Handle<Client>, Channel<Msg>) {
     let user = whoami::username().unwrap();
-    let ssh = mesh.start(true, &user).await.unwrap();
+    let members = [member(Ipv4Addr::LOCALHOST, "peer")];
+    let ssh = mesh
+        .start_with(&members, &[&user], |deps, _| deps.idle_limit = idle_limit)
+        .await
+        .unwrap();
     let (client, is_in) = mesh.log_in_as(&user, Ipv4Addr::LOCALHOST).await;
     assert!(is_in);
     let channel = client.channel_open_session().await.unwrap();
@@ -476,7 +483,7 @@ pub(super) async fn open_sftp(mesh: &Mesh) -> (Started, Handle<Client>, Channel<
 #[tokio::test(flavor = "multi_thread")]
 async fn an_sftp_client_gets_back_what_it_wrote() {
     let mesh = Mesh::new().await;
-    let (ssh, _client, channel) = open_sftp(&mesh).await;
+    let (ssh, _client, channel) = open_sftp(&mesh, super::IDLE_LIMIT).await;
     let content = vec![7; 3 * MIB];
     let path = mesh.dir.path().join("file");
     let path = path.to_str().unwrap();
@@ -501,7 +508,7 @@ async fn an_sftp_client_gets_back_what_it_wrote() {
 #[tokio::test(flavor = "multi_thread")]
 async fn an_sftp_client_that_ends_its_input_gets_everything_done() {
     let mesh = Mesh::new().await;
-    let (ssh, _client, mut channel) = open_sftp(&mesh).await;
+    let (ssh, _client, mut channel) = open_sftp(&mesh, super::IDLE_LIMIT).await;
     let path = mesh.dir.path().join("file");
     let open = Packet::Open(Open {
         id: 0,
@@ -536,7 +543,7 @@ async fn an_sftp_client_that_ends_its_input_gets_everything_done() {
 #[tokio::test(flavor = "multi_thread")]
 async fn an_sftp_session_ends_with_its_process() {
     let mesh = Mesh::new().await;
-    let (ssh, client, channel) = open_sftp(&mesh).await;
+    let (ssh, client, channel) = open_sftp(&mesh, super::IDLE_LIMIT).await;
     let (mut output, input) = channel.split();
     let question = [
         Packet::Init(Init::new()),

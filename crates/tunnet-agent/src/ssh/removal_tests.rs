@@ -164,9 +164,12 @@ async fn a_tightened_list_of_users_ends_the_shells_of_those_it_leaves_out(
 }
 
 /// The client takes none of the answers, which keeps the SSH library from
-/// noticing much else.
+/// noticing much else, such as that the client has left.
+#[rstest]
+#[case::when_its_client_is_removed(true)]
+#[case::in_the_end_whether_or_not_its_client_is_there(false)]
 #[tokio::test(flavor = "multi_thread")]
-async fn a_removal_ends_an_sftp_session() {
+async fn an_sftp_session_that_waits_for_its_client_ends(#[case] is_removed: bool) {
     let mesh = Mesh::new().await;
     // Whoever reads this learns when the process that writes to it is gone.
     let pipe = mesh.dir.path().join("pipe").display().to_string();
@@ -175,7 +178,12 @@ async fn a_removal_ends_an_sftp_session() {
     assert_eq!(unsafe { libc::mkfifo(c_pipe.as_ptr(), 0o600) }, 0);
     let large = mesh.dir.path().join("large").display().to_string();
     std::fs::write(&large, vec![7; 1 << 20]).unwrap();
-    let (ssh, client, channel) = open_sftp(&mesh).await;
+    let idle_limit = if is_removed {
+        super::IDLE_LIMIT
+    } else {
+        Duration::from_secs(1)
+    };
+    let (ssh, client, channel) = open_sftp(&mesh, idle_limit).await;
     let open = |id, filename: &str, pflags| {
         Packet::Open(Open {
             id,
@@ -219,14 +227,16 @@ async fn a_removal_ends_an_sftp_session() {
     }
     let opened = tokio::time::timeout(PATIENCE, happened.recv()).await;
     assert_eq!(opened.expect("it answers"), Some("opened"));
-    let stuck = async {
-        let answer = || tokio::time::timeout(Duration::from_millis(200), client.send_ping());
-        while answer().await.is_ok() {}
-    };
-    let stuck = tokio::time::timeout(PATIENCE, stuck).await;
-    stuck.expect("the library still notices what the client does");
+    if is_removed {
+        let stuck = async {
+            let answer = || tokio::time::timeout(Duration::from_millis(200), client.send_ping());
+            while answer().await.is_ok() {}
+        };
+        let stuck = tokio::time::timeout(PATIENCE, stuck).await;
+        stuck.expect("the library still notices what the client does");
 
-    ssh.set_members(&[]);
+        ssh.set_members(&[]);
+    }
 
     let gone = tokio::time::timeout(PATIENCE, happened.recv()).await;
     assert_eq!(gone.expect("the process goes on"), Some("gone"));

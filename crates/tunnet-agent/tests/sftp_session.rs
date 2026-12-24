@@ -10,12 +10,15 @@ use rstest::rstest;
 use russh_sftp::client::error::Error;
 use russh_sftp::client::{RawSftpSession, SftpSession};
 use russh_sftp::extensions::HardlinkExtension;
-use russh_sftp::protocol::{FileAttributes, OpenFlags, Packet, StatusCode};
+use russh_sftp::protocol::{
+    Extended, FileAttributes, Lstat, MkDir, Open, OpenDir, OpenFlags, Packet, ReadLink, RealPath,
+    Remove, Rename, RmDir, SetStat, Stat, StatusCode, Symlink,
+};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::process::{Child, ChildStdin, ChildStdout, Command};
 
 /// Longer than anything below should take, so that only a hang ends it.
-const PATIENCE: Duration = Duration::from_secs(60);
+const PATIENCE: Duration = Duration::from_secs(30);
 const USER: &str = "alice";
 
 /// The process, in a home of its own and with the usual umask.
@@ -371,7 +374,7 @@ async fn a_handle_that_is_not_open_cannot_be_closed() {
 async fn a_request_that_is_too_long_ends_the_session() {
     let mut session = Session::start();
     let mut stream = session.stream();
-    let mkdir = Packet::MkDir(russh_sftp::protocol::MkDir {
+    let mkdir = Packet::MkDir(MkDir {
         id: 1,
         path: "hidden".into(),
         attrs: FileAttributes::empty(),
@@ -465,4 +468,193 @@ async fn a_device_is_not_taken_for_a_link() {
 
     let expected = std::fs::symlink_metadata("/dev/null").unwrap().mode();
     assert_eq!(device.attrs.permissions, Some(expected));
+}
+
+/// The library puts U+FFFD where a name is not UTF-8, which is another name.
+#[tokio::test]
+async fn a_name_that_cannot_be_read_reaches_no_other_file() {
+    let mut session = Session::start();
+    session.write("\u{fffd}", "kept", 0o600);
+    session.write("other", "kept", 0o600);
+    let mut stream = session.stream();
+    let (id, attrs) = (7, FileAttributes::empty);
+    // Sent with a byte in its place that no UTF-8 has.
+    let bad = || "%".to_string();
+    let good = |name: &str| name.to_string();
+    let rename = |oldpath, newpath| {
+        Packet::Rename(Rename {
+            id,
+            oldpath,
+            newpath,
+        })
+    };
+    let symlink = |targetpath, linkpath| {
+        // The library has the two the other way round.
+        Packet::Symlink(Symlink {
+            id,
+            linkpath: targetpath,
+            targetpath: linkpath,
+        })
+    };
+    let posix_rename = |oldpath, newpath| {
+        let paths = HardlinkExtension { oldpath, newpath };
+        Packet::Extended(Extended {
+            id,
+            request: "posix-rename@openssh.com".into(),
+            data: paths.try_into().unwrap(),
+        })
+    };
+    let requests = [
+        Packet::Open(Open {
+            id,
+            filename: bad(),
+            pflags: OpenFlags::WRITE | OpenFlags::CREATE | OpenFlags::TRUNCATE,
+            attrs: attrs(),
+        }),
+        Packet::SetStat(SetStat {
+            id,
+            path: bad(),
+            attrs: with_mode(0o777),
+        }),
+        Packet::Remove(Remove {
+            id,
+            filename: bad(),
+        }),
+        Packet::MkDir(MkDir {
+            id,
+            path: "%new".into(),
+            attrs: attrs(),
+        }),
+        Packet::RmDir(RmDir { id, path: bad() }),
+        Packet::OpenDir(OpenDir { id, path: bad() }),
+        Packet::Stat(Stat { id, path: bad() }),
+        Packet::Lstat(Lstat { id, path: bad() }),
+        Packet::RealPath(RealPath { id, path: bad() }),
+        Packet::ReadLink(ReadLink { id, path: bad() }),
+        rename(bad(), good("new")),
+        rename(good("other"), "%new".into()),
+        symlink(bad(), good("new")),
+        symlink(good("other"), "%new".into()),
+        posix_rename(bad(), good("new")),
+        posix_rename(good("other"), bad()),
+    ];
+
+    for request in requests {
+        let name = format!("{request:?}");
+        let mut bytes = bytes::Bytes::try_from(request).unwrap().to_vec();
+        for byte in bytes.iter_mut().skip(9).filter(|byte| **byte == b'%') {
+            *byte = 0xe4;
+        }
+        stream.write_all(&bytes).await.unwrap();
+        let length = stream.read_u32().await.unwrap();
+        let mut answer = vec![0; length as usize];
+        stream.read_exact(&mut answer).await.unwrap();
+        let answer = Packet::try_from(&mut answer.into()).unwrap();
+        assert!(
+            matches!(&answer, Packet::Status(status)
+                if status.id == id && status.status_code == StatusCode::Failure),
+            "{name}: {answer:?}"
+        );
+    }
+    assert_eq!(session.names(), ["other", "\u{fffd}"]);
+    assert_eq!(session.read("other"), "kept");
+    assert_eq!(session.read("\u{fffd}"), "kept");
+    assert_eq!(mode_of(&session.path("\u{fffd}")), 0o600);
+}
+
+/// macOS has no such names.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn a_path_that_cannot_be_told_is_refused() {
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt;
+
+    let mut session = Session::start();
+    let target = Path::new(OsStr::from_bytes(b"\xe4"));
+    std::fs::create_dir(session.home.path().join(target)).unwrap();
+    std::os::unix::fs::symlink(target, session.path("link")).unwrap();
+    let client = session.client().await;
+
+    let read = client.readlink("link").await;
+    assert_eq!(refusal(read), StatusCode::Failure);
+    let resolved = client.realpath("link").await;
+    assert_eq!(refusal(resolved), StatusCode::Failure);
+}
+
+#[tokio::test]
+async fn a_client_can_append_to_an_emptied_file() {
+    let mut session = Session::start();
+    session.write("file", "a long file", 0o600);
+    let client = session.client().await;
+    let flags = OpenFlags::WRITE | OpenFlags::APPEND | OpenFlags::CREATE | OpenFlags::TRUNCATE;
+
+    let opened = client.open("file", flags, FileAttributes::empty()).await;
+    let handle = opened.unwrap().handle;
+    for part in ["one ", "two"] {
+        client.write(&handle, 0, part.into()).await.unwrap();
+    }
+
+    assert_eq!(session.read("file"), "one two");
+}
+
+#[tokio::test]
+async fn a_client_can_create_a_file_that_it_only_reads() {
+    let mut session = Session::start();
+    let client = session.client().await;
+    let flags = OpenFlags::READ | OpenFlags::CREATE;
+
+    client.open("new", flags, with_mode(0o600)).await.unwrap();
+    assert_eq!(mode_of(&session.path("new")), 0o600);
+
+    let again = client.open("new", flags | OpenFlags::EXCLUDE, with_mode(0o600));
+    assert_eq!(refusal(again.await), StatusCode::Failure);
+}
+
+/// Anyone can leave such a file in a shared directory. Few file systems keep a
+/// time like this, but Linux always has one that does.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn an_extreme_time_is_answered() {
+    let mut session = Session::start();
+    let dir = tempfile::tempdir_in("/dev/shm").unwrap();
+    let client = session.client().await;
+    for (name, seconds, answered) in [("late", 1 << 60, u32::MAX), ("early", -(1 << 60), 0)] {
+        let path = dir.path().join(name);
+        std::fs::write(&path, "").unwrap();
+        let c_path = std::ffi::CString::new(path.to_str().unwrap()).unwrap();
+        let time = libc::timespec {
+            tv_sec: seconds,
+            tv_nsec: 0,
+        };
+        let times = [time, time];
+        // SAFETY: both pointers are valid for the call.
+        let set = unsafe { libc::utimensat(0, c_path.as_ptr(), times.as_ptr(), 0) };
+        assert_eq!(set, 0);
+        assert_eq!(path.metadata().unwrap().mtime(), seconds);
+
+        let attrs = client.stat(path.to_str().unwrap()).await.unwrap().attrs;
+
+        assert_eq!((attrs.atime, attrs.mtime), (Some(answered), Some(answered)));
+    }
+    let list = client.opendir(dir.path().to_str().unwrap()).await.unwrap();
+    client.readdir(list.handle).await.unwrap();
+}
+
+/// Its input stays open, so that alone must not keep the process.
+#[tokio::test]
+async fn it_ends_when_nobody_takes_its_answers() {
+    let mut session = Session::start();
+    let mut requests = session.child.stdin.take().unwrap();
+    drop(session.child.stdout.take());
+    let request = Packet::Stat(Stat {
+        id: 1,
+        path: ".".into(),
+    });
+
+    let request = bytes::Bytes::try_from(request).unwrap();
+    requests.write_all(&request).await.unwrap();
+
+    let ended = tokio::time::timeout(PATIENCE, session.child.wait()).await;
+    let status = ended.expect("it goes on").unwrap();
+    assert!(!status.success());
 }
