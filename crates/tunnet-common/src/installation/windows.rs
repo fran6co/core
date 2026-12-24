@@ -161,8 +161,8 @@ mod tests {
     use std::os::windows::process::CommandExt;
     use std::process::Command;
 
-    use super::super::tests::{Machine, RECEIVED, STATE, put};
-    use super::super::{NotUsed, require_closed, shown};
+    use super::super::tests::{Machine, RECEIVED, STATE, note_about, put};
+    use super::super::{Installation, NotUsed, require_closed, shown};
     use super::*;
     use crate::state_dir::Distrust;
     use crate::windows_test::{
@@ -240,7 +240,6 @@ mod tests {
         );
         machine.assert_state("state.json");
 
-        // All of it is judged again.
         machine.installation.finish(&machine).unwrap();
         for (kept, _) in not_used {
             assert!(old_dir.join(&kept).exists(), "{}", kept.display());
@@ -373,16 +372,9 @@ mod tests {
         require_closed(&chosen).unwrap();
     }
 
-    #[test]
-    fn the_suggested_command_keeps_the_networks_of_a_service_that_is_gone() {
-        let Some(machine) = Machine::new() else {
-            return;
-        };
-        let installation = &machine.installation;
-        machine.program.replace(None);
-        machine.update().unwrap();
-
-        let message = installation.state_not_taken_over(&machine).unwrap();
+    /// Does what the message about old state tells an administrator to do.
+    fn follow_advice(machine: &Machine) {
+        let message = machine.installation.state_not_taken_over(machine).unwrap();
         let command = message
             .lines()
             .find(|line| line.starts_with("robocopy "))
@@ -391,10 +383,68 @@ mod tests {
             .raw_arg(format!("/d /s /c \"{command}\""))
             .output()
             .unwrap();
-
         // Below 8 it has copied everything.
         assert!(output.status.code().unwrap() < 8, "{command}: {output:?}");
+    }
+
+    #[test]
+    fn the_advice_keeps_the_networks_of_a_service_that_is_gone() {
+        let Some(machine) = Machine::new() else {
+            return;
+        };
+        machine.program.replace(None);
+        machine.update().unwrap();
+
+        follow_advice(&machine);
+
         machine.assert_state("state.json");
-        assert_eq!(installation.state_not_taken_over(&machine), None);
+        assert_eq!(machine.installation.state_not_taken_over(&machine), None);
+    }
+
+    #[test]
+    fn the_advice_makes_nothing_of_an_ordinary_account_trusted() {
+        let Some((user, machine)) = new() else {
+            return;
+        };
+        let Installation { old_dir, .. } = &machine.installation;
+        let state_dir = machine.installation.state_dir();
+        let elsewhere = old_dir.with_file_name("elsewhere");
+        put(&elsewhere, "file", "of an administrator");
+        std::fs::remove_file(old_dir.join("tunnet.toml")).unwrap();
+        std::fs::remove_dir_all(old_dir.join("posture.d")).unwrap();
+        user.act(|| {
+            put(old_dir, "left-behind", &note_about(&elsewhere));
+            put(old_dir, "tunnet.toml", "planted");
+            put(old_dir, "posture.d/check.ps1", "planted");
+        });
+        machine.program.replace(None);
+        machine.update().unwrap();
+
+        follow_advice(&machine);
+        machine.installation.finish(&machine).unwrap();
+
+        assert!(elsewhere.join("file").exists(), "deleted by the cleanup");
+        for name in ["tunnet.toml", "posture.d"] {
+            assert!(!state_dir.join(name).exists(), "{name} was copied");
+        }
+        assert!(state_dir.join("state.json").exists());
+    }
+
+    #[test]
+    fn state_of_an_ordinary_account_leads_to_no_advice() {
+        let Some((user, machine)) = new() else {
+            return;
+        };
+        let old_dir = &machine.installation.old_dir;
+        for name in ["state.json", "state.enc"] {
+            std::fs::remove_file(old_dir.join(name)).unwrap();
+        }
+        user.act(|| put(old_dir, "state.json", "planted"));
+        machine.program.replace(None);
+        machine.update().unwrap();
+
+        let message = machine.installation.state_not_taken_over(&machine);
+
+        assert_eq!(message, None);
     }
 }

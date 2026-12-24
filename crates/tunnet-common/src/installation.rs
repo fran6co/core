@@ -1090,6 +1090,46 @@ mod tests {
         assert_eq!(platform::MACHINE_PATH.take(), new);
     }
 
+    /// They say which directory to delete, and go back to which program.
+    #[test]
+    fn notes_about_a_move_are_not_taken_from_the_old_directory() {
+        let Some(machine) = Machine::new() else {
+            return;
+        };
+        let old_dir = &machine.installation.old_dir;
+        let elsewhere = old_dir.with_file_name("elsewhere");
+        put(&elsewhere, "file", "of someone else");
+        for name in [MOVED_FROM, LEFT_BEHIND] {
+            put(old_dir, name, &note_about(&elsewhere));
+        }
+
+        machine.update_and_finish().unwrap();
+
+        machine.assert_finished();
+        machine.assert_state("state.json");
+        assert_eq!(files_in(&elsewhere).len(), 1);
+    }
+
+    /// A note that says that an earlier version was in `dir`.
+    pub(super) fn note_about(dir: &Path) -> String {
+        let program = dir.join(OLD_PROGRAM);
+        serde_json::json!({ "program": program, "not_used": [] }).to_string()
+    }
+
+    #[test]
+    fn a_move_ends_also_if_the_old_directory_is_gone() {
+        let Some(machine) = Machine::new() else {
+            return;
+        };
+        machine.update().unwrap();
+        std::fs::remove_dir_all(&machine.installation.old_dir).unwrap();
+
+        machine.installation.finish(&machine).unwrap();
+
+        machine.assert_state("state.json");
+        assert!(!machine.installation.state_dir().join(LEFT_BEHIND).exists());
+    }
+
     /// Any account can have made the directory, with any state in it.
     #[test]
     fn state_that_no_service_used_is_not_copied() {

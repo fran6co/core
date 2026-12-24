@@ -1299,6 +1299,23 @@ mod worker_tests {
         assert!(log.contains("the earlier one runs again"), "{log}");
     }
 
+    /// The new daemon starts one to take itself back, and may be too late.
+    #[tokio::test]
+    async fn a_second_worker_does_not_stop_the_version_that_runs_again() {
+        let Some(machine) = Machine::new(false) else {
+            return;
+        };
+        machine.activate(true).await.unwrap_err();
+        let before = machine.calls();
+        assert_eq!(before.last(), Some(&Call::Start));
+
+        let unused = async |_: &Path, _: &_, _: &_| anyhow::bail!("nothing to verify");
+        let staged = machine.host.paths.update_staging_dir();
+        let _ = run_worker(&machine.host, WorkerTask::RollBack, &staged, unused).await;
+
+        assert_eq!(machine.calls(), before);
+    }
+
     #[tokio::test]
     async fn an_update_that_is_not_genuine_does_not_stop_the_service() {
         let Some(machine) = Machine::new(true) else {

@@ -59,8 +59,9 @@ class Client {
     }
 }
 "@
+    Copy-Item -LiteralPath $client -Destination (Join-Path $env:TEST_PROGRAMS "tunnetd.exe")
 }
-$global:serviceStatus = "Running"
+$global:serviceStatus = $env:TEST_STATUS
 function Get-Service {
     [CmdletBinding()] param([string]$Name)
     [pscustomobject]@{ Status = $global:serviceStatus }
@@ -210,7 +211,6 @@ impl FakeMachine {
         let temp = tempfile::tempdir().unwrap();
         let dir = temp.path().to_path_buf();
         std::fs::create_dir(dir.join("programs")).unwrap();
-        std::fs::write(dir.join("programs").join("tunnetd.exe"), "daemon").unwrap();
         std::fs::write(dir.join("fakes.ps1"), FAKES).unwrap();
         Some(Self {
             program_files: dir.join("Program Files"),
@@ -223,10 +223,15 @@ impl FakeMachine {
         self.program_files.join("Tunnet").join("bin")
     }
 
-    /// Runs the script on a machine whose service runs `daemon`. `service install`
-    /// ends with `exit`. Returns whether the script succeeded, what it wrote, and
-    /// what it did.
+    /// Like [`Self::install_with`], with a service that runs.
     fn install(&self, daemon: &Path, exit: i32) -> (bool, String, Vec<String>) {
+        self.install_with(daemon, "Running", exit)
+    }
+
+    /// Runs the script on a machine whose service is registered with `daemon` and
+    /// has this `status`. `service install` ends with `exit`. Returns whether the
+    /// script succeeded, what it wrote, and what it did.
+    fn install_with(&self, daemon: &Path, status: &str, exit: i32) -> (bool, String, Vec<String>) {
         let calls = self.dir.join("calls.txt");
         std::fs::write(&calls, "").unwrap();
         let wrapper = self.dir.join("wrapper.ps1");
@@ -236,6 +241,7 @@ impl FakeMachine {
             .env("TEST_FAKES", self.dir.join("fakes.ps1"))
             .env("TEST_CALLS", &calls)
             .env("TEST_EXIT", exit.to_string())
+            .env("TEST_STATUS", status)
             .env(
                 "TEST_SERVICE_COMMAND",
                 format!("\"{}\" --service", daemon.display()),
@@ -271,6 +277,23 @@ fn the_install_script_tries_again_until_the_service_runs_what_it_installed() {
     assert!(succeeded, "{written}");
     assert!(written.contains("already installed"), "{written}");
     assert!(calls.is_empty(), "{calls:?}\n{written}");
+}
+
+#[test]
+fn the_install_script_installs_again_if_the_service_does_not_run_or_is_half_replaced() {
+    let Some(machine) = FakeMachine::new() else {
+        return;
+    };
+    let daemon = machine.bin().join("tunnetd.exe");
+    let (succeeded, written, _) = machine.install(Path::new("old"), 0);
+    assert!(succeeded, "{written}");
+
+    let (_, written, calls) = machine.install_with(&daemon, "Stopped", 0);
+    assert_eq!(calls, ["service install", "service start"], "{written}");
+
+    std::fs::write(&daemon, "of another version").unwrap();
+    let (_, written, calls) = machine.install(&daemon, 0);
+    assert!(calls.contains(&"service install".into()), "{written}");
 }
 
 #[test]

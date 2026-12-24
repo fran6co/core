@@ -705,6 +705,20 @@ mod tests {
         );
     }
 
+    /// OpenSSH replaces `%h` and the like.
+    #[test]
+    fn a_percent_sign_in_a_path_stands_for_itself() {
+        let block = ssh_config_block(
+            std::path::Path::new(r"D:\100%h\known_hosts"),
+            Some(r"D:\100%h"),
+        )
+        .unwrap();
+
+        assert!(block.contains("\"D:/100%%h/known_hosts\""), "{block}");
+        assert!(block.contains("--state-dir \"D:/100%%h\""), "{block}");
+        assert!(block.contains(" ssh-proxy %h %p"), "{block}");
+    }
+
     #[test]
     fn a_block_of_an_earlier_version_is_recognized() {
         let old_dir = std::path::Path::new(r"C:\ProgramData\tunnet");
