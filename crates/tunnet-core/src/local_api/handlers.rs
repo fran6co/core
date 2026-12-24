@@ -139,32 +139,7 @@ pub(crate) async fn reload_config(state: &LocalApiState) -> anyhow::Result<Strin
         let policy = (**state.node.acl.bundle.load()).clone();
         docs.apply_to_routes(&state.node.routes, &state.node.acl, &policy);
     } else {
-        let peers: Vec<_> = state
-            .node
-            .routes
-            .peers()
-            .into_iter()
-            .map(|p| tunnet_common::PeerEntry {
-                ip: p.ip,
-                endpoint_id: p.endpoint_hex.clone(),
-                hostname: p.hostname.clone(),
-                tags: p.tags.clone(),
-                ssh_host_key: p.ssh_host_key.clone(),
-            })
-            .collect();
-        let version = state.node.routes.version() + 1;
-        state.node.routes.replace(
-            &peers,
-            &[],
-            &[],
-            &[],
-            &tunnet_common::DeviceProfile::default(),
-            &dns,
-            &network,
-            network_id,
-            &state.node.endpoint_id_hex(),
-            version,
-        );
+        state.node.routes.set_dns(network_id, &dns);
     }
 
     if let Some(net) = cfg.direct.get(&network) {

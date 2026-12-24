@@ -554,6 +554,14 @@ impl RoutingTable {
         self.rebuild(None);
     }
 
+    /// Changes the DNS settings of one network, and nothing else.
+    pub fn set_dns(&self, network_id: Uuid, dns: &DnsConfig) {
+        if let Some(slice) = self.slices.lock().get_mut(&network_id) {
+            slice.dns = dns.clone();
+        }
+        self.rebuild(None);
+    }
+
     /// Apply a peer membership delta for one network without replacing routes/policy.
     pub fn apply_peer_delta(
         &self,
