@@ -231,7 +231,12 @@ fn forget_pending(paths: &StatePaths) -> Result<()> {
     Ok(())
 }
 
+/// Keeps it as long as only the saved daemon gets the key of the state. This
+/// version has then saved nothing that going back would lose.
 pub(crate) fn drop_previous(paths: &StatePaths) {
+    if tunnet_core::secret_store::is_key_withheld(paths) {
+        return;
+    }
     let previous = paths.update_previous_dir();
     if previous.exists()
         && let Err(error) = std::fs::remove_dir_all(&previous)
