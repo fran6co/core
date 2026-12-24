@@ -1428,12 +1428,15 @@ impl std::io::Write for Warnings {
 /// Leaves `hash` complete in the blob store's database without its data, as a
 /// power loss can. Only content above 16 KiB has a data file.
 async fn damage_blob(node: &NodeFixture, hash: iroh_blobs::Hash) {
+    let idle = || async {
+        tokio::time::timeout(Duration::from_secs(30), node.blobs.wait_idle())
+            .await
+            .expect("the blob store stays busy")
+            .unwrap();
+    };
     // While something reads a blob, the store keeps its file open, and on
     // Windows mapped. Once idle, it opens the file again for the next reader.
-    tokio::time::timeout(Duration::from_secs(30), node.blobs.wait_idle())
-        .await
-        .expect("the blob store stays busy")
-        .unwrap();
+    idle().await;
     let data = node
         .paths
         .blobs_dir()
@@ -1442,6 +1445,15 @@ async fn damage_blob(node: &NodeFixture, hash: iroh_blobs::Hash) {
     // be renamed.
     std::fs::rename(&data, data.with_extension("whole")).unwrap();
     std::fs::File::create_new(data).unwrap();
+    // The node may have begun to read the whole file just before.
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+    while node.blobs.get_bytes(hash).await.is_ok() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the blob is still whole"
+        );
+        idle().await;
+    }
 }
 
 /// One member's 20 KiB of junk under every kind of key, damaged once stored.
