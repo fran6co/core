@@ -303,11 +303,16 @@ struct AppliedMembership {
     left_out: HashMap<String, LeftOutMember>,
     /// See [`EffectiveMembership::left_behind`].
     left_behind: HashMap<String, SignedMemberRecord>,
-    /// See [`DocsMembership::filed_revocations`].
-    filed_revocations: HashSet<String>,
 }
 
 impl AppliedMembership {
+    fn remove(&mut self, endpoint_id: String) {
+        self.members.remove(&endpoint_id);
+        self.left_out.remove(&endpoint_id);
+        self.left_behind.remove(&endpoint_id);
+        self.revoked.insert(endpoint_id);
+    }
+
     /// The addresses of those admitted who are not members at the moment. A
     /// left out member holds its address once whoever kept it is gone.
     fn held_by_others(&self) -> Vec<(String, Ipv4Addr)> {
@@ -371,7 +376,6 @@ struct ReadMembership {
     members: HashMap<String, StoredMember>,
     left_out: HashMap<String, LeftOutMember>,
     left_behind: HashMap<String, SignedMemberRecord>,
-    filed_revocations: HashSet<String>,
 }
 
 struct DocsInner {
@@ -902,10 +906,7 @@ impl DocsMembership {
         entry: &MembershipEntry,
     ) -> anyhow::Result<(NetworkGrant, String, SignedMemberRecord)> {
         let filed = Query::author(self.inner.author).key_exact(revocation_key(&entry.endpoint_id));
-        let filed = self.filed_revocations(filed).await?;
-        if !filed.is_empty() {
-            self.change_membership(|applied| applied.filed_revocations.extend(filed));
-        }
+        self.apply_filed_revocations(filed).await?;
         self.join_snapshot().check_still_valid(entry)?;
         let newest = self.newest_record(&entry.endpoint_id).await?;
         let grant = self.issue_grant(
@@ -967,11 +968,7 @@ impl DocsMembership {
         JoinSnapshot {
             members: applied.members.values().map(StoredMember::entry).collect(),
             also_held,
-            revoked: applied
-                .revoked
-                .union(&applied.filed_revocations)
-                .cloned()
-                .collect(),
+            revoked: applied.revoked.clone(),
         }
     }
 
@@ -1150,6 +1147,7 @@ impl DocsMembership {
             .await?;
         }
 
+        self.apply_filed_revocations(self.own_revocations()).await?;
         let survivors: Vec<SignedMemberRecord> = {
             let applied = self.inner.applied.lock();
             applied
@@ -1180,10 +1178,7 @@ impl DocsMembership {
         self.change_membership(|applied| {
             applied.epoch = applied.epoch.max(new_epoch);
             for endpoint_id in targets {
-                applied.members.remove(&endpoint_id);
-                applied.left_out.remove(&endpoint_id);
-                applied.left_behind.remove(&endpoint_id);
-                applied.revoked.insert(endpoint_id);
+                applied.remove(endpoint_id);
             }
             for record in reissued {
                 if let Some(current) = applied.record_mut(&record.endpoint_id) {
@@ -1297,6 +1292,26 @@ impl DocsMembership {
         Ok(ids.collect())
     }
 
+    fn own_revocations(&self) -> Query {
+        Query::author(self.inner.author)
+            .key_prefix(REVOCATIONS_PREFIX)
+            .build()
+    }
+
+    /// Removes those whose [`Self::filed_revocations`] arrived since the last
+    /// rebuild. Only for the coordinator, before it signs.
+    async fn apply_filed_revocations(&self, query: impl Into<Query>) -> anyhow::Result<()> {
+        let filed = self.filed_revocations(query).await?;
+        if !filed.is_empty() {
+            self.change_membership(|applied| {
+                for endpoint_id in filed {
+                    applied.remove(endpoint_id);
+                }
+            });
+        }
+        Ok(())
+    }
+
     /// How many entries that this node filed as a revocation do not prove one.
     /// Those of other authors do not count: any member can file one.
     async fn unread_revocations(&self) -> anyhow::Result<usize> {
@@ -1306,7 +1321,7 @@ impl DocsMembership {
         self.inner
             .reader
             .visit(
-                Query::author(self.inner.author).key_prefix(REVOCATIONS_PREFIX),
+                self.own_revocations(),
                 |_| Ok(true),
                 |_, content| {
                     let read = content.and_then(|content| {
@@ -1369,6 +1384,9 @@ impl DocsMembership {
                     |key, content| derivation.add(key, content),
                 )
                 .await?;
+        }
+        if self.inner.coordinator_signing_key.is_some() {
+            derivation.add_filed_revocations(self.filed_revocations(self.own_revocations()).await?);
         }
         Ok(derivation)
     }
@@ -1451,9 +1469,6 @@ impl DocsMembership {
             )
             .await?;
 
-        let own = Query::author(self.inner.author).key_prefix(REVOCATIONS_PREFIX);
-        let filed_revocations = self.filed_revocations(own).await?;
-
         let members = records
             .into_iter()
             .map(|(endpoint_id, record)| {
@@ -1473,7 +1488,6 @@ impl DocsMembership {
             members,
             left_out,
             left_behind,
-            filed_revocations,
         })
     }
 
@@ -1488,7 +1502,6 @@ impl DocsMembership {
         applied.members = read.members;
         applied.revoked = read.revoked;
         applied.left_behind = read.left_behind;
-        applied.filed_revocations = read.filed_revocations;
         if read.epoch > 0 {
             applied.epoch = read.epoch;
         }

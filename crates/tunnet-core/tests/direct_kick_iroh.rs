@@ -2301,10 +2301,14 @@ async fn a_revocation_the_coordinator_cannot_read_is_fetched_and_no_longer_block
     let (disco, coord_sk) = (net.disco.clone(), net.coord_sk.clone());
 
     let coord = net.restart_reaching(&disco).await;
-    wait_until("bob's revocation at the coordinator", || {
-        coord.docs.revoked_snapshot().contains(&bob)
-    })
-    .await;
+    let fetched = async {
+        while !coord.blobs.has(hash).await.unwrap() {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(90), fetched)
+        .await
+        .expect("bob's revocation never reached the coordinator");
     let coord = coord
         .restart_on(&disco, Transport::Authenticated, Some(coord_sk), |_| {})
         .await;
