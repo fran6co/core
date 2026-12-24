@@ -19,6 +19,7 @@ use tokio::sync::{mpsc, oneshot};
 use tokio_rustls::TlsAcceptor;
 use tunnet_common::ws::ClientMsg;
 
+use crate::accept::next_connection;
 use crate::routing::RoutingTable;
 use crate::task_group::TaskGroup;
 use tunnet_common::local_api::ServeInfo;
@@ -468,8 +469,7 @@ async fn run_tcp_proxy(
                 tracing::info!(%bind, "serve TCP stopped");
                 break;
             }
-            accepted = listener.accept() => {
-                let (mut inbound, peer) = accepted?;
+            (mut inbound, peer) = next_connection("serve TCP", || listener.accept()) => {
                 if !allow_peer(&routes, &acl.load(), peer) {
                     tracing::debug!(%peer, "serve ACL denied");
                     let _ = inbound.shutdown().await;
@@ -536,8 +536,7 @@ async fn run_tls_proxy(
                 tracing::info!(%bind, "serve HTTPS stopped");
                 break;
             }
-            accepted = listener.accept() => {
-                let (mut inbound, peer) = accepted?;
+            (mut inbound, peer) = next_connection("serve HTTPS", || listener.accept()) => {
                 if !allow_peer(&routes, &acl.load(), peer) {
                     tracing::debug!(%peer, "serve ACL denied");
                     let _ = inbound.shutdown().await;

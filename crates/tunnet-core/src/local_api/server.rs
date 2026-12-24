@@ -19,6 +19,7 @@ use super::bootstrap_router::{self, BootstrapApiState};
 use super::router;
 use super::state::LocalApiState;
 use super::transport::{ApiListener, ApiStream};
+use crate::accept::next_connection;
 
 /// Spawn the Local Management API listener (full mesh runtime).
 ///
@@ -149,26 +150,17 @@ where
     let task = tokio::spawn(async move {
         let mut connections = tokio::task::JoinSet::new();
         loop {
-            let accepted = tokio::select! {
+            let stream = tokio::select! {
                 _ = run_cancel.cancelled() => break,
-                accepted = listener.accept() => accepted,
+                stream = next_connection("Local API", || listener.accept()) => stream,
             };
-            match accepted {
-                Ok(stream) => {
-                    let make_app = make_app.clone();
-                    let admin_users = admin_users.clone();
-                    connections.spawn(async move {
-                        if let Err(e) =
-                            serve_connection(stream, &admin_users, make_app.as_ref()).await
-                        {
-                            tracing::debug!(?e, "Local API client session ended");
-                        }
-                    });
+            let make_app = make_app.clone();
+            let admin_users = admin_users.clone();
+            connections.spawn(async move {
+                if let Err(e) = serve_connection(stream, &admin_users, make_app.as_ref()).await {
+                    tracing::debug!(?e, "Local API client session ended");
                 }
-                Err(e) => {
-                    tracing::warn!(?e, "Local API accept failed");
-                }
-            }
+            });
         }
         if tokio::time::timeout(Duration::from_secs(5), async {
             while connections.join_next().await.is_some() {}

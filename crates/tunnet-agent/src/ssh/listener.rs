@@ -15,6 +15,7 @@ use super::authorize::BindingPolicy;
 use super::host_key::load_or_create_host_key;
 use super::intercept::SshIntercept;
 use super::server::{SshHandler, SshServeDeps};
+use tunnet_core::accept::next_connection;
 use tunnet_core::{StatePaths, TaskGroup};
 
 #[derive(Clone)]
@@ -81,13 +82,7 @@ async fn accept_connections(
     tasks: TaskGroup,
 ) {
     loop {
-        let (socket, peer) = match listener.accept().await {
-            Ok(v) => v,
-            Err(e) => {
-                tracing::warn!(?e, network_id = %binding.network_id, "ssh accept failed");
-                continue;
-            }
-        };
+        let (socket, peer) = next_connection("SSH", || listener.accept()).await;
         let local = socket.local_addr().unwrap_or(binding.address.into());
         let mut methods = MethodSet::empty();
         methods.push(MethodKind::None);
