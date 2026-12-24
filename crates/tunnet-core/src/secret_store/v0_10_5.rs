@@ -132,22 +132,38 @@ pub(super) fn tier_to_keep(paths: &StatePaths) -> Option<SealTier> {
 
 /// Whether the Keychain gives the key only to the `tunnetd` that stored it.
 pub fn is_key_withheld(paths: &StatePaths) -> bool {
-    let is_in_keychain = || Meta::read(paths).is_ok_and(|meta| meta.tier == SealTier::Keychain);
     let is_not_given = || load_secrets(paths).is_err_and(|error| error.is::<KeyNotRead>());
-    is_in_use(paths) && is_in_keychain() && is_not_given()
+    is_in_use(paths) && is_in_keychain(paths) && is_not_given()
 }
 
 /// Saves the state of v0.10.5 once if the Keychain gives its key to this program.
 /// Returns whether it did.
 pub fn save_while_key_is_given(paths: &StatePaths, policy: SealPolicy) -> anyhow::Result<bool> {
-    let _ = (paths, policy);
-    Ok(false)
+    let lock = SAVED_STATE.lock();
+    if !is_in_use(paths) || !is_in_keychain(paths) {
+        return Ok(false);
+    }
+    match load_secrets(paths) {
+        Err(error) if error.is::<KeyNotRead>() => Ok(false),
+        loaded => {
+            save_secrets(&lock, paths, &loaded?.0, policy)?;
+            Ok(true)
+        }
+    }
+}
+
+fn is_in_keychain(paths: &StatePaths) -> bool {
+    Meta::read(paths).is_ok_and(|meta| meta.tier == SealTier::Keychain)
 }
 
 /// Whether the secrets are certainly not in the format of v0.10.5, and not only
 /// out of reach of this process.
 pub fn is_taken_over(paths: &StatePaths) -> bool {
-    matches!(paths.root().join(META).try_exists(), Ok(false))
+    let has_new_secrets = match std::fs::read(paths.secrets_file()) {
+        Ok(state_enc) => !wrote(&state_enc),
+        Err(error) => error.kind() == ErrorKind::NotFound,
+    };
+    has_new_secrets && matches!(paths.root().join(META).try_exists(), Ok(false))
 }
 
 /// Copies the secrets, still sealed, and nothing else.

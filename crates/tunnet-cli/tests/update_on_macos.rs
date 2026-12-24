@@ -208,7 +208,8 @@ fn an_installation_while_the_service_runs_keeps_the_networks_on_a_disposable_mac
     earlier.assert_replaced();
 }
 
-/// The daemon of v0.10.5 then stores a new key, and its own file is gone.
+/// The daemon of v0.10.5 then stores a new key, and macOS gives it to the program
+/// that is at its path by then: this version.
 #[test]
 #[ignore = "replaces the Tunnet of this machine"]
 fn a_key_stored_after_the_installation_is_taken_too_on_a_disposable_mac() {

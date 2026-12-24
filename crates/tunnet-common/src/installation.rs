@@ -341,7 +341,7 @@ impl Installation {
     pub fn can_go_back(&self) -> bool {
         let earlier = read(&self.moved_from_file()).map(|moved| moved.program);
         earlier.is_ok_and(|program| {
-            program.is_file() && !is_same_file(&program, &self.daemon()).unwrap_or(false)
+            File::open(&program).is_ok() && !is_same_file(&program, &self.daemon()).unwrap_or(false)
         })
     }
 
@@ -366,7 +366,8 @@ impl Installation {
         }
         // If this fails, the next copy replaces it.
         let discarded = self.discard_copies();
-        service.start()?;
+        // After a crash, Windows may just have started this version once more.
+        service.start().or_else(|_| service.start())?;
         discarded
     }
 

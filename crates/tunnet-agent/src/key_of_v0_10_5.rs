@@ -6,6 +6,9 @@
 //! `tunnet logout` makes it save the secrets again, here without the Keychain.
 //! The login is lost, because no other request saves without starting more.
 //!
+//! If v0.10.5 stored a key after its program was replaced, this version gets that
+//! one. It then saves the state once, because the next version would not.
+//!
 //! To drop the state of v0.10.5, delete this module too.
 
 use std::os::unix::fs::DirBuilderExt;
@@ -17,7 +20,8 @@ use anyhow::{Context, Result, ensure};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::UnixStream;
 use tunnet_core::secret_store::{
-    copy_secrets_of_v0_10_5, is_key_withheld, is_taken_over, take_secrets_of_v0_10_5,
+    copy_secrets_of_v0_10_5, is_key_withheld, is_taken_over, save_while_key_is_given,
+    take_secrets_of_v0_10_5,
 };
 use tunnet_core::{SealPolicy, StatePaths};
 
@@ -28,6 +32,9 @@ use crate::update_host::UpdateHost;
 /// the time that a new version has to start.
 const LIMIT: Duration = Duration::from_secs(10);
 
+/// The name of the directory for the copy of the secrets.
+const PRIVATE: &str = "v0.10.5-key";
+
 /// Returns whether it did. If it fails, the daemon cannot load its state, and says
 /// what to do.
 pub(crate) async fn take(host: &UpdateHost, policy: SealPolicy) -> bool {
@@ -35,18 +42,33 @@ pub(crate) async fn take(host: &UpdateHost, policy: SealPolicy) -> bool {
 }
 
 async fn take_within(limit: Duration, host: &UpdateHost, policy: SealPolicy) -> bool {
-    let private = Private(host.paths.root().join("v0.10.5-key"));
+    if host.paths.root().iter().any(|name| name == PRIVATE) {
+        // This is the program that is run for the key.
+        return false;
+    }
+    let private = Private(host.paths.root().join(PRIVATE));
     // A process that was killed can have left it.
     private.delete();
+    // The next version would not get the key that this one gets.
+    let saved = match save_while_key_is_given(&host.paths, policy) {
+        Ok(saved) => saved,
+        Err(error) => {
+            tracing::error!(
+                ?error,
+                "the state of v0.10.5 is not saved in the present format"
+            );
+            false
+        }
+    };
     let kept = host.install_dir.join(KEPT);
     if is_taken_over(&host.paths) {
         let _ = std::fs::remove_file(&kept);
     }
     if !is_key_withheld(&host.paths) {
-        return false;
+        return saved;
     }
-    let saved = host.paths.update_previous_dir().join("tunnetd");
-    for program in [&kept, &saved].into_iter().filter(|path| path.is_file()) {
+    let previous = host.paths.update_previous_dir().join("tunnetd");
+    for program in [&kept, &previous].into_iter().filter(|path| path.is_file()) {
         let taken = take_with(program, &private, limit, &host.paths, policy).await;
         private.delete();
         match taken {
