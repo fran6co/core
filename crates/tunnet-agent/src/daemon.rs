@@ -226,7 +226,12 @@ async fn run_daemon(
     #[cfg(unix)]
     if !matches!(check, PendingCheck::RolledBack) {
         let policy = tunnet_core::SealPolicy::from_env_and_flag(config.no_encrypt_state);
-        crate::key_of_v0_10_5::take(&host, policy).await;
+        let taken = crate::key_of_v0_10_5::take(&host, policy).await;
+        if taken && !matches!(check, PendingCheck::OnTrial(_)) {
+            // It was only needed for this. A record that cannot be deleted would
+            // have a later start go back.
+            crate::unit_swap::drop_previous(&host.paths);
+        }
     }
     #[cfg(windows)]
     let installation = host.installation;

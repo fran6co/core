@@ -270,8 +270,13 @@ keep_daemon_of_v0_10_5() {
   $SUDO grep -q '"keychain"' "$meta" 2>/dev/null || return 0
   case "$("${INSTALL_DIR}/tunnetd" --version 2>/dev/null || true)" in
     *" 0.10."[0-5])
-      $SUDO cp -p "${INSTALL_DIR}/tunnetd" "${INSTALL_DIR}/tunnetd.v0.10.5" \
-        || die "could not keep the installed tunnetd, which alone gets the key of your networks; nothing was changed"
+      # macOS can refuse to run a file that was changed after it ran.
+      kept="${INSTALL_DIR}/tunnetd.v0.10.5"
+      { $SUDO cp -p "${INSTALL_DIR}/tunnetd" "${kept}.new" && $SUDO mv -f "${kept}.new" "$kept"; } \
+        || {
+          $SUDO rm -f "${kept}.new"
+          die "could not keep the installed tunnetd, which alone gets the key of your networks; nothing was changed"
+        }
       ;;
   esac
 }

@@ -17,34 +17,33 @@ use anyhow::{Context, Result, ensure};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::UnixStream;
 use tunnet_core::secret_store::{
-    copy_secrets_of_v0_10_5, has_state_of_v0_10_5, is_key_withheld, take_secrets_of_v0_10_5,
+    copy_secrets_of_v0_10_5, is_key_withheld, is_taken_over, take_secrets_of_v0_10_5,
 };
 use tunnet_core::{SealPolicy, StatePaths};
 
+use crate::unit_swap::KEPT;
 use crate::update_host::UpdateHost;
-
-/// `install.sh` keeps it under this name.
-const KEPT: &str = "tunnetd.v0.10.5";
 
 /// It needs less than a second. An update that hangs has to end on its own, in
 /// the time that a new version has to start.
 const LIMIT: Duration = Duration::from_secs(10);
 
-/// If this fails, the daemon cannot load its state, and says what to do.
-pub(crate) async fn take(host: &UpdateHost, policy: SealPolicy) {
-    take_within(LIMIT, host, policy).await;
+/// Returns whether it did. If it fails, the daemon cannot load its state, and says
+/// what to do.
+pub(crate) async fn take(host: &UpdateHost, policy: SealPolicy) -> bool {
+    take_within(LIMIT, host, policy).await
 }
 
-async fn take_within(limit: Duration, host: &UpdateHost, policy: SealPolicy) {
+async fn take_within(limit: Duration, host: &UpdateHost, policy: SealPolicy) -> bool {
     let private = Private(host.paths.root().join("v0.10.5-key"));
     // A process that was killed can have left it.
     private.delete();
     let kept = host.install_dir.join(KEPT);
-    if !has_state_of_v0_10_5(&host.paths) {
+    if is_taken_over(&host.paths) {
         let _ = std::fs::remove_file(&kept);
     }
     if !is_key_withheld(&host.paths) {
-        return;
+        return false;
     }
     let saved = host.paths.update_previous_dir().join("tunnetd");
     for program in [&kept, &saved].into_iter().filter(|path| path.is_file()) {
@@ -57,7 +56,7 @@ async fn take_within(limit: Duration, host: &UpdateHost, policy: SealPolicy) {
                      the login: run `tunnet login` again if you need it"
                 );
                 let _ = std::fs::remove_file(&kept);
-                return;
+                return true;
             }
             Err(error) => {
                 let program = program.display();
@@ -65,6 +64,7 @@ async fn take_within(limit: Duration, host: &UpdateHost, policy: SealPolicy) {
             }
         }
     }
+    false
 }
 
 /// A directory that nobody else can enter. For a moment it holds the secrets in

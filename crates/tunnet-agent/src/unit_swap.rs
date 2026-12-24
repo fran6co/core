@@ -13,7 +13,7 @@ use std::path::{Path, PathBuf};
 use anyhow::Result;
 use tunnet_common::persistence::{atomic_copy, create_private_dir_all, sync_directory};
 use tunnet_core::StatePaths;
-use tunnet_core::secret_store::restore_state_of_v0_10_5;
+use tunnet_core::secret_store::{is_key_withheld, restore_state_of_v0_10_5};
 
 use crate::auto_update::{PendingUpdate, write_pending};
 use crate::update_host::UpdateHost;
@@ -24,6 +24,10 @@ pub(crate) const PROGRAMS: [&str; 2] = ["tunnet.exe", "tunnetd.exe"];
 pub(crate) const PROGRAMS: [&str; 2] = ["tunnet", "tunnetd"];
 
 const DAEMON: &str = PROGRAMS[1];
+
+/// The daemon of v0.10.5 next to the installed one, as long as only it gets the key
+/// of the state. `install.sh` uses this name too.
+pub(crate) const KEPT: &str = "tunnetd.v0.10.5";
 
 /// One change to the files of an installation.
 pub(crate) enum Step {
@@ -52,6 +56,10 @@ impl Step {
         match self {
             Self::ClearPrevious => {
                 if previous.exists() {
+                    let (daemon, kept) = (previous.join(DAEMON), host.install_dir.join(KEPT));
+                    if daemon.is_file() && !kept.exists() && is_key_withheld(&host.paths) {
+                        atomic_copy(daemon, kept)?;
+                    }
                     std::fs::remove_dir_all(&previous)?;
                 }
                 create_private_dir_all(&previous)?;
@@ -234,7 +242,7 @@ fn forget_pending(paths: &StatePaths) -> Result<()> {
 /// Keeps it as long as only the saved daemon gets the key of the state. This
 /// version has then saved nothing that going back would lose.
 pub(crate) fn drop_previous(paths: &StatePaths) {
-    if tunnet_core::secret_store::is_key_withheld(paths) {
+    if is_key_withheld(paths) {
         return;
     }
     let previous = paths.update_previous_dir();

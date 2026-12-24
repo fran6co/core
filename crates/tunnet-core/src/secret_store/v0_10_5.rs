@@ -137,6 +137,12 @@ pub fn is_key_withheld(paths: &StatePaths) -> bool {
     is_in_use(paths) && is_in_keychain() && is_not_given()
 }
 
+/// Whether the secrets are certainly not in the format of v0.10.5, and not only
+/// out of reach of this process.
+pub fn is_taken_over(paths: &StatePaths) -> bool {
+    matches!(paths.root().join(META).try_exists(), Ok(false))
+}
+
 /// Copies the secrets, still sealed, and nothing else.
 pub fn copy_secrets_of_v0_10_5(paths: &StatePaths, to: &StatePaths) -> anyhow::Result<()> {
     for name in [SECRETS, META] {
