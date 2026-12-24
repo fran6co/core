@@ -68,7 +68,9 @@ impl EarlierRelease {
         let photo = earlier.photo();
         std::fs::create_dir_all(photo.parent().unwrap()).unwrap();
         std::fs::write(photo, "received").unwrap();
-        earlier.node = wait_for("a network", || node(&client).filter(|node| node.len() == 2));
+        earlier.node = wait_for("a network", || {
+            node(&client).and_then(|node| (node.len() == 2).then_some(node).ok_or("none".into()))
+        });
         earlier
     }
 
@@ -80,18 +82,26 @@ impl EarlierRelease {
         self.installation.old_dir.join("inbox").join("photo.jpg")
     }
 
+    fn wait_for_networks(&self, client: &Path) {
+        wait_for("the same networks", || {
+            let now = node(client)?;
+            let is_same = now == self.node;
+            let differ = || format!("before: {:?}, now: {now:?}", self.node);
+            is_same.then_some(()).ok_or_else(differ)
+        });
+    }
+
     /// Fails unless the new version runs with the same networks, and has cleaned
     /// up after the time in which it could have been taken back.
     pub fn assert_replaced(&self) {
         let state_dir = self.installation.state_dir();
         wait_for("the end of the move", || {
             let ended = ["moved-from", "left-behind"].map(|name| !state_dir.join(name).exists());
-            (state_dir.exists() && ended == [true; 2]).then_some(())
+            let has_ended = state_dir.exists() && ended == [true; 2];
+            has_ended.then_some(()).ok_or(format!("{ended:?}"))
         });
         let client = self.installation.programs().join("tunnet.exe");
-        wait_for("the same networks", || {
-            node(&client).filter(|node| *node == self.node)
-        });
+        self.wait_for_networks(&client);
         let command = service_command().unwrap();
         let daemon = self.installation.daemon().display().to_string();
         assert!(command.contains(&daemon), "{command}");
@@ -113,9 +123,7 @@ impl EarlierRelease {
         let client = self.old_bin().join("tunnet.exe");
         // A service that ended is started again after two seconds.
         for _ in 0..2 {
-            wait_for("the same networks", || {
-                node(&client).filter(|node| *node == self.node)
-            });
+            self.wait_for_networks(&client);
             let command = service_command().unwrap();
             let old_dir = self.installation.old_dir.display().to_string();
             assert!(command.contains(&old_dir), "{command}");
@@ -152,6 +160,10 @@ impl Drop for EarlierRelease {
         let _ = set_path(&self.path_before);
         let _ = environment().delete_value("TUNNET_STATE_DIR");
         let deadline = Instant::now() + Duration::from_secs(30);
+        // The next test looks for it.
+        while service_command().is_some() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(500));
+        }
         for dir in [dir, old_dir] {
             while dir.exists() && Instant::now() < deadline {
                 let _ = std::fs::remove_dir_all(dir);
@@ -191,24 +203,37 @@ fn run(client: &Path, args: &[&str]) {
     assert!(output.status.success(), "{args:?}: {output:#?}");
 }
 
-/// The identity of the node, followed by those of its networks.
-fn node(client: &Path) -> Option<Vec<String>> {
-    let status = Command::new(client).args(["status", "--json"]).output();
-    let status: serde_json::Value = serde_json::from_slice(&status.ok()?.stdout).ok()?;
-    let mut ids = vec![status["endpoint_id"].as_str()?.to_string()];
-    for network in status["networks"].as_array()? {
-        ids.push(network["network_id"].as_str()?.to_string());
-    }
-    Some(ids)
+/// The identity of the node, followed by those of its networks, or what the client
+/// says instead.
+fn node(client: &Path) -> Result<Vec<String>, String> {
+    let output = Command::new(client).args(["status", "--json"]).output();
+    let output = output.map_err(|error| error.to_string())?;
+    let ids = || -> Option<Vec<String>> {
+        let status: serde_json::Value = serde_json::from_slice(&output.stdout).ok()?;
+        let mut ids = vec![status["endpoint_id"].as_str()?.to_string()];
+        for network in status["networks"].as_array()? {
+            ids.push(network["network_id"].as_str()?.to_string());
+        }
+        Some(ids)
+    };
+    ids().ok_or_else(|| {
+        let [said, errors] =
+            [&output.stdout, &output.stderr].map(|text| String::from_utf8_lossy(text));
+        format!("{said}\n{errors}")
+    })
 }
 
-fn wait_for<T>(what: &str, mut look: impl FnMut() -> Option<T>) -> T {
+/// Fails with the last answer if `look` finds nothing in time.
+fn wait_for<T>(what: &str, mut look: impl FnMut() -> Result<T, String>) -> T {
     let deadline = Instant::now() + Duration::from_secs(180);
     loop {
-        if let Some(found) = look() {
-            return found;
+        match look() {
+            Ok(found) => return found,
+            Err(answer) => assert!(
+                Instant::now() < deadline,
+                "waited in vain for {what}. The last answer was:\n{answer}"
+            ),
         }
-        assert!(Instant::now() < deadline, "waited in vain for {what}");
         std::thread::sleep(Duration::from_secs(1));
     }
 }

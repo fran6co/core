@@ -336,7 +336,10 @@ async fn run_worker(
 ) -> anyhow::Result<()> {
     let done = match task {
         WorkerTask::Activate => replace_programs(host, staged, verify).await,
-        WorkerTask::RollBack if host.can_go_back() => host.installation.go_back(&*host.service),
+        WorkerTask::RollBack if host.can_go_back() => go_back(host).map(|said| {
+            let line = format!("the new version was taken back. It said last:\n{said}");
+            log(host, &line);
+        }),
         // Another worker has already gone back.
         WorkerTask::RollBack if !unit_swap::has_saved_daemon(host) => Ok(()),
         WorkerTask::RollBack => {
@@ -352,6 +355,18 @@ async fn run_worker(
         log(host, &format!("the update worker failed: {error:#}"));
     }
     done
+}
+
+/// Makes the service run the earlier version again. Returns the last lines of the
+/// log of this one, which is deleted with its state.
+#[cfg(windows)]
+fn go_back(host: &UpdateHost) -> anyhow::Result<String> {
+    let log = std::fs::read(host.installation.state_dir().join("service.log"));
+    let log = String::from_utf8_lossy(&log.unwrap_or_default()).into_owned();
+    let mut said: Vec<_> = log.lines().rev().take(5).collect();
+    said.reverse();
+    host.installation.go_back(&*host.service)?;
+    Ok(said.join("\n"))
 }
 
 #[cfg(windows)]
@@ -389,8 +404,11 @@ async fn replace_programs(
         return Ok(());
     };
     if host.can_go_back() {
-        host.installation.go_back(&*host.service)?;
-        return Err(error.context("the new version does not start; the earlier one runs again"));
+        let said = go_back(host)?;
+        return Err(error.context(format!(
+            "the new version does not start; the earlier one runs again. The new one said last:\n\
+             {said}"
+        )));
     }
     let _ = host.service.stop();
     let error = unit_swap::undo(host, error);
@@ -1267,6 +1285,7 @@ mod worker_tests {
         assert_eq!(machine.read(host.paths.state_file()), "networks");
         assert!(host.paths.update_pending_file().exists());
 
+        std::fs::write(host.paths.root().join("service.log"), "FATAL: why\n").unwrap();
         let staged = host.paths.update_staging_dir();
         let unused = async |_: &Path, _: &_, _: &_| anyhow::bail!("nothing to verify");
         run_worker(host, WorkerTask::RollBack, &staged, unused)
@@ -1284,6 +1303,8 @@ mod worker_tests {
         );
         assert_eq!(machine.calls().last(), Some(&Call::Start));
         assert!(!host.paths.root().exists());
+        let log = machine.read(machine.earlier.join("service.log"));
+        assert!(log.contains("FATAL: why"), "{log}");
         assert_eq!(machine.read(machine.earlier.join("state.json")), "networks");
     }
 
