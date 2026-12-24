@@ -22,8 +22,8 @@ pub(crate) struct Daemon {
 #[derive(Debug)]
 pub(crate) enum ConnectError {
     NotRunning,
-    /// Nobody listens but someone who must not get what this client sends.
-    Refused(String),
+    /// Whoever listens there, if anyone, must not get what this client sends.
+    Unusable(String),
 }
 
 impl Daemon {
@@ -45,80 +45,49 @@ impl Daemon {
     /// Checks who listens on the very connection that it returns.
     pub(crate) async fn connect(&self) -> Result<ClientStream, ConnectError> {
         if let Some(path) = &self.named {
-            let place = place_of(path)?;
-            let stream = connect(&place).await;
-            let stream = stream.map_err(|_| ConnectError::NotRunning)?;
-            // A daemon on Windows listens on the same pipe whatever its user names,
-            // and others may take it.
+            #[cfg(windows)]
+            tunnet_common::local_api::ensure_local_pipe(path)
+                .map_err(|error| ConnectError::Unusable(error.to_string()))?;
+            let stream = reach(path).await?;
+            // Anyone can take the name of a pipe while the daemon is down.
             if cfg!(windows) {
-                return self.trusted(&place, stream).map_err(ConnectError::Refused);
+                return self.trusted(path, stream);
             }
             return Ok(stream);
         }
         let mut silent = Vec::new();
         let mut refusals = Vec::new();
         for place in &self.places {
-            match connect(place).await {
-                Ok(stream) => match self.trusted(place, stream) {
-                    Ok(stream) => return Ok(stream),
-                    Err(refusal) => refusals.push(refusal),
-                },
-                Err(_) => silent.push(format!("no daemon answers at {}", place.display())),
+            let reached = reach(place).await;
+            match reached.and_then(|stream| self.trusted(place, stream)) {
+                Ok(stream) => return Ok(stream),
+                Err(ConnectError::Unusable(reason)) => refusals.push(reason),
+                Err(ConnectError::NotRunning) => {
+                    silent.push(format!("no daemon answers at {}", place.display()));
+                }
             }
         }
         if refusals.is_empty() {
             return Err(ConnectError::NotRunning);
         }
         refusals.append(&mut silent);
-        Err(ConnectError::Refused(refusals.join("; ")))
+        Err(ConnectError::Unusable(refusals.join("; ")))
     }
 
-    fn trusted(&self, place: &Path, stream: ClientStream) -> Result<ClientStream, String> {
+    fn trusted(&self, place: &Path, stream: ClientStream) -> Result<ClientStream, ConnectError> {
         let caller = (self.caller)().map_err(anyhow::Error::from);
         match caller.and_then(|caller| caller.check(&stream)) {
             Ok(()) => Ok(stream),
-            Err(reason) => Err(format!(
+            Err(reason) => Err(ConnectError::Unusable(format!(
                 "refused to talk to {}: {reason:#}",
                 place.display()
-            )),
+            ))),
         }
     }
 }
 
-/// The one place that a named path leads to.
-#[cfg(not(windows))]
-fn place_of(path: &Path) -> Result<PathBuf, ConnectError> {
-    Ok(path.into())
-}
-
-/// The one pipe that a named path leads to: itself, or the one named in that file.
-#[cfg(windows)]
-fn place_of(path: &Path) -> Result<PathBuf, ConnectError> {
-    let shown = path.to_string_lossy();
-    let is_slash = |c| matches!(c, '\\' | '/');
-    // Reading a pipe as a file would let its owner act as this account.
-    let name = if shown.chars().take(2).all(is_slash) {
-        shown.into_owned()
-    } else {
-        let written = std::fs::read_to_string(path).unwrap_or_default();
-        written.trim().to_owned()
-    };
-    if name.is_empty() {
-        return Err(ConnectError::NotRunning);
-    }
-    if !is_local_pipe(&name) {
-        let reason = format!(r"{name} is not a pipe of this machine, such as \\.\pipe\tunnetd");
-        return Err(ConnectError::Refused(reason));
-    }
-    Ok(name.into())
-}
-
-/// Whether Windows can only look on this machine for a pipe of that name. The
-/// owner of one elsewhere proves nothing: SYSTEM has the same SID everywhere.
-#[cfg(any(windows, test))]
-pub(crate) fn is_local_pipe(name: &str) -> bool {
-    let name = name.strip_prefix(r"\\.\pipe\");
-    name.is_some_and(|name| !name.is_empty() && !name.contains(['\\', '/']))
+async fn reach(place: &Path) -> Result<ClientStream, ConnectError> {
+    connect(place).await.map_err(|_| ConnectError::NotRunning)
 }
 
 #[cfg(unix)]

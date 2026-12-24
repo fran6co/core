@@ -12,7 +12,7 @@ use tokio::task::JoinHandle;
 use tunnet_common::local_api::{MetaInfo, NetworkJoinRequest, NodeModeApi};
 
 use crate::TunnetClient;
-use crate::daemon::{Daemon, is_local_pipe};
+use crate::daemon::Daemon;
 use crate::listener::{ADMINISTRATORS, Caller, SYSTEM, may_serve};
 
 const SECRET: &str = "the plans";
@@ -347,16 +347,6 @@ fn only_administrators_and_the_caller_may_serve_a_pipe(
 ) {
     let judged = may_serve((owner, logon_session), (b"alice", 1));
     assert_eq!(judged.is_ok(), trusted, "{judged:?}");
-}
-
-#[rstest]
-#[case::of_the_daemon(r"\\.\pipe\tunnetd", true)]
-#[case::without_a_name(r"\\.\pipe\", false)]
-#[case::on_another_machine(r"\\server\pipe\tunnetd", false)]
-#[case::on_another_machine_after_all(r"\\.\pipe\..\UNC\server\pipe\tunnetd", false)]
-#[case::a_file(r"C:\tunnetd", false)]
-fn only_a_plain_name_is_that_of_a_local_pipe(#[case] name: &str, #[case] is_local: bool) {
-    assert_eq!(is_local_pipe(name), is_local);
 }
 
 #[cfg(windows)]

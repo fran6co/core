@@ -55,8 +55,7 @@ impl TunnetClient {
     }
 
     /// A client of the daemon at `path`: on Unix a socket, whoever listens there;
-    /// on Windows a pipe or a file with the name of one, which is checked as in
-    /// [`Self::connect`].
+    /// on Windows a pipe, which is checked as in [`Self::connect`].
     pub fn with_path(path: impl Into<std::path::PathBuf>) -> Self {
         Self::of(Daemon::at(path.into()))
     }
@@ -70,7 +69,7 @@ impl TunnetClient {
         match self.daemon.connect().await {
             Ok(_) => Ok(true),
             Err(ConnectError::NotRunning) => Ok(false),
-            Err(ConnectError::Refused(refusal)) => bail!(refusal),
+            Err(ConnectError::Unusable(reason)) => bail!(reason),
         }
     }
 
@@ -789,7 +788,7 @@ impl TunnetClient {
             Err(ConnectError::NotRunning) => {
                 bail!(format_api_error(&ApiErrorCode::DaemonNotRunning, ""))
             }
-            Err(ConnectError::Refused(refusal)) => bail!(refusal),
+            Err(ConnectError::Unusable(reason)) => bail!(reason),
         };
 
         let io = match stream {

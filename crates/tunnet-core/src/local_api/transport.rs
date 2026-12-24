@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
 #[cfg(windows)]
-use tunnet_common::local_api::PIPE;
+use tunnet_common::local_api::{PIPE, ensure_local_pipe};
 
 /// Process-wide override for the API endpoint, set programmatically.
 ///
@@ -73,18 +73,10 @@ fn unix_bind_path() -> PathBuf {
 pub struct ApiListener {
     #[cfg(unix)]
     unix: tokio::net::UnixListener,
-    #[cfg(windows)]
-    windows: WindowsListener,
-    path: PathBuf,
-}
-
-#[cfg(windows)]
-struct WindowsListener {
-    pipe: String,
     /// Next server instance waiting for a client.
+    #[cfg(windows)]
     pending: tokio::sync::Mutex<Option<tokio::net::windows::named_pipe::NamedPipeServer>>,
-    /// The file that this listener wrote the name of its pipe to.
-    marker: Option<PathBuf>,
+    path: PathBuf,
 }
 
 /// Accepted duplex connection.
@@ -127,25 +119,16 @@ impl ApiListener {
         }
     }
 
+    /// Listens at `named`, or else at the usual pipe.
     #[cfg(windows)]
-    fn bind_pipe(marker: Option<PathBuf>) -> anyhow::Result<(Self, PathBuf)> {
-        // Whoever chose a file for the name of the pipe reads it there.
-        if let Some(marker) = &marker {
-            if let Some(parent) = marker.parent() {
-                std::fs::create_dir_all(parent)?;
-            }
-            std::fs::write(marker, PIPE)?;
-        }
-        let first = create_server_pipe(PIPE, true)?;
-        tracing::info!(pipe = PIPE, ?marker, "Local API listening (windows)");
-        let path = marker.clone().unwrap_or_else(|| PIPE.into());
+    fn bind_pipe(named: Option<PathBuf>) -> anyhow::Result<(Self, PathBuf)> {
+        let path = named.unwrap_or_else(|| PIPE.into());
+        ensure_local_pipe(&path)?;
+        let first = create_server_pipe(&path, true)?;
+        tracing::info!(pipe = %path.display(), "Local API listening (windows)");
         Ok((
             Self {
-                windows: WindowsListener {
-                    pipe: PIPE.into(),
-                    pending: tokio::sync::Mutex::new(Some(first)),
-                    marker,
-                },
+                pending: tokio::sync::Mutex::new(Some(first)),
                 path: path.clone(),
             },
             path,
@@ -166,20 +149,7 @@ impl ApiListener {
 
     #[cfg(all(test, windows))]
     pub(crate) fn bind_test(path: PathBuf) -> anyhow::Result<(Self, PathBuf)> {
-        let pipe = path.to_str().unwrap().to_owned();
-        let first = create_server_pipe(&pipe, true)?;
-        let windows = WindowsListener {
-            pipe,
-            pending: tokio::sync::Mutex::new(Some(first)),
-            marker: None,
-        };
-        Ok((
-            Self {
-                windows,
-                path: path.clone(),
-            },
-            path,
-        ))
+        Self::bind_pipe(Some(path))
     }
 
     pub fn path(&self) -> &Path {
@@ -194,7 +164,7 @@ impl ApiListener {
         }
         #[cfg(windows)]
         {
-            let mut guard = self.windows.pending.lock().await;
+            let mut guard = self.pending.lock().await;
             let server = guard.take().ok_or_else(|| {
                 anyhow::anyhow!("Local API listener has no pending named pipe instance")
             })?;
@@ -207,11 +177,11 @@ impl ApiListener {
             // Without another instance, the name would be free for others to take.
             // So this one stays, and its client is accepted by the next call. It
             // must not be used for a second client: it may hold data of the first.
-            let (next, accepted) = match create_server_pipe(&self.windows.pipe, false) {
+            let (next, accepted) = match create_server_pipe(&self.path, false) {
                 Ok(next) => (next, connected.map(|()| ApiStream::Windows(server))),
                 Err(error) => (server, Err(error)),
             };
-            *self.windows.pending.lock().await = Some(next);
+            *self.pending.lock().await = Some(next);
             Ok(accepted?)
         }
         #[cfg(not(any(unix, windows)))]
@@ -228,7 +198,7 @@ impl ApiListener {
 /// is healthy.
 #[cfg(windows)]
 fn create_server_pipe(
-    name: &str,
+    name: &Path,
     first_instance: bool,
 ) -> io::Result<tokio::net::windows::named_pipe::NamedPipeServer> {
     use tokio::net::windows::named_pipe::ServerOptions;
@@ -247,18 +217,10 @@ fn create_server_pipe(
     unsafe { options.create_with_security_attributes_raw(name, (&raw mut attributes).cast()) }
 }
 
+#[cfg(unix)]
 impl Drop for ApiListener {
     fn drop(&mut self) {
-        #[cfg(unix)]
-        {
-            let _ = std::fs::remove_file(&self.path);
-        }
-        #[cfg(windows)]
-        {
-            if let Some(marker) = &self.windows.marker {
-                let _ = std::fs::remove_file(marker);
-            }
-        }
+        let _ = std::fs::remove_file(&self.path);
     }
 }
 
@@ -327,7 +289,7 @@ mod windows_tests {
     }
 
     fn connect_to(listener: &ApiListener) -> NamedPipeClient {
-        let client = ClientOptions::new().open(&listener.windows.pipe);
+        let client = ClientOptions::new().open(&listener.path);
         client.expect("the API has ended")
     }
 
@@ -353,13 +315,13 @@ mod windows_tests {
         let mut first = connect_to(&listener);
         first.write_all(b"first").await.unwrap();
         // Windows makes no pipe with this name, as if it had no handle left.
-        let pipe = std::mem::replace(&mut listener.windows.pipe, "not a pipe".into());
+        let pipe = std::mem::replace(&mut listener.path, "not a pipe".into());
         assert!(listener.accept().await.is_err());
-        listener.windows.pipe = pipe;
+        listener.path = pipe;
         let second = async {
             loop {
                 // All are busy until the first client is accepted.
-                match ClientOptions::new().open(&listener.windows.pipe) {
+                match ClientOptions::new().open(&listener.path) {
                     Ok(client) => break client,
                     Err(_) => tokio::time::sleep(Duration::from_millis(10)).await,
                 }

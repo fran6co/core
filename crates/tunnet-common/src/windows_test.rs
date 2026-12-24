@@ -18,7 +18,7 @@ use windows::Win32::Security::{
 };
 use windows::Win32::Storage::FileSystem::{
     FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_WRITE_ATTRIBUTES,
-    FILE_WRITE_DATA, WRITE_DAC,
+    FILE_WRITE_DATA, SECURITY_IDENTIFICATION, WRITE_DAC,
 };
 use windows::Win32::System::Threading::{
     CREATE_NO_WINDOW, CREATE_PROCESS_LOGON_FLAGS, CREATE_UNICODE_ENVIRONMENT,
@@ -27,6 +27,7 @@ use windows::Win32::System::Threading::{
 };
 use windows::core::{Owned, PCWSTR, PWSTR, w};
 
+use crate::local_api::PIPE;
 use crate::windows_security::{SecurityDescriptor, account_of, process_is_elevated};
 
 mod earlier_release;
@@ -233,7 +234,8 @@ fn ask_daemon() -> bool {
     let pipe = OpenOptions::new()
         .read(true)
         .write(true)
-        .open(r"\\.\pipe\tunnetd");
+        .security_qos_flags(SECURITY_IDENTIFICATION.0)
+        .open(PIPE);
     let Ok(mut pipe) = pipe else {
         return false;
     };

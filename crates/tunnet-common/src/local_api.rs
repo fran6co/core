@@ -10,6 +10,8 @@ use std::collections::BTreeMap;
 use std::collections::HashMap;
 use std::ffi::OsString;
 use std::net::Ipv4Addr;
+#[cfg(any(windows, test))]
+use std::path::Path;
 use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
@@ -90,7 +92,7 @@ pub struct OkResponse {
 }
 
 /// Where the user of this process wants the Local API to be: at a socket, or on
-/// Windows at a pipe or a file with the name of one.
+/// Windows at a pipe.
 pub fn named_api_path() -> Option<PathBuf> {
     path_in(std::env::var_os("TUNNET_API_PATH"))
 }
@@ -99,10 +101,25 @@ fn path_in(variable: Option<OsString>) -> Option<PathBuf> {
     variable.filter(|path| !path.is_empty()).map(PathBuf::from)
 }
 
-/// The pipe of the daemon on Windows, whose name clients know without asking. Any
-/// account could answer with another one where an earlier version kept it.
+/// The usual pipe of the daemon on Windows.
 #[cfg(windows)]
 pub const PIPE: &str = r"\\.\pipe\tunnetd";
+
+/// Fails unless Windows can only look on this machine for a pipe at `path`. Opening
+/// anything else could tell a stranger who asks, and the owner of a pipe elsewhere
+/// proves nothing: SYSTEM has the same SID on every machine.
+#[cfg(any(windows, test))]
+pub fn ensure_local_pipe(path: &Path) -> anyhow::Result<()> {
+    let name = path
+        .to_str()
+        .and_then(|path| path.strip_prefix(r"\\.\pipe\"));
+    anyhow::ensure!(
+        name.is_some_and(|name| !name.is_empty() && !name.contains(['\\', '/'])),
+        r"{} is not a pipe of this machine, such as \\.\pipe\tunnetd",
+        path.display()
+    );
+    Ok(())
+}
 
 // ---------------------------------------------------------------------------
 // Local UI policy (managed-mode desktop / tray restrictions)
@@ -1370,6 +1387,21 @@ fn default_enroll_wait_secs() -> u64 {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn only_a_plain_name_is_that_of_a_local_pipe() {
+        let is_local = |path: &str| super::ensure_local_pipe(path.as_ref()).is_ok();
+        assert!(is_local(r"\\.\pipe\tunnetd"));
+        for path in [
+            r"\\.\pipe\",
+            r"\\server\pipe\tunnetd",
+            r"\\.\pipe\..\UNC\server\pipe\tunnetd",
+            r"\??\pipe\tunnetd",
+            r"C:\tunnetd",
+        ] {
+            assert!(!is_local(path), "{path}");
+        }
+    }
+
     #[test]
     fn an_empty_variable_names_no_path() {
         assert_eq!(super::path_in(None), None);
