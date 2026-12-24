@@ -7,7 +7,7 @@
 #   TUNNET_REPO          Override repository (default: tunnetio/core)
 #   TUNNET_INSTALL_DIR   Override install path (default: /usr/local/bin)
 #   TUNNET_NO_SERVICE    Set to 1 to skip service installation
-#   TUNNET_VERIFY        Set to 0 to skip attestation verification
+#   TUNNET_VERIFY        Set to 0 to skip checksum and attestation verification
 set -eu
 
 main() {
@@ -19,6 +19,7 @@ INSTALL_SERVICE="${TUNNET_NO_SERVICE:+0}"
 INSTALL_SERVICE="${INSTALL_SERVICE:-1}"
 VERIFY="${TUNNET_VERIFY:-1}"
 BINS="tunnet tunnetd"
+OPERATORS=""
 GITHUB_API="${GITHUB_API:-https://api.github.com}"
 GITHUB_DOWNLOAD="${GITHUB_DOWNLOAD:-https://github.com}"
 CORE_CHANNEL_URL="${TUNNET_CORE_CHANNEL_URL:-https://get.tunnet.io/core/latest.json}"
@@ -55,15 +56,17 @@ Options:
   --version <tag>   Install a specific Core release (e.g. v1.0.0). Default: stable Core channel
   --install-dir <d> Binary install directory (default: ${INSTALL_DIR})
   --no-service      Skip systemd / launchd service unit
-  --no-verify       Skip attestation verification
+  --no-verify       Skip checksum and attestation verification
   --bins <list>     Space-separated binaries to install (default: tunnet tunnetd)
+  --operator <user> Let this local account invite, admit peers and manage
+                    firewall / policy without sudo (repeatable)
   -h, --help        Show this help
 
 Environment:
   TUNNET_REPO         Repository to download from (default: tunnetio/core)
   TUNNET_INSTALL_DIR  Override install directory
   TUNNET_NO_SERVICE   Set to 1 to skip service installation
-  TUNNET_VERIFY       Set to 0 to skip attestation verification
+  TUNNET_VERIFY       Set to 0 to skip checksum and attestation verification
 EOF
 }
 
@@ -90,6 +93,14 @@ while [ $# -gt 0 ]; do
     --bins)
       [ $# -ge 2 ] || die "--bins requires a value"
       BINS="$2"
+      shift 2
+      ;;
+    --operator)
+      [ $# -ge 2 ] || die "--operator requires a value"
+      case "$2" in
+        ""|*[!A-Za-z0-9._@-]*) die "--operator: invalid username: $2" ;;
+      esac
+      OPERATORS="${OPERATORS} $2"
       shift 2
       ;;
     -h|--help)
@@ -180,6 +191,9 @@ if command -v tunnet >/dev/null 2>&1; then
   INSTALLED="$(tunnet --version 2>/dev/null | sed -n 's/.*[[:space:]]\([0-9][0-9]*\.[0-9][0-9]*\.[0-9][0-9]*\).*/\1/p' | head -1)"
   if [ "$INSTALLED" = "$VERSION" ]; then
     info "Tunnet v${VERSION} is already installed"
+    for op in $OPERATORS; do
+      info "To add operator ${op}: sudo tunnet service install --operator ${op}"
+    done
     exit 0
   fi
   if [ -n "$INSTALLED" ]; then
@@ -215,31 +229,34 @@ info "Installing Tunnet ${TAG} (${TARGET})"
 
 info "Downloading ${ARCHIVE}…"
 
-if $FETCH_TO_FILE "${TMP}/${ARCHIVE}.sha256" "$CHECKSUM_URL" 2>/dev/null; then
+if [ "$VERIFY" = "1" ]; then
+  if command -v sha256sum >/dev/null 2>&1; then
+    SHA256_CHECK="sha256sum -c"
+  elif command -v shasum >/dev/null 2>&1; then
+    SHA256_CHECK="shasum -a 256 -c"
+  else
+    die "no sha256 tool found (install sha256sum or shasum, or re-run with --no-verify)"
+  fi
+
+  $FETCH_TO_FILE "${TMP}/${ARCHIVE}.sha256" "$CHECKSUM_URL" 2>/dev/null \
+    || die "could not download checksum file ${CHECKSUM_URL} (re-run with --no-verify to skip)"
   HASH="$(awk '{print $1}' "${TMP}/${ARCHIVE}.sha256" | head -n 1)"
   [ -n "$HASH" ] || die "empty checksum file"
   printf '%s  %s\n' "$HASH" "$ARCHIVE" > "${TMP}/SHA256SUMS"
   cd "$TMP"
-  if command -v sha256sum >/dev/null 2>&1; then
-    sha256sum -c SHA256SUMS >/dev/null 2>&1 || die "checksum verification failed"
-  elif command -v shasum >/dev/null 2>&1; then
-    shasum -a 256 -c SHA256SUMS >/dev/null 2>&1 || die "checksum verification failed"
-  else
-    warn "no sha256 tool found; skipping checksum verification"
-  fi
+  $SHA256_CHECK SHA256SUMS >/dev/null 2>&1 || die "checksum verification failed"
   info "Checksum verified"
-else
-  warn "checksum file not available; skipping verification"
-fi
 
-if [ "$VERIFY" = "1" ] && command -v gh >/dev/null 2>&1; then
-  info "Verifying build provenance…"
-  cd "$TMP"
-  if gh attestation verify "$ARCHIVE" --repo "$REPO" >/dev/null 2>&1; then
+  if command -v gh >/dev/null 2>&1; then
+    info "Verifying build provenance…"
+    gh attestation verify "$ARCHIVE" --repo "$REPO" >/dev/null 2>&1 \
+      || die "attestation verification failed for ${ARCHIVE} (re-run with --no-verify to skip)"
     info "Attestation verified"
   else
-    warn "attestation verification failed (the binary is still checksum-verified)"
+    warn "gh not found; skipping build provenance attestation"
   fi
+else
+  warn "verification disabled; skipping checksum and attestation verification"
 fi
 
 cd "$TMP"
@@ -263,17 +280,24 @@ done
 [ "$INSTALLED_COUNT" -gt 0 ] || die "no binaries were installed"
 
 if [ "$INSTALL_SERVICE" -eq 1 ] && [ -x "${INSTALL_DIR}/tunnet" ]; then
+  # Usernames were validated to [A-Za-z0-9._@-], so word splitting is safe.
+  set --
+  OP_FLAGS=""
+  for op in $OPERATORS; do
+    set -- "$@" --operator "$op"
+    OP_FLAGS="${OP_FLAGS} --operator ${op}"
+  done
   if [ "$OS" = "linux" ] && command -v systemctl >/dev/null 2>&1 && [ -d /run/systemd/system ]; then
-    if $SUDO "${INSTALL_DIR}/tunnet" service install 2>/dev/null; then
+    if $SUDO "${INSTALL_DIR}/tunnet" service install "$@" 2>/dev/null; then
       info "systemd service installed"
     else
-      warn "could not install systemd service (run: sudo tunnet service install)"
+      warn "could not install systemd service (run: sudo tunnet service install${OP_FLAGS})"
     fi
   elif [ "$OS" = "darwin" ]; then
-    if $SUDO "${INSTALL_DIR}/tunnet" service install 2>/dev/null; then
+    if $SUDO "${INSTALL_DIR}/tunnet" service install "$@" 2>/dev/null; then
       info "launchd service installed"
     else
-      warn "could not install launchd service (run: sudo tunnet service install)"
+      warn "could not install launchd service (run: sudo tunnet service install${OP_FLAGS})"
     fi
   fi
 fi

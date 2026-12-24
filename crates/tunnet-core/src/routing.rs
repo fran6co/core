@@ -148,6 +148,53 @@ impl RoutingTable {
             .map(|(_, p)| p.clone())
     }
 
+    /// Verify that `remote_hex` is allowed to send packets with IPv4 source `src`,
+    /// returning the matching peer record on success or `None` on spoof/unknown source.
+    ///
+    /// Checks direct peer IP ownership first so a subnet router or exit node cannot
+    /// spoof another mesh peer's IP, then falls back to subnet routes and the active
+    /// exit node. `is_network_allowed` gates membership per network (e.g. Direct `AuthCache`).
+    pub fn authorize_inbound_source(
+        &self,
+        remote_hex: &str,
+        src: Ipv4Addr,
+        is_network_allowed: impl Fn(Uuid) -> bool,
+    ) -> Option<Arc<PeerInfo>> {
+        if src.is_multicast()
+            || src.is_broadcast()
+            || src.is_unspecified()
+            || src.is_loopback()
+            || src.is_link_local()
+        {
+            return None;
+        }
+        let tables = self.inner.load();
+        if let Some(peer) = tables.by_ip.get(&src) {
+            if peer.endpoint_hex == remote_hex && is_network_allowed(peer.network_id) {
+                return Some(peer.clone());
+            }
+            return None;
+        }
+        if let Some((prefix, peer)) = tables.subnets.get_lpm(&Ipv4Net::from(src)) {
+            if !(tables.allow_local_lan && is_rfc1918(&src) && prefix.prefix_len() == 0)
+                && peer.endpoint_hex == remote_hex
+                && is_network_allowed(peer.network_id)
+            {
+                return Some(peer.clone());
+            }
+            return None;
+        }
+        if !is_mesh_or_link_local(&src)
+            && !(tables.allow_local_lan && is_rfc1918(&src))
+            && let Some(exit) = &tables.exit_node
+            && exit.endpoint_hex == remote_hex
+            && is_network_allowed(exit.network_id)
+        {
+            return Some(exit.clone());
+        }
+        None
+    }
+
     /// Direct peer IP, subnet LPM, then selected exit node for internet.
     pub fn lookup_ip(&self, ip: &Ipv4Addr) -> Option<Arc<PeerInfo>> {
         // Multicast and broadcast are never routable across the mesh.
@@ -1261,6 +1308,198 @@ mod tests {
                 .unwrap()
                 .endpoint_hex,
             exit
+        );
+    }
+
+    #[test]
+    fn inbound_antispoof_blocks_spoofing_another_peer_on_same_network() {
+        let table = RoutingTable::new();
+        let self_id = "a".repeat(64);
+        let peer_a = "b".repeat(64);
+        let peer_b = "c".repeat(64);
+        let net = Uuid::new_v4();
+        table.replace(
+            &[
+                peer(&peer_a, "10.21.0.2", "alpha"),
+                peer(&peer_b, "10.21.0.3", "beta"),
+            ],
+            &[],
+            &[],
+            &[],
+            &profile(),
+            &dns(),
+            "home",
+            net,
+            &self_id,
+            1,
+        );
+
+        let own = table
+            .authorize_inbound_source(&peer_a, "10.21.0.2".parse().unwrap(), |_| true)
+            .expect("peer_a may use its own IP");
+        assert_eq!(own.endpoint_hex, peer_a);
+        assert_eq!(own.hostname, "alpha");
+
+        assert!(
+            table
+                .authorize_inbound_source(&peer_a, "10.21.0.3".parse().unwrap(), |_| true)
+                .is_none(),
+            "peer_a must not spoof peer_b on the same network"
+        );
+        assert!(
+            table
+                .authorize_inbound_source(&peer_a, "10.21.0.99".parse().unwrap(), |_| true)
+                .is_none(),
+            "peer_a must not spoof an unallocated IP"
+        );
+        assert!(
+            table
+                .authorize_inbound_source(&"d".repeat(64), "10.21.0.2".parse().unwrap(), |_| true)
+                .is_none(),
+            "unknown endpoint must be rejected"
+        );
+    }
+
+    #[test]
+    fn inbound_antispoof_enforces_per_network_auth_for_multi_network_peer() {
+        let table = RoutingTable::new();
+        let self_id = "a".repeat(64);
+        let peer_a = "b".repeat(64);
+        let net1 = Uuid::new_v4();
+        let net2 = Uuid::new_v4();
+        table.replace_network(
+            net1,
+            &[peer(&peer_a, "10.21.0.2", "alpha-1")],
+            &dns(),
+            "net1",
+            &self_id,
+            1,
+        );
+        table.replace_network(
+            net2,
+            &[peer(&peer_a, "10.22.0.5", "alpha-2")],
+            &dns(),
+            "net2",
+            &self_id,
+            1,
+        );
+
+        let p1 = table
+            .authorize_inbound_source(&peer_a, "10.21.0.2".parse().unwrap(), |nid| nid == net1)
+            .expect("net1 IP must exist and be accepted when net1 is authorized");
+        assert_eq!(p1.network_id, net1);
+        assert_eq!(p1.hostname, "alpha-1");
+
+        let p2 = table
+            .authorize_inbound_source(&peer_a, "10.22.0.5".parse().unwrap(), |nid| nid == net2)
+            .expect("net2 IP must exist and be accepted when net2 is authorized");
+        assert_eq!(p2.network_id, net2);
+        assert_eq!(p2.hostname, "alpha-2");
+
+        assert!(
+            table
+                .authorize_inbound_source(&peer_a, "10.21.0.2".parse().unwrap(), |nid| nid == net2)
+                .is_none(),
+            "unauthorized network IP must be rejected even though net1 is present in table"
+        );
+    }
+
+    #[test]
+    fn inbound_antispoof_allows_subnet_and_exit_return_traffic_but_not_peer_spoofing() {
+        let table = RoutingTable::new();
+        let self_id = "a".repeat(64);
+        let router = "b".repeat(64);
+        let victim = "c".repeat(64);
+        let other_router = iroh::SecretKey::from([4u8; 32]).public().to_string();
+        let net = Uuid::new_v4();
+        let mut prof = profile();
+        prof.exit_node_endpoint_id = Some(router.clone());
+        prof.allow_local_lan = true;
+        table.replace(
+            &[
+                peer(&router, "100.64.0.2", "router"),
+                peer(&victim, "100.64.0.3", "victim"),
+                peer(&other_router, "100.64.0.4", "other-router"),
+            ],
+            &[
+                SubnetRoute {
+                    cidr: Ipv4Net::from_str("192.168.50.0/24").unwrap(),
+                    via_endpoint_id: router.clone(),
+                    via_ip: "100.64.0.2".parse().unwrap(),
+                },
+                SubnetRoute {
+                    cidr: Ipv4Net::from_str("198.51.100.0/24").unwrap(),
+                    via_endpoint_id: other_router.clone(),
+                    via_ip: "100.64.0.4".parse().unwrap(),
+                },
+            ],
+            &[],
+            &[ExitNodeInfo {
+                endpoint_id: router.clone(),
+                via_ip: "100.64.0.2".parse().unwrap(),
+                allowed_cidrs: vec![Ipv4Net::from_str("0.0.0.0/0").unwrap()],
+            }],
+            &prof,
+            &dns(),
+            "office",
+            net,
+            &self_id,
+            1,
+        );
+
+        assert!(
+            table
+                .authorize_inbound_source(&router, "192.168.50.10".parse().unwrap(), |_| true)
+                .is_some(),
+            "subnet router may return packets from its advertised subnet"
+        );
+        assert!(
+            table
+                .authorize_inbound_source(&router, "1.1.1.1".parse().unwrap(), |_| true)
+                .is_some(),
+            "exit node may return public internet traffic"
+        );
+        assert!(
+            table
+                .authorize_inbound_source(&router, "198.51.100.10".parse().unwrap(), |_| true)
+                .is_none(),
+            "exit node must not spoof another peer's advertised subnet via fallthrough"
+        );
+        assert!(
+            table
+                .authorize_inbound_source(&router, "100.64.0.3".parse().unwrap(), |_| true)
+                .is_none(),
+            "exit/subnet router must not spoof another mesh peer's IP"
+        );
+        assert!(
+            table
+                .authorize_inbound_source(&router, "192.168.1.50".parse().unwrap(), |_| true)
+                .is_none(),
+            "exit node must not spoof unrouted LAN when allow_local_lan is true"
+        );
+        assert!(
+            table
+                .authorize_inbound_source(&router, "127.0.0.1".parse().unwrap(), |_| true)
+                .is_none(),
+            "loopback source must always be rejected"
+        );
+        assert!(
+            table
+                .authorize_inbound_source(&router, "169.254.169.254".parse().unwrap(), |_| true)
+                .is_none(),
+            "link-local source must always be rejected"
+        );
+        assert!(
+            table
+                .authorize_inbound_source(&router, "224.0.0.1".parse().unwrap(), |_| true)
+                .is_none(),
+            "multicast source must always be rejected"
+        );
+        assert!(
+            table
+                .authorize_inbound_source(&router, "0.0.0.0".parse().unwrap(), |_| true)
+                .is_none(),
+            "unspecified source must always be rejected"
         );
     }
 }

@@ -1,0 +1,8 @@
+.build/
+.swiftpm/
+DerivedData/
+TunnetMobileFFI.xcframework/
+Example/*.xcodeproj/
+Example/build/
+Example/dist/
+Example/*.ipa

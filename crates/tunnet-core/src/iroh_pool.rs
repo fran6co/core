@@ -362,7 +362,7 @@ fn mark_local_blocked(slot: &mut impl ConnSlot, generation: u64) -> bool {
     fresh
 }
 
-fn selected_path_kind(conn: Option<&Connection>) -> String {
+pub(crate) fn selected_path_kind(conn: Option<&Connection>) -> String {
     let Some(conn) = conn else {
         return "unknown".into();
     };
@@ -807,7 +807,19 @@ impl ConnPool {
             mark_local_blocked(&mut *g, generation);
             g.dial_waiters = None;
         }
-        self.extra.retain(|(p, _), _| *p != peer);
+        let extra_keys: Vec<_> = self
+            .extra
+            .iter()
+            .filter(|e| e.key().0 == peer)
+            .map(|e| e.key().clone())
+            .collect();
+        for key in extra_keys {
+            if let Some((_, slot)) = self.extra.remove(&key) {
+                let mut g = slot.lock().await;
+                mark_local_blocked(&mut *g, generation);
+                g.dial_waiters = None;
+            }
+        }
         tracing::warn!(%peer, "peer revoked; connection state invalidated");
     }
 

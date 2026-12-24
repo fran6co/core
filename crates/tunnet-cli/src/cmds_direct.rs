@@ -5,7 +5,8 @@ use clap::{Args, Subcommand};
 use tunnet_common::invite::{InviteAdmission, InviteSummary, decode_invite_payload};
 use tunnet_common::local_api::{
     DirectFirewallAddRequest, DirectInviteRequest, DirectKeepAliveRequest, DirectPolicySetRequest,
-    NetworkCreateRequest, NetworkJoinRequest, NetworkLeaveRequest,
+    DirectRelayTokenRequest, DirectRelaysSetRequest, NetworkCreateRequest, NetworkJoinRequest,
+    NetworkLeaveRequest, RelayStatusInfo,
 };
 
 use crate::cmds::ipc_or_err;
@@ -110,6 +111,35 @@ pub enum PolicyCommand {
     Clear,
 }
 
+#[derive(Subcommand, Debug)]
+pub enum RelaysCommand {
+    /// Network relay policy and how this node relates to it.
+    Show {
+        #[arg(long)]
+        network: Option<String>,
+    },
+    /// Publish the network relay policy (coordinator). Relays keep the token
+    /// they already have in the network config; give a relay a token with
+    /// `rotate-token`.
+    Set {
+        /// n0 | custom | disabled
+        mode: tunnet_common::RelayPolicyMode,
+        /// Relay URLs (custom only).
+        urls: Vec<String>,
+        #[arg(long)]
+        network: Option<String>,
+    },
+    /// Replace a network relay's access token, read from stdin (coordinator).
+    RotateToken {
+        url: String,
+        #[arg(long)]
+        network: Option<String>,
+        /// Remove the relay's token instead of replacing it.
+        #[arg(long)]
+        remove: bool,
+    },
+}
+
 #[derive(Args, Debug)]
 pub struct LeaveArgs {
     #[arg(long)]
@@ -190,6 +220,9 @@ pub async fn run_invite(args: InviteArgs, state_dir: Option<&str>) -> anyhow::Re
     let require_approval = body.require_approval;
     let resp = client.direct_invite(&body).await?;
     println!("{}", resp.code);
+    if let Some(warning) = &resp.warning {
+        eprintln!("Warning: {warning}");
+    }
     if require_approval {
         eprintln!(
             "Joins with this invite wait for approval: `tunnet requests`, then `tunnet accept <peer-id>`."
@@ -375,6 +408,102 @@ pub async fn run_policy(cmd: PolicyCommand, state_dir: Option<&str>) -> anyhow::
         }
     }
     Ok(())
+}
+
+pub async fn run_relays(cmd: RelaysCommand, state_dir: Option<&str>) -> anyhow::Result<()> {
+    let client = ipc_or_err(state_dir).await?;
+    match cmd {
+        RelaysCommand::Show { network } => {
+            let resp = client.direct_relays_show(network.as_deref()).await?;
+            println!("network  {}", resp.network_name);
+            match (&resp.network, resp.sequence) {
+                (Some(policy), Some(seq)) => println!("policy   {policy}  (sequence {seq})"),
+                (Some(policy), None) => println!("policy   {policy}"),
+                (None, _) if resp.unreadable => println!(
+                    "policy   (saved record invalid; relays disabled until a valid one syncs)"
+                ),
+                (None, _) => println!("policy   (none published; nodes use their own config)"),
+            }
+            if let Some(policy) = &resp.network {
+                for relay in policy.relays.iter().filter(|r| r.has_token) {
+                    println!("         {} has an access token", relay.url);
+                }
+            }
+            if let Some(node) = &resp.node {
+                print_node_relay(node);
+            }
+        }
+        RelaysCommand::Set {
+            mode,
+            urls,
+            network,
+        } => {
+            let resp = client
+                .direct_relays_set(&DirectRelaysSetRequest {
+                    network,
+                    mode,
+                    urls,
+                })
+                .await?;
+            println!("{}", resp.message);
+        }
+        RelaysCommand::RotateToken {
+            url,
+            network,
+            remove,
+        } => {
+            let token = if remove {
+                None
+            } else {
+                let token = read_secret_line(&format!("New access token for {url}: "))?;
+                if token.is_empty() {
+                    anyhow::bail!("empty token; pass --remove to remove the relay's token");
+                }
+                Some(token)
+            };
+            let resp = client
+                .direct_relays_rotate_token(&DirectRelayTokenRequest {
+                    network,
+                    url,
+                    token,
+                })
+                .await?;
+            println!("{}", resp.message);
+        }
+    }
+    Ok(())
+}
+
+fn print_node_relay(node: &RelayStatusInfo) {
+    println!("node     {}", node.policy);
+    if let Some(divergence) = &node.divergence {
+        println!("         {divergence} (allow-relay-divergence)");
+    }
+    if node.local_config_conflict {
+        println!(
+            "         local relay config is looser than the network: the network policy \
+             applies until restart, and the next start refuses unless \
+             `network.allow-relay-divergence = true`"
+        );
+    }
+    if node.restart_required {
+        println!("         restart the agent to apply the relay policy fully");
+    }
+}
+
+/// Read a secret: without echo from a terminal, as one line when piped.
+fn read_secret_line(prompt: &str) -> anyhow::Result<String> {
+    use std::io::{BufRead, IsTerminal};
+    if std::io::stdin().is_terminal() {
+        let secret = rpassword::prompt_password(prompt).context("read token from terminal")?;
+        return Ok(secret.trim().to_string());
+    }
+    let mut line = String::new();
+    std::io::stdin()
+        .lock()
+        .read_line(&mut line)
+        .context("read token from stdin")?;
+    Ok(line.trim().to_string())
 }
 
 pub async fn run_keep_alive(args: KeepAliveArgs, state_dir: Option<&str>) -> anyhow::Result<()> {

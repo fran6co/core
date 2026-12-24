@@ -8,6 +8,7 @@
 //! - `peers/<endpoint_id>/metadata` - endpoint-signed mutable metadata
 //! - `revocations/<endpoint_id>` - signed [`Revocation`] JSON
 //! - `policy/v1/bundle` - coordinator firewall policy bundle
+//! - `config/relays` - coordinator-signed [`SignedRelayConfig`] JSON
 
 use std::collections::{HashMap, HashSet};
 use std::net::Ipv4Addr;
@@ -45,25 +46,36 @@ use crate::direct::grants::{
     validate_member_against_genesis, verify_epoch, verify_genesis, verify_member_metadata,
     verify_member_record, verify_revocation, verifying_key_from_hex,
 };
+use crate::direct::relay_docs::{
+    KnownRelayConfig, RELAY_CONFIG_KEY, RelayConfigCell, SignedRelayConfig, persist_relay_config,
+    select_relay_config, sign_relay_config,
+};
 use crate::routing::RoutingTable;
 use crate::state::{DirectState, StatePaths};
 
-fn peers_for_sync(nodes: Vec<EndpointAddr>, self_endpoint_id: &str) -> Vec<EndpointAddr> {
-    let Ok(self_id) = EndpointId::from_str(self_endpoint_id) else {
-        return nodes;
-    };
-    nodes.into_iter().filter(|n| n.id != self_id).collect()
+fn peers_for_sync(
+    nodes: Vec<EndpointAddr>,
+    self_endpoint_id: &str,
+    relay_policy: &tunnet_common::EffectiveRelayPolicy,
+) -> Vec<EndpointAddr> {
+    let self_id = EndpointId::from_str(self_endpoint_id).ok();
+    nodes
+        .into_iter()
+        .filter(|n| self_id.is_none_or(|id| n.id != id))
+        .map(|n| super::connectivity::restrict_dial_relays(n, relay_policy))
+        .collect()
 }
 
 async fn open_membership_replica(
     docs: &Docs,
     direct: &DirectState,
     self_endpoint_id: &str,
+    relay_policy: &tunnet_common::EffectiveRelayPolicy,
 ) -> anyhow::Result<(Doc, Option<String>, Option<String>)> {
     if let Some(ticket_str) = &direct.doc_ticket {
         let ticket = DocTicket::from_str(ticket_str).context("parse doc_ticket")?;
         let capability = ticket.capability;
-        let peers = peers_for_sync(ticket.nodes, self_endpoint_id);
+        let peers = peers_for_sync(ticket.nodes, self_endpoint_id, relay_policy);
         if !peers.is_empty() {
             let (doc, _events) = docs
                 .import_and_subscribe(DocTicket::new(capability, peers))
@@ -159,6 +171,49 @@ fn revocation_key(endpoint_id: &str) -> Bytes {
     Bytes::from(format!("revocations/{endpoint_id}"))
 }
 
+#[derive(Debug, Clone)]
+struct StoredMember {
+    sequence: u64,
+    entry: MembershipEntry,
+}
+
+fn is_newer_self_record(candidate: &SignedMemberRecord, current: &SignedMemberRecord) -> bool {
+    candidate.grant.network_epoch > current.grant.network_epoch
+        || (candidate.grant.network_epoch == current.grant.network_epoch
+            && candidate.sequence > current.sequence)
+}
+
+static STATE_PERSIST_LOCK: Mutex<()> = Mutex::new(());
+
+fn persist_adopted_self_record(
+    paths: &StatePaths,
+    network_id: Uuid,
+    record: &SignedMemberRecord,
+) -> anyhow::Result<()> {
+    if !paths.state_file().exists() || !paths.secrets_file().exists() {
+        return Ok(());
+    }
+    let _guard = STATE_PERSIST_LOCK.lock();
+    let policy = crate::secret_store::SealPolicy::from_env_and_flag(false);
+    let (identity, mut persisted, _tier) = crate::secret_store::load_agent(paths, policy)?;
+    let Some(networks) = persisted.direct_networks_mut() else {
+        return Ok(());
+    };
+    let Some(direct) = networks.iter_mut().find(|d| d.network_id == network_id) else {
+        return Ok(());
+    };
+    if !is_newer_self_record(record, &direct.self_record)
+        && direct.network_epoch >= record.grant.network_epoch
+    {
+        return Ok(());
+    }
+    direct.self_record = record.clone();
+    direct.network_epoch = direct.network_epoch.max(record.grant.network_epoch);
+    direct.network_grant = Some(serde_json::to_string(&record.grant)?);
+    crate::secret_store::persist_agent(paths, &identity, persisted, policy)?;
+    Ok(())
+}
+
 /// Live Direct membership document (iroh-docs) plus protocol handlers for accept.
 #[derive(Clone)]
 pub struct DocsMembership {
@@ -171,7 +226,9 @@ struct DocsInner {
     blobs: FsStore,
     doc: Doc,
     author: AuthorId,
-    members: Mutex<HashMap<String, MembershipEntry>>,
+    members: Mutex<HashMap<String, StoredMember>>,
+    self_record: Mutex<SignedMemberRecord>,
+    grant_tx: tokio::sync::watch::Sender<Option<NetworkGrant>>,
     network_id: Uuid,
     network_name: String,
     genesis: parking_lot::RwLock<Option<Genesis>>,
@@ -194,6 +251,18 @@ struct DocsInner {
     /// Fired after live membership sync (docs events). The agent uses it to
     /// reconcile connection pools: no polling timers for auth changes.
     change_hook: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
+    /// Newest verified `config/relays`, seeded from the persisted copy so a
+    /// node that cannot sync keeps its last known relays. Shared with the
+    /// relay runtime.
+    relay_config: RelayConfigCell,
+    /// Re-applied whenever `relay_config` changes. Holds no docs, so no cycle.
+    relay_runtime: Option<Arc<crate::direct::DirectRelayRuntime>>,
+    /// Serialises relay publishes so two cannot pick the same sequence.
+    relay_publish: tokio::sync::Mutex<()>,
+    /// Serialises kicks so concurrent kicks cannot reuse an epoch or sequence.
+    kick_lock: tokio::sync::Mutex<()>,
+    /// Stops the live-event task, including work in flight, at node shutdown.
+    live_events: tokio_util::sync::CancellationToken,
 }
 
 /// Inputs for [`DocsMembership::bootstrap`].
@@ -215,9 +284,34 @@ pub struct DocsBootstrap<'a> {
     pub firewall: Option<crate::direct::FirewallEngine>,
     pub dns: DnsConfig,
     pub seed_peers: Arc<Mutex<Vec<String>>>,
+    /// Seeded with the persisted relay config; updated on every sync.
+    pub relay_config: RelayConfigCell,
+    /// Relay runtime to re-apply when the relay config changes.
+    pub relay_runtime: Option<Arc<crate::direct::DirectRelayRuntime>>,
+}
+
+/// Non-owning handle to a [`DocsMembership`].
+#[derive(Clone)]
+pub struct WeakDocsMembership(std::sync::Weak<DocsInner>);
+
+impl WeakDocsMembership {
+    pub fn upgrade(&self) -> Option<DocsMembership> {
+        self.0.upgrade().map(|inner| DocsMembership { inner })
+    }
 }
 
 impl DocsMembership {
+    /// Lets an embedder (and the leak test) check the membership is released
+    /// after shutdown without keeping it alive.
+    pub fn downgrade(&self) -> WeakDocsMembership {
+        WeakDocsMembership(Arc::downgrade(&self.inner))
+    }
+
+    /// Stop the live-event task. Called by node shutdown.
+    pub(crate) fn stop_live_events(&self) {
+        self.inner.live_events.cancel();
+    }
+
     pub fn docs_protocol(&self) -> Docs {
         self.inner.docs.clone()
     }
@@ -263,8 +357,26 @@ impl DocsMembership {
         &self.inner.coordinator_verifying_key
     }
 
+    pub fn current_grant(&self) -> Option<NetworkGrant> {
+        self.inner.grant_tx.borrow().clone()
+    }
+
+    pub fn subscribe_grant(&self) -> tokio::sync::watch::Receiver<Option<NetworkGrant>> {
+        self.inner.grant_tx.subscribe()
+    }
+
+    pub fn self_record(&self) -> SignedMemberRecord {
+        self.inner.self_record.lock().clone()
+    }
+
     pub fn snapshot_members(&self) -> Vec<MembershipEntry> {
-        let mut v: Vec<_> = self.inner.members.lock().values().cloned().collect();
+        let mut v: Vec<_> = self
+            .inner
+            .members
+            .lock()
+            .values()
+            .map(|m| m.entry.clone())
+            .collect();
         v.sort_by(|a, b| a.endpoint_id.cmp(&b.endpoint_id));
         v
     }
@@ -300,6 +412,8 @@ impl DocsMembership {
             firewall,
             dns,
             seed_peers,
+            relay_config,
+            relay_runtime,
         } = cfg;
         paths.ensure_network_dirs(direct.network_id)?;
 
@@ -307,10 +421,16 @@ impl DocsMembership {
         let network_epoch = Arc::new(AtomicU64::new(direct.network_epoch));
         let revoked = Arc::new(Mutex::new(HashSet::new()));
 
+        let relay_policy = relay_runtime
+            .as_ref()
+            .map(|rt| rt.status().policy)
+            .unwrap_or(tunnet_common::EffectiveRelayPolicy::N0);
         let (doc, created_ticket, namespace_str) =
-            open_membership_replica(&docs, direct, self_endpoint_id).await?;
+            open_membership_replica(&docs, direct, self_endpoint_id, &relay_policy).await?;
 
         let events = doc.subscribe().await.context("subscribe doc")?;
+
+        let (grant_tx, _) = tokio::sync::watch::channel(Some(direct.self_record.grant.clone()));
 
         let membership = Self {
             inner: Arc::new(DocsInner {
@@ -320,6 +440,8 @@ impl DocsMembership {
                 doc: doc.clone(),
                 author,
                 members: Mutex::new(HashMap::new()),
+                self_record: Mutex::new(direct.self_record.clone()),
+                grant_tx,
                 network_id: direct.network_id,
                 network_name: direct.network_name.clone(),
                 genesis: parking_lot::RwLock::new(Some(direct.genesis.clone())),
@@ -339,24 +461,35 @@ impl DocsMembership {
                 seed_peers: seed_peers.clone(),
                 coordinator_endpoint_id: direct.coordinator_endpoint_id.clone(),
                 change_hook: Mutex::new(None),
+                relay_config,
+                relay_runtime,
+                relay_publish: tokio::sync::Mutex::new(()),
+                kick_lock: tokio::sync::Mutex::new(()),
+                live_events: tokio_util::sync::CancellationToken::new(),
             }),
         };
 
         if direct.coordinator && direct.doc_ticket.is_none() && direct.namespace_id.is_none() {
             membership.publish_genesis(&direct.genesis).await?;
         }
-        // Every member may republish the immutable coordinator-signed record
-        // it received at admission. This makes self membership available even
-        // when the first document sync has not completed, without giving the
-        // member coordinator signing authority.
-        membership
-            .write_member_record(&direct.self_record)
-            .await
-            .context("publish admitted self record")?;
-
         membership.rebuild_from_doc().await?;
-        membership.apply_to_routes(&routes, &acl, &policy);
-        membership.refresh_seed_peers();
+        // Publish the admitted self record only if the doc does not already
+        // hold a valid record for this endpoint. This keeps self membership
+        // available before first sync without overwriting a re-issued record
+        // on coordinator restart.
+        if !membership
+            .inner
+            .members
+            .lock()
+            .contains_key(self_endpoint_id)
+        {
+            membership
+                .write_member_record(&direct.self_record)
+                .await
+                .context("publish admitted self record")?;
+            membership.rebuild_from_doc().await?;
+        }
+        membership.project_runtime(&auth, &routes, &acl, &policy);
         if let Err(e) = membership.sync_firewall_policy().await {
             tracing::debug!(?e, "initial firewall policy sync");
         }
@@ -364,7 +497,11 @@ impl DocsMembership {
             tracing::warn!(?e, "apply pending kicks");
         }
 
-        let bg = membership.clone();
+        // Weak, so an idle task keeps nothing alive; cancelled at shutdown,
+        // so the membership is released without waiting for iroh-docs to end
+        // the event stream.
+        let bg = membership.downgrade();
+        let cancel = membership.inner.live_events.clone();
         let routes_bg = routes.clone();
         let acl_bg = acl.clone();
         let auth_bg = auth.clone();
@@ -374,6 +511,8 @@ impl DocsMembership {
             tokio::pin!(events);
             loop {
                 tokio::select! {
+                    biased;
+                    _ = cancel.cancelled() => break,
                     ev = events.next() => {
                         match ev {
                             Some(Ok(LiveEvent::InsertLocal { .. }))
@@ -381,13 +520,20 @@ impl DocsMembership {
                             | Some(Ok(LiveEvent::ContentReady { .. }))
                             | Some(Ok(LiveEvent::PendingContentReady))
                             | Some(Ok(LiveEvent::SyncFinished(_))) => {
-                                if let Err(e) = bg.rebuild_from_doc().await {
-                                    tracing::debug!(?e, "docs membership rebuild");
-                                    continue;
-                                }
-                                bg.project_runtime(&auth_bg, &routes_bg, &acl_bg, &policy_bg);
-                                if let Err(e) = bg.sync_firewall_policy().await {
-                                    tracing::debug!(?e, "docs firewall policy sync");
+                                let Some(bg) = bg.upgrade() else { break };
+                                let resync = async {
+                                    if let Err(e) = bg.rebuild_from_doc().await {
+                                        tracing::debug!(?e, "docs membership rebuild");
+                                        return;
+                                    }
+                                    bg.project_runtime(&auth_bg, &routes_bg, &acl_bg, &policy_bg);
+                                    if let Err(e) = bg.sync_firewall_policy().await {
+                                        tracing::debug!(?e, "docs firewall policy sync");
+                                    }
+                                };
+                                tokio::select! {
+                                    _ = cancel.cancelled() => break,
+                                    () = resync => {}
                                 }
                             }
                             Some(Ok(LiveEvent::NeighborUp(pk))) => {
@@ -404,7 +550,11 @@ impl DocsMembership {
                         }
                     }
                     _ = kick_tick.tick() => {
-                        let _ = bg.apply_pending_kicks().await;
+                        let Some(bg) = bg.upgrade() else { break };
+                        tokio::select! {
+                            _ = cancel.cancelled() => break,
+                            _ = bg.apply_pending_kicks() => {}
+                        }
                     }
                 }
             }
@@ -452,10 +602,22 @@ impl DocsMembership {
     }
 
     fn issue_grant(&self, endpoint_id: &str, role: MemberRole) -> anyhow::Result<NetworkGrant> {
+        self.issue_grant_at_epoch(
+            endpoint_id,
+            role,
+            self.inner.network_epoch.load(Ordering::Relaxed),
+        )
+    }
+
+    fn issue_grant_at_epoch(
+        &self,
+        endpoint_id: &str,
+        role: MemberRole,
+        epoch: u64,
+    ) -> anyhow::Result<NetworkGrant> {
         let Some(sk) = &self.inner.coordinator_signing_key else {
             anyhow::bail!("coordinator signing key not configured");
         };
-        let epoch = self.inner.network_epoch.load(Ordering::Relaxed);
         let now = Timestamp::now();
         sign_grant(
             sk,
@@ -527,14 +689,16 @@ impl DocsMembership {
             .members
             .lock()
             .get(&entry.endpoint_id)
-            .map(|_| 2)
-            .unwrap_or(1);
+            .map_or(1, |m| m.sequence.saturating_add(1));
         let record = self.build_record(entry, grant.clone(), sequence)?;
         self.write_member_record(&record).await?;
-        self.inner
-            .members
-            .lock()
-            .insert(entry.endpoint_id.clone(), entry.clone());
+        self.inner.members.lock().insert(
+            entry.endpoint_id.clone(),
+            StoredMember {
+                sequence,
+                entry: entry.clone(),
+            },
+        );
         Ok((grant, self.inner.content_key.clone(), record))
     }
 
@@ -644,17 +808,119 @@ impl DocsMembership {
             .lock()
             .get_mut(&record.endpoint_id)
             .unwrap()
+            .entry
             .ssh_host_key = Some(key.to_string());
         Ok(())
     }
 
-    /// Coordinator revokes a peer: bump epoch, write revocation + kicked record.
+    fn adopt_self_record(&self, record: &SignedMemberRecord) {
+        let mut current = self.inner.self_record.lock();
+        if !is_newer_self_record(record, &current) {
+            return;
+        }
+        if let Err(error) =
+            persist_adopted_self_record(&self.inner.paths, self.inner.network_id, record)
+        {
+            tracing::warn!(%error, "persist adopted network grant");
+        }
+        *current = record.clone();
+        drop(current);
+        self.inner.grant_tx.send_replace(Some(record.grant.clone()));
+        tracing::info!(
+            network = %self.inner.network_name,
+            epoch = record.grant.network_epoch,
+            sequence = record.sequence,
+            "adopted re-issued network grant"
+        );
+    }
+
+    /// Coordinator revokes one peer: bumps epoch once and re-issues grants for
+    /// all surviving members.
     pub async fn kick_peer(&self, endpoint_id: &str) -> anyhow::Result<()> {
+        self.kick_peers(&[endpoint_id.to_string()]).await
+    }
+
+    /// Coordinator revokes a batch of peers with a single epoch bump: writes
+    /// revocations, re-issues grants and member records at the new epoch for
+    /// every surviving member (including the coordinator), then publishes the
+    /// new epoch record.
+    pub async fn kick_peers(&self, endpoint_ids: &[String]) -> anyhow::Result<()> {
+        let _kick = self.inner.kick_lock.lock().await;
+        let mut targets: Vec<&str> = endpoint_ids
+            .iter()
+            .map(String::as_str)
+            .filter(|id| !id.is_empty())
+            .collect();
+        targets.sort_unstable();
+        targets.dedup();
+        if targets.is_empty() {
+            return Ok(());
+        }
+
         let Some(sk) = &self.inner.coordinator_signing_key else {
             anyhow::bail!("coordinator signing key not configured");
         };
 
-        let new_epoch = self.inner.network_epoch.load(Ordering::Relaxed) + 1;
+        let new_epoch = self
+            .inner
+            .network_epoch
+            .load(Ordering::Relaxed)
+            .saturating_add(1);
+        let kicked_set: HashSet<&str> = targets.iter().copied().collect();
+
+        for endpoint_id in &targets {
+            let revocation = sign_revocation(
+                sk,
+                Revocation {
+                    endpoint_id: (*endpoint_id).to_string(),
+                    network_epoch: new_epoch,
+                    reason: "kicked".into(),
+                    sig: String::new(),
+                },
+            )?;
+            set_json(
+                &self.inner.doc,
+                self.inner.author,
+                revocation_key(endpoint_id),
+                &revocation,
+            )
+            .await?;
+        }
+
+        let existing_revoked = self.inner.revoked.lock().clone();
+        let survivors: Vec<StoredMember> = self
+            .inner
+            .members
+            .lock()
+            .values()
+            .filter(|m| {
+                m.entry.status != "kicked"
+                    && !existing_revoked.contains(&m.entry.endpoint_id)
+                    && !kicked_set.contains(m.entry.endpoint_id.as_str())
+            })
+            .cloned()
+            .collect();
+
+        // Publish re-issued survivor records before bumping meta/epoch so
+        // peers that sync records first already hold valid new-epoch grants.
+        let mut reissued_sequences = Vec::with_capacity(survivors.len());
+        let mut new_self_record = None;
+        for survivor in &survivors {
+            let role = if survivor.entry.coordinator {
+                MemberRole::Coordinator
+            } else {
+                MemberRole::Member
+            };
+            let grant = self.issue_grant_at_epoch(&survivor.entry.endpoint_id, role, new_epoch)?;
+            let next_sequence = survivor.sequence.saturating_add(1);
+            let record = self.build_record(&survivor.entry, grant, next_sequence)?;
+            self.write_member_record(&record).await?;
+            if survivor.entry.endpoint_id == self.inner.self_endpoint_id {
+                new_self_record = Some(record);
+            }
+            reissued_sequences.push((survivor.entry.endpoint_id.clone(), next_sequence));
+        }
+
         let epoch = sign_epoch(
             sk,
             EpochRecord {
@@ -665,26 +931,26 @@ impl DocsMembership {
         set_json(&self.inner.doc, self.inner.author, epoch_key(), &epoch).await?;
         self.inner.network_epoch.store(new_epoch, Ordering::Relaxed);
 
-        let revocation = sign_revocation(
-            sk,
-            Revocation {
-                endpoint_id: endpoint_id.to_string(),
-                network_epoch: new_epoch,
-                reason: "kicked".into(),
-                sig: String::new(),
-            },
-        )?;
-        set_json(
-            &self.inner.doc,
-            self.inner.author,
-            revocation_key(endpoint_id),
-            &revocation,
-        )
-        .await?;
-        self.inner.revoked.lock().insert(endpoint_id.to_string());
-
-        // Epoch bump invalidates prior grants; revocation is membership authority.
-        self.inner.members.lock().remove(endpoint_id);
+        {
+            let mut revoked = self.inner.revoked.lock();
+            for endpoint_id in &targets {
+                revoked.insert((*endpoint_id).to_string());
+            }
+        }
+        {
+            let mut members = self.inner.members.lock();
+            for endpoint_id in &targets {
+                members.remove(*endpoint_id);
+            }
+            for (endpoint_id, sequence) in reissued_sequences {
+                if let Some(member) = members.get_mut(&endpoint_id) {
+                    member.sequence = sequence;
+                }
+            }
+        }
+        if let Some(record) = new_self_record {
+            self.adopt_self_record(&record);
+        }
         Ok(())
     }
 
@@ -722,9 +988,8 @@ impl DocsMembership {
                 min_epoch = min_epoch.max(epoch.network_epoch);
             }
         }
-        if min_epoch > 0 {
-            self.inner.network_epoch.store(min_epoch, Ordering::Relaxed);
-        }
+
+        self.refresh_relay_config(&coord_vk).await?;
 
         let mut revoked = HashSet::new();
         let rev_stream = self
@@ -753,7 +1018,6 @@ impl DocsMembership {
                 revoked.insert(endpoint_id.to_string());
             }
         }
-        *self.inner.revoked.lock() = revoked.clone();
 
         let stream = self
             .inner
@@ -763,7 +1027,7 @@ impl DocsMembership {
             .context("get_many peers")?;
         tokio::pin!(stream);
 
-        let mut map = HashMap::new();
+        let mut records: HashMap<String, SignedMemberRecord> = HashMap::new();
         while let Some(item) = stream.next().await {
             let entry = item.context("peer entry")?;
             let key = std::str::from_utf8(entry.key()).unwrap_or("");
@@ -810,15 +1074,24 @@ impl DocsMembership {
             if record.status == "kicked" || revoked.contains(&record.endpoint_id) {
                 continue;
             }
-            let replace = map
-                .get(endpoint_id)
-                .is_none_or(|(sequence, _): &(u64, MembershipEntry)| record.sequence > *sequence);
+            let replace = records.get(endpoint_id).is_none_or(|current| {
+                record.sequence > current.sequence
+                    || (record.sequence == current.sequence
+                        && record.grant.network_epoch > current.grant.network_epoch)
+            });
             if replace {
-                map.insert(
-                    endpoint_id.to_string(),
-                    (
-                        record.sequence,
-                        MembershipEntry {
+                records.insert(endpoint_id.to_string(), record);
+            }
+        }
+        let adopted_self = records.get(&self.inner.self_endpoint_id).cloned();
+        let mut map: HashMap<String, StoredMember> = records
+            .into_iter()
+            .map(|(endpoint_id, record)| {
+                (
+                    endpoint_id,
+                    StoredMember {
+                        sequence: record.sequence,
+                        entry: MembershipEntry {
                             endpoint_id: record.endpoint_id,
                             hostname: record.hostname,
                             ipv4: record.ipv4,
@@ -828,13 +1101,9 @@ impl DocsMembership {
                             status: "active".into(),
                             ssh_host_key: None,
                         },
-                    ),
-                );
-            }
-        }
-        let mut map: HashMap<String, MembershipEntry> = map
-            .into_iter()
-            .map(|(endpoint_id, (_, member))| (endpoint_id, member))
+                    },
+                )
+            })
             .collect();
         let metadata_stream = self
             .inner
@@ -881,22 +1150,94 @@ impl DocsMembership {
         }
         for (endpoint_id, metadata) in effective_metadata {
             if let Some(member) = map.get_mut(&endpoint_id) {
-                member.ssh_host_key = Some(metadata.ssh_host_key);
+                member.entry.ssh_host_key = Some(metadata.ssh_host_key);
             }
         }
         let mut addresses = HashMap::new();
         for member in map.values() {
-            if let Some(other) = addresses.insert(member.ipv4, member.endpoint_id.clone()) {
+            if let Some(other) =
+                addresses.insert(member.entry.ipv4, member.entry.endpoint_id.clone())
+            {
                 anyhow::bail!(
                     "duplicate signed member address {} for endpoints {} and {}",
-                    member.ipv4,
+                    member.entry.ipv4,
                     other,
-                    member.endpoint_id
+                    member.entry.endpoint_id
                 );
             }
         }
         *self.inner.members.lock() = map;
+        *self.inner.revoked.lock() = revoked;
+        if min_epoch > 0 {
+            self.inner.network_epoch.store(min_epoch, Ordering::Relaxed);
+        }
+        if let Some(record) = adopted_self {
+            self.adopt_self_record(&record);
+        }
         Ok(())
+    }
+
+    /// What this node knows about the network relay config.
+    pub fn known_relay_config(&self) -> KnownRelayConfig {
+        self.inner.relay_config.read().clone()
+    }
+
+    /// Newest verified network relay config (synced or last persisted).
+    pub fn relay_config(&self) -> Option<SignedRelayConfig> {
+        self.inner.relay_config.read().signed().cloned()
+    }
+
+    async fn refresh_relay_config(&self, vk: &ed25519_dalek::VerifyingKey) -> anyhow::Result<()> {
+        let candidates = self.get_all_key_bytes(RELAY_CONFIG_KEY.as_bytes()).await?;
+        let current = self.inner.relay_config.read().clone();
+        if let Some(record) = select_relay_config(&current, candidates, vk, self.inner.network_id) {
+            self.store_relay_config(record);
+        }
+        Ok(())
+    }
+
+    fn store_relay_config(&self, record: SignedRelayConfig) {
+        tracing::info!(
+            network = %self.inner.network_name,
+            sequence = record.sequence,
+            relay = %crate::direct::describe_relay_policy(&record.policy),
+            "network relay config updated"
+        );
+        if let Err(error) = persist_relay_config(&self.inner.paths, &record) {
+            tracing::warn!(%error, "persist network relay config");
+        }
+        *self.inner.relay_config.write() = KnownRelayConfig::Signed(record);
+        if let Some(runtime) = self.inner.relay_runtime.clone() {
+            tokio::spawn(async move { runtime.reapply().await });
+        }
+    }
+
+    /// Coordinator publishes a new network relay config.
+    pub async fn publish_relay_config(
+        &self,
+        policy: crate::direct::EffectiveRelayPolicy,
+    ) -> anyhow::Result<SignedRelayConfig> {
+        let _publish = self.inner.relay_publish.lock().await;
+        let Some(sk) = &self.inner.coordinator_signing_key else {
+            anyhow::bail!("coordinator signing key not configured");
+        };
+        // Wall-clock floor: a coordinator restored from an older backup still
+        // publishes above what members already hold.
+        let now = u64::try_from(Timestamp::now().as_second()).unwrap_or_default();
+        let sequence = self
+            .relay_config()
+            .map_or(1, |current| current.sequence.saturating_add(1))
+            .max(now);
+        let record = sign_relay_config(sk, self.inner.network_id, sequence, policy)?;
+        set_json(
+            &self.inner.doc,
+            self.inner.author,
+            Bytes::from(RELAY_CONFIG_KEY),
+            &record,
+        )
+        .await?;
+        self.store_relay_config(record.clone());
+        Ok(record)
     }
 
     pub fn apply_to_routes(
@@ -995,9 +1336,7 @@ impl DocsMembership {
             return Ok(());
         }
         let kicks: Vec<String> = serde_json::from_slice(&std::fs::read(&kick_path)?)?;
-        for id in &kicks {
-            self.kick_peer(id).await?;
-        }
+        self.kick_peers(&kicks).await?;
         let _ = std::fs::remove_file(&kick_path);
         Ok(())
     }
@@ -1203,6 +1542,7 @@ mod tests {
         let peers = peers_for_sync(
             vec![EndpointAddr::new(me), EndpointAddr::new(other)],
             &me.to_string(),
+            &tunnet_common::EffectiveRelayPolicy::N0,
         );
         assert_eq!(peers.len(), 1);
         assert_eq!(peers[0].id, other);
@@ -1211,7 +1551,52 @@ mod tests {
     #[test]
     fn peers_for_sync_empty_when_ticket_is_only_self() {
         let me = endpoint(1);
-        let peers = peers_for_sync(vec![EndpointAddr::new(me)], &me.to_string());
+        let peers = peers_for_sync(
+            vec![EndpointAddr::new(me)],
+            &me.to_string(),
+            &tunnet_common::EffectiveRelayPolicy::N0,
+        );
         assert!(peers.is_empty());
+    }
+
+    #[test]
+    fn peers_for_sync_filters_disallowed_relays() {
+        let me = endpoint(1);
+        let other = endpoint(2);
+        let allowed: iroh::RelayUrl = "https://allowed.example.com".parse().unwrap();
+        let disallowed: iroh::RelayUrl = "https://n0.example.com".parse().unwrap();
+        let ip: std::net::SocketAddr = "192.168.1.5:11204".parse().unwrap();
+        let peer = EndpointAddr::new(other)
+            .with_relay_url(allowed.clone())
+            .with_relay_url(disallowed.clone())
+            .with_ip_addr(ip);
+
+        let custom = tunnet_common::EffectiveRelayPolicy::Custom(vec![
+            tunnet_common::ConnectivityRelayConfig {
+                url: allowed.to_string(),
+                region: None,
+                auth_token: None,
+                metering: false,
+            },
+        ]);
+        let peers = peers_for_sync(vec![peer.clone()], &me.to_string(), &custom);
+        assert_eq!(peers.len(), 1);
+        assert_eq!(
+            peers[0].relay_urls().cloned().collect::<Vec<_>>(),
+            vec![allowed]
+        );
+        assert_eq!(peers[0].ip_addrs().copied().collect::<Vec<_>>(), vec![ip]);
+
+        let disabled = peers_for_sync(
+            vec![peer],
+            &me.to_string(),
+            &tunnet_common::EffectiveRelayPolicy::Disabled,
+        );
+        assert_eq!(disabled.len(), 1);
+        assert_eq!(disabled[0].relay_urls().count(), 0);
+        assert_eq!(
+            disabled[0].ip_addrs().copied().collect::<Vec<_>>(),
+            vec![ip]
+        );
     }
 }

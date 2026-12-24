@@ -20,6 +20,8 @@ use tunnet_posture::{PostureEngine, PostureEngineConfig, PostureValue};
 #[derive(Clone)]
 pub struct PostureActorArgs {
     pub agent_version: String,
+    /// Local `[posture] custom-scripts` opt-in from `tunnet.toml`.
+    pub custom_scripts_enabled: bool,
     pub control: ActorRef<super::control::ControlPlaneActor>,
     pub src_posture_ok: Arc<ArcSwap<bool>>,
 }
@@ -41,6 +43,7 @@ impl Actor for PostureActor {
         let engine = Arc::new(PostureEngine::with_default_collectors(
             PostureEngineConfig {
                 tunnet_version: args.agent_version,
+                custom_scripts_enabled: args.custom_scripts_enabled,
                 ..PostureEngineConfig::default()
             },
         ));

@@ -2,11 +2,14 @@ use std::collections::HashSet;
 
 use anyhow::Context;
 use tunnet_core::direct::{
-    AddressPlan, ConnectivityOptions, GENESIS_SCHEMA_VERSION, Genesis, JOIN_ALPN, JoinStatus,
-    MEMBER_SCHEMA_VERSION, MemberRole, NetworkGrant, allocate_peer_ip, apply_connectivity,
-    decode_and_preflight, endpoint_builder, generate_coordinator_keypair, grant_expiry,
-    network_id_from_topic, relay_auth_denied_detail, run_join_client_notified, sign_genesis,
-    sign_grant, sign_member_record, topic_from_name_secret, validate_peer_cidr, verify_admission,
+    AddressPlan, ConnectivityOptions, DirectRelayInput, DiscoveryOptions, EffectiveRelayPolicy,
+    GENESIS_SCHEMA_VERSION, Genesis, JOIN_ALPN, JoinStatus, KnownRelayConfig,
+    MEMBER_SCHEMA_VERSION, MemberRole, NetworkGrant, RelayConfigCell, allocate_peer_ip,
+    apply_connectivity, combined_network_policy, decode_and_preflight, describe_relay_policy,
+    endpoint_builder, generate_coordinator_keypair, grant_expiry, load_relay_config_cells,
+    network_id_from_topic, persist_relay_config, relay_auth_denied_detail, resolve_startup_relay,
+    run_join_client_notified, sign_genesis, sign_grant, sign_member_record, topic_from_name_secret,
+    validate_peer_cidr, verify_admission,
 };
 use tunnet_core::{
     DirectState, PersistedState, SealPolicy, StatePaths, TunnetConfig, load_agent, persist_agent,
@@ -54,6 +57,10 @@ pub struct JoinArgs {
     pub no_encrypt_state: bool,
     pub on_pending: Option<std::sync::Arc<dyn Fn() + Send + Sync>>,
     pub cancel: Option<tokio_util::sync::CancellationToken>,
+    /// Daemon relay overrides, so the join resolves relays like the runtime.
+    pub relay_mode: Option<String>,
+    pub relay_urls: Option<String>,
+    pub allow_relay_divergence: bool,
 }
 
 #[cfg(feature = "local-api")]
@@ -290,6 +297,62 @@ pub async fn persist_direct_create(
     })
 }
 
+/// Endpoint options and coordinator address for the ephemeral join endpoint.
+struct JoinPlan {
+    connectivity: ConnectivityOptions,
+    dial: iroh::EndpointAddr,
+    /// Dial over a relay only (no IP transports, no address lookup).
+    relay_bootstrap: bool,
+}
+
+/// Relays for a join: the invite's relay config is the new network's policy,
+/// intersected with the networks this node already belongs to, so a
+/// fail-closed network is never joined through relays it does not allow.
+fn plan_join(
+    paths: &StatePaths,
+    agent_cfg: &TunnetConfig,
+    relay_input: &DirectRelayInput,
+    invite: &tunnet_core::direct::InviteCode,
+    existing_networks: &[DirectState],
+) -> anyhow::Result<JoinPlan> {
+    let existing = load_relay_config_cells(paths, existing_networks);
+    let invite_cell: RelayConfigCell =
+        std::sync::Arc::new(parking_lot::RwLock::new(match &invite.relay_config {
+            Some(record) => KnownRelayConfig::Signed(record.clone()),
+            None => KnownRelayConfig::Unpublished,
+        }));
+    let network = combined_network_policy(existing.values().chain([&invite_cell]));
+    if network == Some(EffectiveRelayPolicy::Disabled)
+        && invite_cell.read().network_policy() != Some(EffectiveRelayPolicy::Disabled)
+    {
+        tracing::warn!(
+            "the relay policies of the joined networks and this invite have no relay in \
+             common; joining with relays disabled"
+        );
+    }
+    let resolution = resolve_startup_relay(relay_input, network.as_ref())
+        .context("resolve Direct relay policy for join")?;
+    let mut discovery = DiscoveryOptions::direct_from_config(agent_cfg);
+    crate::host_constraints::constrain_lan(&mut discovery);
+    let mut connectivity = ConnectivityOptions::new(resolution.policy, discovery);
+    let dial = tunnet_core::direct::join_dial_addr(invite, &connectivity.relay)
+        .context("coordinator dial address")?;
+    // `SendDatagram` uses only `selected_path` once an IP path exists.
+    // Unreachable join-client IPs (emulator NAT, CGNAT) then starve a working
+    // relay for the rest of the handshake. This ephemeral endpoint is relay-only;
+    // the mesh endpoint created after admission still binds IP + discovery.
+    let relay_bootstrap = dial.relay_urls().next().is_some();
+    if relay_bootstrap {
+        connectivity.discovery.enable_mdns = false;
+        connectivity.discovery.enable_dht = false;
+    }
+    Ok(JoinPlan {
+        connectivity,
+        dial,
+        relay_bootstrap,
+    })
+}
+
 pub struct DirectJoinOutcome {
     pub network_name: String,
     pub network_id: uuid::Uuid,
@@ -348,24 +411,36 @@ pub async fn persist_direct_join(
         anyhow::bail!("invalid tunnet.toml: {}", errs.join("; "));
     }
     let credentials = tunnet_core::secret_store::load_relay_auth(&paths).unwrap_or_default();
-    let mut connectivity =
-        ConnectivityOptions::from_direct_config(&agent_cfg, credentials, None, None)
-            .context("resolve Direct relay policy")?;
-    crate::host_constraints::constrain_lan(&mut connectivity);
-    let dial = tunnet_core::direct::join_dial_addr(&invite).context("coordinator dial address")?;
-    // `SendDatagram` uses only `selected_path` once an IP path exists.
-    // Unreachable join-client IPs (emulator NAT, CGNAT) then starve a working
-    // relay for the rest of the handshake. This ephemeral endpoint is relay-only;
-    // the mesh endpoint created after admission still binds IP + discovery.
-    let relay_bootstrap = dial.relay_urls().next().is_some();
-    if relay_bootstrap {
-        connectivity.enable_mdns = false;
-        connectivity.enable_dht = false;
+    let relay_input = agent_cfg
+        .direct_relay_input_with_overrides(
+            credentials,
+            args.relay_mode.as_deref(),
+            args.relay_urls.as_deref(),
+            args.allow_relay_divergence,
+        )
+        .context("resolve Direct relay policy")?;
+    let JoinPlan {
+        connectivity,
+        dial,
+        relay_bootstrap,
+    } = plan_join(
+        &paths,
+        &agent_cfg,
+        &relay_input,
+        &invite,
+        &existing_networks,
+    )?;
+    // Saved before the join spends the invite: without it the first start
+    // would see no network policy and use n0. Keyed by network id, so a
+    // leftover file from a failed join is harmless.
+    if let Some(relay_config) = &invite.relay_config {
+        persist_relay_config(&paths, relay_config)
+            .context("persist the network relay config from the invite")?;
     }
     tracing::info!(
-        relay = connectivity.relay.kind(),
-        mdns = connectivity.enable_mdns,
-        dht = connectivity.enable_dht,
+        relay = %describe_relay_policy(&connectivity.relay),
+        mdns = connectivity.discovery.enable_mdns,
+        dht = connectivity.discovery.enable_dht,
         "join using Direct relay policy"
     );
     let mut builder = apply_connectivity(
@@ -549,8 +624,18 @@ mod live_join {
     async fn relay_only_connect_join_alpn() {
         let code = std::env::var("TUNNET_LIVE_INVITE").expect("TUNNET_LIVE_INVITE");
         let invite = tunnet_core::direct::decode_invite(&code).unwrap();
-        let dial = tunnet_core::direct::join_dial_addr(&invite).unwrap();
-        let opts = tunnet_core::direct::ConnectivityOptions::direct_default(false);
+        let dial = tunnet_core::direct::join_dial_addr(
+            &invite,
+            &tunnet_core::direct::EffectiveRelayPolicy::N0,
+        )
+        .unwrap();
+        let opts = tunnet_core::direct::ConnectivityOptions::new(
+            tunnet_core::direct::EffectiveRelayPolicy::N0,
+            DiscoveryOptions {
+                enable_mdns: false,
+                ..Default::default()
+            },
+        );
         let ep = apply_connectivity(endpoint_builder(&opts), &opts)
             .alpns(vec![JOIN_ALPN.to_vec()])
             .clear_address_lookup()
@@ -600,12 +685,10 @@ mod live_join {
                 stamped.ip_addrs().next().copied().unwrap(),
             ));
         }
-        let opts = tunnet_core::direct::ConnectivityOptions {
-            relay: tunnet_core::direct::EffectiveRelayPolicy::Disabled,
-            enable_dht: false,
-            enable_mdns: false,
-            enable_lan_discovery: false,
-        };
+        let opts = tunnet_core::direct::ConnectivityOptions::new(
+            tunnet_core::direct::EffectiveRelayPolicy::Disabled,
+            DiscoveryOptions::managed_default(),
+        );
         let ep = apply_connectivity(endpoint_builder(&opts), &opts)
             .alpns(vec![JOIN_ALPN.to_vec()])
             .clear_address_lookup()
@@ -632,7 +715,13 @@ mod live_join {
             .coordinator_addr
             .clone()
             .expect("invite missing coordinator_addr");
-        let opts = tunnet_core::direct::ConnectivityOptions::direct_default(false);
+        let opts = tunnet_core::direct::ConnectivityOptions::new(
+            tunnet_core::direct::EffectiveRelayPolicy::N0,
+            DiscoveryOptions {
+                enable_mdns: false,
+                ..Default::default()
+            },
+        );
         let ep = apply_connectivity(endpoint_builder(&opts), &opts)
             .alpns(vec![JOIN_ALPN.to_vec()])
             .bind()
@@ -667,5 +756,309 @@ mod join_identity {
         );
         assert!(paths.secrets_file().is_file());
         assert!(PersistedState::try_load(&paths).unwrap().is_none());
+    }
+}
+
+#[cfg(test)]
+mod network_relay_config {
+    use super::*;
+    use tunnet_core::direct::{DirectRelayInput, DirectRelayMode, EffectiveRelayPolicy};
+    use tunnet_core::{CoreNode, CoreNodeConfig};
+
+    fn custom(url: &str, token: Option<&str>) -> EffectiveRelayPolicy {
+        EffectiveRelayPolicy::Custom(vec![tunnet_common::ConnectivityRelayConfig {
+            url: url.into(),
+            region: None,
+            auth_token: token.map(str::to_string),
+            metering: false,
+        }])
+    }
+
+    async fn boot(paths: &StatePaths, direct_relay: DirectRelayInput) -> anyhow::Result<CoreNode> {
+        let policy = SealPolicy::from_env_and_flag(true);
+        let (identity, persisted, _) = load_agent(paths, policy)?;
+        let cfg = CoreNodeConfig {
+            discovery: DiscoveryOptions::managed_default(),
+            enable_gossip: true,
+            direct_relay,
+            ..Default::default()
+        };
+        let node = CoreNode::bootstrap(identity, persisted, paths.clone(), cfg).await?;
+        #[cfg(feature = "managed")]
+        let node = node.0;
+        Ok(node)
+    }
+
+    async fn wait_for_policy(
+        relay: &tunnet_core::direct::DirectRelayRuntime,
+        want: &EffectiveRelayPolicy,
+    ) {
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            while &relay.status().policy != want {
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("relay policy not applied after sync");
+    }
+
+    #[tokio::test]
+    async fn published_config_is_applied_persisted_and_enforced_at_startup() {
+        let dir = tempfile::tempdir().unwrap();
+        let state_dir = dir.path().to_str().unwrap().to_string();
+        let created = persist_direct_create(
+            CreateArgs {
+                hostname: Some("coord".into()),
+                open: false,
+                network_name: Some("relaytest".into()),
+                secret: None,
+                cidr: None,
+                no_encrypt_state: true,
+            },
+            Some(&state_dir),
+        )
+        .await
+        .unwrap();
+        let paths = StatePaths::resolve(Some(&state_dir));
+
+        // Default config follows the network; no network policy yet means n0.
+        let node = boot(&paths, DirectRelayInput::default()).await.unwrap();
+        let relay = node.direct_relay.clone().unwrap();
+        assert_eq!(relay.status().policy, EffectiveRelayPolicy::N0);
+
+        // A bare CoreNode, as the SDK runs it: no agent change hook.
+        let docs = node.docs_for(created.network_id).unwrap().clone();
+        let published = custom("https://relay.example.com", Some("tok"));
+        let record = docs.publish_relay_config(published.clone()).await.unwrap();
+        let again = docs.publish_relay_config(published.clone()).await.unwrap();
+        assert!(again.sequence > record.sequence);
+        docs.rebuild_from_doc().await.unwrap();
+        assert_eq!(docs.relay_config().unwrap().sequence, again.sequence);
+        wait_for_policy(&relay, &published).await;
+        let status = relay.status();
+        assert_eq!(status.policy, published);
+        assert!(status.restart_required, "built with the n0 preset");
+        assert!(paths.relay_config_file(created.network_id).is_file());
+        node.shutdown().await;
+        node.shutdown().await;
+        let (_, _, tier) = load_agent(&paths, SealPolicy::from_env_and_flag(true)).unwrap();
+        assert_eq!(
+            tier,
+            tunnet_core::SealTier::Plaintext,
+            "re-sealed off plaintext"
+        );
+        let weak_docs = docs.downgrade();
+        drop((node, docs, relay));
+        // Nothing keeps the membership alive after shutdown.
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            while weak_docs.upgrade().is_some() {
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("docs membership leaked after shutdown");
+
+        // Stop then start in one process: the store must have been released,
+        // and startup without sync uses the persisted config.
+        let restart = |input| {
+            let paths = paths.clone();
+            async move {
+                tokio::time::timeout(std::time::Duration::from_secs(30), boot(&paths, input))
+                    .await
+                    .expect("restart in the same process hung")
+            }
+        };
+        let node = restart(DirectRelayInput::default()).await.unwrap();
+        assert_eq!(
+            node.direct_relay.as_ref().unwrap().status().policy,
+            published
+        );
+        node.shutdown().await;
+        drop(node);
+
+        // The doc is newer than the saved file (e.g. the save failed): the
+        // config synced during bootstrap is applied before bootstrap returns.
+        std::fs::remove_file(paths.relay_config_file(created.network_id)).unwrap();
+        let node = restart(DirectRelayInput::default()).await.unwrap();
+        assert_eq!(
+            node.direct_relay.as_ref().unwrap().status().policy,
+            published
+        );
+        node.shutdown().await;
+        drop(node);
+
+        // A looser local config refuses to start without the opt-in.
+        let looser = DirectRelayInput {
+            mode: DirectRelayMode::N0,
+            ..Default::default()
+        };
+        let err = restart(looser.clone()).await.err().expect("refused");
+        assert!(
+            format!("{err:#}").contains("allow-relay-divergence"),
+            "{err:#}"
+        );
+
+        let node = restart(looser.allow_network_divergence(true))
+            .await
+            .unwrap();
+        let status = node.direct_relay.as_ref().unwrap().status();
+        assert_eq!(status.policy, EffectiveRelayPolicy::N0);
+        assert!(status.divergence.is_some());
+        node.shutdown().await;
+    }
+}
+
+#[cfg(test)]
+mod join_relays {
+    use super::*;
+    use tunnet_core::direct::{
+        DirectRelayMode, InviteAdmission, InviteCode, sign_relay_config, signing_key_from_hex,
+    };
+
+    const OURS: &str = "https://relay.example.com";
+    const N0: &str = "https://euc1-1.relay.n0.iroh.link.";
+
+    fn custom(url: &str, token: Option<&str>) -> EffectiveRelayPolicy {
+        EffectiveRelayPolicy::Custom(vec![tunnet_common::ConnectivityRelayConfig {
+            url: url.into(),
+            region: None,
+            auth_token: token.map(str::to_string),
+            metering: false,
+        }])
+    }
+
+    /// Invite whose coordinator advertises our relay, an n0 relay and a LAN IP.
+    fn invite(policy: Option<EffectiveRelayPolicy>) -> InviteCode {
+        let (sk, vk) = generate_coordinator_keypair();
+        let coordinator = iroh::SecretKey::generate().public();
+        let genesis = sign_genesis(
+            &sk,
+            Genesis {
+                schema_version: GENESIS_SCHEMA_VERSION,
+                network_id: uuid::Uuid::from_u128(99),
+                network_name: "joinme".into(),
+                coordinator_endpoint_id: coordinator.to_string(),
+                coordinator_verifying_key: hex::encode(vk.to_bytes()),
+                address_plan: tunnet_core::direct::select_peer_cidr(&[], &[]).unwrap(),
+                created_at: jiff::Timestamp::now(),
+                sig: String::new(),
+            },
+        )
+        .unwrap();
+        let network_id = genesis.network_id;
+        InviteCode {
+            genesis,
+            invite_secret: hex::encode([7u8; 32]),
+            expires_at: jiff::Timestamp::now() + jiff::SignedDuration::from_hours(1),
+            coordinator_addr: Some(
+                iroh::EndpointAddr::new(coordinator)
+                    .with_relay_url(OURS.parse().unwrap())
+                    .with_relay_url(N0.parse().unwrap())
+                    .with_ip_addr("192.168.1.20:11204".parse().unwrap()),
+            ),
+            admission: InviteAdmission::Immediate,
+            relay_config: policy.map(|p| sign_relay_config(&sk, network_id, 1, p).unwrap()),
+        }
+    }
+
+    fn plan(
+        paths: &StatePaths,
+        input: DirectRelayInput,
+        invite: &InviteCode,
+        existing: &[DirectState],
+    ) -> anyhow::Result<JoinPlan> {
+        plan_join(paths, &TunnetConfig::default(), &input, invite, existing)
+    }
+
+    fn tmp() -> (tempfile::TempDir, StatePaths) {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = StatePaths::resolve(Some(dir.path().to_str().unwrap()));
+        (dir, paths)
+    }
+
+    #[test]
+    fn disabled_invite_never_dials_a_relay() {
+        let (_dir, paths) = tmp();
+        let inv = invite(Some(EffectiveRelayPolicy::Disabled));
+        let plan = plan(&paths, DirectRelayInput::default(), &inv, &[]).unwrap();
+        assert_eq!(plan.connectivity.relay, EffectiveRelayPolicy::Disabled);
+        assert_eq!(plan.dial.relay_urls().count(), 0);
+        assert!(plan.dial.ip_addrs().next().is_some());
+        assert!(!plan.relay_bootstrap);
+    }
+
+    #[test]
+    fn custom_invite_dials_only_its_relays_with_the_token() {
+        let (_dir, paths) = tmp();
+        let inv = invite(Some(custom(OURS, Some("tok"))));
+        let plan = plan(&paths, DirectRelayInput::default(), &inv, &[]).unwrap();
+        assert_eq!(plan.connectivity.relay, custom(OURS, Some("tok")));
+        let relays: Vec<String> = plan.dial.relay_urls().map(|u| u.to_string()).collect();
+        assert_eq!(relays, vec![format!("{OURS}/")]);
+        assert!(plan.relay_bootstrap);
+    }
+
+    #[test]
+    fn invite_without_relay_config_keeps_n0() {
+        let (_dir, paths) = tmp();
+        let plan = plan(&paths, DirectRelayInput::default(), &invite(None), &[]).unwrap();
+        assert_eq!(plan.connectivity.relay, EffectiveRelayPolicy::N0);
+        assert_eq!(plan.dial.relay_urls().count(), 2);
+    }
+
+    #[test]
+    fn looser_local_config_refuses_the_join() {
+        let (_dir, paths) = tmp();
+        let inv = invite(Some(EffectiveRelayPolicy::Disabled));
+        let input = DirectRelayInput {
+            mode: DirectRelayMode::N0,
+            ..Default::default()
+        };
+        let err = plan(&paths, input.clone(), &inv, &[])
+            .err()
+            .expect("refused");
+        assert!(
+            format!("{err:#}").contains("allow-relay-divergence"),
+            "{err:#}"
+        );
+        let allowed = plan(&paths, input.allow_network_divergence(true), &inv, &[]).unwrap();
+        assert_eq!(allowed.connectivity.relay, EffectiveRelayPolicy::N0);
+    }
+
+    #[tokio::test]
+    async fn join_intersects_with_existing_networks() {
+        let dir = tempfile::tempdir().unwrap();
+        let state_dir = dir.path().to_str().unwrap().to_string();
+        persist_direct_create(
+            CreateArgs {
+                hostname: Some("me".into()),
+                open: false,
+                network_name: Some("first".into()),
+                secret: None,
+                cidr: None,
+                no_encrypt_state: true,
+            },
+            Some(&state_dir),
+        )
+        .await
+        .unwrap();
+        let paths = StatePaths::resolve(Some(&state_dir));
+        let (_, persisted, _) = load_agent(&paths, SealPolicy::from_env_and_flag(true)).unwrap();
+        let existing = persisted.direct_networks().to_vec();
+        let first = &existing[0];
+        let sk = signing_key_from_hex(first.coordinator_signing_key.as_deref().unwrap()).unwrap();
+        let record = sign_relay_config(
+            &sk,
+            first.network_id,
+            1,
+            custom("https://other.example.com", None),
+        )
+        .unwrap();
+        persist_relay_config(&paths, &record).unwrap();
+
+        let inv = invite(Some(custom(OURS, None)));
+        let plan = plan(&paths, DirectRelayInput::default(), &inv, &existing).unwrap();
+        assert_eq!(plan.connectivity.relay, EffectiveRelayPolicy::Disabled);
+        assert_eq!(plan.dial.relay_urls().count(), 0);
     }
 }

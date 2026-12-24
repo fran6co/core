@@ -57,9 +57,14 @@ fn normalize_tag(raw: &str) -> String {
 }
 
 #[cfg(feature = "posture")]
-fn local_posture_engine() -> PostureEngine {
+fn local_posture_engine(paths: &tunnet_core::StatePaths) -> PostureEngine {
+    let custom_scripts_enabled = tunnet_core::TunnetConfig::try_load(paths)
+        .ok()
+        .flatten()
+        .is_some_and(|c| c.posture.custom_scripts);
     let config = PostureEngineConfig {
         tunnet_version: env!("CARGO_PKG_VERSION").to_string(),
+        custom_scripts_enabled,
         ..PostureEngineConfig::default()
     };
     PostureEngine::with_default_collectors(config)
@@ -264,7 +269,7 @@ impl ManagedOps for AgentBootstrapOps {
 
     #[cfg(feature = "posture")]
     async fn posture_status(&self) -> Result<JsonPayload, ApiError> {
-        let engine = local_posture_engine();
+        let engine = local_posture_engine(&self.paths);
         engine
             .collect_once()
             .await
@@ -279,7 +284,7 @@ impl ManagedOps for AgentBootstrapOps {
 
     #[cfg(feature = "posture")]
     async fn posture_check(&self, req: PostureCheckRequest) -> Result<JsonPayload, ApiError> {
-        let engine = local_posture_engine();
+        let engine = local_posture_engine(&self.paths);
         engine
             .collect_once()
             .await

@@ -11,7 +11,7 @@ use std::time::Instant;
 
 use anyhow::Context;
 use kameo::actor::Spawn;
-use tunnet_core::direct::ConnectivityOptions;
+use tunnet_core::direct::DiscoveryOptions;
 use tunnet_core::direct::build_auth_server_context;
 #[cfg(feature = "local-api")]
 use tunnet_core::local_api::LocalApiState;
@@ -36,6 +36,7 @@ use crate::system_dns::DnsController;
 
 use super::AgentConfig;
 use super::AgentHandle;
+use super::DataPlaneMode;
 #[cfg(feature = "ssh")]
 use crate::ssh::bindings_from_runtime;
 
@@ -101,7 +102,7 @@ pub(crate) async fn start_mesh(
     let config_store = tunnet_core::EffectiveConfigStore::new();
     let _ = config_store.recompute(&agent_cfg, Default::default());
 
-    #[cfg(not(target_os = "android"))]
+    #[cfg(not(vpn_host))]
     let underlay_hosts = {
         let mut hosts = Vec::new();
         #[cfg(feature = "managed")]
@@ -123,45 +124,40 @@ pub(crate) async fn start_mesh(
         hosts
     };
 
-    let connectivity = if is_direct {
+    let (discovery, direct_relay) = if is_direct {
         if let Err(errs) = agent_cfg.validate() {
             anyhow::bail!("invalid tunnet.toml: {}", errs.join("; "));
         }
         let credentials = tunnet_core::secret_store::load_relay_auth(&paths).unwrap_or_default();
-        let mut opts = ConnectivityOptions::from_direct_config(
-            &agent_cfg,
-            credentials,
-            args.relay_mode.as_deref(),
-            args.relay_urls.as_deref(),
-        )
-        .context("resolve Direct relay policy")?;
+        let direct_relay = agent_cfg
+            .direct_relay_input_with_overrides(
+                credentials,
+                args.relay_mode.as_deref(),
+                args.relay_urls.as_deref(),
+                args.allow_relay_divergence,
+            )
+            .context("resolve Direct relay policy")?;
+        let mut opts = DiscoveryOptions::direct_from_config(&agent_cfg);
         if args.no_mdns {
             opts.enable_mdns = false;
         }
         crate::host_constraints::constrain_lan(&mut opts);
-        tracing::info!(
-            relay = opts.relay.kind(),
-            mdns = opts.enable_mdns,
-            lan_discovery = opts.enable_lan_discovery,
-            dht = opts.enable_dht,
-            "direct connectivity"
-        );
-        opts
+        (opts, direct_relay)
     } else {
         if agent_cfg.has_local_direct_relay_settings() {
             tracing::warn!(
                 "ignoring [network] relay-mode / relay-urls in Managed mode; control-plane snapshot is authoritative"
             );
         }
-        let mut opts = ConnectivityOptions::managed_default();
+        let mut opts = DiscoveryOptions::managed_default();
         crate::host_constraints::constrain_lan(&mut opts);
-        opts
+        (opts, Default::default())
     };
 
     // mDNS lookup is attached during bootstrap. Service relay (mdns-sd) is
     // separate and also needs multicast reception while it runs.
     let lan = crate::host_constraints::lan_available();
-    let need_multicast = connectivity.enable_mdns || (agent_cfg.effective_service_relay() && lan);
+    let need_multicast = discovery.enable_mdns || (agent_cfg.effective_service_relay() && lan);
     let multicast = crate::multicast_demand::MulticastLease::request(need_multicast);
 
     let bootstrapped = CoreNode::bootstrap(
@@ -175,7 +171,7 @@ pub(crate) async fn start_mesh(
             advertise_recording_alpn: args.recorder,
             kind: "agent",
             src_posture_ok: Some(src_posture_ok.clone()),
-            connectivity,
+            discovery,
             enable_gossip: !args.disable_gossip || agent_cfg.effective_service_relay(),
             keep_alive: match std::env::var("TUNNET_KEEP_ALIVE").ok().as_deref() {
                 Some("0" | "false" | "off") => false,
@@ -183,6 +179,7 @@ pub(crate) async fn start_mesh(
                 None => true,
             } || args.keep_alive,
             effective_config: Some(config_store.clone()),
+            direct_relay,
         },
     )
     .await?;
@@ -276,9 +273,11 @@ pub(crate) async fn start_mesh(
         )
     };
 
+    let data_plane_enabled = args.data_plane == DataPlaneMode::Enabled;
+
     // One long-lived osdns manager for the agent lifetime. Owned by the
     // DataPlaneActor via config; created here because it needs blocking init.
-    let dns_controller: Option<Arc<DnsController>> = {
+    let dns_controller: Option<Arc<DnsController>> = if data_plane_enabled {
         #[cfg(feature = "host-dns")]
         {
             match tokio::task::spawn_blocking(DnsController::create).await {
@@ -304,6 +303,8 @@ pub(crate) async fn start_mesh(
         {
             None
         }
+    } else {
+        None
     };
 
     // Shared read models. The dataplane actor is the only writer of
@@ -325,9 +326,10 @@ pub(crate) async fn start_mesh(
         dns_cfg: dns_cfg.clone(),
         dns: dns_controller.clone(),
         is_direct,
-        #[cfg(not(target_os = "android"))]
+        mode: args.data_plane,
+        #[cfg(not(vpn_host))]
         network_id,
-        #[cfg(not(target_os = "android"))]
+        #[cfg(not(vpn_host))]
         underlay_hosts: underlay_hosts.clone(),
         #[cfg(feature = "ssh")]
         ssh_intercept: ssh_intercept.clone(),
@@ -366,6 +368,7 @@ pub(crate) async fn start_mesh(
     } else {
         Some(PostureSpawnConfig {
             agent_version: env!("CARGO_PKG_VERSION").to_string(),
+            custom_scripts_enabled: agent_cfg.posture.custom_scripts,
             src_posture_ok: src_posture_ok.clone(),
         })
     };
@@ -402,7 +405,7 @@ pub(crate) async fn start_mesh(
                 initial_generation: 0,
                 // Recover service across supervised restarts; BringUp failure
                 // is logged, never a crash.
-                auto_up: true,
+                auto_up: data_plane_enabled,
             },
             #[cfg(feature = "managed")]
             control: control_args,
@@ -490,22 +493,22 @@ pub(crate) async fn start_mesh(
 
     // Dataplane up via the owning actor (builds TUN, DNS, routes).
     // Kameo flattens `Result` replies into the `ask` error channel.
-    // A Direct address conflict degrades bring-up instead of reporting healthy.
-    match tokio::time::timeout(
-        std::time::Duration::from_secs(60),
-        dataplane_ref.ask(crate::actors::dataplane::BringUp),
-    )
-    .await
-    {
-        Ok(Ok(())) => {}
-        Ok(Err(e)) => {
-            tracing::warn!(error = %e, "dataplane degraded at startup");
+    if data_plane_enabled {
+        // A Direct address conflict degrades bring-up instead of reporting healthy.
+        match tokio::time::timeout(
+            std::time::Duration::from_secs(60),
+            dataplane_ref.ask(crate::actors::dataplane::BringUp),
+        )
+        .await
+        {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => {
+                tracing::warn!(error = %e, "dataplane degraded at startup");
+            }
+            Err(e) => {
+                tracing::warn!(error = %e, "dataplane bring-up timed out; degraded");
+            }
         }
-        Err(e) => {
-            tracing::warn!(error = %e, "dataplane bring-up timed out; degraded");
-        }
-    }
-    {
         let dataplane_bg = dataplane_ref.clone();
         tokio::spawn(async move {
             let mut tick = tokio::time::interval(std::time::Duration::from_secs(2));
@@ -519,6 +522,8 @@ pub(crate) async fn start_mesh(
                 }
             }
         });
+    } else {
+        tracing::info!("data plane disabled (mesh-only mode); skipping TUN bring-up");
     }
 
     let stream_handler = tunnet_core::stream_handler(node.routes.clone(), node.acl.clone());
@@ -567,9 +572,10 @@ pub(crate) async fn start_mesh(
             tokio::spawn(async move {
                 stream_pool.reconcile().await;
                 dgram_pool.reconcile().await;
-                if let Err(error) = dataplane
-                    .ask(crate::actors::dataplane::ReconcileDirectState)
-                    .await
+                if data_plane_enabled
+                    && let Err(error) = dataplane
+                        .ask(crate::actors::dataplane::ReconcileDirectState)
+                        .await
                 {
                     tracing::warn!(%error, "membership route reconciliation degraded");
                 }

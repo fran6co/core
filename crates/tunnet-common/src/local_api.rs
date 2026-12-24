@@ -215,6 +215,72 @@ pub struct NodeSummary {
     pub lookup: Option<LookupStatusInfo>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub control: Option<ControlPlaneStatusInfo>,
+    /// Direct relay policy of this node and how it relates to the network's.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub relay: Option<RelayStatusInfo>,
+}
+
+/// Relay policy for display. Never carries auth tokens.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub struct RelayPolicyInfo {
+    pub mode: crate::RelayPolicyMode,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub relays: Vec<RelayEntryInfo>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub struct RelayEntryInfo {
+    pub url: String,
+    pub has_token: bool,
+}
+
+impl From<&crate::EffectiveRelayPolicy> for RelayPolicyInfo {
+    fn from(policy: &crate::EffectiveRelayPolicy) -> Self {
+        Self {
+            mode: policy.mode(),
+            relays: policy
+                .custom_relays()
+                .iter()
+                .map(|r| RelayEntryInfo {
+                    url: r.url.clone(),
+                    has_token: r.auth_token.as_deref().is_some_and(|t| !t.is_empty()),
+                })
+                .collect(),
+        }
+    }
+}
+
+impl std::fmt::Display for RelayPolicyInfo {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}", self.mode)?;
+        if !self.relays.is_empty() {
+            let urls: Vec<_> = self.relays.iter().map(|r| r.url.as_str()).collect();
+            write!(f, " [{}]", urls.join(", "))?;
+        }
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub struct RelayStatusInfo {
+    /// Policy the endpoint runs with.
+    pub policy: RelayPolicyInfo,
+    /// Combined policy published by the joined networks, if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub network: Option<RelayPolicyInfo>,
+    /// Set when running looser than the network by `allow-relay-divergence`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub divergence: Option<String>,
+    /// Local config is looser than the network without the opt-in: the
+    /// network policy is applied, and the next start will refuse.
+    #[serde(default)]
+    pub local_config_conflict: bool,
+    /// The relay kind changed in a way that needs an agent restart.
+    #[serde(default)]
+    pub restart_required: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -302,11 +368,13 @@ pub enum LocalEvent {
 // SSE events (ping)
 // ---------------------------------------------------------------------------
 
-/// Server-sent events emitted by `GET /v1/ping` (one probe per round, then summary).
+/// Server-sent events emitted by `GET /v1/ping`: one `Probe` or `Lost` per
+/// round, then a `Summary`. A lost probe is part of the run, not an API error.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum PingEvent {
     Probe(PingProbe),
+    Lost(PingLost),
     Summary(PingSummary),
 }
 
@@ -753,6 +821,37 @@ pub struct DirectPolicySetRequest {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
+pub struct DirectRelaysSetRequest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub network: Option<String>,
+    pub mode: crate::RelayPolicyMode,
+    /// Relay URLs for `custom`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub urls: Vec<String>,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub struct DirectRelayTokenRequest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub network: Option<String>,
+    pub url: String,
+    /// New access token. `None` removes the relay's token.
+    pub token: Option<String>,
+}
+
+impl std::fmt::Debug for DirectRelayTokenRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DirectRelayTokenRequest")
+            .field("network", &self.network)
+            .field("url", &self.url)
+            .field("token", &self.token.as_ref().map(|_| "[redacted]"))
+            .finish()
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub struct DirectKeepAliveRequest {
     pub hostname: String,
     #[serde(default = "default_true")]
@@ -837,6 +936,10 @@ pub struct SshAuthPollResponse {
 #[serde(rename_all = "snake_case")]
 pub struct DirectInviteResponse {
     pub code: String,
+    /// Something the issuer should know before sharing the code, e.g. that it
+    /// carries relay access tokens.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub warning: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -874,6 +977,23 @@ pub struct DirectFirewallPendingResponse {
 pub struct DirectPolicyResponse {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub json: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub struct DirectRelaysResponse {
+    pub network_name: String,
+    /// Relay config the network publishes. `None`: no network policy.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub network: Option<RelayPolicyInfo>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sequence: Option<u64>,
+    /// The saved record exists but does not verify: relays stay disabled
+    /// until a valid one syncs.
+    #[serde(default)]
+    pub unreadable: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub node: Option<RelayStatusInfo>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -996,10 +1116,12 @@ pub struct LookupStatusInfo {
     pub lookups: u64,
     /// Lookups that ended without a single result. This, not `service_errors`,
     /// is the signal that discovery is failing: a service that simply has no
-    /// answer for a peer yields nothing and reports no error.
+    /// answer for a peer yields nothing and reports no error. With custom
+    /// relays, `custom-relays` answers every lookup, so this stays at zero even
+    /// when the other services find nothing.
     pub lookups_failed: u64,
     /// Results yielded per service, keyed by iroh provenance (`mdns`, `pkarr`,
-    /// `dns`). Always carries the known services, so a zero reads as
+    /// `dns`, `custom-relays`). Always carries the known services, so a zero reads as
     /// "contributed nothing" rather than "not configured".
     pub service_results: BTreeMap<String, u64>,
     /// Hard errors raised per service, keyed as in `service_results`. Stays at
@@ -1068,6 +1190,13 @@ pub struct PingProbe {
     pub peer_ip: String,
     pub latency_ms: f64,
     pub path: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub struct PingLost {
+    pub seq: u32,
+    pub reason: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

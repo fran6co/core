@@ -99,11 +99,11 @@ pub fn verifying_key_from_hex(hex_key: &str) -> anyhow::Result<VerifyingKey> {
     VerifyingKey::from_bytes(&arr).context("invalid ed25519 verifying key")
 }
 
-fn sign_bytes(sk: &SigningKey, payload: &[u8]) -> String {
+pub(crate) fn sign_bytes(sk: &SigningKey, payload: &[u8]) -> String {
     hex::encode(sk.sign(payload).to_bytes())
 }
 
-fn verify_sig(vk: &VerifyingKey, payload: &[u8], sig_hex: &str) -> anyhow::Result<()> {
+pub(crate) fn verify_sig(vk: &VerifyingKey, payload: &[u8], sig_hex: &str) -> anyhow::Result<()> {
     let sig_bytes = hex::decode(sig_hex.trim()).context("invalid signature hex")?;
     let sig_arr: [u8; 64] = sig_bytes
         .as_slice()

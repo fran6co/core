@@ -73,52 +73,71 @@ pub fn spawn_seed_auth(
     endpoint: Endpoint,
     auth: AuthCache,
     network_id: Uuid,
-    network_grant: Option<super::grants::NetworkGrant>,
+    mut grant_rx: watch::Receiver<Option<super::grants::NetworkGrant>>,
     self_endpoint_hex: String,
     seed_peers: Arc<Mutex<Vec<String>>>,
 ) {
-    let Some(grant) = network_grant else {
-        tracing::warn!(%network_id, "seed AUTH skipped (no network_grant)");
-        return;
-    };
-
     tokio::spawn(async move {
         let mut tick = tokio::time::interval(std::time::Duration::from_secs(5));
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-        // Dial immediately, then retry on the interval.
+        // Track peers we have actively presented our current NetworkGrant to over AUTH_ALPN,
+        // decoupled from local AuthCache (which may already contain peers learned from
+        // genesis or membership sync before the remote side has authenticated us).
+        let mut presented: HashSet<String> = HashSet::new();
+        let mut presented_sig: Option<String> = None;
+        // Dial immediately, then retry on the interval or as soon as a new grant is adopted.
         loop {
-            let seeds: Vec<String> = seed_peers
-                .lock()
-                .iter()
-                .filter(|p| *p != &self_endpoint_hex)
-                .cloned()
-                .collect();
-            for seed in &seeds {
-                if auth.contains_network(seed, network_id) {
-                    continue;
+            let current_grant = grant_rx.borrow_and_update().clone();
+            if let Some(grant) = current_grant {
+                if presented_sig.as_deref() != Some(grant.sig.as_str()) {
+                    presented.clear();
+                    presented_sig = Some(grant.sig.clone());
                 }
-                let Ok(peer) = seed.parse::<iroh::EndpointId>() else {
-                    tracing::warn!(%seed, "invalid seed endpoint id");
-                    continue;
-                };
-                match endpoint.connect(peer, AUTH_ALPN).await {
-                    Ok(conn) => {
-                        match run_auth_client(&conn, grant.clone(), &self_endpoint_hex).await {
-                            Ok(()) => {
-                                auth.insert(seed.clone(), network_id);
-                                tracing::info!(%seed, "seed AUTH ok");
-                                conn.close(0u32.into(), b"auth_ok");
-                            }
-                            Err(e) => {
-                                tracing::debug!(?e, %seed, "seed AUTH handshake failed");
-                                conn.close(401u32.into(), b"auth_failed");
+                let seeds: Vec<String> = seed_peers
+                    .lock()
+                    .iter()
+                    .filter(|p| *p != &self_endpoint_hex)
+                    .cloned()
+                    .collect();
+                let seed_set: HashSet<&str> = seeds.iter().map(String::as_str).collect();
+                presented.retain(|p| seed_set.contains(p.as_str()));
+                for seed in &seeds {
+                    if presented.contains(seed) {
+                        continue;
+                    }
+                    let Ok(peer) = seed.parse::<iroh::EndpointId>() else {
+                        tracing::warn!(%seed, "invalid seed endpoint id");
+                        continue;
+                    };
+                    match endpoint.connect(peer, AUTH_ALPN).await {
+                        Ok(conn) => {
+                            match run_auth_client(&conn, grant.clone(), &self_endpoint_hex).await {
+                                Ok(()) => {
+                                    auth.insert(seed.clone(), network_id);
+                                    presented.insert(seed.clone());
+                                    tracing::info!(%seed, "seed AUTH ok");
+                                    conn.close(0u32.into(), b"auth_ok");
+                                }
+                                Err(e) => {
+                                    tracing::debug!(?e, %seed, "seed AUTH handshake failed");
+                                    conn.close(401u32.into(), b"auth_failed");
+                                }
                             }
                         }
+                        Err(e) => tracing::debug!(?e, %seed, "seed AUTH dial failed"),
                     }
-                    Err(e) => tracing::debug!(?e, %seed, "seed AUTH dial failed"),
+                }
+            } else {
+                tracing::debug!(%network_id, "seed AUTH waiting for network_grant");
+            }
+            tokio::select! {
+                _ = tick.tick() => {}
+                changed = grant_rx.changed() => {
+                    if changed.is_err() {
+                        break;
+                    }
                 }
             }
-            tick.tick().await;
         }
     });
 }

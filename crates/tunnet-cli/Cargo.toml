@@ -30,9 +30,10 @@ tracing-subscriber.workspace = true
 dotenvy.workspace = true
 reqwest = { workspace = true, default-features = false, features = ["json", "rustls"] }
 uuid = { workspace = true, features = ["serde", "v4"] }
-tunnet-core = { version = "0.10.101", path = "../tunnet-core", default-features = false }
-tunnet-update = { version = "0.10.101", path = "../tunnet-update" }
+tunnet-core = { version = "0.10.5", path = "../tunnet-core", default-features = false }
+tunnet-update = { version = "0.10.5", path = "../tunnet-update" }
 semver.workspace = true
+rpassword.workspace = true
 
 [target."cfg(windows)".dependencies]
 windows-sys = { version = "0.61", features = [

@@ -7,6 +7,11 @@
   Downloads the matching release archive, verifies SHA-256 and optionally
   GitHub attestation, installs binaries, and registers the Windows service.
 
+.PARAMETER Operator
+  Local account(s) (user or DOMAIN\user) allowed to invite, admit peers and
+  manage firewall / policy without elevation. Written to tunnet.toml
+  [local_api] admin_users by `tunnet service install`.
+
 .EXAMPLE
   irm https://get.tunnet.io | iex
 #>
@@ -17,6 +22,7 @@ param(
     [switch]$NoService,
     [switch]$NoVerify,
     [string[]]$Bins = @("tunnet", "tunnetd"),
+    [string[]]$Operator = @(),
     [string]$Repo = $(if ($env:TUNNET_REPO) { $env:TUNNET_REPO } else { "tunnetio/core" })
 )
 
@@ -104,6 +110,9 @@ if (Test-Path $existingBin) {
             $installed = $Matches[1]
             if ($installed -eq $versionBare) {
                 Write-Info "Tunnet v${versionBare} is already installed"
+                foreach ($op in $Operator) {
+                    Write-Info "To add operator ${op}: tunnet service install --operator `"$op`""
+                }
                 exit 0
             }
             Write-Info "Upgrading Tunnet v${installed} -> v${versionBare}"
@@ -242,7 +251,11 @@ try {
             # Always re-run service install so binaries are staged into
             # %ProgramData%\tunnet\bin and SCM PathName stays current.
             Write-Info "Installing / updating Windows service…"
-            & $tunnet service install
+            $serviceArgs = @("service", "install")
+            foreach ($op in $Operator) {
+                $serviceArgs += @("--operator", $op)
+            }
+            & $tunnet @serviceArgs
             if ($LASTEXITCODE -ne 0) {
                 Write-Warn "service install returned exit code $LASTEXITCODE"
             }

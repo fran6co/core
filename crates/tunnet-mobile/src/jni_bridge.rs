@@ -16,7 +16,7 @@ use std::thread::JoinHandle;
 use anyhow::{Context, Result, bail};
 use jni::objects::{Global, JByteArray, JClass, JObject, JObjectArray, JString, JValue};
 use jni::{Env, EnvUnowned, JavaVM, jni_sig, jni_str};
-use tunnet_agent::android_tun::{self, TunProvider, TunRequest};
+use tunnet_agent::host_tun::{self, TunProvider, TunRequest};
 use tunnet_agent::{
     AgentError, AgentErrorKind, JoinRequest, LatestSlot, MulticastHost, PlatformSealer, SealError,
     SealErrorKind, WireNativeResult, clear_multicast_host, sanitize_hostname, set_multicast_host,
@@ -318,7 +318,7 @@ fn install_provider(env: &mut Env, service: &JObject) -> Result<()> {
             .new_global_ref(service)
             .context("pin VpnService reference")?,
     };
-    android_tun::set_provider(Box::new(provider));
+    host_tun::set_provider(Box::new(provider));
     Ok(())
 }
 
@@ -358,7 +358,7 @@ fn install_multicast_host(env: &mut Env, service: &JObject) -> Result<()> {
 }
 
 fn drop_host_bridges() {
-    android_tun::clear_provider();
+    host_tun::clear_provider();
     clear_multicast_host();
 }
 

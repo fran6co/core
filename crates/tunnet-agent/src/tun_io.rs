@@ -5,13 +5,11 @@ use anyhow::Context;
 use bytes::Bytes;
 use iroh::endpoint::Connection;
 use tun_rs::AsyncDevice;
-#[cfg(not(target_os = "android"))]
+#[cfg(not(vpn_host))]
 use tun_rs::DeviceBuilder;
 use tunnet_common::packet::{self, Packet};
 use tunnet_common::policy::Direction;
-use tunnet_core::direct::{
-    AuthCache, EvalResult, FirewallEngine, PacketDirection, SpoofTracker, source_matches_peer,
-};
+use tunnet_core::direct::{AuthCache, EvalResult, FirewallEngine, PacketDirection, SpoofTracker};
 use tunnet_core::{AclEngine, ConnPool, RoutingTable, iroh_pool::send_datagram};
 use uuid::Uuid;
 
@@ -27,17 +25,18 @@ use crate::qos::{self, OutboundScheduler};
 /// every reader.
 const INGRESS_BATCH: usize = 32;
 
-/// Ask the app's `VpnService` to establish a tunnel, then adopt its descriptor.
+/// Ask the OS VPN host (Android `VpnService`, iOS `NEPacketTunnelProvider`) to
+/// establish a tunnel, then adopt its descriptor.
 ///
-/// The interface name is meaningless on Android (the framework names it `tunN`)
-/// and addressing is applied by `VpnService.Builder`, so those parameters are
-/// forwarded to the app rather than applied here.
+/// The interface name is meaningless here (the framework picks it) and
+/// addressing is applied by the host, so those parameters are forwarded to the
+/// app rather than applied here.
 ///
 /// `routes` matters here in a way it does not on other platforms. Desktop
 /// installs per-peer routes into the kernel table itself, but on Android the
 /// framework owns routing and accepts it only at `establish()` time, so the
 /// destinations to capture must be declared up front.
-#[cfg(target_os = "android")]
+#[cfg(vpn_host)]
 pub fn build_tun_multi(
     ifname: &str,
     addrs: &[std::net::Ipv4Addr],
@@ -61,7 +60,7 @@ pub fn build_tun_multi(
 
     let fd = tun::establish(TunRequest {
         addrs: addrs.to_vec(),
-        routes: android_vpn_capture_routes(routes),
+        routes: vpn_capture_routes(routes),
         dns: vec![tunnet_common::VirtualResolverEndpoint::IP],
         mtu,
         allow_ipv6_passthrough: true,
@@ -84,11 +83,12 @@ pub fn build_tun_multi(
     Ok(dev)
 }
 
-/// Split-tunnel destinations for Android `VpnService`: overlay peer CIDRs
-/// plus the in-TUN resolver host route. Default routes are dropped so iroh
-/// relay/direct underlay stays on the OS table (no `VpnService.protect`).
-#[cfg(any(target_os = "android", test))]
-pub(crate) fn android_vpn_capture_routes(peer_cidrs: &[ipnet::Ipv4Net]) -> Vec<ipnet::Ipv4Net> {
+/// Split-tunnel destinations for an OS VPN host (Android `VpnService`, iOS
+/// `NEPacketTunnelProvider`): overlay peer CIDRs plus the in-TUN resolver host
+/// route. Default routes are dropped so iroh relay/direct underlay stays on the
+/// OS table (no `VpnService.protect`).
+#[cfg(any(vpn_host, test))]
+pub(crate) fn vpn_capture_routes(peer_cidrs: &[ipnet::Ipv4Net]) -> Vec<ipnet::Ipv4Net> {
     let dns = tunnet_common::VirtualResolverEndpoint::IP;
     let host = tunnet_common::VirtualResolverEndpoint::host_route();
     let mut out: Vec<_> = peer_cidrs
@@ -107,7 +107,7 @@ pub(crate) fn android_vpn_capture_routes(peer_cidrs: &[ipnet::Ipv4Net]) -> Vec<i
 /// macOS only accepts `utun<N>`, so any other name (the default is
 /// `tunnet0`) lets the kernel pick a free `utun` unit instead; callers read
 /// the assigned name back from the device.
-#[cfg(not(target_os = "android"))]
+#[cfg(not(vpn_host))]
 fn tun_name(ifname: &str) -> Option<&str> {
     if cfg!(target_os = "macos") && !ifname.starts_with("utun") {
         return None;
@@ -117,7 +117,7 @@ fn tun_name(ifname: &str) -> Option<&str> {
 
 /// `routes` is unused here: desktop platforms install peer routes into the
 /// kernel routing table separately, rather than declaring them on the device.
-#[cfg(not(target_os = "android"))]
+#[cfg(not(vpn_host))]
 pub fn build_tun_multi(
     ifname: &str,
     addrs: &[std::net::Ipv4Addr],
@@ -379,15 +379,13 @@ pub async fn serve_tunnel_connection(deps: InboundDeps) {
             };
             let src = pkt.ip.v4_src().unwrap();
 
-            let peer_info = inbound_network
-                .and_then(|nid| routes.lookup_network_ip(nid, &src))
-                .or_else(|| routes.lookup_endpoint(&remote_hex));
-
-            if let Some(peer_info) = &peer_info
-                && !source_matches_peer(src, peer_info.ip)
-            {
+            let Some(peer_info) = routes.authorize_inbound_source(&remote_hex, src, |nid| {
+                direct_auth
+                    .as_ref()
+                    .is_none_or(|a| a.contains_network(&remote_hex, nid))
+            }) else {
                 metrics.dropped_inc("antispoof");
-                if let Some(nid) = inbound_network.or(Some(peer_info.network_id))
+                if let Some(nid) = inbound_network
                     && let Some(tracker) = spoofs.get(&nid)
                     && tracker.record(&remote_hex)
                 {
@@ -401,23 +399,21 @@ pub async fn serve_tunnel_connection(deps: InboundDeps) {
                     }
                 }
                 continue;
-            }
+            };
 
             if !acl.allow_packet(&remote_hex, Direction::Inbound, &pkt) {
                 metrics.dropped_inc("policy_deny_in");
                 continue;
             }
 
-            let peer_net = peer_info.as_ref().map(|p| p.network_id).or(inbound_network);
-            if let Some(nid) = peer_net
-                && let Some(fw) = firewalls.get(&nid)
-            {
+            let peer_net = peer_info.network_id;
+            if let Some(fw) = firewalls.get(&peer_net) {
                 match fw.evaluate(
                     PacketDirection::Inbound,
                     &pkt,
                     Some(&remote_hex),
-                    peer_info.as_ref().map(|p| p.hostname.as_str()),
-                    Some(nid),
+                    Some(peer_info.hostname.as_str()),
+                    Some(peer_net),
                 ) {
                     EvalResult::Allow => {}
                     EvalResult::Deny => {
@@ -468,14 +464,14 @@ pub async fn serve_tunnel_connection(deps: InboundDeps) {
 }
 
 #[cfg(test)]
-mod android_vpn_route_tests {
-    use super::android_vpn_capture_routes;
+mod vpn_capture_route_tests {
+    use super::vpn_capture_routes;
     use std::net::Ipv4Addr;
 
     #[test]
     fn capture_routes_are_overlay_plus_virtual_dns_not_default() {
         let overlay: ipnet::Ipv4Net = "10.38.0.0/16".parse().unwrap();
-        let routes = android_vpn_capture_routes(&[overlay]);
+        let routes = vpn_capture_routes(&[overlay]);
         assert!(routes.contains(&overlay));
         assert!(routes.contains(&tunnet_common::VirtualResolverEndpoint::host_route()));
         assert!(
@@ -497,13 +493,13 @@ mod android_vpn_route_tests {
     fn default_peer_cidr_is_stripped() {
         let default: ipnet::Ipv4Net = "0.0.0.0/0".parse().unwrap();
         let overlay: ipnet::Ipv4Net = "10.9.0.0/16".parse().unwrap();
-        let routes = android_vpn_capture_routes(&[default, overlay]);
+        let routes = vpn_capture_routes(&[default, overlay]);
         assert!(!routes.iter().any(|r| r.prefix_len() == 0));
         assert!(routes.contains(&overlay));
     }
 }
 
-#[cfg(all(test, not(target_os = "android")))]
+#[cfg(all(test, not(vpn_host)))]
 mod tun_name_tests {
     use super::tun_name;
 

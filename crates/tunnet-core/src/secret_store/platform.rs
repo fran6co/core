@@ -1,4 +1,4 @@
-//! Platform-specific DEK wrapping: Windows DPAPI (TPM-capable), macOS Keychain.
+//! Platform-specific DEK wrapping: Windows DPAPI, Linux TPM 2.0 (`/dev/tpmrm0`), macOS Keychain.
 
 use super::SealTier;
 use anyhow::bail;
@@ -26,9 +26,22 @@ pub fn best_tier() -> SealTier {
             SealTier::Keychain
         }
     }
-    #[cfg(not(any(windows, target_os = "macos", target_os = "android", target_os = "ios")))]
+    #[cfg(target_os = "linux")]
     {
-        // Full TSS TPM seal is not wired yet; derived is the portable Linux tier.
+        if super::linux_tpm::is_available() {
+            SealTier::Tpm
+        } else {
+            SealTier::Derived
+        }
+    }
+    #[cfg(not(any(
+        windows,
+        target_os = "linux",
+        target_os = "macos",
+        target_os = "android",
+        target_os = "ios"
+    )))]
+    {
         SealTier::Derived
     }
 }
@@ -38,14 +51,19 @@ pub fn wrap_dek_tpm(dek: &[u8]) -> anyhow::Result<Vec<u8>> {
     windows_dpapi::protect(dek)
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "linux")]
+pub fn wrap_dek_tpm(dek: &[u8]) -> anyhow::Result<Vec<u8>> {
+    super::linux_tpm::wrap_dek(dek)
+}
+
+#[cfg(not(any(windows, target_os = "linux")))]
 pub fn wrap_dek_tpm(_dek: &[u8]) -> anyhow::Result<Vec<u8>> {
     bail!("TPM/DPAPI seal not available on this platform")
 }
 
 #[cfg(windows)]
 pub fn unwrap_dek_tpm(wrapped: &[u8]) -> anyhow::Result<[u8; 32]> {
-    let plain = windows_dpapi::unprotect(wrapped)?;
+    let plain = zeroize::Zeroizing::new(windows_dpapi::unprotect(wrapped)?);
     if plain.len() != 32 {
         bail!("DPAPI unwrapped DEK wrong length");
     }
@@ -54,38 +72,58 @@ pub fn unwrap_dek_tpm(wrapped: &[u8]) -> anyhow::Result<[u8; 32]> {
     Ok(out)
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "linux")]
+pub fn unwrap_dek_tpm(wrapped: &[u8]) -> anyhow::Result<[u8; 32]> {
+    super::linux_tpm::unwrap_dek(wrapped)
+}
+
+#[cfg(not(any(windows, target_os = "linux")))]
 pub fn unwrap_dek_tpm(_wrapped: &[u8]) -> anyhow::Result<[u8; 32]> {
     bail!("TPM/DPAPI seal not available on this platform")
 }
 
+pub const LEGACY_KEYCHAIN_ACCOUNT: &str = "state-dek";
+
+/// Deterministic Keychain account name scoped to a state directory so
+/// multiple state directories for the same user do not overwrite each
+/// other's DEK.
+pub fn keychain_account(state_dir: &std::path::Path) -> String {
+    use sha2::{Digest, Sha256};
+    let canonical = std::fs::canonicalize(state_dir).unwrap_or_else(|_| state_dir.to_path_buf());
+    let mut hasher = Sha256::new();
+    hasher.update(b"tunnet-keychain-account-v1:");
+    hasher.update(canonical.as_os_str().as_encoded_bytes());
+    let digest = hasher.finalize();
+    format!("state-dek-{}", hex::encode(&digest[..16]))
+}
+
 #[cfg(target_os = "macos")]
-pub fn store_dek_keychain(dek: &[u8]) -> anyhow::Result<()> {
-    macos_keychain::store(dek)
+pub fn store_dek_keychain(account: &str, dek: &[u8]) -> anyhow::Result<()> {
+    macos_keychain::store(account, dek)
 }
 
 #[cfg(not(target_os = "macos"))]
-pub fn store_dek_keychain(_dek: &[u8]) -> anyhow::Result<()> {
+pub fn store_dek_keychain(_account: &str, _dek: &[u8]) -> anyhow::Result<()> {
     bail!("Keychain not available on this platform")
 }
 
 #[cfg(target_os = "macos")]
-pub fn load_dek_keychain() -> anyhow::Result<[u8; 32]> {
-    macos_keychain::load()
+pub fn load_dek_keychain(account: &str) -> anyhow::Result<[u8; 32]> {
+    macos_keychain::load(account)
 }
 
 #[cfg(not(target_os = "macos"))]
-pub fn load_dek_keychain() -> anyhow::Result<[u8; 32]> {
+pub fn load_dek_keychain(_account: &str) -> anyhow::Result<[u8; 32]> {
     bail!("Keychain not available on this platform")
 }
 
 #[cfg(target_os = "macos")]
-pub fn delete_dek_keychain() -> anyhow::Result<()> {
-    macos_keychain::delete()
+pub fn delete_dek_keychain(account: &str) -> anyhow::Result<()> {
+    macos_keychain::delete(account)
 }
 
 #[cfg(not(target_os = "macos"))]
-pub fn delete_dek_keychain() -> anyhow::Result<()> {
+pub fn delete_dek_keychain(_account: &str) -> anyhow::Result<()> {
     Ok(())
 }
 
@@ -150,8 +188,10 @@ mod windows_dpapi {
             )
         }
         .context("CryptUnprotectData failed")?;
-        let slice = unsafe { std::slice::from_raw_parts(out.pbData, out.cbData as usize) };
+        // SAFETY: on success the OS owns `out.cbData` bytes at `out.pbData` until LocalFree.
+        let slice = unsafe { std::slice::from_raw_parts_mut(out.pbData, out.cbData as usize) };
         let v = slice.to_vec();
+        zeroize::Zeroize::zeroize(slice);
         unsafe {
             let _ = LocalFree(Some(HLOCAL(out.pbData as _)));
         }
@@ -168,17 +208,17 @@ mod macos_keychain {
     };
 
     const SERVICE: &str = "com.tunnet.agent";
-    const ACCOUNT: &str = "state-dek";
 
-    pub fn store(dek: &[u8]) -> anyhow::Result<()> {
-        let _ = delete_generic_password(SERVICE, ACCOUNT);
-        set_generic_password(SERVICE, ACCOUNT, dek).context("Keychain set_generic_password")?;
+    pub fn store(account: &str, dek: &[u8]) -> anyhow::Result<()> {
+        let _ = delete_generic_password(SERVICE, account);
+        set_generic_password(SERVICE, account, dek).context("Keychain set_generic_password")?;
         Ok(())
     }
 
-    pub fn load() -> anyhow::Result<[u8; 32]> {
-        let data =
-            get_generic_password(SERVICE, ACCOUNT).context("Keychain get_generic_password")?;
+    pub fn load(account: &str) -> anyhow::Result<[u8; 32]> {
+        let data = zeroize::Zeroizing::new(
+            get_generic_password(SERVICE, account).context("Keychain get_generic_password")?,
+        );
         if data.len() != 32 {
             bail!("Keychain DEK wrong length");
         }
@@ -187,8 +227,28 @@ mod macos_keychain {
         Ok(out)
     }
 
-    pub fn delete() -> anyhow::Result<()> {
-        let _ = delete_generic_password(SERVICE, ACCOUNT);
+    pub fn delete(account: &str) -> anyhow::Result<()> {
+        let _ = delete_generic_password(SERVICE, account);
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn keychain_account_differs_across_state_dirs_and_is_stable() {
+        let dir_a = tempfile::tempdir().unwrap();
+        let dir_b = tempfile::tempdir().unwrap();
+
+        let acct_a1 = keychain_account(dir_a.path());
+        let acct_a2 = keychain_account(dir_a.path());
+        let acct_b = keychain_account(dir_b.path());
+
+        assert_eq!(acct_a1, acct_a2);
+        assert_ne!(acct_a1, acct_b);
+        assert_ne!(acct_a1, LEGACY_KEYCHAIN_ACCOUNT);
+        assert!(acct_a1.starts_with("state-dek-"));
     }
 }

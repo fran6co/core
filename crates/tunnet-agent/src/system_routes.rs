@@ -2,11 +2,11 @@
 //!
 //! Android never invokes this layer: capture routes are declared on
 //! `VpnService.Builder` at TUN establish. Desktop uses [`RouteEngine`].
-#![cfg_attr(target_os = "android", allow(dead_code))]
+#![cfg_attr(vpn_host, allow(dead_code))]
 
 use std::collections::BTreeSet;
 use std::io;
-#[cfg(not(target_os = "android"))]
+#[cfg(not(vpn_host))]
 use std::net::IpAddr;
 use std::net::Ipv4Addr;
 
@@ -16,7 +16,7 @@ use ipnet::Ipv4Net;
 // declared on `VpnService.Builder` before the tunnel is established, so the
 // framework owns the table. Only the kernel-facing backend below is
 // platform-specific; the desired-state logic in this file is shared.
-#[cfg(not(target_os = "android"))]
+#[cfg(not(vpn_host))]
 use route_manager::{AsyncRouteManager, Route};
 use thiserror::Error;
 use tunnet_common::{DeviceProfile, SplitTunnelMode};
@@ -187,12 +187,12 @@ pub(crate) trait RouteBackend: Send {
     async fn delete(&mut self, route: &RouteSpec) -> Result<(), RouteError>;
 }
 
-#[cfg(not(target_os = "android"))]
+#[cfg(not(vpn_host))]
 struct NativeBackend {
     manager: AsyncRouteManager,
 }
 
-#[cfg(not(target_os = "android"))]
+#[cfg(not(vpn_host))]
 impl NativeBackend {
     fn new() -> io::Result<Self> {
         Ok(Self {
@@ -201,7 +201,7 @@ impl NativeBackend {
     }
 }
 
-#[cfg(not(target_os = "android"))]
+#[cfg(not(vpn_host))]
 fn spec_to_route(spec: &RouteSpec) -> Route {
     let mut route = Route::new(IpAddr::V4(spec.dest.network()), spec.dest.prefix_len())
         .with_if_index(spec.if_index);
@@ -219,7 +219,7 @@ fn spec_to_route(spec: &RouteSpec) -> Route {
     route
 }
 
-#[cfg(not(target_os = "android"))]
+#[cfg(not(vpn_host))]
 fn spec_from_route(route: &Route) -> Option<RouteSpec> {
     let IpAddr::V4(dest) = route.destination() else {
         return None;
@@ -239,7 +239,7 @@ fn spec_from_route(route: &Route) -> Option<RouteSpec> {
     })
 }
 
-#[cfg(not(target_os = "android"))]
+#[cfg(not(vpn_host))]
 #[async_trait]
 impl RouteBackend for NativeBackend {
     async fn list(&mut self) -> Result<Vec<RouteSpec>, RouteError> {
@@ -374,7 +374,7 @@ pub(crate) struct RouteEngine {
 }
 
 impl RouteEngine {
-    #[cfg(not(target_os = "android"))]
+    #[cfg(not(vpn_host))]
     pub(crate) fn new() -> anyhow::Result<Self> {
         let backend: Box<dyn RouteBackend> =
             Box::new(NativeBackend::new().map_err(|e| anyhow::anyhow!("route manager: {e}"))?);
@@ -406,18 +406,18 @@ impl RouteEngine {
 
     pub(crate) async fn reconcile(&mut self, desired: &DesiredRoutes) -> Result<(), RouteError> {
         self.last_desired = Some(desired.clone());
-        #[cfg(not(target_os = "android"))]
+        #[cfg(not(vpn_host))]
         {
             self.reconcile_native(desired).await
         }
-        #[cfg(target_os = "android")]
+        #[cfg(vpn_host)]
         {
             let _ = desired;
             Ok(())
         }
     }
 
-    #[cfg(not(target_os = "android"))]
+    #[cfg(not(vpn_host))]
     async fn reconcile_native(&mut self, desired: &DesiredRoutes) -> Result<(), RouteError> {
         let underlay = desired.underlay.clone().or_else(UnderlayInfo::discover);
         let gateway = underlay.as_ref().and_then(UnderlayInfo::gateway_v4);
@@ -478,14 +478,12 @@ impl RouteEngine {
 
         for k in &kernel {
             let desired_dest = want.iter().any(|w| w.dest == k.dest);
-            let tun_owned = k.if_index == tun_index && k.gateway.is_none();
-            let matches_want = want.iter().any(|w| w.identity() == k.identity());
-            if matches_want {
-                continue;
-            }
+            // The kernel's route to the TUN's own address is not ours to remove.
             let own_addr =
                 k.dest.prefix_len() == 32 && desired.local_addrs.contains(&k.dest.addr());
-            if tun_owned && own_addr {
+            let tun_owned = k.if_index == tun_index && k.gateway.is_none() && !own_addr;
+            let matches_want = want.iter().any(|w| w.identity() == k.identity());
+            if matches_want {
                 continue;
             }
             if tun_owned && !want.iter().any(|w| w.dest == k.dest && w.gateway.is_none()) {

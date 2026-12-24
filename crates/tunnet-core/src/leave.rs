@@ -29,6 +29,7 @@ pub fn leave_direct_network(
     if docs.exists() {
         let _ = std::fs::remove_dir_all(&docs);
     }
+    let _ = std::fs::remove_file(paths.relay_config_file(nid));
     persist_agent(paths, &identity, persisted, policy)
         .with_context(|| format!("persist state after leaving '{nname}'"))?;
     Ok(nname)

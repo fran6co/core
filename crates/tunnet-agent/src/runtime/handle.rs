@@ -1,5 +1,6 @@
 //! Cloneable command and observation surface for an [`super::AgentRuntime`].
 
+use std::str::FromStr;
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -9,7 +10,7 @@ use uuid::Uuid;
 
 use super::mesh::MeshSession;
 use super::snapshot::{empty_snapshot, membership_from_persisted, snapshot_from_node, with_error};
-use super::{AgentConfig, sanitize_hostname};
+use super::{AgentConfig, DataPlaneMode, sanitize_hostname};
 
 pub use super::snapshot::{
     AgentError, AgentErrorInfo, AgentErrorKind, AgentLifecycle, AgentMode, AgentNetwork, AgentPeer,
@@ -45,6 +46,13 @@ pub struct JoinOutcome {
     pub network_name: String,
     pub ipv4: String,
     pub endpoint_id: String,
+}
+
+/// Result of one QUIC mesh ping to a peer.
+#[derive(Debug, Clone, PartialEq)]
+pub struct MeshPingOutcome {
+    pub latency_ms: f64,
+    pub path: Option<PeerPath>,
 }
 
 pub(crate) enum Phase {
@@ -182,6 +190,9 @@ impl AgentHandle {
             no_encrypt_state: request.no_encrypt_state || self.inner.config.no_encrypt_state,
             on_pending: Some(on_pending),
             cancel: Some(self.inner.shutdown.clone()),
+            relay_mode: self.inner.config.relay_mode.clone(),
+            relay_urls: self.inner.config.relay_urls.clone(),
+            allow_relay_divergence: self.inner.config.allow_relay_divergence,
         };
         let state_dir = self.inner.paths.root().to_string_lossy().into_owned();
         let outcome = match crate::cmds_direct::persist_direct_join(args, Some(&state_dir)).await {
@@ -300,7 +311,107 @@ impl AgentHandle {
         Ok(())
     }
 
+    /// Send one QUIC mesh ping to a peer identified by endpoint ID, mesh IP,
+    /// or hostname. Updates the peer's recorded RTT on success.
+    pub async fn ping_peer(&self, peer: &str) -> Result<MeshPingOutcome, AgentError> {
+        let target = peer.trim();
+        if target.is_empty() {
+            return Err(AgentError::new(
+                AgentErrorKind::InvalidRequest,
+                "peer target is empty",
+            ));
+        }
+        let (pool, routes, peer_rtt, self_id, self_ipv4) = {
+            let phase = self.inner.phase.read().await;
+            match &*phase {
+                Phase::Mesh(mesh) if mesh.is_alive() => (
+                    mesh.node.pool.clone(),
+                    mesh.node.routes.clone(),
+                    mesh.peer_rtt.clone(),
+                    mesh.node.endpoint_id_hex(),
+                    mesh.node.self_ipv4,
+                ),
+                Phase::Mesh(_) => {
+                    return Err(AgentError::new(
+                        AgentErrorKind::Failed,
+                        "mesh supervisor stopped",
+                    ));
+                }
+                Phase::Idle | Phase::Joining | Phase::PendingApproval | Phase::Activating => {
+                    return Err(AgentError::new(
+                        AgentErrorKind::NotJoined,
+                        "not joined to a network",
+                    ));
+                }
+                Phase::Stopping | Phase::Stopped => {
+                    return Err(AgentError::new(
+                        AgentErrorKind::Stopped,
+                        "runtime is stopped",
+                    ));
+                }
+                Phase::Failed(err) => return Err(err.clone()),
+            }
+        };
+
+        let endpoint = match iroh::EndpointId::from_str(target) {
+            Ok(id) => id,
+            Err(_) => {
+                let matched = routes.peers().into_iter().find(|p| {
+                    p.ip.to_string() == target || p.hostname.eq_ignore_ascii_case(target)
+                });
+                match matched {
+                    Some(p) => p.endpoint,
+                    None => {
+                        return Err(AgentError::new(
+                            AgentErrorKind::InvalidRequest,
+                            format!("unknown peer `{target}`"),
+                        ));
+                    }
+                }
+            }
+        };
+
+        let endpoint_hex = endpoint.to_string();
+        if endpoint_hex.eq_ignore_ascii_case(&self_id) || target == self_ipv4.to_string() {
+            return Err(AgentError::new(
+                AgentErrorKind::InvalidRequest,
+                "cannot ping this node",
+            ));
+        }
+
+        let shutdown = self.inner.shutdown.clone();
+        let ping = tokio::select! {
+            biased;
+            _ = shutdown.cancelled() => {
+                return Err(AgentError::new(AgentErrorKind::Stopped, "runtime is stopped"));
+            }
+            res = tunnet_core::ping::ping_peer(&pool, endpoint, 1) => res,
+        };
+
+        match ping {
+            Ok(res) => {
+                peer_rtt.insert(endpoint_hex, res.latency_ms);
+                let path = match res.path.as_str() {
+                    "direct" => Some(PeerPath::Direct),
+                    "relay" => Some(PeerPath::Relay),
+                    _ => None,
+                };
+                Ok(MeshPingOutcome {
+                    latency_ms: res.latency_ms,
+                    path,
+                })
+            }
+            Err(e) => Err(AgentError::new(AgentErrorKind::Failed, format!("{e:#}"))),
+        }
+    }
+
     pub async fn bring_up(&self) -> Result<(), AgentError> {
+        if self.inner.config.data_plane == DataPlaneMode::Disabled {
+            return Err(AgentError::new(
+                AgentErrorKind::DataPlane,
+                "data plane is disabled (mesh-only mode)",
+            ));
+        }
         let dataplane = {
             let phase = self.inner.phase.read().await;
             match &*phase {

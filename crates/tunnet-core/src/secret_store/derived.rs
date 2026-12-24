@@ -2,6 +2,7 @@
 
 #[cfg(any(target_os = "macos", windows))]
 use anyhow::Context;
+#[cfg(not(target_os = "macos"))]
 use anyhow::bail;
 use hkdf::Hkdf;
 use sha2::Sha256;
@@ -65,22 +66,15 @@ fn read_machine_id() -> anyhow::Result<StableMachineId> {
     }
     #[cfg(target_os = "macos")]
     {
-        let out = std::process::Command::new("ioreg")
+        // Absolute path: this runs as root, so PATH must not pick the binary.
+        let out = std::process::Command::new("/usr/sbin/ioreg")
             .args(["-rd1", "-c", "IOPlatformExpertDevice"])
             .output()
             .context("ioreg")?;
+        anyhow::ensure!(out.status.success(), "ioreg failed: {}", out.status);
         let text = String::from_utf8_lossy(&out.stdout);
-        for line in text.lines() {
-            if let Some(rest) = line.split("IOPlatformUUID").nth(1)
-                && let Some(start) = rest.find('"')
-            {
-                let rest = &rest[start + 1..];
-                if let Some(end) = rest.find('"') {
-                    return Ok(StableMachineId::new(&rest[..end]));
-                }
-            }
-        }
-        bail!("IOPlatformUUID not found");
+        let uuid = parse_ioreg_platform_uuid(&text).context("IOPlatformUUID not found")?;
+        Ok(StableMachineId::new(uuid))
     }
     #[cfg(windows)]
     {
@@ -110,6 +104,59 @@ fn read_machine_id() -> anyhow::Result<StableMachineId> {
         bail!(
             "derived sealing needs a stable machine id, which this platform does not provide; \
              set TUNNET_NO_ENCRYPT_STATE=1 to store state unencrypted"
+        );
+    }
+}
+
+/// Extracts the value of the `"IOPlatformUUID" = "<uuid>"` line from
+/// `ioreg -rd1 -c IOPlatformExpertDevice` output.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn parse_ioreg_platform_uuid(text: &str) -> Option<&str> {
+    text.lines().find_map(|line| {
+        let (key, value) = line.split_once('=')?;
+        if key.trim() != "\"IOPlatformUUID\"" {
+            return None;
+        }
+        let value = value.trim().strip_prefix('"')?.strip_suffix('"')?;
+        (!value.is_empty()).then_some(value)
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_ioreg_platform_uuid;
+
+    const IOREG_SAMPLE: &str = r##"+-o J474sAP  <class IOPlatformExpertDevice, id 0x100000259, registered, matched, active, busy 0 (333797 ms), retain 39>
+    {
+      "IOPolledInterface" = "AppleARMWatchdogTimerHibernateHandler is not serializable"
+      "#address-cells" = <02000000>
+      "manufacturer" = <"Apple Inc.">
+      "compatible" = <"J474sAP","Mac14,12","AppleARM">
+      "IOPlatformSerialNumber" = "C02XXXXXXXXX"
+      "model" = <"Mac14,12">
+      "IOConsoleSecurityInterest" = "IOCommand is not serializable"
+      "IOPlatformUUID" = "564D1A2B-3C4D-5E6F-7A8B-9C0D1E2F3A4B"
+    }
+"##;
+
+    #[test]
+    fn parses_platform_uuid_from_ioreg() {
+        assert_eq!(
+            parse_ioreg_platform_uuid(IOREG_SAMPLE),
+            Some("564D1A2B-3C4D-5E6F-7A8B-9C0D1E2F3A4B")
+        );
+    }
+
+    #[test]
+    fn rejects_missing_or_empty_platform_uuid() {
+        assert_eq!(parse_ioreg_platform_uuid(""), None);
+        assert_eq!(
+            parse_ioreg_platform_uuid(r#"      "IOPlatformSerialNumber" = "C02XXXXXXXXX""#),
+            None
+        );
+        assert_eq!(
+            parse_ioreg_platform_uuid(r#"      "IOPlatformUUID" = """#),
+            None
         );
     }
 }

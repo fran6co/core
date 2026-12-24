@@ -252,6 +252,32 @@ pub async fn run_join_server<P: JoinPublisher>(
     run_join_server_with_pending(conn, authority, publisher, |_| {}).await
 }
 
+const JOIN_REQUEST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
+async fn accept_join_request(
+    conn: &Connection,
+) -> anyhow::Result<(SendStream, String, JoinRequest)> {
+    let (mut send, mut recv) = tokio::time::timeout(JOIN_REQUEST_TIMEOUT, conn.accept_bi())
+        .await
+        .map_err(|_| anyhow::anyhow!("timed out waiting for join stream"))?
+        .context("accept join stream")?;
+    let remote_id = format!("{}", conn.remote_id());
+    let req = match tokio::time::timeout(JOIN_REQUEST_TIMEOUT, read_join_request(&mut recv)).await {
+        Ok(Ok(req)) => req,
+        Ok(Err(e)) => {
+            let resp = JoinResponse::denied("bad_request");
+            let _ = write_frame(&mut send, &serde_json::to_vec(&resp)?).await;
+            return Err(e);
+        }
+        Err(_) => {
+            let resp = JoinResponse::denied("request_timeout");
+            let _ = write_frame(&mut send, &serde_json::to_vec(&resp)?).await;
+            anyhow::bail!("timed out reading join request");
+        }
+    };
+    Ok((send, remote_id, req))
+}
+
 pub async fn run_join_server_with_pending<P, F>(
     conn: &Connection,
     authority: &DirectAuthority,
@@ -262,16 +288,7 @@ where
     P: JoinPublisher,
     F: Fn(Uuid),
 {
-    let (mut send, mut recv) = conn.accept_bi().await.context("accept join stream")?;
-    let remote_id = format!("{}", conn.remote_id());
-    let req = match read_join_request(&mut recv).await {
-        Ok(req) => req,
-        Err(e) => {
-            let resp = JoinResponse::denied("bad_request");
-            let _ = write_frame(&mut send, &serde_json::to_vec(&resp)?).await;
-            return Err(e);
-        }
-    };
+    let (mut send, remote_id, req) = accept_join_request(conn).await?;
     let resp = serve_join(
         conn, &mut send, &remote_id, req, authority, publisher, on_pending,
     )
@@ -295,16 +312,7 @@ where
     P: JoinPublisher,
     F: Fn(Uuid, &str),
 {
-    let (mut send, mut recv) = conn.accept_bi().await.context("accept join stream")?;
-    let remote_id = format!("{}", conn.remote_id());
-    let req = match read_join_request(&mut recv).await {
-        Ok(req) => req,
-        Err(e) => {
-            let resp = JoinResponse::denied("bad_request");
-            let _ = write_frame(&mut send, &serde_json::to_vec(&resp)?).await;
-            return Err(e);
-        }
-    };
+    let (mut send, remote_id, req) = accept_join_request(conn).await?;
     let mut chosen = None;
     for (i, (authority, _)) in networks.iter().enumerate() {
         if authority.has_invite_secret(&req.invite_secret).await {

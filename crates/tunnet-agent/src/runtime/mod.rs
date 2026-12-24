@@ -22,13 +22,23 @@ pub use bridge::LatestSlot;
 pub use handle::{
     AgentError, AgentErrorInfo, AgentErrorKind, AgentHandle, AgentLifecycle, AgentMode,
     AgentNetwork, AgentPeer, AgentRole, AgentSnapshot, CreateRequest, DataPlaneState, JoinOutcome,
-    JoinRequest, PeerConnKind, PeerPath,
+    JoinRequest, MeshPingOutcome, PeerConnKind, PeerPath,
 };
 pub use wire::{
     NativeResult as WireNativeResult, Snapshot as WireSnapshot, decode_snapshot, encode_snapshot,
 };
 
 use handle::{Phase, new_inner};
+
+/// Whether the runtime brings up a TUN data plane when the mesh starts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum DataPlaneMode {
+    /// Bring up the TUN data plane automatically when the mesh starts.
+    #[default]
+    Enabled,
+    /// Run the mesh (iroh, peer discovery, QUIC ping) without a TUN device.
+    Disabled,
+}
 
 /// Startup configuration for an embedded agent.
 #[derive(Debug, Clone)]
@@ -45,8 +55,11 @@ pub struct AgentConfig {
     pub no_mdns: bool,
     pub relay_mode: Option<String>,
     pub relay_urls: Option<String>,
+    /// Allow a relay policy looser than the Direct network's (reported).
+    pub allow_relay_divergence: bool,
     pub keep_alive: bool,
     pub no_encrypt_state: bool,
+    pub data_plane: DataPlaneMode,
 }
 
 impl AgentConfig {
@@ -63,13 +76,20 @@ impl AgentConfig {
             no_mdns: false,
             relay_mode: None,
             relay_urls: None,
+            allow_relay_divergence: false,
             keep_alive: false,
             no_encrypt_state: false,
+            data_plane: DataPlaneMode::Enabled,
         }
     }
 
     pub fn with_hostname(mut self, hostname: impl AsRef<str>) -> Self {
         self.hostname = Some(sanitize_hostname(hostname.as_ref()));
+        self
+    }
+
+    pub fn with_data_plane(mut self, mode: DataPlaneMode) -> Self {
+        self.data_plane = mode;
         self
     }
 }
@@ -105,7 +125,7 @@ impl AgentRuntime {
             && let Err(err) = handle.activate_persisted().await
         {
             tracing::error!(kind = ?err.kind, "persisted state could not be activated");
-            #[cfg(not(target_os = "android"))]
+            #[cfg(not(vpn_host))]
             return Err(anyhow::Error::from(err));
         }
 
@@ -274,7 +294,7 @@ mod tests {
         );
     }
 
-    #[cfg(all(not(feature = "managed"), not(target_os = "android")))]
+    #[cfg(all(not(feature = "managed"), not(vpn_host)))]
     #[tokio::test]
     async fn managed_enrollment_fails_activation_with_a_clear_error() {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -552,6 +572,60 @@ mod tests {
         while rx.borrow().lifecycle != AgentLifecycle::Failed {
             rx.changed().await.expect("failed snapshot");
         }
+        runtime.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn mesh_only_mode_runs_without_dataplane_and_rejects_bring_up() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let runtime = AgentRuntime::start(
+            AgentConfig::new(dir.path())
+                .with_hostname("mesh-only")
+                .with_data_plane(DataPlaneMode::Disabled),
+            None,
+        )
+        .await
+        .expect("start idle");
+        let handle = runtime.handle();
+
+        // Ping while idle returns NotJoined.
+        let err = handle.ping_peer("10.0.0.1").await.expect_err("idle ping");
+        assert_eq!(err.kind, AgentErrorKind::NotJoined);
+
+        // Create a Direct network in mesh-only mode (no TUN required).
+        let outcome = handle
+            .create(CreateRequest {
+                hostname: Some("mesh-only".into()),
+                network_name: Some("mesh-test".into()),
+                no_encrypt_state: true,
+                ..CreateRequest::default()
+            })
+            .await
+            .expect("create direct network in mesh-only mode");
+
+        let snap = handle.snapshot().await;
+        assert_eq!(snap.lifecycle, AgentLifecycle::Running);
+        assert_eq!(snap.data_plane, DataPlaneState::Down);
+        assert!(snap.error.is_none());
+
+        // Explicit bring_up is rejected in mesh-only mode.
+        let err = handle.bring_up().await.expect_err("bring_up disabled");
+        assert_eq!(err.kind, AgentErrorKind::DataPlane);
+
+        // Pinging self or an unknown peer returns InvalidRequest.
+        let err = handle
+            .ping_peer(&outcome.endpoint_id)
+            .await
+            .expect_err("self ping");
+        assert_eq!(err.kind, AgentErrorKind::InvalidRequest);
+        let err = handle
+            .ping_peer("nonexistent-peer")
+            .await
+            .expect_err("unknown peer");
+        assert_eq!(err.kind, AgentErrorKind::InvalidRequest);
+        let err = handle.ping_peer("   ").await.expect_err("empty peer");
+        assert_eq!(err.kind, AgentErrorKind::InvalidRequest);
+
         runtime.shutdown().await;
     }
 }

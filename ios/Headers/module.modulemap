@@ -1,0 +1,4 @@
+module TunnetMobileFFI {
+    header "tunnet_mobile.h"
+    export *
+}

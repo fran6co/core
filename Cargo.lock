@@ -5881,6 +5881,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "rpassword"
+version = "7.5.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "1fa2c5d9304b618df61ff17f3d3485c6e1854a3d94902a49abbb8d43dfbe0464"
+dependencies = [
+ "libc",
+ "rtoolbox",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
 name = "rsqlite-vfs"
 version = "0.1.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5917,6 +5928,16 @@ dependencies = [
  "rustc_version",
  "syn 2.0.119",
  "unicode-ident",
+]
+
+[[package]]
+name = "rtoolbox"
+version = "0.0.6"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9a1efe12a1469752d0e6ff5ebec0b6ef4924cc5c4c71046b0ec730040535819d"
+dependencies = [
+ "libc",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -7770,7 +7791,7 @@ dependencies = [
 
 [[package]]
 name = "tunnet-agent"
-version = "0.10.101"
+version = "0.10.5"
 dependencies = [
  "anyhow",
  "arc-swap",
@@ -7838,13 +7859,14 @@ dependencies = [
 
 [[package]]
 name = "tunnet-cli"
-version = "0.10.101"
+version = "0.10.5"
 dependencies = [
  "anyhow",
  "clap",
  "dotenvy",
  "jiff",
  "reqwest",
+ "rpassword",
  "semver",
  "serde",
  "serde_json",
@@ -7862,7 +7884,7 @@ dependencies = [
 
 [[package]]
 name = "tunnet-client"
-version = "0.10.101"
+version = "0.10.5"
 dependencies = [
  "anyhow",
  "bytes",
@@ -7879,7 +7901,7 @@ dependencies = [
 
 [[package]]
 name = "tunnet-common"
-version = "0.10.101"
+version = "0.10.5"
 dependencies = [
  "anyhow",
  "atomic-write-file",
@@ -7903,7 +7925,7 @@ dependencies = [
 
 [[package]]
 name = "tunnet-core"
-version = "0.10.101"
+version = "0.10.5"
 dependencies = [
  "aes-gcm",
  "anyhow",
@@ -7965,7 +7987,7 @@ dependencies = [
 
 [[package]]
 name = "tunnet-mobile"
-version = "0.10.101"
+version = "0.10.5"
 dependencies = [
  "anyhow",
  "jni 0.22.4",
@@ -7981,7 +8003,7 @@ dependencies = [
 
 [[package]]
 name = "tunnet-node-napi"
-version = "0.10.101"
+version = "0.10.5"
 dependencies = [
  "napi",
  "napi-build",
@@ -7994,7 +8016,7 @@ dependencies = [
 
 [[package]]
 name = "tunnet-policy-engine"
-version = "0.10.101"
+version = "0.10.5"
 dependencies = [
  "anyhow",
  "blake3",
@@ -8011,7 +8033,7 @@ dependencies = [
 
 [[package]]
 name = "tunnet-policy-napi"
-version = "0.10.101"
+version = "0.10.5"
 dependencies = [
  "napi",
  "napi-build",
@@ -8023,7 +8045,7 @@ dependencies = [
 
 [[package]]
 name = "tunnet-posture"
-version = "0.10.101"
+version = "0.10.5"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -8042,6 +8064,7 @@ dependencies = [
  "serde_json",
  "sha2 0.11.0",
  "sysinfo",
+ "tempfile",
  "thiserror 2.0.21",
  "tokio",
  "tokio-util",
@@ -8055,7 +8078,7 @@ dependencies = [
 
 [[package]]
 name = "tunnet-service"
-version = "0.10.101"
+version = "0.10.5"
 dependencies = [
  "anyhow",
  "libc",
@@ -8066,7 +8089,7 @@ dependencies = [
 
 [[package]]
 name = "tunnet-update"
-version = "0.10.101"
+version = "0.10.5"
 dependencies = [
  "anyhow",
  "hex",

@@ -15,6 +15,8 @@ This repository holds:
 | `tunnet` | Rust SDK to embed a mesh node in an application |
 | `tunnet-node-napi`, `packages/tunnet` | the Node.js SDK (`@tunnet/sdk` and its `tunnet` alias on npm) |
 | `tunnet-mobile` | the native library used by the mobile apps |
+| `android/` | the Android library hosting `tunnet-mobile` (VpnService, JNI, Keystore); see [android/README.md](android/README.md) |
+| `ios/` | `TunnetKit`, the Swift package hosting `tunnet-mobile` (packet tunnel provider, C ABI wrapper, Keychain), and a mesh-only example app; the VPN is not yet tested on a device, see [ios/README.md](ios/README.md) |
 | `tunnet-common`, `tunnet-client` | wire types and the Local API client |
 | `tunnet-service`, `tunnet-update` | OS service integration and self-update |
 | `tunnet-posture`, `tunnet-policy-engine`, `tunnet-policy-napi` | used by Managed mode (see below) |
@@ -39,12 +41,20 @@ Then create a network on one machine and join it from another:
 # first machine
 sudo tunnet create --name home
 sudo tunnet service start
-tunnet invite home         # prints an invite code
+sudo tunnet invite home    # prints an invite code
 
 # other machine
 sudo tunnet join <INVITE_CODE>
 sudo tunnet service start
 ```
+
+On a single-user machine, let your account run `tunnet invite`, admit peers and manage the firewall and policy without `sudo`:
+
+```bash
+sudo tunnet service install --operator "$USER"   # or: curl -fsSL https://get.tunnet.io | sh -s -- --operator "$USER"
+```
+
+This adds the account to `[local_api] admin_users` in `tunnet.toml`. Create, join, enroll and reset still need elevation.
 
 See the [Direct quick start](https://docs.tunnet.io/guide/quickstart-direct) and the [CLI reference](https://docs.tunnet.io/cli/).
 
@@ -63,4 +73,4 @@ cargo build --release -p tunnet-cli --no-default-features
 
 ## License
 
-Each crate declares its license in its `Cargo.toml`: MPL-2.0 for the runtime, agent, SDKs and mobile crates, Apache-2.0 for `tunnet-common`, `tunnet-client`, `tunnet-cli`, `tunnet-policy-engine`, `tunnet-policy-napi` and the install scripts. The license texts are in [`licenses/`](licenses/). See [LICENSE](LICENSE) and [TRADEMARKS.md](TRADEMARKS.md).
+Each crate declares its license in its `Cargo.toml`: MPL-2.0 for the runtime, agent, SDKs, mobile crates, the Android library and the iOS package, Apache-2.0 for `tunnet-common`, `tunnet-client`, `tunnet-cli`, `tunnet-policy-engine`, `tunnet-policy-napi` and the install scripts. The license texts are in [`licenses/`](licenses/). See [LICENSE](LICENSE) and [TRADEMARKS.md](TRADEMARKS.md).

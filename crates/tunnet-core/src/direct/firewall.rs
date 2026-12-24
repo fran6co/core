@@ -73,6 +73,9 @@ pub struct FirewallRule {
 pub struct FirewallConfig {
     #[serde(default = "default_true")]
     pub enabled: bool,
+    /// Action for unsolicited inbound packets from authenticated mesh peers when no rule matches.
+    #[serde(default = "default_inbound_allow")]
+    pub default_inbound: FirewallAction,
     #[serde(default)]
     pub rules: Vec<FirewallRule>,
     #[serde(default)]
@@ -83,10 +86,15 @@ fn default_true() -> bool {
     true
 }
 
+fn default_inbound_allow() -> FirewallAction {
+    FirewallAction::Allow
+}
+
 /// Empty config: engine applies built-in default policy.
 pub fn default_firewall() -> FirewallConfig {
     FirewallConfig {
         enabled: true,
+        default_inbound: FirewallAction::Allow,
         rules: vec![],
         version: 1,
     }
@@ -301,6 +309,7 @@ pub struct FirewallEngine {
 
 struct EngineInner {
     enabled: ArcSwap<bool>,
+    default_inbound: ArcSwap<FirewallAction>,
     local_rules: ArcSwap<Vec<FirewallRule>>,
     suggested_rules: ArcSwap<Vec<FirewallRule>>,
     version: AtomicU64,
@@ -322,6 +331,7 @@ impl FirewallEngine {
         let engine = Self {
             inner: Arc::new(EngineInner {
                 enabled: ArcSwap::from_pointee(cfg.enabled),
+                default_inbound: ArcSwap::from_pointee(cfg.default_inbound),
                 local_rules: ArcSwap::from_pointee(cfg.rules.clone()),
                 suggested_rules: ArcSwap::from_pointee(Vec::new()),
                 version: AtomicU64::new(cfg.version),
@@ -338,8 +348,11 @@ impl FirewallEngine {
     }
 
     fn spawn_gc(&self) {
+        let Ok(handle) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
         let inner = self.inner.clone();
-        tokio::spawn(async move {
+        handle.spawn(async move {
             let mut tick = tokio::time::interval(GC_INTERVAL);
             loop {
                 tick.tick().await;
@@ -351,6 +364,9 @@ impl FirewallEngine {
 
     pub fn reload_local(&self, cfg: &FirewallConfig) {
         self.inner.enabled.store(Arc::new(cfg.enabled));
+        self.inner
+            .default_inbound
+            .store(Arc::new(cfg.default_inbound));
         self.inner.local_rules.store(Arc::new(cfg.rules.clone()));
         self.inner.version.store(cfg.version, Ordering::Relaxed);
     }
@@ -447,7 +463,12 @@ impl FirewallEngine {
             return self.apply_action(action, direction, packet, src, dst, l4);
         }
 
-        let default = default_policy(direction, l4, peer_endpoint_hex);
+        let default = default_policy(
+            direction,
+            l4,
+            peer_endpoint_hex,
+            **self.inner.default_inbound.load(),
+        );
         self.apply_action(default, direction, packet, src, dst, l4)
     }
 
@@ -660,12 +681,13 @@ fn default_policy(
     direction: PacketDirection,
     l4: ResolvedL4,
     peer_endpoint_hex: Option<&str>,
+    default_inbound: FirewallAction,
 ) -> FirewallAction {
     match direction {
         PacketDirection::Outbound => FirewallAction::Allow,
         PacketDirection::Inbound => {
             if peer_endpoint_hex.is_some() {
-                return FirewallAction::Allow;
+                return default_inbound;
             }
             if l4.protocol == Protocol::Icmp && matches!(l4.icmp_type, Some(0) | Some(8)) {
                 FirewallAction::Allow
@@ -818,6 +840,7 @@ mod tests {
         let e = engine();
         e.reload_local(&FirewallConfig {
             enabled: true,
+            default_inbound: FirewallAction::Allow,
             version: 2,
             rules: vec![FirewallRule {
                 direction: FirewallDirection::Out,
@@ -847,6 +870,7 @@ mod tests {
         let e = engine();
         e.reload_local(&FirewallConfig {
             enabled: true,
+            default_inbound: FirewallAction::Allow,
             version: 2,
             rules: vec![FirewallRule {
                 direction: FirewallDirection::Out,
@@ -884,5 +908,65 @@ mod tests {
         assert_eq!(reply[9], 6);
         let parsed = tunnet_common::packet::parse(&reply).unwrap();
         assert!(parsed.transport.tcp_flags().unwrap().rst());
+    }
+
+    #[test]
+    fn default_inbound_deny_blocks_unsolicited_but_allows_rules_and_conntrack() {
+        let e = engine();
+        e.reload_local(&FirewallConfig {
+            enabled: true,
+            default_inbound: FirewallAction::Deny,
+            version: 2,
+            rules: vec![FirewallRule {
+                direction: FirewallDirection::In,
+                action: FirewallAction::Allow,
+                protocol: Protocol::Tcp,
+                ports: vec![PortRange { start: 22, end: 22 }],
+                peer: PeerFilter::Any,
+            }],
+        });
+
+        let unsolicited = tcp_syn(
+            Ipv4Addr::new(100, 64, 0, 2),
+            Ipv4Addr::new(100, 64, 0, 1),
+            55555,
+            8080,
+        );
+        assert!(matches!(
+            eval(&e, PacketDirection::Inbound, &unsolicited, Some("peer")),
+            EvalResult::Deny
+        ));
+
+        let allowed_ssh = tcp_syn(
+            Ipv4Addr::new(100, 64, 0, 2),
+            Ipv4Addr::new(100, 64, 0, 1),
+            55556,
+            22,
+        );
+        assert!(matches!(
+            eval(&e, PacketDirection::Inbound, &allowed_ssh, Some("peer")),
+            EvalResult::Allow
+        ));
+
+        let out = tcp_syn(
+            Ipv4Addr::new(100, 64, 0, 1),
+            Ipv4Addr::new(100, 64, 0, 2),
+            44444,
+            443,
+        );
+        assert!(matches!(
+            eval(&e, PacketDirection::Outbound, &out, Some("peer")),
+            EvalResult::Allow
+        ));
+        let reply = tcp_ack(
+            Ipv4Addr::new(100, 64, 0, 2),
+            Ipv4Addr::new(100, 64, 0, 1),
+            443,
+            44444,
+        );
+        assert!(matches!(
+            eval(&e, PacketDirection::Inbound, &reply, Some("peer")),
+            EvalResult::Allow
+        ));
     }
 }

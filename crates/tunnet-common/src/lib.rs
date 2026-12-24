@@ -8,6 +8,7 @@ pub mod persistence;
 pub mod policy;
 pub mod posture;
 pub mod recording;
+pub mod relay_config;
 pub mod send;
 pub mod signing;
 pub mod ws;
@@ -437,6 +438,105 @@ impl std::fmt::Debug for ConnectivityRelayConfig {
             )
             .field("metering", &self.metering)
             .finish()
+    }
+}
+
+/// Resolved relay policy: what an endpoint runs with, and what a Direct
+/// network publishes to its members. No `Auto` or `Managed` variants.
+///
+/// Serialized adjacently tagged: `{"mode":"n0"}`, `{"mode":"disabled"}`,
+/// `{"mode":"custom","relays":[...]}`. The serialized form carries relay
+/// auth tokens; `Debug` does not.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "mode", content = "relays", rename_all = "lowercase")]
+pub enum EffectiveRelayPolicy {
+    N0,
+    Custom(Vec<ConnectivityRelayConfig>),
+    Disabled,
+}
+
+/// Kind of [`EffectiveRelayPolicy`], without its relays.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum RelayPolicyMode {
+    N0,
+    Custom,
+    Disabled,
+}
+
+impl RelayPolicyMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::N0 => "n0",
+            Self::Custom => "custom",
+            Self::Disabled => "disabled",
+        }
+    }
+}
+
+impl std::fmt::Display for RelayPolicyMode {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl std::str::FromStr for RelayPolicyMode {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "n0" => Ok(Self::N0),
+            "custom" => Ok(Self::Custom),
+            "disabled" => Ok(Self::Disabled),
+            other => Err(format!(
+                "unknown relay mode {other:?}; want n0, custom, or disabled"
+            )),
+        }
+    }
+}
+
+impl EffectiveRelayPolicy {
+    pub fn mode(&self) -> RelayPolicyMode {
+        match self {
+            Self::N0 => RelayPolicyMode::N0,
+            Self::Custom(_) => RelayPolicyMode::Custom,
+            Self::Disabled => RelayPolicyMode::Disabled,
+        }
+    }
+
+    pub fn kind(&self) -> &'static str {
+        self.mode().as_str()
+    }
+
+    pub fn uses_n0_infrastructure(&self) -> bool {
+        matches!(self, Self::N0)
+    }
+
+    pub fn custom_relays(&self) -> &[ConnectivityRelayConfig] {
+        match self {
+            Self::Custom(relays) => relays,
+            Self::N0 | Self::Disabled => &[],
+        }
+    }
+}
+
+impl std::fmt::Debug for EffectiveRelayPolicy {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::N0 => f.write_str("N0"),
+            Self::Disabled => f.write_str("Disabled"),
+            Self::Custom(relays) => f
+                .debug_tuple("Custom")
+                .field(&relays.iter().map(public_relay_debug).collect::<Vec<_>>())
+                .finish(),
+        }
+    }
+}
+
+fn public_relay_debug(relay: &ConnectivityRelayConfig) -> String {
+    match relay.region.as_deref() {
+        Some(region) => format!("{} ({region})", relay.url),
+        None => relay.url.clone(),
     }
 }
 

@@ -88,7 +88,7 @@ async fn async_main() -> anyhow::Result<()> {
         cli::Command::Up => cmds::run_up(state_dir).await,
         cli::Command::Down => cmds::run_down(state_dir).await,
         cli::Command::Service(a) => match a {
-            cli::ServiceCommand::Install => tunnet_service::install(state_dir),
+            cli::ServiceCommand::Install(a) => cmds::run_service_install(a, state_dir),
             cli::ServiceCommand::Uninstall => tunnet_service::uninstall(),
             cli::ServiceCommand::Start => tunnet_service::start(state_dir),
             cli::ServiceCommand::Stop => tunnet_service::stop(state_dir),
@@ -136,6 +136,7 @@ async fn async_main() -> anyhow::Result<()> {
         #[cfg(feature = "managed")]
         cli::Command::Policy(a) => cmds_policy::run(a, state_dir).await,
         cli::Command::CoordinatorPolicy(a) => cmds_direct::run_policy(a, state_dir).await,
+        cli::Command::Relays(a) => cmds_direct::run_relays(a, state_dir).await,
         cli::Command::KeepAlive(a) => cmds_direct::run_keep_alive(a, state_dir).await,
         #[cfg(feature = "managed")]
         cli::Command::UpgradeToManaged(a) => cmds_managed::run_upgrade(a, state_dir).await,

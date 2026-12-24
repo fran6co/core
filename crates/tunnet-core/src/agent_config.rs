@@ -38,6 +38,35 @@ pub struct TunnetConfig {
     /// ACL tags to request for this node (ownership-checked by control plane).
     #[serde(default)]
     pub tags: TagsSection,
+    /// Local-only device posture settings.
+    #[serde(default)]
+    pub posture: PostureSection,
+    /// Local Management API access. Local-only.
+    #[serde(default)]
+    pub local_api: LocalApiSection,
+}
+
+/// Local-only posture settings. The control plane cannot change these.
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq, Eq)]
+pub struct PostureSection {
+    /// Run custom posture scripts from the local scripts directory with daemon
+    /// privileges. Off unless set here.
+    #[serde(
+        default,
+        rename = "custom-scripts",
+        skip_serializing_if = "std::ops::Not::not"
+    )]
+    pub custom_scripts: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq, Eq)]
+pub struct LocalApiSection {
+    /// Local OS accounts granted the network-admin role (invite, admit,
+    /// firewall and policy writes) without elevation. Lifecycle commands
+    /// still need root / an elevated token. Unix: username or numeric UID.
+    /// Windows: `user` or `DOMAIN\user`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub admin_users: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -102,16 +131,23 @@ fn ssh_user_eq(allowed: &str, requested: &str) -> bool {
 pub struct DirectFirewallSection {
     #[serde(default = "default_true")]
     pub enabled: bool,
+    #[serde(default = "default_firewall_inbound_action", alias = "default-inbound")]
+    pub default_inbound: FirewallAction,
     #[serde(default)]
     pub rules: Vec<TomlFirewallRule>,
     #[serde(default)]
     pub version: u64,
 }
 
+fn default_firewall_inbound_action() -> FirewallAction {
+    FirewallAction::Allow
+}
+
 impl Default for DirectFirewallSection {
     fn default() -> Self {
         Self {
             enabled: true,
+            default_inbound: FirewallAction::Allow,
             rules: vec![],
             version: 1,
         }
@@ -222,6 +258,14 @@ pub struct NetworkSection {
     /// Public custom relay URLs for Direct `auto` / `custom`. Tokens live in `state.enc`.
     #[serde(default, rename = "relay-urls", skip_serializing_if = "Vec::is_empty")]
     pub relay_urls: Vec<String>,
+    /// Run with a relay policy looser than the Direct network's, instead of
+    /// refusing to start. Status and the log report the divergence.
+    #[serde(
+        default,
+        rename = "allow-relay-divergence",
+        skip_serializing_if = "std::ops::Not::not"
+    )]
+    pub allow_relay_divergence: bool,
     /// Direct Mainline DHT address lookup. Default true when omitted.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dht: Option<bool>,
@@ -430,8 +474,26 @@ impl TunnetConfig {
         self.connect.allow.dedup();
     }
 
+    /// Add accounts to `[local_api] admin_users`, keeping the list sorted and unique.
+    pub fn add_local_api_admin_users<'a>(&mut self, users: impl IntoIterator<Item = &'a str>) {
+        let list = &mut self.local_api.admin_users;
+        list.extend(users.into_iter().map(|u| u.trim().to_string()));
+        list.sort();
+        list.dedup();
+    }
+
     pub fn validate(&self) -> Result<(), Vec<String>> {
         let mut errs = Vec::new();
+
+        for (i, user) in self.local_api.admin_users.iter().enumerate() {
+            if user.trim().is_empty() {
+                errs.push(format!("local_api.admin_users[{i}]: username is empty"));
+            } else if user.trim() != user {
+                errs.push(format!(
+                    "local_api.admin_users[{i}]: username has surrounding whitespace"
+                ));
+            }
+        }
 
         if !self.node.hostname.is_empty() {
             let h = self.node.hostname.as_str();
@@ -586,6 +648,22 @@ impl TunnetConfig {
         self.network.relay_mode != DirectRelayMode::Auto || !self.network.relay_urls.is_empty()
     }
 
+    /// Shared Direct relay input for the daemon runtime and `tunnet join`:
+    /// config, then process env, then explicit overrides (CLI flags).
+    pub fn direct_relay_input_with_overrides(
+        &self,
+        credentials: std::collections::BTreeMap<String, String>,
+        mode: Option<&str>,
+        urls: Option<&str>,
+        allow_divergence: bool,
+    ) -> Result<DirectRelayInput, crate::direct::RelayResolveError> {
+        Ok(self
+            .direct_relay_input(credentials)
+            .overlay_process_env()?
+            .overlay_mode_and_urls(mode, urls)?
+            .allow_network_divergence(allow_divergence))
+    }
+
     pub fn direct_relay_input(
         &self,
         credentials: std::collections::BTreeMap<String, String>,
@@ -594,6 +672,7 @@ impl TunnetConfig {
             mode: self.network.relay_mode,
             relay_urls: self.network.relay_urls.clone(),
             credentials,
+            allow_network_divergence: self.network.allow_relay_divergence,
         }
     }
 }
@@ -616,6 +695,7 @@ impl DirectFirewallSection {
     pub fn from_engine(fw: &FirewallConfig) -> Self {
         Self {
             enabled: fw.enabled,
+            default_inbound: fw.default_inbound,
             version: fw.version,
             rules: fw.rules.iter().map(TomlFirewallRule::from_engine).collect(),
         }
@@ -631,6 +711,7 @@ impl DirectFirewallSection {
         }
         FirewallConfig {
             enabled: self.enabled,
+            default_inbound: self.default_inbound,
             rules,
             version: self.version.max(1),
         }
@@ -872,6 +953,42 @@ mod tests {
     use super::*;
 
     #[test]
+    fn local_api_admin_users_default_empty_and_omitted() {
+        let cfg: TunnetConfig = parse_toml("[node]\nhostname = \"laptop\"\n").unwrap();
+        assert!(cfg.local_api.admin_users.is_empty());
+        let out = toml::to_string_pretty(&cfg).unwrap();
+        assert!(!out.contains("admin_users"), "{out}");
+    }
+
+    #[test]
+    fn local_api_admin_users_round_trip() {
+        let cfg: TunnetConfig =
+            parse_toml("[local_api]\nadmin_users = [\"alice\", \"bob\"]\n").unwrap();
+        assert_eq!(cfg.local_api.admin_users, ["alice", "bob"]);
+        assert!(cfg.validate().is_ok());
+        let back: TunnetConfig = parse_toml(&toml::to_string_pretty(&cfg).unwrap()).unwrap();
+        assert_eq!(back.local_api, cfg.local_api);
+    }
+
+    #[test]
+    fn local_api_admin_users_rejects_blank_and_padded_names() {
+        let mut cfg = TunnetConfig::default();
+        cfg.local_api.admin_users = vec!["".into(), " alice".into(), "bob".into()];
+        let errs = cfg.validate().unwrap_err();
+        assert_eq!(errs.len(), 2, "{errs:?}");
+        assert!(errs[0].contains("admin_users[0]"));
+        assert!(errs[1].contains("admin_users[1]"));
+    }
+
+    #[test]
+    fn add_local_api_admin_users_trims_sorts_dedups() {
+        let mut cfg = TunnetConfig::default();
+        cfg.add_local_api_admin_users(["bob", " alice "]);
+        cfg.add_local_api_admin_users(["alice"]);
+        assert_eq!(cfg.local_api.admin_users, ["alice", "bob"]);
+    }
+
+    #[test]
     fn validate_ok_minimal() {
         let cfg = TunnetConfig {
             node: NodeSection {
@@ -896,6 +1013,7 @@ mod tests {
                 DirectNetworkSection {
                     firewall: DirectFirewallSection {
                         enabled: true,
+                        default_inbound: FirewallAction::Allow,
                         version: 1,
                         rules: vec![TomlFirewallRule {
                             direction: "in".into(),
@@ -950,6 +1068,19 @@ relay-mode = "custom"
     }
 
     #[test]
+    fn parses_allow_relay_divergence() {
+        let cfg: TunnetConfig = parse_toml("[network]\nallow-relay-divergence = true\n").unwrap();
+        assert!(cfg.network.allow_relay_divergence);
+        assert!(
+            cfg.direct_relay_input(Default::default())
+                .allow_network_divergence
+        );
+        let off: TunnetConfig = parse_toml("[network]\n").unwrap();
+        assert!(!off.network.allow_relay_divergence);
+        assert!(!toml::to_string(&off).unwrap().contains("divergence"));
+    }
+
+    #[test]
     fn omitted_relay_mode_is_auto() {
         let cfg: TunnetConfig = parse_toml("[network]\nmdns = true\n").unwrap();
         assert_eq!(cfg.network.relay_mode, DirectRelayMode::Auto);
@@ -992,5 +1123,13 @@ users = ["*"]
         )
         .unwrap();
         assert!(cfg.validate().is_err());
+    }
+
+    #[test]
+    fn posture_custom_scripts_default_off() {
+        let cfg: TunnetConfig = parse_toml("").unwrap();
+        assert!(!cfg.posture.custom_scripts);
+        let cfg: TunnetConfig = parse_toml("[posture]\ncustom-scripts = true\n").unwrap();
+        assert!(cfg.posture.custom_scripts);
     }
 }

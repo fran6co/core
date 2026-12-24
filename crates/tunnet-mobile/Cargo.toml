@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license = "MPL-2.0"
-description = "Tunnet agent embedded in a mobile app process (Android VpnService)"
+description = "Tunnet agent embedded in a mobile app process (Android VpnService, iOS NEPacketTunnelProvider)"
 repository = "https://github.com/tunnetio/core"
 publish = false
 
@@ -12,9 +12,9 @@ publish = false
 # `tunnet_mobile` so the APK carries `libtunnet_mobile.so` and Kotlin loads it
 # via System.loadLibrary("tunnet_mobile").
 name = "tunnet_mobile"
-# cdylib: the .so the APK packages. rlib: so the host `cargo test` can exercise
-# the JVM-free session logic without linking against a JVM.
-crate-type = ["cdylib", "rlib"]
+# cdylib: the .so the APK packages. staticlib: the .a packaged into the iOS
+# XCFramework. rlib: so the host `cargo test` can exercise the session logic.
+crate-type = ["cdylib", "staticlib", "rlib"]
 
 [features]
 default = ["managed"]
@@ -32,6 +32,9 @@ tracing.workspace = true
 ndk-context = "0.1"
 jni = { version = "0.22", default-features = false }
 tracing-android = "0.2"
+tracing-subscriber.workspace = true
+
+[target.'cfg(target_os = "ios")'.dependencies]
 tracing-subscriber.workspace = true
 
 [dev-dependencies]

@@ -669,6 +669,7 @@ async fn decode_rejects_unsigned_genesis_in_invite() {
         expires_at: jiff::Timestamp::now() + jiff::SignedDuration::from_hours(1),
         coordinator_addr: None,
         admission: tunnet_core::direct::InviteAdmission::Immediate,
+        relay_config: None,
     };
     let code = tunnet_core::direct::encode_invite(&invite).unwrap();
     assert!(tunnet_core::direct::decode_invite(&code).is_err());
@@ -681,7 +682,7 @@ async fn decode_rejects_unsigned_genesis_in_invite() {
 #[ignore = "live n0 relay"]
 async fn n0_relay_only_connects_two_local_endpoints() {
     let alpn = b"tunnet/n0-relay-probe/1";
-    let opts = tunnet_core::direct::ConnectivityOptions::direct_default(false);
+    let opts = n0_without_mdns();
     let server = tunnet_core::direct::endpoint_builder(&opts)
         .alpns(vec![alpn.to_vec()])
         .bind()
@@ -739,7 +740,7 @@ impl ProtocolHandler for ProbeHandler {
 #[tokio::test]
 #[ignore = "live n0 relay"]
 async fn n0_relay_only_join_alpn_with_router_and_auth_hook() {
-    let opts = tunnet_core::direct::ConnectivityOptions::direct_default(false);
+    let opts = n0_without_mdns();
     let auth = tunnet_core::direct::AuthCache::new();
     let server = tunnet_core::direct::endpoint_builder(&opts)
         .alpns(vec![JOIN_ALPN.to_vec()])
@@ -777,4 +778,14 @@ async fn n0_relay_only_join_alpn_with_router_and_auth_hook() {
     .expect("connect wait")
     .unwrap_or_else(|e| panic!("connect JOIN_ALPN via router: {e:#}"));
     conn.close(0u32.into(), b"ok");
+}
+
+fn n0_without_mdns() -> tunnet_core::direct::ConnectivityOptions {
+    tunnet_core::direct::ConnectivityOptions::new(
+        tunnet_core::direct::EffectiveRelayPolicy::N0,
+        tunnet_core::direct::DiscoveryOptions {
+            enable_mdns: false,
+            ..Default::default()
+        },
+    )
 }
