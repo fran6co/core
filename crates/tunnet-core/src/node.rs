@@ -1153,6 +1153,10 @@ async fn bootstrap_one_direct_network(
 
 #[cfg(all(test, feature = "local_api"))]
 mod tests {
+    use iroh_blobs::Hash;
+    use iroh_blobs::format::collection::Collection;
+    use iroh_blobs::store::fs::FsStore;
+
     use super::*;
     use crate::local_api::test_support::{coordinated_network, offline_config};
     use crate::secret_store::{SealPolicy, load_agent, persist_agent};
@@ -1310,6 +1314,178 @@ mod tests {
         assert!(started.routes.lookup_endpoint_in(home, &member).is_some());
         assert!(started.routes.lookup_endpoint_in(other, &member).is_none());
         started.shutdown().await;
+    }
+
+    fn member_of(docs: &DocsMembership, endpoint_id: &str) -> crate::direct::MembershipEntry {
+        let plan = docs.genesis().unwrap().address_plan;
+        let taken = docs.snapshot_members();
+        let is_free = |ipv4: &_| taken.iter().all(|member| member.ipv4 != *ipv4);
+        // The coordinator holds the first.
+        let ipv4 = plan.peer_cidr.hosts().skip(1).find(is_free).unwrap();
+        crate::direct::MembershipEntry {
+            endpoint_id: endpoint_id.into(),
+            hostname: format!("member-{}", &endpoint_id[..8]),
+            ipv4,
+            tags: vec![],
+            joined_at: jiff::Timestamp::now(),
+            coordinator: false,
+            status: "active".into(),
+            ssh_host_key: None,
+        }
+    }
+
+    impl NewNode {
+        fn saved_networks(&self) -> Vec<DirectState> {
+            let policy = SealPolicy::from_env_and_flag(false);
+            let (_, saved, _) = load_agent(&self.paths, policy).unwrap();
+            saved.direct_networks().to_vec()
+        }
+
+        /// Starts on what is saved now.
+        async fn start_again(&self) -> CoreNode {
+            let opened = &mut OpenedParts::default();
+            self.start_on(self.saved_networks(), opened).await.unwrap()
+        }
+
+        /// The content that the documents refer to, while the node is stopped.
+        fn document_content(&self) -> Vec<Hash> {
+            let path = self.paths.docs_root_dir().join("docs.redb");
+            let mut store = iroh_docs::store::Store::persistent(path).unwrap();
+            let content = store.content_hashes().unwrap();
+            content.map(Result::unwrap).collect()
+        }
+
+        /// What the store of the documents holds of `content`, while the node is
+        /// stopped.
+        async fn stored(&self, content: &[Hash]) -> Vec<Hash> {
+            let store = FsStore::load(self.paths.blobs_dir()).await.unwrap();
+            let mut stored = Vec::new();
+            for hash in content {
+                if store.get_bytes(*hash).await.is_ok() {
+                    stored.push(*hash);
+                }
+            }
+            store.shutdown().await.unwrap();
+            stored
+        }
+    }
+
+    struct OldTransfers {
+        ended: Vec<Hash>,
+        pinned: Vec<Hash>,
+    }
+
+    /// Leaves in the store what v0.10.5 does.
+    async fn transfer_with_v0_10_5(paths: &StatePaths) -> OldTransfers {
+        std::fs::create_dir_all(paths.blobs_dir()).unwrap();
+        let store = FsStore::load(paths.blobs_dir()).await.unwrap();
+        let mut ended = Vec::new();
+        for size in [100, 100_000] {
+            let sent = store.add_bytes(vec![b's'; size]).await.unwrap();
+            let transfer_id = Uuid::new_v4().to_string();
+            let tags = store.tags();
+            tags.set(transfer_id, sent.hash_and_format()).await.unwrap();
+            ended.push(sent.hash);
+            let received = store.add_bytes(vec![b'r'; size]).temp_tag().await.unwrap();
+            ended.push(received.hash());
+        }
+        let photo = store.add_bytes(vec![b'p'; 100_000]).temp_tag().await;
+        let photo = photo.unwrap().hash();
+        let album = [("photo".to_string(), photo)].into_iter();
+        let album = album.collect::<Collection>().store(&store).await.unwrap();
+        let pin = format!("pin-{}", Uuid::new_v4());
+        let tags = store.tags();
+        tags.set(pin, album.hash_and_format()).await.unwrap();
+        store.shutdown().await.unwrap();
+        OldTransfers {
+            ended,
+            pinned: vec![photo, album.hash()],
+        }
+    }
+
+    #[tokio::test]
+    async fn a_start_deletes_the_transfers_of_an_earlier_version_and_nothing_else() {
+        let node = NewNode::new();
+        let started = node.start(&mut OpenedParts::default()).await.unwrap();
+        let member = AgentIdentity::generate().endpoint_id_hex();
+        for docs in started.direct.values().map(|network| &network.docs) {
+            docs.admit_peer(&member_of(docs, &member)).await.unwrap();
+        }
+        started.shutdown().await;
+        let documents = node.document_content();
+        assert!(!documents.is_empty());
+        let old = transfer_with_v0_10_5(&node.paths).await;
+
+        let started = node.start_again().await;
+
+        for docs in started.direct.values().map(|network| &network.docs) {
+            assert!(docs.is_member(&member.parse().unwrap()));
+        }
+        started.shutdown().await;
+        assert_eq!(node.stored(&documents).await, documents);
+        assert_eq!(node.stored(&old.pinned).await, old.pinned);
+        assert_eq!(node.stored(&old.ended).await, []);
+    }
+
+    #[tokio::test]
+    async fn no_start_deletes_content_of_a_document() {
+        let node = NewNode::new();
+        let mut members = Vec::new();
+        let mut started = node.start(&mut OpenedParts::default()).await.unwrap();
+        for round in 0..4 {
+            for docs in started.direct.values().map(|network| &network.docs) {
+                let member = AgentIdentity::generate().endpoint_id_hex();
+                docs.admit_peer(&member_of(docs, &member)).await.unwrap();
+                members.push((docs.network_id(), member));
+            }
+            if round == 2 {
+                // Signs everyone again, so older content is not needed any more.
+                let (network_id, removed) = members.remove(0);
+                let docs = &started.direct[&network_id].docs;
+                docs.kick_peer(&removed).await.unwrap();
+            }
+            started.shutdown().await;
+            let documents = node.document_content();
+            assert_eq!(node.stored(&documents).await, documents, "round {round}");
+
+            // One of them does not start, and must be able to later.
+            if round == 1 {
+                let failing = node.networks[1].network_id;
+                crate::direct::membership::FAILS_TO_SYNC.set(Some(failing));
+                started = node.start_again().await;
+                assert_eq!(started.direct.len(), 1);
+                started.shutdown().await;
+                crate::direct::membership::FAILS_TO_SYNC.set(None);
+                assert_eq!(node.stored(&documents).await, documents, "a failed start");
+            }
+            started = node.start_again().await;
+            for (network_id, member) in &members {
+                let docs = &started.direct[network_id].docs;
+                assert!(docs.is_member(&member.parse().unwrap()), "round {round}");
+            }
+        }
+        started.shutdown().await;
+    }
+
+    /// Its content may still be needed, for example once a backup is restored.
+    #[tokio::test]
+    async fn a_start_deletes_nothing_if_a_document_is_missing() {
+        let node = NewNode::new();
+        let started = node.start(&mut OpenedParts::default()).await.unwrap();
+        started.shutdown().await;
+        let documents = node.document_content();
+        let old = transfer_with_v0_10_5(&node.paths).await;
+        std::fs::remove_file(node.paths.docs_root_dir().join("docs.redb")).unwrap();
+
+        let mut opened = OpenedParts::default();
+        let started = node.start_on(node.saved_networks(), &mut opened).await;
+
+        match started {
+            Ok(started) => started.shutdown().await,
+            Err(_) => opened.close().await,
+        }
+        assert_eq!(node.stored(&documents).await, documents);
+        assert_eq!(node.stored(&old.ended).await, old.ended);
     }
 
     #[tokio::test]
