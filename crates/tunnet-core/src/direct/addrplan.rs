@@ -66,7 +66,7 @@ fn contains(outer: &Ipv4Net, inner: &Ipv4Net) -> bool {
     outer.contains(&inner.network()) && outer.contains(&inner.broadcast())
 }
 
-fn overlaps(a: &Ipv4Net, b: &Ipv4Net) -> bool {
+pub(crate) fn overlaps(a: &Ipv4Net, b: &Ipv4Net) -> bool {
     a.contains(&b.network())
         || a.contains(&b.broadcast())
         || b.contains(&a.network())

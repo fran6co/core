@@ -741,7 +741,7 @@ impl CoreNode {
         let mut direct_runtimes = HashMap::new();
         // Runtime networks that bootstrapped; persisted list keeps skipped ones so leave works.
         let mut persisted_networks = Vec::new();
-        let mut any_secret_update = false;
+        let mut new_documents = Vec::new();
         let mut skipped = Vec::new();
 
         for mut direct in networks.into_iter() {
@@ -763,14 +763,15 @@ impl CoreNode {
                         .cloned()
                         .expect("a relay config cell per network"),
                     relay_runtime: &direct_relay,
+                    opened: &mut opened.memberships,
                 },
                 &mut direct,
             )
             .await
             {
                 Ok(parts) => {
-                    if parts.secret_updated {
-                        any_secret_update = true;
+                    if parts.new_document {
+                        new_documents.push(direct.clone());
                     }
                     direct_runtimes.insert(
                         direct.network_id,
@@ -792,6 +793,9 @@ impl CoreNode {
                         error = ?e,
                         "skipping Direct network (leave it or re-join with a fresh invite)"
                     );
+                    // Nothing here processes its removals.
+                    auth.forget_network(direct.network_id);
+                    routes.remove_network(direct.network_id);
                     skipped.push(network_name);
                     persisted_networks.push(direct);
                 }
@@ -821,15 +825,17 @@ impl CoreNode {
         // persisted one the endpoint was built with.
         direct_relay.reapply().await;
 
-        if any_secret_update {
-            crate::secret_store::persist_agent(
-                &paths,
-                &identity,
-                PersistedState::Direct {
-                    networks: persisted_networks.clone(),
-                },
-                crate::secret_store::SealPolicy::from_env_and_flag(false),
-            )?;
+        if !new_documents.is_empty() {
+            let policy = crate::secret_store::SealPolicy::from_env_and_flag(false);
+            crate::secret_store::change_agent(&paths, policy, |saved| {
+                for started in new_documents {
+                    if let Some(network) = saved.network_mut(started.network_id) {
+                        network.doc_ticket = started.doc_ticket;
+                        network.namespace_id = started.namespace_id;
+                    }
+                }
+                Ok(())
+            })?;
         }
 
         let contact = crate::direct::contact_id_from_endpoint(&endpoint.id());
@@ -923,11 +929,16 @@ struct OpenedParts {
     endpoint: Option<Endpoint>,
     blobs: Option<iroh_blobs::store::fs::FsStore>,
     docs: Option<Docs>,
+    memberships: Vec<DocsMembership>,
 }
 
 #[cfg(feature = "direct")]
 impl OpenedParts {
     async fn close(self) {
+        // Before the document stops answering.
+        for membership in &self.memberships {
+            membership.stop();
+        }
         if let Some(docs) = self.docs {
             iroh::protocol::ProtocolHandler::shutdown(&docs).await;
         }
@@ -986,6 +997,7 @@ struct BootstrapOneArgs<'a> {
     endpoint_signing_key: &'a ed25519_dalek::SigningKey,
     relay_config: crate::direct::RelayConfigCell,
     relay_runtime: &'a Arc<crate::direct::DirectRelayRuntime>,
+    opened: &'a mut Vec<DocsMembership>,
 }
 
 #[cfg(feature = "direct")]
@@ -994,7 +1006,8 @@ struct BootstrappedNetwork {
     firewall: crate::direct::FirewallEngine,
     spoof_tracker: crate::direct::SpoofTracker,
     discovery: crate::direct::DiscoveryHandle,
-    secret_updated: bool,
+    /// Whether the ticket or the namespace of the document has yet to be saved.
+    new_document: bool,
     authority: Option<Arc<DirectAuthority>>,
 }
 
@@ -1050,6 +1063,18 @@ async fn bootstrap_one_direct_network(
         }
     }
 
+    // Before anything runs: without it, the network does not start.
+    let authority = if direct.coordinator {
+        Some(Arc::new(DirectAuthority::load(
+            args.paths,
+            direct.network_id,
+            direct.genesis.clone(),
+            direct.topic_hash.clone(),
+        )?))
+    } else {
+        None
+    };
+
     if let Some(coord) = &direct.coordinator_endpoint_id
         && coord != args.my_id_hex
     {
@@ -1086,15 +1111,18 @@ async fn bootstrap_one_direct_network(
         )
     })?;
 
-    let mut secret_updated = false;
+    args.opened.push(docs.clone());
+
+    let mut new_document = false;
     if let Some(ticket) = new_ticket {
         direct.doc_ticket = Some(ticket);
-        secret_updated = true;
+        new_document = true;
     }
     if direct.namespace_id.as_ref() != Some(&namespace) {
         direct.namespace_id = Some(namespace);
-        secret_updated = true;
+        new_document = true;
     }
+    // The membership has saved it.
     let live_record = docs.self_record();
     if live_record.grant.network_epoch > direct.self_record.grant.network_epoch
         || (live_record.grant.network_epoch == direct.self_record.grant.network_epoch
@@ -1103,7 +1131,6 @@ async fn bootstrap_one_direct_network(
         direct.network_epoch = direct.network_epoch.max(live_record.grant.network_epoch);
         direct.network_grant = Some(serde_json::to_string(&live_record.grant)?);
         direct.self_record = live_record;
-        secret_updated = true;
     }
 
     let discovery = spawn_discovery(
@@ -1113,23 +1140,190 @@ async fn bootstrap_one_direct_network(
     );
     spawn_seed_auth(args.endpoint.clone(), args.auth.clone(), &docs);
 
-    let authority = if direct.coordinator {
-        Some(Arc::new(DirectAuthority::load(
-            args.paths,
-            direct.network_id,
-            direct.genesis.clone(),
-            direct.topic_hash.clone(),
-        )?))
-    } else {
-        None
-    };
-
     Ok(BootstrappedNetwork {
         docs,
         firewall,
         spoof_tracker,
         discovery,
-        secret_updated,
+        new_document,
         authority,
     })
+}
+
+#[cfg(all(test, feature = "local_api"))]
+mod tests {
+    use super::*;
+    use crate::local_api::test_support::{coordinated_network, offline_config};
+    use crate::secret_store::{SealPolicy, load_agent, persist_agent};
+
+    /// A node that coordinates the networks `home` and `other` and never ran.
+    struct NewNode {
+        dir: tempfile::TempDir,
+        paths: StatePaths,
+        identity: AgentIdentity,
+        networks: Vec<DirectState>,
+    }
+
+    impl NewNode {
+        fn new() -> Self {
+            let dir = tempfile::tempdir().unwrap();
+            let identity = AgentIdentity::generate();
+            let home = coordinated_network(&identity, "home", &[]);
+            let other = coordinated_network(&identity, "other", std::slice::from_ref(&home));
+            let node = Self {
+                paths: StatePaths::from_dir(dir.path().join("state")),
+                dir,
+                identity,
+                networks: vec![home, other],
+            };
+            node.save(node.networks.clone());
+            node
+        }
+
+        fn save(&self, networks: Vec<DirectState>) {
+            let policy = SealPolicy {
+                allow_encrypt: false,
+            };
+            let state = PersistedState::Direct { networks };
+            persist_agent(&self.paths, &self.identity, state, policy).unwrap();
+        }
+
+        /// Starts on what [`Self::new`] saved.
+        async fn start(&self, opened: &mut OpenedParts) -> anyhow::Result<CoreNode> {
+            self.start_on(self.networks.clone(), opened).await
+        }
+
+        async fn start_on(
+            &self,
+            networks: Vec<DirectState>,
+            opened: &mut OpenedParts,
+        ) -> anyhow::Result<CoreNode> {
+            let config = offline_config(&self.dir, ProcessRights::Ordinary);
+            CoreNode::start_direct(
+                self.identity.clone(),
+                PersistedState::Direct { networks },
+                self.paths.clone(),
+                config,
+                opened,
+            )
+            .await
+        }
+    }
+
+    #[tokio::test]
+    async fn a_start_does_not_undo_what_was_saved_since_it_read_the_state() {
+        let node = NewNode::new();
+        // `other` is left, and `home` changes.
+        let mut home = node.networks[0].clone();
+        home.auto_accept_firewall = true;
+        home.self_record.sequence += 1;
+        node.save(vec![home.clone()]);
+
+        let started = node.start(&mut OpenedParts::default()).await.unwrap();
+        started.shutdown().await;
+
+        let policy = SealPolicy::from_env_and_flag(false);
+        let (_, saved, _) = load_agent(&node.paths, policy).unwrap();
+        let [saved] = saved.direct_networks() else {
+            panic!("the network that was left came back");
+        };
+        assert!(saved.auto_accept_firewall);
+        assert_eq!(saved.self_record.sequence, home.self_record.sequence);
+        assert!(saved.doc_ticket.is_some() && saved.namespace_id.is_some());
+    }
+
+    /// Whether the background tasks of a membership were told to end.
+    fn is_stopped(membership: &DocsMembership) -> bool {
+        membership.stopping().is_cancelled()
+    }
+
+    #[tokio::test]
+    async fn a_start_that_fails_stops_the_memberships_it_opened() {
+        let node = NewNode::new();
+        // The tickets of the new documents cannot be saved.
+        std::fs::remove_file(node.paths.state_file()).unwrap();
+        std::fs::create_dir_all(node.paths.state_file().join("in the way")).unwrap();
+
+        let mut opened = OpenedParts::default();
+        assert!(node.start(&mut opened).await.is_err());
+        let memberships = opened.memberships.clone();
+        opened.close().await;
+
+        assert_eq!(memberships.len(), 2);
+        assert!(memberships.iter().all(is_stopped));
+    }
+
+    #[tokio::test]
+    async fn a_network_that_does_not_start_has_no_membership_running() {
+        let node = NewNode::new();
+        let [home, other] = [0, 1].map(|index| node.networks[index].network_id);
+        let authority = node.paths.authority_file(other);
+        std::fs::create_dir_all(authority.parent().unwrap()).unwrap();
+        std::fs::write(authority, "damaged").unwrap();
+
+        let mut opened = OpenedParts::default();
+        let started = node.start(&mut opened).await.unwrap();
+
+        assert!(started.direct.contains_key(&home) && !started.direct.contains_key(&other));
+        let running = opened.memberships.iter().filter(|m| !is_stopped(m));
+        let running: Vec<_> = running.map(DocsMembership::network_id).collect();
+        assert_eq!(running, [home]);
+        started.shutdown().await;
+    }
+
+    /// Nothing would take them away if one of them was removed.
+    #[tokio::test]
+    async fn a_network_that_fails_late_leaves_nobody_with_access() {
+        let node = NewNode::new();
+        let [home, other] = [0, 1].map(|index| node.networks[index].network_id);
+        let member = AgentIdentity::generate().endpoint_id_hex();
+        let started = node.start(&mut OpenedParts::default()).await.unwrap();
+        for network_id in [home, other] {
+            let docs = started.docs_for(network_id).unwrap();
+            let plan = docs.genesis().unwrap().address_plan;
+            let entry = crate::direct::MembershipEntry {
+                endpoint_id: member.clone(),
+                hostname: "member".into(),
+                ipv4: plan.peer_cidr.hosts().nth(1).unwrap(),
+                tags: vec![],
+                joined_at: jiff::Timestamp::now(),
+                coordinator: false,
+                status: "active".into(),
+                ssh_host_key: None,
+            };
+            docs.admit_peer(&entry).await.unwrap();
+        }
+        started.shutdown().await;
+        let policy = SealPolicy::from_env_and_flag(false);
+        let (_, saved, _) = load_agent(&node.paths, policy).unwrap();
+
+        crate::direct::membership::FAILS_TO_SYNC.set(Some(other));
+        let mut opened = OpenedParts::default();
+        let networks = saved.direct_networks().to_vec();
+        let started = node.start_on(networks, &mut opened).await.unwrap();
+
+        assert!(started.direct.contains_key(&home) && !started.direct.contains_key(&other));
+        let auth = started.direct_auth.as_ref().unwrap();
+        assert_eq!(auth.networks_for(&member), [home]);
+        assert_eq!(auth.networks_for(&node.identity.endpoint_id_hex()), [home]);
+        assert!(started.routes.lookup_endpoint_in(home, &member).is_some());
+        assert!(started.routes.lookup_endpoint_in(other, &member).is_none());
+        started.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn the_coordinator_of_a_network_that_does_not_start_has_no_access() {
+        let node = NewNode::new();
+        let coordinator = AgentIdentity::generate().endpoint_id_hex();
+        let mut networks = node.networks.clone();
+        networks[1].coordinator_endpoint_id = Some(coordinator.clone());
+        networks[1].doc_ticket = Some("damaged".into());
+
+        let started = node.start_on(networks, &mut OpenedParts::default()).await;
+
+        let started = started.unwrap();
+        assert_eq!(started.direct.len(), 1);
+        assert!(!started.direct_auth.as_ref().unwrap().contains(&coordinator));
+        started.shutdown().await;
+    }
 }

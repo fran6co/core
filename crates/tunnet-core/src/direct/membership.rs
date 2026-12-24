@@ -58,7 +58,7 @@ use crate::direct::relay_docs::{
     sign_relay_config, verify_relay_config,
 };
 use crate::routing::RoutingTable;
-use crate::state::{DirectState, SAVED_STATE, StatePaths};
+use crate::state::{DirectState, StatePaths};
 
 fn peers_for_sync(
     nodes: Vec<EndpointAddr>,
@@ -255,25 +255,21 @@ fn persist_adopted_self_record(
     if !paths.state_file().exists() || !paths.secrets_file().exists() {
         return Ok(());
     }
-    let _saved_state = SAVED_STATE.lock();
     let policy = crate::secret_store::SealPolicy::from_env_and_flag(false);
-    let (identity, mut persisted, _tier) = crate::secret_store::load_agent(paths, policy)?;
-    let Some(networks) = persisted.direct_networks_mut() else {
-        return Ok(());
-    };
-    let Some(direct) = networks.iter_mut().find(|d| d.network_id == network_id) else {
-        return Ok(());
-    };
-    if !is_newer_self_record(record, &direct.self_record)
-        && direct.network_epoch >= record.grant.network_epoch
-    {
-        return Ok(());
-    }
-    direct.self_record = record.clone();
-    direct.network_epoch = direct.network_epoch.max(record.grant.network_epoch);
-    direct.network_grant = Some(serde_json::to_string(&record.grant)?);
-    crate::secret_store::persist_agent(paths, &identity, persisted, policy)?;
-    Ok(())
+    crate::secret_store::change_agent(paths, policy, |saved| {
+        let Some(direct) = saved.network_mut(network_id) else {
+            return Ok(());
+        };
+        if !is_newer_self_record(record, &direct.self_record)
+            && direct.network_epoch >= record.grant.network_epoch
+        {
+            return Ok(());
+        }
+        direct.self_record = record.clone();
+        direct.network_epoch = direct.network_epoch.max(record.grant.network_epoch);
+        direct.network_grant = Some(serde_json::to_string(&record.grant)?);
+        Ok(())
+    })
 }
 
 /// Live Direct membership document (iroh-docs) plus protocol handlers for accept.
@@ -307,11 +303,16 @@ struct AppliedMembership {
     left_out: HashMap<String, LeftOutMember>,
     /// See [`EffectiveMembership::left_behind`].
     left_behind: HashMap<String, SignedMemberRecord>,
-    /// See [`DocsMembership::filed_revocations`].
-    filed_revocations: HashSet<String>,
 }
 
 impl AppliedMembership {
+    fn remove(&mut self, endpoint_id: String) {
+        self.members.remove(&endpoint_id);
+        self.left_out.remove(&endpoint_id);
+        self.left_behind.remove(&endpoint_id);
+        self.revoked.insert(endpoint_id);
+    }
+
     /// The addresses of those admitted who are not members at the moment. A
     /// left out member holds its address once whoever kept it is gone.
     fn held_by_others(&self) -> Vec<(String, Ipv4Addr)> {
@@ -375,7 +376,6 @@ struct ReadMembership {
     members: HashMap<String, StoredMember>,
     left_out: HashMap<String, LeftOutMember>,
     left_behind: HashMap<String, SignedMemberRecord>,
-    filed_revocations: HashSet<String>,
 }
 
 struct DocsInner {
@@ -426,6 +426,13 @@ struct DocsInner {
     signing: tokio::sync::Mutex<()>,
     /// Ends every task and wait on the document at node shutdown.
     stopping: tokio_util::sync::CancellationToken,
+}
+
+#[cfg(test)]
+thread_local! {
+    /// The network that fails at the end of its start, on this thread.
+    pub(crate) static FAILS_TO_SYNC: std::cell::Cell<Option<Uuid>> =
+        const { std::cell::Cell::new(None) };
 }
 
 /// Inputs for [`DocsMembership::bootstrap`].
@@ -669,7 +676,8 @@ impl DocsMembership {
     }
 
     /// Returns the membership, the ticket if the document is new, and the
-    /// document's namespace.
+    /// document's namespace. If it fails, nothing of it is running, but the
+    /// caller has to take back the routes and the access of the members.
     pub async fn bootstrap(
         cfg: DocsBootstrap<'_>,
     ) -> anyhow::Result<(Self, Option<String>, String)> {
@@ -696,7 +704,7 @@ impl DocsMembership {
         let bg = membership.downgrade();
         let cancel = membership.inner.stopping.clone();
         let content_requests = membership.content_requests();
-        tokio::spawn(async move {
+        let background = tokio::spawn(async move {
             let mut kick_tick = tokio::time::interval(std::time::Duration::from_secs(5));
             tokio::pin!(events);
             loop {
@@ -758,11 +766,20 @@ impl DocsMembership {
 
         // Last: the connection hook refuses to sync with a peer until
         // membership is projected, and nobody asks again.
-        replica
-            .doc
-            .start_sync(replica.ticket_peers)
-            .await
-            .context("start syncing the membership document")?;
+        let syncing = replica.doc.start_sync(replica.ticket_peers).await;
+        #[cfg(test)]
+        let syncing = syncing.and_then(|()| {
+            let fails = FAILS_TO_SYNC.get() == Some(membership.network_id());
+            anyhow::ensure!(!fails, "made to fail by a test");
+            Ok(())
+        });
+        if let Err(error) = syncing {
+            // So that nothing projects this membership any more once this
+            // returns.
+            membership.stop();
+            background.await.ok();
+            return Err(error.context("start syncing the membership document"));
+        }
         Ok((membership, replica.created_ticket, replica.namespace))
     }
 
@@ -906,10 +923,7 @@ impl DocsMembership {
         entry: &MembershipEntry,
     ) -> anyhow::Result<(NetworkGrant, String, SignedMemberRecord)> {
         let filed = Query::author(self.inner.author).key_exact(revocation_key(&entry.endpoint_id));
-        let filed = self.filed_revocations(filed).await?;
-        if !filed.is_empty() {
-            self.change_membership(|applied| applied.filed_revocations.extend(filed));
-        }
+        self.apply_filed_revocations(filed).await?;
         self.join_snapshot().check_still_valid(entry)?;
         let newest = self.newest_record(&entry.endpoint_id).await?;
         let grant = self.issue_grant(
@@ -971,11 +985,7 @@ impl DocsMembership {
         JoinSnapshot {
             members: applied.members.values().map(StoredMember::entry).collect(),
             also_held,
-            revoked: applied
-                .revoked
-                .union(&applied.filed_revocations)
-                .cloned()
-                .collect(),
+            revoked: applied.revoked.clone(),
         }
     }
 
@@ -1154,6 +1164,7 @@ impl DocsMembership {
             .await?;
         }
 
+        self.apply_filed_revocations(self.own_revocations()).await?;
         let survivors: Vec<SignedMemberRecord> = {
             let applied = self.inner.applied.lock();
             applied
@@ -1184,10 +1195,7 @@ impl DocsMembership {
         self.change_membership(|applied| {
             applied.epoch = applied.epoch.max(new_epoch);
             for endpoint_id in targets {
-                applied.members.remove(&endpoint_id);
-                applied.left_out.remove(&endpoint_id);
-                applied.left_behind.remove(&endpoint_id);
-                applied.revoked.insert(endpoint_id);
+                applied.remove(endpoint_id);
             }
             for record in reissued {
                 if let Some(current) = applied.record_mut(&record.endpoint_id) {
@@ -1301,6 +1309,26 @@ impl DocsMembership {
         Ok(ids.collect())
     }
 
+    fn own_revocations(&self) -> Query {
+        Query::author(self.inner.author)
+            .key_prefix(REVOCATIONS_PREFIX)
+            .build()
+    }
+
+    /// Removes those whose [`Self::filed_revocations`] arrived since the last
+    /// rebuild. Only for the coordinator, before it signs.
+    async fn apply_filed_revocations(&self, query: impl Into<Query>) -> anyhow::Result<()> {
+        let filed = self.filed_revocations(query).await?;
+        if !filed.is_empty() {
+            self.change_membership(|applied| {
+                for endpoint_id in filed {
+                    applied.remove(endpoint_id);
+                }
+            });
+        }
+        Ok(())
+    }
+
     /// How many entries that this node filed as a revocation do not prove one.
     /// Those of other authors do not count: any member can file one.
     async fn unread_revocations(&self) -> anyhow::Result<usize> {
@@ -1310,7 +1338,7 @@ impl DocsMembership {
         self.inner
             .reader
             .visit(
-                Query::author(self.inner.author).key_prefix(REVOCATIONS_PREFIX),
+                self.own_revocations(),
                 |_| Ok(true),
                 |_, content| {
                     let read = content.and_then(|content| {
@@ -1373,6 +1401,9 @@ impl DocsMembership {
                     |key, content| derivation.add(key, content),
                 )
                 .await?;
+        }
+        if self.inner.coordinator_signing_key.is_some() {
+            derivation.add_filed_revocations(self.filed_revocations(self.own_revocations()).await?);
         }
         Ok(derivation)
     }
@@ -1455,9 +1486,6 @@ impl DocsMembership {
             )
             .await?;
 
-        let own = Query::author(self.inner.author).key_prefix(REVOCATIONS_PREFIX);
-        let filed_revocations = self.filed_revocations(own).await?;
-
         let members = records
             .into_iter()
             .map(|(endpoint_id, record)| {
@@ -1477,7 +1505,6 @@ impl DocsMembership {
             members,
             left_out,
             left_behind,
-            filed_revocations,
         })
     }
 
@@ -1492,7 +1519,6 @@ impl DocsMembership {
         applied.members = read.members;
         applied.revoked = read.revoked;
         applied.left_behind = read.left_behind;
-        applied.filed_revocations = read.filed_revocations;
         if read.epoch > 0 {
             applied.epoch = read.epoch;
         }
@@ -2577,6 +2603,23 @@ mod tests {
 
         assert_eq!(refused.reason.as_deref(), Some("revoked"));
         assert!(!coordinator.is_member(&removed));
+    }
+
+    #[tokio::test]
+    async fn a_removal_signs_nobody_whose_own_removal_has_just_arrived() {
+        let coordinator = OpenedCoordinator::new().await;
+        let docs = &coordinator.docs;
+        let alice = coordinator.admit("alice", 2).await;
+        let bob = coordinator.admit("bob", 3).await;
+        // No rebuild has seen it yet.
+        announce_revocation(docs, docs.inner.author, &bob).await;
+
+        docs.kick_peer(&alice).await.unwrap();
+
+        assert!(!coordinator.is_member(&bob));
+        assert_eq!(docs.newest_record(&bob).await.unwrap().epoch, 0);
+        docs.rebuild_from_doc().await.unwrap();
+        assert!(!coordinator.is_member(&bob));
     }
 
     #[tokio::test]

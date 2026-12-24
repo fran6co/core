@@ -7,8 +7,8 @@ use crate::direct::{
     SignedRelayConfig, load_persisted_relay_config, persist_relay_config, verifying_key_from_hex,
 };
 use crate::identity::AgentIdentity;
-use crate::secret_store::{SealPolicy, load_agent, persist_agent, persist_joined_again};
-use crate::state::{DirectState, PersistedState, SAVED_STATE, StatePaths};
+use crate::secret_store::{SealPolicy, load_agent, persist_joined_again, write_agent};
+use crate::state::{DirectState, PersistedState, SAVED_STATE, SavedStateLock, StatePaths};
 
 /// What was saved of a network before it was joined again.
 pub struct ReplacedNetwork {
@@ -76,7 +76,7 @@ pub fn replace_direct_network(
     let document = document_of(&joined)?;
     joined.namespace_id = Some(document.clone());
 
-    let _saved_state = SAVED_STATE.lock();
+    let lock = SAVED_STATE.lock();
     let SavedNetwork {
         identity,
         mut state,
@@ -107,12 +107,12 @@ pub fn replace_direct_network(
         .map_or(Ok(()), |relay_config| {
             persist_relay_config(paths, relay_config)
         })
-        .and_then(|()| persist_joined_again(paths, &identity, state, keep_seal()));
+        .and_then(|()| persist_joined_again(&lock, paths, &identity, state, keep_seal()));
     match saved {
         Ok(()) => Ok(replaced),
         Err(error) => Err(ReplaceError {
             error,
-            not_restored: replaced.restore_locked().err(),
+            not_restored: replaced.restore_locked(&lock).err(),
         }),
     }
 }
@@ -185,13 +185,12 @@ impl ReplacedNetwork {
 
     /// Saves again what was there before, if the network has not been left.
     pub fn restore(&self) -> Result<(), RestoreError> {
-        let _saved_state = SAVED_STATE.lock();
-        self.restore_locked()
+        self.restore_locked(&SAVED_STATE.lock())
     }
 
-    fn restore_locked(&self) -> Result<(), RestoreError> {
+    fn restore_locked(&self, lock: &SavedStateLock) -> Result<(), RestoreError> {
         // One may work where the other does not.
-        let state = self.restore_state();
+        let state = self.restore_state(lock);
         let relay_config = self.restore_relay_config();
         state.and(relay_config).map_err(|error| {
             let (record, secrets) = self.saved_versions();
@@ -209,7 +208,7 @@ impl ReplacedNetwork {
         })
     }
 
-    fn restore_state(&self) -> anyhow::Result<()> {
+    fn restore_state(&self, lock: &SavedStateLock) -> anyhow::Result<()> {
         let SavedNetwork {
             identity,
             mut state,
@@ -217,7 +216,7 @@ impl ReplacedNetwork {
         } = load_network(&self.paths, &self.previous)?;
         let networks = state.direct_networks_mut().context("not in Direct mode")?;
         networks[index] = self.previous.clone();
-        persist_agent(&self.paths, &identity, state, keep_seal()).map(|_| ())
+        write_agent(lock, &self.paths, &identity, state, keep_seal()).map(|_| ())
     }
 
     fn relay_config_file(&self) -> std::path::PathBuf {
@@ -265,6 +264,7 @@ mod tests {
 
     use super::*;
     use crate::direct::{generate_coordinator_keypair, sign_relay_config};
+    use crate::secret_store::persist_agent;
     use crate::state::tests::test_direct;
 
     const HOME: Uuid = Uuid::from_u128(1);

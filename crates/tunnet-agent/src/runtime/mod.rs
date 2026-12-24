@@ -306,16 +306,10 @@ mod tests {
     async fn managed_enrollment_fails_activation_with_a_clear_error() {
         let dir = tempfile::tempdir().expect("tempdir");
         let paths = StatePaths::resolve(Some(dir.path().to_str().unwrap()));
-        let secrets =
-            tunnet_core::AgentSecrets::from_identity(&tunnet_core::AgentIdentity::generate());
-        tunnet_core::secret_store::save_secrets(
-            &paths,
-            &secrets,
-            tunnet_core::SealPolicy {
-                allow_encrypt: false,
-            },
-        )
-        .expect("save secrets");
+        let policy = tunnet_core::SealPolicy {
+            allow_encrypt: false,
+        };
+        tunnet_core::secret_store::load_or_create_secrets(&paths, policy).expect("save secrets");
         std::fs::write(
             paths.state_file(),
             br#"{"mode":"managed","control_url":"http://localhost:8080","network_name":"default"}"#,

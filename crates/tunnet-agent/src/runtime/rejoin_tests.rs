@@ -712,6 +712,67 @@ async fn the_other_networks_stay_as_they_are_when_the_join_is_approved() {
     coordinator.stop().await;
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn a_network_left_while_a_first_join_waits_does_not_come_back() {
+    let coordinator = StateDir::new();
+    coordinator.create_network("home").await;
+    let coordinator = coordinator.start().await;
+    let joiner = StateDir::new();
+    joiner.create_network("left-meanwhile").await;
+    joiner.create_network("mine").await;
+    let mine = joiner.network("mine");
+    let invite = coordinator.invite("home", Invite::Reusable).await;
+    let authority = coordinator.authority("home").await;
+
+    let leave_then_approve = async {
+        eventually("the coordinator lists the join", || async {
+            !authority.pending().await.is_empty()
+        })
+        .await;
+        let policy = SealPolicy::from_env_and_flag(true);
+        leave_direct_network(&joiner.paths(), policy, Some("left-meanwhile")).unwrap();
+        authority.approve(&joiner.id()).await.unwrap();
+    };
+    let (joined, ()) = tokio::join!(joiner.join(Some("alice"), &invite), leave_then_approve);
+    joined.unwrap();
+
+    let (_, state) = joiner.load();
+    let names: Vec<_> = state
+        .direct_networks()
+        .iter()
+        .map(|network| network.network_name.as_str())
+        .collect();
+    assert_eq!(names, ["mine", "home"]);
+    assert_eq!(all_of(&joiner.network("mine")), all_of(&mine));
+    coordinator.stop().await;
+}
+
+/// Only another process can save a network while a daemon joins.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_join_that_clashes_once_approved_says_that_the_coordinator_may_list_this_node() {
+    let coordinator = StateDir::new();
+    coordinator.create_network("home").await;
+    let coordinator = coordinator.start().await;
+    let joiner = StateDir::new();
+    let invite = coordinator.invite("home", Invite::Reusable).await;
+    let authority = coordinator.authority("home").await;
+
+    let create_then_approve = async {
+        eventually("the coordinator lists the join", || async {
+            !authority.pending().await.is_empty()
+        })
+        .await;
+        joiner.create_network("home").await;
+        authority.approve(&joiner.id()).await.unwrap();
+    };
+    let (joined, ()) = tokio::join!(joiner.join(Some("alice"), &invite), create_then_approve);
+
+    let error = format!("{:#}", joined.unwrap_err());
+    assert!(error.contains("named 'home'"), "{error}");
+    assert!(error.contains("coordinator may already list"), "{error}");
+    coordinator.stop().await;
+}
+
 /// Lets in whoever has the token.
 #[cfg(unix)]
 #[derive(Debug)]

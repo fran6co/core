@@ -252,6 +252,12 @@ impl<'a> MembershipDerivation<'a> {
         Ok(())
     }
 
+    /// Counts these as revoked without a revocation to read. For the coordinator,
+    /// about the ones it filed itself: anyone else can be lied to about them.
+    pub(super) fn add_filed_revocations(&mut self, endpoint_ids: HashSet<String>) {
+        self.revoked.extend(endpoint_ids);
+    }
+
     fn add_record(&mut self, endpoint_id: &str, content: &[u8]) -> Result<(), EntryRejection> {
         let record: SignedMemberRecord = parse_content(content)?;
         if record.endpoint_id != endpoint_id {

@@ -46,9 +46,9 @@ pub use agent_config::{TunnetConfig, load_dns, load_firewall};
 pub use cloud_relay_meter::CloudRelayMeter;
 pub use effective_config::{EffectiveAgentConfigState, EffectiveConfigStore};
 pub use secret_store::{
-    AgentSecrets, NetworkSecrets, PlatformSealer, SealError, SealErrorKind, SealPolicy, SealTier,
-    check_seal, clear_platform_sealer, load_agent, load_relay_auth, persist_agent,
-    set_platform_sealer, store_relay_auth,
+    AgentSecrets, NetworkSecrets, PlatformSealer, SavedAgent, SealError, SealErrorKind, SealPolicy,
+    SealTier, change_agent, check_seal, clear_platform_sealer, load_agent, load_relay_auth,
+    persist_agent, persist_new_agent, set_platform_sealer, store_relay_auth,
 };
 
 pub use acl::{AclEngine, SelfIdentity};
