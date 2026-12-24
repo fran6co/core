@@ -4,6 +4,7 @@ use std::fs::File;
 use std::io::{Read, Write};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::process::CommandExt;
+use std::path::PathBuf;
 use std::process::{Command, Stdio};
 
 use anyhow::{Context, bail};
@@ -70,10 +71,24 @@ impl Terminal {
 
 /// This program again, which becomes the user before it does anything else.
 fn session_child() -> anyhow::Result<Command> {
-    let program = std::env::current_exe().context("resolve tunnetd for a session")?;
+    let program = this_program().context("resolve tunnetd for a session")?;
     let mut cmd = Command::new(program);
     cmd.arg(child_argv());
     Ok(cmd)
+}
+
+/// Leads to the program that is running, even after an update has put another
+/// file in its place. The path that Linux would name for it is gone then.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+fn this_program() -> std::io::Result<PathBuf> {
+    Ok("/proc/self/exe".into())
+}
+
+/// The path that this program was started from. An update leaves a program there
+/// at any time, though perhaps the new one.
+#[cfg(not(any(target_os = "linux", target_os = "android")))]
+fn this_program() -> std::io::Result<PathBuf> {
+    std::env::current_exe()
 }
 
 #[cfg(not(test))]
