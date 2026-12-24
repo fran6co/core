@@ -26,16 +26,26 @@ use super::{SshBinding, SshIntercept, SshServeDeps, SshServer, start_ssh_server}
 use crate::actors::ssh_registry::{KillSession, SshRegistryActor};
 
 /// Longer than anything below should take, so that only a hang ends it.
-const PATIENCE: Duration = Duration::from_secs(30);
-const NETWORK: Uuid = Uuid::from_u128(1);
+pub(super) const PATIENCE: Duration = Duration::from_secs(30);
+pub(super) const NETWORK: Uuid = Uuid::from_u128(1);
 /// Every system has it. Nothing runs as this user in a test.
 pub(crate) const USER: &str = "root";
 
 pub(crate) struct Mesh {
-    dir: tempfile::TempDir,
+    pub(super) dir: tempfile::TempDir,
     paths: StatePaths,
     endpoint: iroh::Endpoint,
     address: SocketAddrV4,
+}
+
+pub(super) fn member(ip: Ipv4Addr, hostname: &str) -> PeerEntry {
+    PeerEntry {
+        ip,
+        endpoint_id: iroh::SecretKey::generate().public().to_string(),
+        hostname: hostname.into(),
+        tags: vec![],
+        ssh_host_key: None,
+    }
 }
 
 impl Mesh {
@@ -56,28 +66,28 @@ impl Mesh {
         is_member: bool,
         allowed_user: &str,
     ) -> anyhow::Result<Started> {
-        let routes = RoutingTable::new();
-        let peer = PeerEntry {
-            ip: Ipv4Addr::LOCALHOST,
-            endpoint_id: iroh::SecretKey::generate().public().to_string(),
-            hostname: "peer".into(),
-            tags: vec![],
-            ssh_host_key: None,
-        };
+        let peer = member(Ipv4Addr::LOCALHOST, "peer");
         let peers = if is_member { vec![peer] } else { vec![] };
+        self.start_with(&peers, &[allowed_user], |_, _| {}).await
+    }
+
+    /// The server is one of a Direct network, unless `change` makes it another.
+    pub(super) async fn start_with(
+        &self,
+        members: &[PeerEntry],
+        users: &[&str],
+        change: impl FnOnce(&mut SshServeDeps, &mut SshBinding),
+    ) -> anyhow::Result<Started> {
+        let routes = RoutingTable::new();
         let own_id = self.endpoint.id().to_string();
-        routes.replace_network(NETWORK, &peers, &DnsConfig::default(), "home", &own_id, 1);
         let own = SelfIdentity {
             endpoint_hex: own_id,
             ip: *self.address.ip(),
             tags: vec![],
             network: "home".into(),
         };
-        let settings = watch::Sender::new(DirectSshSection {
-            enabled: true,
-            users: vec![allowed_user.into()],
-        });
-        let binding = SshBinding {
+        let settings = watch::Sender::new(ssh_settings(users));
+        let mut binding = SshBinding {
             address: self.address,
             network_id: NETWORK,
             network_name: "home".into(),
@@ -87,7 +97,7 @@ impl Mesh {
         };
         let sessions = SshRegistryActor::spawn(());
         let (reporter, reports) = mpsc::channel(64);
-        let deps = SshServeDeps {
+        let mut deps = SshServeDeps {
             acl: AclEngine::new(own, routes.clone(), PolicyBundle::default()),
             routes,
             sessions: sessions.clone(),
@@ -98,29 +108,36 @@ impl Mesh {
             hostname: "node".into(),
             network_name: "home".into(),
         };
+        change(&mut deps, &mut binding);
+        let (routes, acl) = (deps.routes.clone(), deps.acl.clone());
         let intercept = SshIntercept::new();
         let server = start_ssh_server(vec![binding], intercept, &self.paths, deps).await?;
-        Ok(Started {
+        let started = Started {
             server,
             sessions,
             reports,
-        })
+            routes,
+            acl,
+            settings,
+        };
+        started.set_members(members);
+        Ok(started)
     }
 
     /// Does nothing for a while.
-    fn pause() -> String {
+    pub(super) fn pause() -> String {
         format!("{} 0.1", program("sleep"))
     }
 
     /// A command that ignores that its terminal is gone, and does `what` again
     /// and again until this test ends.
-    fn stubborn(&self, what: &str) -> String {
+    pub(super) fn stubborn(&self, what: &str) -> String {
         let dir = self.dir.path().display();
         format!("trap '' HUP; echo $$; while [ -d '{dir}' ]; do {what}; done")
     }
 
     /// A command that ends when its terminal is gone, or else with this test.
-    fn idle(&self) -> String {
+    pub(super) fn idle(&self) -> String {
         let dir = self.dir.path().display();
         let pause = Self::pause();
         format!("echo $$; while [ -t 0 ] && [ -d '{dir}' ]; do {pause}; done")
@@ -128,11 +145,25 @@ impl Mesh {
 
     /// Also whether the server let the client in.
     pub(crate) async fn log_in(&self) -> (Handle<Client>, bool) {
-        let mut client = russh::client::connect(Arc::default(), self.address, Client)
+        self.log_in_as(USER, Ipv4Addr::LOCALHOST).await
+    }
+
+    pub(super) async fn log_in_as(&self, user: &str, from: Ipv4Addr) -> (Handle<Client>, bool) {
+        let socket = tokio::net::TcpSocket::new_v4().unwrap();
+        socket.bind(SocketAddrV4::new(from, 0).into()).unwrap();
+        let socket = socket.connect(self.address.into()).await.unwrap();
+        let mut client = russh::client::connect_stream(Arc::default(), socket, Client)
             .await
             .unwrap();
-        let answer = client.authenticate_none(USER).await.unwrap();
-        (client, matches!(answer, AuthResult::Success))
+        let answer = client.authenticate_none(user).await;
+        (client, matches!(answer, Ok(AuthResult::Success)))
+    }
+}
+
+pub(super) fn ssh_settings(users: &[&str]) -> DirectSshSection {
+    DirectSshSection {
+        enabled: true,
+        users: users.iter().map(|user| user.to_string()).collect(),
     }
 }
 
@@ -150,7 +181,7 @@ fn address_of_its_own() -> SocketAddrV4 {
 }
 
 /// A shell of the server looks in fewer places than this test.
-fn program(name: &str) -> String {
+pub(super) fn program(name: &str) -> String {
     let path = std::env::var_os("PATH").unwrap();
     let mut places = std::env::split_paths(&path).map(|dir| dir.join(name));
     let program = places.find(|program| program.exists()).unwrap();
@@ -162,11 +193,22 @@ pub(crate) struct Started {
     sessions: ActorRef<SshRegistryActor>,
     /// What the control plane learns.
     reports: mpsc::Receiver<ClientMsg>,
+    pub(super) routes: RoutingTable,
+    pub(super) acl: AclEngine,
+    pub(super) settings: watch::Sender<DirectSshSection>,
 }
 
 impl Started {
+    /// As a Direct node does with every change of its membership.
+    pub(super) fn set_members(&self, members: &[PeerEntry]) {
+        let (dns, own_id) = (DnsConfig::default(), &self.acl.self_id.load().endpoint_hex);
+        let version = self.routes.version() + 1;
+        self.routes
+            .replace_network(NETWORK, members, &dns, "home", own_id, version);
+    }
+
     /// The id of the next session that starts.
-    async fn next_session(&mut self) -> String {
+    pub(super) async fn next_session(&mut self) -> String {
         match self.next_report().await {
             ClientMsg::SshSessionStarted { session_id, .. } => session_id,
             other => panic!("no session started: {other:?}"),
@@ -174,7 +216,7 @@ impl Started {
     }
 
     /// How the session `id` ended, which has to be the next that does.
-    async fn next_end(&mut self, id: &str) -> String {
+    pub(super) async fn next_end(&mut self, id: &str) -> String {
         match self.next_report().await {
             ClientMsg::SshSessionEnded {
                 session_id, status, ..
@@ -183,7 +225,7 @@ impl Started {
         }
     }
 
-    async fn next_report(&mut self) -> ClientMsg {
+    pub(super) async fn next_report(&mut self) -> ClientMsg {
         let report = tokio::time::timeout(PATIENCE, self.reports.recv()).await;
         report.expect("nothing is reported").unwrap()
     }
@@ -221,15 +263,15 @@ async fn a_server_started_after_another_on_its_address_serves_by_its_own_rules()
 }
 
 /// A shell that this test runs through the server. It is killed with the test.
-struct Shell {
-    pid: libc::pid_t,
+pub(super) struct Shell {
+    pub(super) pid: libc::pid_t,
     /// What it printed right after its process id.
     output: String,
 }
 
 impl Shell {
     /// `command` prints its process id first.
-    async fn run(client: &Handle<Client>, command: &str) -> (Channel<Msg>, Self) {
+    pub(super) async fn run(client: &Handle<Client>, command: &str) -> (Channel<Msg>, Self) {
         let mut channel = client.channel_open_session().await.unwrap();
         channel.exec(true, command).await.unwrap();
         let mut output = Vec::new();
@@ -249,8 +291,14 @@ impl Shell {
         (channel, shell)
     }
 
+    /// A process that the server has started.
+    pub(super) fn of(pid: libc::pid_t) -> Self {
+        let output = String::new();
+        Self { pid, output }
+    }
+
     /// Also if it has ended, but nobody waited for it.
-    fn is_there(&self) -> bool {
+    pub(super) fn is_there(&self) -> bool {
         let options = libc::WEXITED | libc::WNOHANG | libc::WNOWAIT;
         // SAFETY: `info` is valid for writes, and the shell keeps its state.
         unsafe {
@@ -259,7 +307,7 @@ impl Shell {
         }
     }
 
-    async fn ends(&self) {
+    pub(super) async fn ends(&self) {
         let ended = async {
             while self.is_there() {
                 tokio::time::sleep(Duration::from_millis(20)).await;

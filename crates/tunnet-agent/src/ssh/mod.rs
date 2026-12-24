@@ -14,6 +14,8 @@ mod intercept;
 mod listener;
 #[cfg(all(test, unix))]
 pub(crate) mod listener_tests;
+#[cfg(all(test, unix))]
+mod removal_tests;
 mod server;
 mod session_child;
 mod sftp;

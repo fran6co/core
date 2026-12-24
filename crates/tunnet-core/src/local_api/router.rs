@@ -1636,6 +1636,28 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_reload_applies_the_ssh_users() {
+        let api = ApiFixture::new().await;
+        let node = &api.state.node;
+        let network = node.direct.values().next().unwrap();
+        let mut config = crate::TunnetConfig::ensure(&node.paths).unwrap();
+        let section = config.direct.entry(network.state.network_name.clone());
+        let ssh = &mut section.or_default().ssh;
+        ssh.enabled = true;
+        ssh.users = vec!["alice".into()];
+        let expected = ssh.clone();
+        config.save(&node.paths).unwrap();
+
+        let request = json_request(Method::POST, "/v1/reload", json!({}));
+        let response = api
+            .call(ApiRouter::Mesh, PeerIdentity::Elevated, request)
+            .await;
+
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(*network.ssh.borrow(), expected);
+    }
+
+    #[tokio::test]
     async fn removing_a_member_by_hostname_is_refused() {
         let api = ApiFixture::new().await;
         let network_id = api.state.node.persisted.primary_network_id().unwrap();
