@@ -11,6 +11,7 @@ use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 
 use rustix::fs::{AtFlags, CWD, Dir, FileType, Mode, OFlags, Stat, fchmod, fstat, openat, statat};
+use rustix::io::Errno;
 
 const LEFT_OPEN: [&str; 23] = [
     "blobs",
@@ -34,12 +35,17 @@ const LEFT_OPEN: [&str; 23] = [
     "state.enc.meta",
     "state.json",
     "tunnet.toml",
-    UPDATE,
+    "update",
     "upgrade_notice.json",
 ];
-/// Holds programs that keep their modes when they are installed. Closing the
-/// directory is enough, because nothing in it is secret.
-const UPDATE: &str = "update";
+/// The databases that the daemon goes on writing to, by their directory. In a
+/// closed directory others reach nothing, but whoever gave one of these a second
+/// name before would read there what is added later.
+const DATABASES: [(&str, &str); 3] = [
+    ("blobs", "blobs.db"),
+    ("docs", "docs.redb"),
+    ("recordings", "index.sqlite"),
+];
 
 /// To read, change or enter.
 const ANY: Mode = Mode::RWXG.union(Mode::RWXO);
@@ -56,84 +62,112 @@ pub(super) struct StillOpen {
     pub(super) error: io::Error,
 }
 
-/// Follows `state_dir` if it is a link, and no link in it.
+/// Follows `state_dir` if it is a link, and changes nothing behind a link in it.
 pub(super) fn close(state_dir: &Path) -> Vec<StillOpen> {
     close_for(rustix::process::geteuid().as_raw(), state_dir)
 }
 
-/// Like [`close`], for a daemon that runs as `_account`.
-fn close_for(_account: u32, state_dir: &Path) -> Vec<StillOpen> {
-    let mut closing = Closing::default();
-    if let Err(error) = closing.close_state_dir(state_dir) {
-        closing.report(state_dir, error);
+/// Like [`close`], for a daemon that runs as `account`.
+fn close_for(account: u32, state_dir: &Path) -> Vec<StillOpen> {
+    let mut still_open = Vec::new();
+    let mut note = |path: PathBuf, result: io::Result<()>| match result {
+        // It is gone, or not there yet.
+        Err(error) if error.kind() != io::ErrorKind::NotFound => {
+            still_open.push(StillOpen { path, error });
+        }
+        _ => {}
+    };
+    let flags = OFlags::DIRECTORY | OFlags::CLOEXEC;
+    let opened = openat(CWD, state_dir, flags, Mode::empty()).map_err(io::Error::from);
+    let (dir, names) = match opened.and_then(|dir| Ok((names(&dir)?, dir))) {
+        Ok((names, dir)) => (dir, names),
+        Err(error) => {
+            note(state_dir.into(), Err(error));
+            return still_open;
+        }
+    };
+    note(state_dir.into(), take(&dir, LIST_OR_ADD));
+    for name in names {
+        let result = match kind_of_name(&name) {
+            NameKind::LeftOpen => close_entry(&dir, &name, account),
+            NameKind::Copy => check_copy(&dir, &name),
+            NameKind::Other => continue,
+        };
+        note(state_dir.join(name), result);
     }
-    closing.still_open
+    still_open
 }
 
-#[derive(Default)]
-struct Closing {
-    still_open: Vec<StillOpen>,
-}
-
-impl Closing {
-    fn close_state_dir(&mut self, path: &Path) -> io::Result<()> {
-        let flags = OFlags::DIRECTORY | OFlags::CLOEXEC;
-        let dir = openat(CWD, path, flags, Mode::empty())?;
-        if let Err(error) = take(&dir, LIST_OR_ADD) {
-            self.report(path, error);
-        }
-        for name in names(&dir)? {
-            if was_left_open(&name) {
-                self.close_entry(&dir, &name, &path.join(&name));
-            }
-        }
-        Ok(())
+fn close_entry(dir: &OwnedFd, name: &OsStr, account: u32) -> io::Result<()> {
+    let stat = statat(dir, name, AtFlags::SYMLINK_NOFOLLOW)?;
+    let kind = FileType::from_raw_mode(stat.st_mode);
+    if kind == FileType::Symlink && is_open_to_others(dir, name)? {
+        return Err(io::Error::other("it is a link to something that is open"));
     }
-
-    fn close_entry(&mut self, dir: &OwnedFd, name: &OsStr, path: &Path) {
-        match self.try_close_entry(dir, name, path) {
-            Err(error) if error.kind() != io::ErrorKind::NotFound => self.report(path, error),
-            _ => {}
-        }
+    if !matches!(kind, FileType::RegularFile | FileType::Directory) {
+        return Ok(());
     }
-
-    fn try_close_entry(&mut self, dir: &OwnedFd, name: &OsStr, path: &Path) -> io::Result<()> {
-        let stat = statat(dir, name, AtFlags::SYMLINK_NOFOLLOW)?;
-        let kind = FileType::from_raw_mode(stat.st_mode);
-        // In a closed directory, others reach nothing.
-        if !matches!(kind, FileType::RegularFile | FileType::Directory)
-            || !mode(&stat).intersects(ANY)
-        {
-            return Ok(());
-        }
+    if mode(&stat).intersects(ANY) {
         let flags = OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC;
         let entry = openat(dir, name, flags, Mode::empty())?;
         // Before the directory, so that a start that was interrupted is made up
-        // for. A file can have a second name where others reach it.
-        if kind == FileType::Directory && name != UPDATE {
-            for name in names(&entry)? {
-                self.close_entry(&entry, &name, &path.join(&name));
-            }
-        }
-        take(&entry, ANY)
+        // for.
+        let database = DATABASES.iter().find(|(dir, _)| name == *dir);
+        let database = database.map_or(Ok(()), |(_, file)| close_file(&entry, file));
+        take(&entry, ANY)?;
+        database?;
     }
+    // Nothing is kept from root anyway.
+    if ![account, 0].contains(&stat.st_uid) {
+        let error = format!("it belongs to another account, with uid {}", stat.st_uid);
+        return Err(io::Error::other(error));
+    }
+    Ok(())
+}
 
-    fn report(&mut self, path: &Path, error: io::Error) {
-        let path = path.to_path_buf();
-        self.still_open.push(StillOpen { path, error });
+/// Does nothing if there is no such file, and fails if it is a link.
+fn close_file(dir: &OwnedFd, name: &str) -> io::Result<()> {
+    let flags = OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC;
+    match openat(dir, name, flags, Mode::empty()) {
+        Err(Errno::NOENT) => Ok(()),
+        file => take(file?, ANY),
     }
 }
 
-/// Also of a file that was being replaced when the daemon was killed.
-fn was_left_open(name: &OsStr) -> bool {
-    let Some(name) = name.to_str() else {
-        return false;
-    };
+/// Tunnet did not make it, so its mode is left to whoever did.
+fn check_copy(dir: &OwnedFd, name: &OsStr) -> io::Result<()> {
+    match is_open_to_others(dir, name)? {
+        true => Err(io::Error::other("it looks like a copy of the state")),
+        false => Ok(()),
+    }
+}
+
+/// Follows links.
+fn is_open_to_others(dir: &OwnedFd, name: &OsStr) -> io::Result<bool> {
+    Ok(mode(&statat(dir, name, AtFlags::empty())?).intersects(ANY))
+}
+
+enum NameKind {
+    /// Also a file that was being replaced when the daemon was killed.
+    LeftOpen,
+    /// Such as `state.json.bak`.
+    Copy,
+    Other,
+}
+
+fn kind_of_name(name: &OsStr) -> NameKind {
+    let name = name.to_string_lossy();
     let replaced = name
         .strip_prefix('.')
         .and_then(|name| name.rsplit_once('.'));
-    let name = replaced.map_or(name, |(name, _random)| name);
-    LEFT_OPEN.contains(&name)
+    let made = replaced.map_or(&*name, |(name, _random)| name);
+    if LEFT_OPEN.contains(&made) {
+        NameKind::LeftOpen
+    } else if LEFT_OPEN.iter().any(|left| name.starts_with(left)) {
+        NameKind::Copy
+    } else {
+        NameKind::Other
+    }
 }
 
 fn mode(stat: &Stat) -> Mode {
