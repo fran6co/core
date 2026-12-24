@@ -2101,7 +2101,7 @@ impl DocsMembership {
                 .paths
                 .firewall_pending_file(self.inner.network_id);
             if let Some(parent) = pending_path.parent() {
-                let _ = std::fs::create_dir_all(parent);
+                let _ = tunnet_common::persistence::create_private_dir_all(parent);
             }
             tunnet_common::persistence::atomic_write(pending_path, json)?;
         }

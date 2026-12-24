@@ -36,4 +36,5 @@ iroh-blobs = { workspace = true, optional = true }
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["full", "macros", "rt-multi-thread"] }
+tempfile = "3"
 tracing-subscriber.workspace = true

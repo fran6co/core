@@ -37,7 +37,7 @@ pub fn create_state_dir(state_dir: &Path) -> std::io::Result<()> {
     if cfg!(windows) {
         return Ok(());
     }
-    std::fs::create_dir_all(state_dir)
+    tunnet_common::persistence::create_state_dir(state_dir)
 }
 
 /// Upsert one peer's host key into an existing known_hosts file (gossip path).
@@ -97,6 +97,24 @@ mod tests {
 
         assert!(!state_dir.exists(), "made by the client: {written:?}");
         assert!(written.is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn others_cannot_list_a_state_directory_that_a_client_makes() {
+        use std::os::unix::fs::MetadataExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let state_dir = dir.path().join("lib").join("tunnet");
+        let mode = |dir: &Path| dir.metadata().unwrap().mode() & 0o777;
+        let ordinary_dir = dir.path().join("ordinary");
+        std::fs::create_dir(&ordinary_dir).unwrap();
+        let umask_allows = mode(&ordinary_dir);
+
+        create_state_dir(&state_dir).unwrap();
+
+        assert_eq!(mode(&state_dir), 0o711 & umask_allows);
+        assert_eq!(mode(state_dir.parent().unwrap()), umask_allows);
     }
 
     #[test]

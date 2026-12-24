@@ -262,7 +262,7 @@ impl SendManager {
         config: SendConfig,
         inbox_policy: InboxPolicy,
     ) -> anyhow::Result<Self> {
-        std::fs::create_dir_all(&blobs_dir)
+        tunnet_common::persistence::create_private_dir_all(&blobs_dir)
             .with_context(|| format!("mkdir blobs {}", blobs_dir.display()))?;
         let store = FsStore::load(&blobs_dir)
             .await
