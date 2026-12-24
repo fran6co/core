@@ -671,8 +671,7 @@ async fn compose_mesh(
             hostname: hostname.clone(),
             network_name: network_name.clone(),
         };
-        let bindings =
-            bindings_from_runtime(&node, is_direct, network_id, &network_name, &agent_cfg);
+        let bindings = bindings_from_runtime(&node, is_direct, network_id, &network_name);
         let ssh = if bindings.is_empty() {
             tracing::info!("embedded SSH disabled (no enabled network bindings)");
             None

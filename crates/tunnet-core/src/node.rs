@@ -72,6 +72,8 @@ pub struct DirectNetworkRuntime {
     pub presence: Option<Arc<PresenceTable>>,
     /// Coordinator-only join/invite authority.
     pub authority: Option<Arc<DirectAuthority>>,
+    /// The SSH settings in force.
+    pub ssh: tokio::sync::watch::Sender<crate::agent_config::DirectSshSection>,
 }
 
 #[derive(Clone)]
@@ -744,6 +746,7 @@ impl CoreNode {
         let mut persisted_networks = Vec::new();
         let mut new_documents = Vec::new();
         let mut skipped = Vec::new();
+        let config = crate::TunnetConfig::load(&paths).unwrap_or_default();
 
         for mut direct in networks.into_iter() {
             let network_name = direct.network_name.clone();
@@ -784,6 +787,9 @@ impl CoreNode {
                             discovery: parts.discovery,
                             presence: None,
                             authority: parts.authority,
+                            ssh: tokio::sync::watch::Sender::new(
+                                config.ssh_for_network(&network_name),
+                            ),
                         },
                     );
                     persisted_networks.push(direct);

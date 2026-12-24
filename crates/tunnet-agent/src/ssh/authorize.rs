@@ -1,8 +1,8 @@
 //! Authorize an SSH login after Tunnet has already authenticated the source.
 
-use std::collections::BTreeSet;
 use std::net::SocketAddr;
 
+use tokio::sync::watch;
 use tunnet_common::policy::{SshAction, SshEvalCtx, evaluate_ssh};
 use tunnet_core::RoutingTable;
 use tunnet_core::agent_config::DirectSshSection;
@@ -85,19 +85,10 @@ impl AuthzFailure {
 
 #[derive(Debug, Clone)]
 pub enum BindingPolicy {
-    Direct { allowed_users: BTreeSet<String> },
+    Direct {
+        settings: watch::Receiver<DirectSshSection>,
+    },
     Managed,
-}
-
-impl BindingPolicy {
-    pub fn from_direct(ssh: &DirectSshSection) -> Option<Self> {
-        if !ssh.enabled {
-            return None;
-        }
-        Some(Self::Direct {
-            allowed_users: ssh.users.iter().map(|u| u.trim().to_string()).collect(),
-        })
-    }
 }
 
 #[derive(Debug, Clone)]
@@ -142,15 +133,12 @@ pub fn authorize_direct(
     source: &MeshSource,
     dest_network: Uuid,
     requested_user: &str,
-    allowed_users: &BTreeSet<String>,
+    settings: &DirectSshSection,
 ) -> Result<AuthorizedSession, AuthzFailure> {
-    if allowed_users.is_empty() {
+    if !settings.enabled || settings.users.is_empty() {
         return Err(AuthzFailure::ServiceDisabled);
     }
-    if !allowed_users
-        .iter()
-        .any(|u| user_matches(u, requested_user))
-    {
+    if !settings.allows(requested_user) {
         return Err(AuthzFailure::UserNotAllowed {
             requested: requested_user.to_string(),
         });
@@ -240,17 +228,6 @@ fn finish(
     })
 }
 
-fn user_matches(allowed: &str, requested: &str) -> bool {
-    #[cfg(windows)]
-    {
-        allowed.eq_ignore_ascii_case(requested)
-    }
-    #[cfg(not(windows))]
-    {
-        allowed == requested
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -296,6 +273,13 @@ mod tests {
         "a".repeat(64)
     }
 
+    fn only(user: &str) -> DirectSshSection {
+        DirectSshSection {
+            enabled: true,
+            users: vec![user.into()],
+        }
+    }
+
     fn source(routes: &RoutingTable, network: Uuid, ip: Ipv4Addr) -> MeshSource {
         identify_source(SocketAddr::new(IpAddr::V4(ip), 1234), network, routes).unwrap()
     }
@@ -306,8 +290,7 @@ mod tests {
         let peer = eid();
         let routes = table(network, &[(&peer, ip)]);
         let src = source(&routes, network, ip);
-        let err = authorize_direct(&src, network, "alice", &BTreeSet::from(["alice".into()]))
-            .unwrap_err();
+        let err = authorize_direct(&src, network, "alice", &only("alice")).unwrap_err();
         assert_eq!(
             err,
             AuthzFailure::AccountMissing {
@@ -322,8 +305,7 @@ mod tests {
         let peer = eid();
         let routes = table(network, &[(&peer, ip)]);
         let src = source(&routes, network, ip);
-        let err =
-            authorize_direct(&src, network, "root", &BTreeSet::from(["alice".into()])).unwrap_err();
+        let err = authorize_direct(&src, network, "root", &only("alice")).unwrap_err();
         assert_eq!(
             err,
             AuthzFailure::UserNotAllowed {
@@ -349,7 +331,11 @@ mod tests {
         let peer = eid();
         let routes = table(network, &[(&peer, ip)]);
         let src = source(&routes, network, ip);
-        let err = authorize_direct(&src, network, "alice", &BTreeSet::new()).unwrap_err();
+        let nobody = DirectSshSection {
+            enabled: true,
+            users: vec![],
+        };
+        let err = authorize_direct(&src, network, "alice", &nobody).unwrap_err();
         assert_eq!(err, AuthzFailure::ServiceDisabled);
     }
 

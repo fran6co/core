@@ -117,11 +117,11 @@ impl SshHandler {
     fn authorize(&self, user: &str) -> Result<AuthorizedSession, AuthzFailure> {
         let source = identify_source(self.peer_addr, self.binding.network_id, &self.deps.routes)?;
         match &self.binding.policy {
-            BindingPolicy::Direct { allowed_users } => super::authorize::authorize_direct(
+            BindingPolicy::Direct { settings } => super::authorize::authorize_direct(
                 &source,
                 self.binding.network_id,
                 user,
-                allowed_users,
+                &settings.borrow(),
             ),
             BindingPolicy::Managed => {
                 let self_id = self.deps.acl.self_id.load();

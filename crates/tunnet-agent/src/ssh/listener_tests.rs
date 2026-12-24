@@ -10,10 +10,11 @@ use rstest::rstest;
 use russh::client::{AuthResult, Handle, Msg};
 use russh::{Channel, ChannelMsg, ChannelWriteHalf};
 use tokio::io::AsyncReadExt;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, watch};
 use tunnet_common::policy::PolicyBundle;
 use tunnet_common::ws::ClientMsg;
 use tunnet_common::{DnsConfig, PeerEntry};
+use tunnet_core::agent_config::DirectSshSection;
 use tunnet_core::handle_shortage::{Shortage, run_alone};
 use tunnet_core::stream::TUNNEL_STREAM_ALPN;
 use tunnet_core::{AclEngine, ConnPool, RoutingTable, SelfIdentity, StatePaths};
@@ -71,12 +72,16 @@ impl Mesh {
             tags: vec![],
             network: "home".into(),
         };
+        let settings = watch::Sender::new(DirectSshSection {
+            enabled: true,
+            users: vec![allowed_user.into()],
+        });
         let binding = SshBinding {
             address: self.address,
             network_id: NETWORK,
             network_name: "home".into(),
             policy: BindingPolicy::Direct {
-                allowed_users: [allowed_user.to_string()].into(),
+                settings: settings.subscribe(),
             },
         };
         let sessions = SshRegistryActor::spawn(());

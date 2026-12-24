@@ -29,27 +29,26 @@ use std::net::SocketAddrV4;
 
 use intercept::SSH_INTERNAL_PORT;
 use tunnet_core::CoreNode;
-use tunnet_core::agent_config::TunnetConfig;
 
 pub fn bindings_from_runtime(
     node: &CoreNode,
     is_direct: bool,
     managed_network_id: uuid::Uuid,
     managed_network_name: &str,
-    cfg: &TunnetConfig,
 ) -> Vec<SshBinding> {
     if is_direct {
         node.direct
             .iter()
             .filter_map(|(network_id, runtime)| {
-                let policy = authorize::BindingPolicy::from_direct(
-                    &cfg.ssh_for_network(&runtime.state.network_name),
-                )?;
+                let settings = runtime.ssh.subscribe();
+                if !settings.borrow().enabled {
+                    return None;
+                }
                 Some(SshBinding {
                     address: SocketAddrV4::new(runtime.state.self_record.ipv4, SSH_INTERNAL_PORT),
                     network_id: *network_id,
                     network_name: runtime.state.network_name.clone(),
-                    policy,
+                    policy: authorize::BindingPolicy::Direct { settings },
                 })
             })
             .collect()

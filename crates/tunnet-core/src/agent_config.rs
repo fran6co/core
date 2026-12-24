@@ -112,7 +112,7 @@ impl DirectSshSection {
         if !self.enabled || requested.is_empty() {
             return false;
         }
-        self.users.iter().any(|u| ssh_user_eq(u, requested))
+        self.users.iter().any(|u| ssh_user_eq(u.trim(), requested))
     }
 }
 
