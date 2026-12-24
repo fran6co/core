@@ -54,6 +54,16 @@ impl ServiceCommand {
         self.run_within(COMMAND_WAIT)
     }
 
+    /// Fails if the manager refuses the command or cannot do it.
+    pub(crate) fn run_to_end(&self) -> anyhow::Result<()> {
+        let status = std::process::Command::new(self.program)
+            .args(&self.args)
+            .status()
+            .with_context(|| format!("run `{self}`"))?;
+        anyhow::ensure!(status.success(), "`{self}` failed ({status})");
+        Ok(())
+    }
+
     fn run_within(&self, wait: Duration) -> anyhow::Result<()> {
         let mut child = std::process::Command::new(self.program)
             .args(&self.args)
@@ -93,9 +103,61 @@ pub fn restart_command(manager: ServiceManager) -> ServiceCommand {
     }
 }
 
+/// Has the manager replace the running daemon, for a person who waits for it.
+pub(crate) fn replace_daemon(
+    manager: ServiceManager,
+    run: impl Fn(&ServiceCommand) -> anyhow::Result<()>,
+) -> anyhow::Result<()> {
+    let service = format!("system/{LAUNCHD_LABEL}");
+    let plist = format!("/Library/LaunchDaemons/{LAUNCHD_LABEL}.plist");
+    let [stop, start] = match manager {
+        ServiceManager::Systemd => {
+            ["stop", "start"].map(|verb| ServiceCommand::new("systemctl", [verb, SERVICE_NAME]))
+        }
+        ServiceManager::Launchd => [
+            ServiceCommand::new("launchctl", ["bootout", &service]),
+            ServiceCommand::new("launchctl", ["bootstrap", "system", &plist]),
+        ],
+    };
+    run(&stop)?;
+    run(&start)
+}
+
 #[cfg(all(test, unix))]
 mod tests {
+    use std::cell::Cell;
+
     use super::*;
+
+    /// A shell over Tunnet's SSH is a child of the daemon, and ends with it.
+    #[test]
+    fn a_restart_does_not_need_the_shell_that_asked_for_it() {
+        for manager in [ServiceManager::Systemd, ServiceManager::Launchd] {
+            let service_runs = Cell::new(true);
+            let shell_runs = Cell::new(true);
+            let commands = Cell::new(0);
+            let run = |command: &ServiceCommand| {
+                if !shell_runs.get() {
+                    return Ok(());
+                }
+                commands.set(commands.get() + 1);
+                // Every one of them ends the daemon, or starts one that does not run.
+                shell_runs.set(false);
+                service_runs.set(match command.args[0].as_str() {
+                    "restart" | "start" | "bootstrap" => true,
+                    "kickstart" => command.args.contains(&"-k".into()),
+                    "stop" | "bootout" => false,
+                    other => panic!("{other}?"),
+                });
+                Ok(())
+            };
+
+            replace_daemon(manager, run).unwrap();
+
+            assert_eq!(commands.get(), 1);
+            assert!(service_runs.get(), "{manager:?} leaves the service stopped");
+        }
+    }
 
     #[test]
     fn a_refused_command_is_an_error() {

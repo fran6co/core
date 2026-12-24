@@ -362,8 +362,13 @@ pub fn restart(state_dir: Option<&str>) -> anyhow::Result<()> {
     }
     #[cfg(not(windows))]
     {
-        let _ = stop(state_dir);
-        start(state_dir)
+        let Some(manager) = ServiceManager::installed().filter(|_| is_root()) else {
+            return start(state_dir);
+        };
+        manager::replace_daemon(manager, ServiceCommand::run_to_end)?;
+        wait_for_local_api(std::time::Duration::from_secs(60))?;
+        println!("Service is running.");
+        Ok(())
     }
 }
 
