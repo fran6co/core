@@ -794,7 +794,7 @@ impl DocsMembership {
                 let written: Vec<u64> = own.iter().map(Entry::timestamp).collect();
                 is_restored = authority
                     .start_catching_up(&written, membership.inner.started)
-                    .await?;
+                    .await;
             }
             let mut applied = membership.inner.applied.lock();
             applied.own_entries.extend(own.iter().map(key_and_hash));

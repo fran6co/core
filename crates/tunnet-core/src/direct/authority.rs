@@ -353,11 +353,10 @@ impl DirectAuthority {
 
     /// Call before the first sync, with the times at which the coordinator's own
     /// entries were written. Returns whether they prove that it was restored.
-    pub(super) async fn start_catching_up(
-        &self,
-        written: &[u64],
-        started: Timestamp,
-    ) -> anyhow::Result<bool> {
+    ///
+    /// If that cannot be saved, it still holds until the coordinator stops, and
+    /// is saved with the next change.
+    pub(super) async fn start_catching_up(&self, written: &[u64], started: Timestamp) -> bool {
         let mut g = self.inner.lock().await;
         let since = *g.disk.catching_up.get_or_insert(CatchingUpSince {
             newest_entry: written.iter().copied().max().unwrap_or_default(),
@@ -367,8 +366,10 @@ impl DirectAuthority {
         if is_restored {
             g.disk.note_restore(started);
         }
-        persist(&g)?;
-        Ok(is_restored)
+        if let Err(error) = persist(&g) {
+            tracing::warn!(?error, network_id = %self.network_id, is_restored, "save join state");
+        }
+        is_restored
     }
 
     pub(super) async fn finish_catching_up(&self) -> anyhow::Result<()> {
