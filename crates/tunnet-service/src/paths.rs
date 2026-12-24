@@ -1,3 +1,4 @@
+use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 
 #[cfg(windows)]
@@ -98,15 +99,19 @@ pub fn resolve_daemon_exe() -> anyhow::Result<PathBuf> {
     {
         return Ok(found);
     }
-    if let Some(path) = find_on_path(name) {
-        return Ok(path);
-    }
     #[cfg(windows)]
-    {
-        let staged = Installation::system().daemon();
-        if staged.is_file() {
-            return Ok(staged);
-        }
+    let (installed, open_dir) = {
+        let installation = Installation::system();
+        (
+            Some(installation.daemon()),
+            Some(installation.old_dir.join("bin")),
+        )
+    };
+    #[cfg(not(windows))]
+    let (installed, open_dir) = (None, None::<PathBuf>);
+    let search_path = std::env::var_os("PATH").unwrap_or_default();
+    if let Some(path) = installed_or_on_path(name, installed, open_dir.as_deref(), &search_path) {
+        return Ok(path);
     }
     anyhow::bail!("could not find {name}; place it next to tunnet or on PATH")
 }
@@ -208,22 +213,24 @@ fn same_artifact(a: &Path, b: &Path) -> bool {
     }
 }
 
-fn find_on_path(name: &str) -> Option<PathBuf> {
-    let path_var = std::env::var_os("PATH")?;
-    for dir in std::env::split_paths(&path_var) {
-        let candidate = dir.join(name);
-        if candidate.is_file() {
-            return Some(candidate);
-        }
-    }
-    None
+/// The daemon for a client that has none next to it, such as the desktop app.
+fn installed_or_on_path(
+    name: &str,
+    installed: Option<PathBuf>,
+    _open_dir: Option<&Path>,
+    search_path: &OsStr,
+) -> Option<PathBuf> {
+    std::env::split_paths(search_path)
+        .map(|dir| dir.join(name))
+        .chain(installed)
+        .find(|candidate| candidate.is_file())
 }
 
 #[cfg(test)]
 mod tests {
     use std::path::PathBuf;
 
-    use super::{newest_workspace_daemon, system_state_dir, wipe_state_dir};
+    use super::{installed_or_on_path, newest_workspace_daemon, system_state_dir, wipe_state_dir};
 
     fn test_root() -> PathBuf {
         std::env::temp_dir().join(format!(
@@ -286,6 +293,27 @@ mod tests {
         std::fs::remove_dir_all(&root).unwrap();
         assert_eq!(without_a_daemon, None);
         assert_eq!(with_a_daemon, Some(installed));
+    }
+
+    /// Every account can add directories to its own search path, and the machine's
+    /// can still name the open directory of an earlier version.
+    #[test]
+    fn the_installed_daemon_comes_before_the_search_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let name = daemon_name_for_tests();
+        let [installed, old, other] = ["installed", "old", "other"].map(|bin| {
+            let bin = dir.path().join(bin);
+            std::fs::create_dir(&bin).unwrap();
+            std::fs::write(bin.join(name), "daemon").unwrap();
+            bin
+        });
+        let installed = installed.join(name);
+        let search_path = std::env::join_paths([&old, &other]).unwrap();
+        let find = || installed_or_on_path(name, Some(installed.clone()), Some(&old), &search_path);
+
+        assert_eq!(find(), Some(installed.clone()));
+        std::fs::remove_file(&installed).unwrap();
+        assert_eq!(find(), Some(other.join(name)));
     }
 
     #[test]

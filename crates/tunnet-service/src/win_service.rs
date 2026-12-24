@@ -141,13 +141,17 @@ fn set_state_dir_variable(state_dir: &Path) {
 }
 
 fn install(exe: &Path, state_dir: &Path) -> anyhow::Result<()> {
+    ensure_elevated()?;
+    set_state_dir_variable(state_dir);
+    register(SERVICE_NAME, exe)
+}
+
+/// Registers the service `name`, or changes what it runs.
+fn register(name: &str, exe: &Path) -> anyhow::Result<()> {
     let manager =
         open_scm_admin(ServiceManagerAccess::CONNECT | ServiceManagerAccess::CREATE_SERVICE)?;
-
-    set_state_dir_variable(state_dir);
-
     let service_info = ServiceInfo {
-        name: OsString::from(SERVICE_NAME),
+        name: OsString::from(name),
         display_name: OsString::from(SERVICE_DISPLAY_NAME),
         service_type: SERVICE_TYPE,
         start_type: ServiceStartType::AutoStart,
@@ -159,10 +163,7 @@ fn install(exe: &Path, state_dir: &Path) -> anyhow::Result<()> {
         account_password: None,
     };
 
-    match manager.open_service(
-        SERVICE_NAME,
-        ServiceAccess::CHANGE_CONFIG | ServiceAccess::START,
-    ) {
+    match manager.open_service(name, ServiceAccess::CHANGE_CONFIG | ServiceAccess::START) {
         Ok(service) => {
             service
                 .change_config(&service_info)
@@ -181,7 +182,7 @@ fn install(exe: &Path, state_dir: &Path) -> anyhow::Result<()> {
     }
 
     let _ = std::process::Command::new(system_program("sc.exe"))
-        .args(["failure", SERVICE_NAME, "reset= 0", "actions= restart/2000"])
+        .args(["failure", name, "reset= 0", "actions= restart/2000"])
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
         .status();
@@ -610,4 +611,32 @@ fn take_elevation_output_path(args: &mut Vec<String>) -> Option<String> {
         i += 1;
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use windows_service::service::ServiceActionType;
+
+    use super::*;
+
+    #[test]
+    fn windows_starts_the_service_again_if_it_ends() {
+        if !crate::is_admin() {
+            assert!(std::env::var_os("CI").is_none(), "run this elevated");
+            return;
+        }
+        let name = format!("tunnet-test-{}", std::process::id());
+        // Changes it the second time.
+        let registered = [(); 2].map(|()| register(&name, &system_program("hostname.exe")));
+        let manager = ServiceManager::local_computer(None::<&str>, ServiceManagerAccess::CONNECT);
+        let access = ServiceAccess::QUERY_CONFIG | ServiceAccess::DELETE;
+        let service = manager.unwrap().open_service(&name, access).unwrap();
+        let actions = service.get_failure_actions();
+        service.delete().unwrap();
+
+        assert!(registered.iter().all(Result::is_ok), "{registered:?}");
+        let actions = actions.unwrap().actions.unwrap_or_default();
+        let kinds: Vec<_> = actions.iter().map(|action| action.action_type).collect();
+        assert_eq!(kinds, [ServiceActionType::Restart]);
+    }
 }

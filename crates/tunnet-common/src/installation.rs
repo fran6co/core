@@ -1477,20 +1477,113 @@ mod tests {
         assert!(!machine.installation.state_dir().join(LEFT_BEHIND).exists());
     }
 
-    /// The new version was only put on the search path. Its first installation
-    /// takes over the networks.
+    /// Nothing may be installed from there: others can have changed it.
     #[test]
-    fn a_copy_next_to_networks_of_an_earlier_version_does_not_serve() {
+    fn a_copy_of_a_program_that_is_not_installed_does_not_serve() {
         let Some(machine) = Machine::new() else {
             return;
         };
         let copy = machine.installation.old_dir.join(OLD_PROGRAM);
-        assert_refused(&machine, &copy);
-        put(&machine.installation.programs(), DAEMON, "new");
-        assert_refused(&machine, &copy);
 
-        machine.update_and_finish().unwrap();
+        assert_refused(&machine, &copy);
+    }
+
+    /// A machine with this version, no networks, and an empty old directory that is
+    /// open to others.
+    pub(super) fn new_machine_without_networks() -> Option<Machine> {
+        let machine = Machine::new()?;
+        let old_dir = &machine.installation.old_dir;
+        std::fs::remove_dir_all(old_dir).unwrap();
+        std::fs::create_dir(old_dir).unwrap();
+        machine.program.replace(None);
+        machine.update().unwrap();
+        Some(machine)
+    }
+
+    /// The app registers a program in the old directory although no earlier version
+    /// was there. So that does not say whose the state is.
+    #[test]
+    fn state_next_to_a_copied_program_waits_for_the_person() {
+        let Some(machine) = new_machine_without_networks() else {
+            return;
+        };
+        for name in STATE {
+            put(&machine.installation.old_dir, name, name);
+        }
+        let copy = restart_with_desktop_app(&machine);
+
+        // An installation or a restart with this version's client.
+        machine.update().unwrap();
+        let state_dir = machine.installation.state_dir();
+        assert_eq!(files_in(&state_dir), Files::new());
+
+        restart_with_desktop_app(&machine);
+        assert!(starts_again(&machine, &copy).unwrap());
+        assert!(machine.has_new_version());
+        machine.installation.finish(&machine).unwrap();
+        assert_eq!(files_in(&state_dir), Files::new());
+
+        let advice = machine.installation.state_not_taken_over(&machine);
+        assert!(advice.unwrap().contains("--take-over"));
+        take_over(&machine).unwrap();
         machine.assert_state("state.json");
+    }
+
+    /// Up to 30 seconds after an update, it can still be taken back.
+    #[test]
+    fn a_service_that_the_app_moved_back_during_an_update_is_put_right() {
+        let Some(machine) = Machine::new() else {
+            return;
+        };
+        machine.update().unwrap();
+        let state = "written by the new version";
+        put(&machine.installation.state_dir(), "state.json", state);
+        let copy = restart_with_desktop_app(&machine);
+
+        assert!(starts_again(&machine, &copy).unwrap());
+        machine.start().unwrap();
+        machine.installation.finish(&machine).unwrap();
+
+        machine.assert_finished();
+        machine.assert_state(state);
+    }
+
+    #[test]
+    fn a_service_is_put_right_also_if_the_cleanup_cannot_be_prepared() {
+        let Some(machine) = Machine::new() else {
+            return;
+        };
+        machine.update_and_finish().unwrap();
+        let copy = restart_with_desktop_app(&machine);
+        let installation = &machine.installation;
+        std::fs::remove_dir_all(installation.state_dir()).unwrap();
+        std::fs::write(installation.state_dir(), "no directory").unwrap();
+
+        let corrected = installation.correct_service(&machine, &installation.state_dir(), &copy);
+
+        assert!(corrected.unwrap() && machine.has_new_version());
+    }
+
+    /// Whoever makes it owns it, and could replace what an old app copies there.
+    #[test]
+    fn nobody_else_can_make_the_old_directory() {
+        let Some(machine) = Machine::new() else {
+            return;
+        };
+        let old_dir = &machine.installation.old_dir;
+        std::fs::remove_dir_all(old_dir).unwrap();
+        machine.program.replace(None);
+
+        machine.update().unwrap();
+        require_closed_already(old_dir);
+        std::fs::remove_dir_all(old_dir).unwrap();
+        machine.installation.finish(&machine).unwrap();
+        require_closed_already(old_dir);
+    }
+
+    fn require_closed_already(dir: &Path) {
+        assert!(dir.exists(), "every account can make it");
+        require_closed(dir).unwrap();
     }
 
     /// Somebody registered it on purpose, such as a developer.

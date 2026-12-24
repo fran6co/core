@@ -83,13 +83,20 @@ fn a_restart_by_the_old_desktop_app_keeps_this_version_on_a_disposable_machine()
     assert_eq!(machine.left(), ["inbox"]);
 }
 
-/// The old directory is open to all accounts if the app has made it again.
+/// The old directory is open to all accounts if the app made it before this version
+/// was installed.
 #[test]
 #[ignore = "replaces the Tunnet of this machine"]
 fn nothing_planted_is_used_after_a_restart_by_the_app_on_a_disposable_machine() {
     let user = OrdinaryAccount::create().unwrap();
     let machine = EarlierRelease::replaced();
     let Installation { old_dir, .. } = &machine.installation;
+    let reset = std::process::Command::new("icacls")
+        .arg(old_dir)
+        .arg("/reset")
+        .output()
+        .unwrap();
+    assert!(reset.status.success(), "{reset:?}");
     std::fs::create_dir(old_dir.join("bin")).unwrap();
     user.act(|| {
         // A program that loads one of these does not start.

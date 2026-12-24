@@ -161,7 +161,10 @@ mod tests {
     use std::os::windows::process::CommandExt;
     use std::process::Command;
 
-    use super::super::tests::{Machine, RECEIVED, STATE, note_about, put};
+    use super::super::tests::{
+        Machine, RECEIVED, STATE, new_machine_without_networks, note_about, put,
+        restart_with_desktop_app, starts_again,
+    };
     use super::super::{Installation, NotUsed, require_closed, shown};
     use super::*;
     use crate::state_dir::Distrust;
@@ -473,5 +476,52 @@ mod tests {
                 .join("tunnet.toml")
                 .exists()
         );
+    }
+
+    /// Lets an account add `state.json` and `tunnet.toml` with `plant` next to the
+    /// program that the desktop app copied, on a machine without networks. Returns
+    /// what this version says about them.
+    fn advice_after_planting(plant: impl Fn(&OrdinaryAccount, &Path, &str)) -> Option<String> {
+        let (user, machine) = (
+            OrdinaryAccount::create()?,
+            new_machine_without_networks().unwrap(),
+        );
+        let old_dir = &machine.installation.old_dir;
+        for name in ["state.json", "tunnet.toml"] {
+            plant(&user, old_dir, name);
+        }
+        let copy = restart_with_desktop_app(&machine);
+
+        machine.update().unwrap();
+        restart_with_desktop_app(&machine);
+        let corrected = starts_again(&machine, &copy);
+
+        assert!(corrected.unwrap() && machine.has_new_version());
+        machine.installation.finish(&machine).unwrap();
+        for name in ["state.json", "tunnet.toml"] {
+            let copied = machine.installation.state_dir().join(name);
+            assert!(!copied.exists(), "{name} was copied");
+        }
+        let advice = machine.installation.state_not_taken_over(&machine);
+        Some(advice.unwrap_or_default())
+    }
+
+    #[test]
+    fn a_planted_file_does_not_keep_the_service_from_being_put_right() {
+        let advice = advice_after_planting(|user, old_dir, name| {
+            user.act(|| put(old_dir, name, "planted"));
+        });
+
+        assert!(advice.is_none_or(|advice| advice.is_empty()));
+    }
+
+    #[test]
+    fn a_forged_file_next_to_a_copied_program_waits_for_the_person() {
+        let advice = advice_after_planting(|user, old_dir, name| {
+            let elsewhere = old_dir.with_file_name(format!("elsewhere-{name}"));
+            Forged::file(user, &elsewhere, &old_dir.join(name), CLOSED);
+        });
+
+        assert!(advice.is_none_or(|advice| advice.contains("--take-over")));
     }
 }
