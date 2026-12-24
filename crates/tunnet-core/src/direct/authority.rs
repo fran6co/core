@@ -412,6 +412,13 @@ impl DirectAuthority {
         Ok(())
     }
 
+    /// The endpoint id of whoever waits under `key`, their id or hostname.
+    #[cfg(feature = "local_api")]
+    pub(crate) async fn pending_id(&self, key: &str) -> anyhow::Result<String> {
+        let pending = &self.inner.lock().await.disk.pending;
+        Ok(pending[pending_index(pending, key)?].endpoint_id.clone())
+    }
+
     pub async fn approve(&self, endpoint_id: &str) -> anyhow::Result<PendingJoin> {
         let mut g = self.inner.lock().await;
         let idx = pending_index(&g.disk.pending, endpoint_id)?;
@@ -532,6 +539,11 @@ fn decide_locked(
         return Err("invite_expired");
     }
     if snapshot.revoked.contains(endpoint_id) {
+        let pending = inner.disk.pending.len();
+        inner.disk.pending.retain(|p| p.endpoint_id != endpoint_id);
+        if inner.disk.pending.len() < pending {
+            persist(inner).map_err(|_| "persist_failed")?;
+        }
         return Err("revoked");
     }
     if inner
