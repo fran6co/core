@@ -317,6 +317,8 @@ async fn tagged_content(store: &Store) -> anyhow::Result<Tagged> {
 
 #[cfg(test)]
 mod tests {
+    use std::path::PathBuf;
+
     use iroh_blobs::store::fs::options::InlineOptions;
 
     use super::*;
@@ -509,26 +511,68 @@ mod tests {
         .expect("the database is free");
     }
 
-    #[tokio::test]
-    async fn nothing_is_deleted_if_the_list_of_a_directory_cannot_be_read() {
-        let dir = tempfile::tempdir().unwrap();
-        let collected = open(dir.path()).await;
-        let store = collected.store().clone();
-        let file = store.add_bytes("a file").temp_tag().await.unwrap().hash();
-        // Too long to be kept in the database.
-        let list: HashSeq = std::iter::repeat_n(file, 1000).collect();
-        let list = store.add_bytes(list).temp_tag().await.unwrap().hash();
-        let directory = iroh_blobs::HashAndFormat::hash_seq(list);
-        store.tags().set("pin-1", directory).await.unwrap();
-        collected.close().await;
-        drop((collected, store));
-        let data = dir.path().join(format!("data/{}.data", list.to_hex()));
-        std::fs::remove_file(data).unwrap();
+    /// A store with a pinned directory of one file, and the file with its list.
+    struct Pinned {
+        dir: tempfile::TempDir,
+        file: Hash,
+        list: Hash,
+        list_path: PathBuf,
+    }
 
-        let collected = open(dir.path()).await;
+    impl Pinned {
+        async fn new() -> Self {
+            let dir = tempfile::tempdir().unwrap();
+            let collected = open(dir.path()).await;
+            let store = collected.store().clone();
+            let file = store.add_bytes("a file").temp_tag().await.unwrap().hash();
+            // Too long to be kept in the database.
+            let list: HashSeq = std::iter::repeat_n(file, 1000).collect();
+            let list = store.add_bytes(list).temp_tag().await.unwrap().hash();
+            let directory = iroh_blobs::HashAndFormat::hash_seq(list);
+            store.tags().set("pin-1", directory).await.unwrap();
+            collected.close().await;
+            let list_path = dir.path().join(format!("data/{}.data", list.to_hex()));
+            Self {
+                dir,
+                file,
+                list,
+                list_path,
+            }
+        }
+    }
+
+    /// Without its list, nobody can use what is left of the directory.
+    #[rstest::rstest]
+    #[tokio::test]
+    async fn a_damaged_list_does_not_stop_deletions(#[values(false, true)] is_missing: bool) {
+        let pinned = Pinned::new().await;
+        if is_missing {
+            std::fs::remove_file(&pinned.list_path).unwrap();
+        } else {
+            let list = std::fs::File::options().write(true).open(&pinned.list_path);
+            list.unwrap().set_len(100).unwrap();
+        }
+        let collected = open(pinned.dir.path()).await;
+        let store = collected.store();
+        drop(store.add_bytes("unneeded").temp_tag().await.unwrap());
+
+        let deleted = collected.delete_unneeded(HashSet::new(), None).await;
+
+        assert_eq!(deleted.unwrap(), None);
+        assert_eq!(store.list().hashes().await.unwrap(), [pinned.list]);
+    }
+
+    /// The list may be in order, and the process only short of file handles.
+    #[tokio::test]
+    async fn nothing_is_deleted_if_a_list_cannot_be_read_for_another_reason() {
+        let pinned = Pinned::new().await;
+        std::fs::remove_file(&pinned.list_path).unwrap();
+        std::fs::create_dir(&pinned.list_path).unwrap();
+
+        let collected = open(pinned.dir.path()).await;
 
         let deleted = collected.delete_unneeded(HashSet::new(), None).await;
         deleted.unwrap_err();
-        assert!(collected.store().has(file).await.unwrap());
+        assert!(collected.store().has(pinned.file).await.unwrap());
     }
 }
