@@ -58,7 +58,8 @@ pub use tasks::TransferTasks;
 use upload::StagedUpload;
 pub use upload::{UploadArea, UploadError};
 
-const SENDER_TTL: Duration = Duration::from_secs(60 * 60);
+/// How long the content of a transfer may stay after its end.
+const RETENTION: Duration = Duration::from_secs(60 * 60);
 const PROGRESS_THROTTLE: Duration = Duration::from_secs(1);
 const WRITE_BUFFER_BYTES: usize = 1024 * 1024;
 /// How long a sender may take to accept the blob connection, and then to send
@@ -196,6 +197,8 @@ struct SendInner {
     inbox_policy: InboxPolicy,
     /// [`DOWNLOAD_STALL_LIMIT`], except in tests.
     download_stall_limit: Mutex<Duration>,
+    /// [`RETENTION`], except in tests.
+    retention: Mutex<Duration>,
     blobs_dir: PathBuf,
     /// The disk of `blobs_dir`, which uploads are kept on as well.
     disk: Arc<DiskLedger>,
@@ -316,6 +319,7 @@ impl SendManager {
                 config: Mutex::new(config),
                 inbox_policy,
                 download_stall_limit: Mutex::new(DOWNLOAD_STALL_LIMIT),
+                retention: Mutex::new(RETENTION),
                 blobs_dir,
                 disk: Arc::default(),
                 inbox_disk: Arc::default(),
@@ -751,10 +755,8 @@ impl SendManager {
                         duration_ms: None,
                     };
                     self.complete(&transfer_id, done.inbox_path, report);
-                    self.inner
-                        .retained_tags
-                        .lock()
-                        .push((tag_name, Instant::now() + SENDER_TTL));
+                    let until = Instant::now() + *self.inner.retention.lock();
+                    self.inner.retained_tags.lock().push((tag_name, until));
                     self.emit_local(LocalEvent::TransferCompleted { id: transfer_id });
                 } else {
                     let error = done.error.unwrap_or_else(|| "failed".into());

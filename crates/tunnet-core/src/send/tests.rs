@@ -20,6 +20,7 @@ mod names;
 mod refusals;
 mod removals;
 mod reports;
+mod space;
 #[cfg(all(unix, feature = "local_api"))]
 mod upload;
 
