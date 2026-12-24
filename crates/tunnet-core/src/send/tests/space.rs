@@ -370,3 +370,30 @@ async fn content_that_a_document_needs_too_stays() {
         .await;
     download.unwrap();
 }
+
+/// A member can file anything as content of a document, but not the files of
+/// someone else's directory.
+#[tokio::test]
+async fn a_directory_arrives_although_a_document_has_its_list() {
+    let (sender, receiver) = Node::spawn_pair().await;
+    let documents = tempfile::tempdir().unwrap();
+    let documents = FsStore::load(documents.path()).await.unwrap();
+    sender.mgr.serve_documents((*documents).clone());
+    receiver.ask_before_receiving();
+    let source = sender.tmp.path().join("album");
+    std::fs::create_dir(&source).unwrap();
+    std::fs::write(source.join("1.jpg"), "one").unwrap();
+    let sent = sender.mgr.send_file(&source, "receiver", None).await;
+    let sent = &sent.unwrap()[0];
+    receiver.wait_for_question(&sent.transfer_id).await;
+    let list = content_of(sent).hash;
+    let list = sender.mgr.inner.store.get_bytes(list).await.unwrap();
+    documents.add_bytes(list).await.unwrap();
+
+    let accepted = receiver.mgr.accept_pending(&sent.transfer_id).await;
+
+    let received = accepted.unwrap();
+    assert_eq!(received.status, TransferStatus::Completed, "{received:?}");
+    let expected = [directory("inbox/album"), file("inbox/album/1.jpg", "one")];
+    assert_eq!(receiver.received(), expected);
+}
