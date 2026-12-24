@@ -393,6 +393,26 @@ mod tests {
         assert_eq!(left, [false, true, true]);
     }
 
+    /// The run looks at what is in use once more, so a plan can be out of date.
+    #[tokio::test]
+    async fn an_old_file_that_a_new_directory_needs_after_the_plan_is_kept() {
+        let dir = tempfile::tempdir().unwrap();
+        let collected = open(dir.path()).await;
+        let store = collected.store().clone();
+        let file = store.add_bytes("a file").temp_tag().await.unwrap().hash();
+        let list: HashSeq = [file].into_iter().collect();
+
+        let plan = collected.plan(HashSet::new(), None).await.unwrap().unwrap();
+        let list = store.add_bytes(list).temp_tag().await.unwrap();
+        let directory = iroh_blobs::HashAndFormat::hash_seq(list.hash());
+        let _in_use = store.tags().temp_tag(directory).await.unwrap();
+        drop(list);
+        collected.run(plan).await.unwrap();
+
+        assert!(store.has(file).await.unwrap());
+        assert!(store.has(directory.hash).await.unwrap());
+    }
+
     /// The library looks at each hash once, and does not follow the list if it
     /// comes across the file first. That is up to chance, so this tries often.
     #[tokio::test]
