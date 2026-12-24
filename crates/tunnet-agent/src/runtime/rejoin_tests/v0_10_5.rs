@@ -115,3 +115,61 @@ fn a_managed_node_keeps_its_enrollment() {
     assert_eq!(dir.login(), "access token of the managed node");
     TunnetConfig::load(&dir.paths()).unwrap();
 }
+
+/// An update is taken back if it does not load its network in 30 seconds. The time
+/// limit of this request is half of that.
+#[cfg(all(unix, feature = "managed"))]
+#[test]
+fn a_start_does_not_wait_for_its_tags() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::sync::Notify;
+
+    let test = "runtime::rejoin_tests::v0_10_5::a_start_does_not_wait_for_its_tags";
+    tunnet_core::handle_shortage::run_alone(test, async {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        // SAFETY: this process runs only this test, on this thread.
+        unsafe { std::env::set_var("TUNNET_ALLOW_PRIVATE_CONTROL_ENDPOINTS", "1") };
+        let dir = StateDir::from_v0_10_5("managed");
+        dir.stay_offline();
+        let paths = dir.paths();
+        let mut config = TunnetConfig::load(&paths).unwrap();
+        config.tags.self_tags = vec!["server".into()];
+        config.save(&paths).unwrap();
+        let here = format!("http://{}", listener.local_addr().unwrap());
+        let state = std::fs::read_to_string(paths.state_file()).unwrap();
+        let state = state.replace("https://control.example.com", &here);
+        std::fs::write(paths.state_file(), state).unwrap();
+
+        let asked = Arc::new(Notify::new());
+        let gave_up = Arc::new(Notify::new());
+        let (is_asked, has_given_up) = (asked.clone(), gave_up.clone());
+        // Refuses everything at once, except for the tags, to which it says nothing.
+        let _control_plane = AbortOnDropHandle::new(tokio::spawn(async move {
+            let mut requests = JoinSet::new();
+            loop {
+                let (mut request, _) = listener.accept().await.unwrap();
+                let (asked, gave_up) = (is_asked.clone(), has_given_up.clone());
+                requests.spawn(async move {
+                    let mut head = [0; 1024];
+                    let length = request.read(&mut head).await.unwrap_or(0);
+                    if !String::from_utf8_lossy(&head[..length]).contains("/v1/device/tags") {
+                        let answer = "HTTP/1.1 503 Service Unavailable\r\n\
+                                      content-length: 0\r\nconnection: close\r\n\r\n";
+                        let _ = request.write_all(answer.as_bytes()).await;
+                        return;
+                    }
+                    asked.notify_one();
+                    while request.read(&mut head).await.is_ok_and(|length| length > 0) {}
+                    gave_up.notify_one();
+                });
+            }
+        }));
+
+        let node = tokio::select! {
+            node = dir.start() => node,
+            () = gave_up.notified() => panic!("the start waited for the answer about its tags"),
+        };
+        asked.notified().await;
+        node.stop().await;
+    });
+}
