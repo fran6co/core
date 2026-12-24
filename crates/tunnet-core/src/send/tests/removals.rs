@@ -21,13 +21,22 @@ impl Trickle {
 
     /// Like [`Self::offer`], once `prepare` has run on the sender and the receiver.
     pub(super) async fn offer_after(prepare: impl AsyncFnOnce(&Node, &Node)) -> Self {
+        let content = "0123456789abcdef".repeat(64 * 1024);
+        Self::offer_what(prepare, |source| std::fs::write(source, content).unwrap()).await
+    }
+
+    /// Like [`Self::offer_after`], with what `create` puts at the path it gets.
+    pub(super) async fn offer_what(
+        prepare: impl AsyncFnOnce(&Node, &Node),
+        create: impl FnOnce(&Path),
+    ) -> Self {
         let blocks = Arc::new(Semaphore::new(0));
         let serving = Serving::WhenAllowed(blocks.clone());
         let (sender, receiver) = Node::spawn_pair_with_sender(serving).await;
         prepare(&sender, &receiver).await;
         receiver.ask_before_receiving();
         let source = sender.tmp.path().join("photo.jpg");
-        std::fs::write(&source, "0123456789abcdef".repeat(64 * 1024)).unwrap();
+        create(&source);
         let sent = sender.mgr.send_file(&source, "receiver", None).await;
         let id = sent.unwrap()[0].transfer_id.clone();
         receiver.wait_for_question(&id).await;

@@ -466,7 +466,7 @@ impl CoreNode {
         let tunnels = TunnelManager::new(pool.clone());
         #[cfg(feature = "send")]
         let send = SendManager::open(
-            paths.blobs_dir(),
+            paths.transfers_dir(),
             pool.clone(),
             routes.clone(),
             acl.clone(),
@@ -720,9 +720,8 @@ impl CoreNode {
 
         #[cfg(feature = "send")]
         let send = {
-            let mgr = SendManager::from_store(
-                blobs.clone(),
-                blobs_dir,
+            let mgr = SendManager::open(
+                paths.transfers_dir(),
                 pool.clone(),
                 routes.clone(),
                 acl.clone(),
@@ -732,6 +731,7 @@ impl CoreNode {
             )
             .await
             .context("open send manager")?;
+            mgr.serve_documents((*blobs).clone());
             if let Some(key) = primary.content_key.clone() {
                 mgr.set_content_key(Some(key));
             }
@@ -918,7 +918,7 @@ impl CoreNode {
             iroh::protocol::ProtocolHandler::shutdown(docs).await;
         }
         #[cfg(feature = "send")]
-        iroh::protocol::ProtocolHandler::shutdown(&self.send.blobs_protocol()).await;
+        self.send.shutdown().await;
         self.endpoint.close().await;
     }
 }

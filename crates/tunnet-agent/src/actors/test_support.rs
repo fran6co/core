@@ -43,7 +43,7 @@ pub async fn test_node_with_rights(
     let paths = tunnet_core::StatePaths::resolve(Some(tmp.path().to_str().expect("utf8")));
     let _ = paths.ensure();
     let send = tunnet_core::SendManager::open(
-        paths.blobs_dir(),
+        paths.transfers_dir(),
         pool.clone(),
         routes.clone(),
         acl.clone(),

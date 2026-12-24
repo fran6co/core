@@ -1,7 +1,7 @@
 use iroh::Endpoint;
 use iroh::address_lookup::memory::MemoryLookup;
 use iroh::endpoint::{ConnectOptions, QuicTransportConfig};
-use iroh::protocol::{AcceptError, Router};
+use iroh::protocol::{AcceptError, ProtocolHandler, Router};
 use iroh_blobs::provider::events::{EventMask, EventSender, ProviderMessage, ThrottleMode};
 use rstest::rstest;
 use tokio::sync::Semaphore;
@@ -78,7 +78,6 @@ impl ProtocolHandler for SendHandler {
                     ..EventMask::DEFAULT
                 };
                 let (events, mut requests) = EventSender::channel(1, mask);
-                let blobs = BlobsProtocol::new(self.mgr.inner.store.as_ref(), Some(events));
                 let throttle = async {
                     while let Some(request) = requests.recv().await {
                         if let ProviderMessage::Throttle(block) = request {
@@ -88,7 +87,7 @@ impl ProtocolHandler for SendHandler {
                     }
                 };
                 tokio::select! {
-                    served = blobs.accept(conn) => served?,
+                    () = self.mgr.serve(conn, events) => {}
                     () = throttle => {}
                 }
             }
@@ -369,7 +368,11 @@ impl Node {
             let tag = store.add_bytes(text.to_string()).await.unwrap();
             collection.push(name.to_string(), tag.hash);
         }
-        let hash = collection.store(store.as_ref()).await.unwrap().hash();
+        let listed = collection.store(store.as_ref()).await.unwrap();
+        // Nothing else keeps it, because no transfer has begun.
+        let tag = store.tags().create(listed.hash_and_format()).await;
+        tag.unwrap();
+        let hash = listed.hash();
         let offer = TransferOffer {
             transfer_id: Uuid::new_v4().to_string(),
             hash: hash.to_hex(),

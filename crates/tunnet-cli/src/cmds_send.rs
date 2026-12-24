@@ -74,6 +74,8 @@ pub struct ConfigArgs {
     /// one that other accounts could change
     #[arg(long)]
     pub inbox: Option<String>,
+    /// Keep a second copy of every file received from now on, until this device
+    /// is reset
     #[arg(long)]
     pub pin_blobs: Option<bool>,
     #[arg(long)]

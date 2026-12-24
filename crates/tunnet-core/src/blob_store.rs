@@ -1,0 +1,263 @@
+//! A blob store that can delete content.
+//!
+//! iroh-blobs deletes only in a loop that it runs beside the store, at intervals.
+//! The loop is made to wait here for a [`Run`], so that the owner of the store
+//! decides when something is deleted, and what.
+
+use std::collections::HashSet;
+use std::path::Path;
+use std::sync::Arc;
+use std::time::Duration;
+
+use anyhow::Context;
+use futures_util::StreamExt;
+use iroh_blobs::Hash;
+use iroh_blobs::api::Store;
+use iroh_blobs::api::blobs::BlobStatus;
+use iroh_blobs::hashseq::HashSeq;
+use iroh_blobs::store::fs::FsStore;
+use iroh_blobs::store::fs::options::{InlineOptions, Options};
+use iroh_blobs::store::{GcConfig, ProtectCb, ProtectOutcome};
+use tokio::sync::{mpsc, oneshot};
+use tokio_util::sync::CancellationToken;
+
+/// Begins the name of a tag that keeps content for good. v0.10.5 does the same.
+pub(crate) const PIN_PREFIX: &str = "pin-";
+
+/// Whoever adds content waits for one run, so a run does not take long.
+const MOST_DELETED_AT_ONCE: usize = 5000;
+/// How often to check that the store still works while it deletes.
+const CHECK_INTERVAL: Duration = Duration::from_secs(5);
+
+/// Deletes everything but `needed` and what has a tag.
+struct Run {
+    needed: HashSet<Hash>,
+    done: oneshot::Sender<()>,
+}
+
+/// Dropping it ends the loop. Nothing is deleted from the store after that.
+pub(crate) struct CollectedStore {
+    store: FsStore,
+    runs: mpsc::Sender<Run>,
+    ended: CancellationToken,
+}
+
+impl CollectedStore {
+    pub(crate) async fn open(dir: &Path, inline: InlineOptions) -> anyhow::Result<Self> {
+        std::fs::create_dir_all(dir).with_context(|| format!("mkdir {}", dir.display()))?;
+        let (runs, waiting) = mpsc::channel(1);
+        let ended = CancellationToken::new();
+        let mut options = Options::new(dir);
+        options.inline = inline;
+        options.gc = Some(GcConfig {
+            interval: Duration::from_millis(1),
+            add_protected: Some(wait_for_runs(waiting, ended.clone())),
+        });
+        let store = FsStore::load_with_opts(dir.join("blobs.db"), options)
+            .await
+            .map_err(|e| anyhow::anyhow!("open the blob store {}: {e}", dir.display()))?;
+        Ok(Self { store, runs, ended })
+    }
+
+    pub(crate) fn store(&self) -> &FsStore {
+        &self.store
+    }
+
+    /// Deletes content that is neither in `needed` nor tagged, and returns
+    /// whether nothing of it is left. Nobody may start to use any meanwhile.
+    pub(crate) async fn delete_unneeded(&self, mut needed: HashSet<Hash>) -> anyhow::Result<bool> {
+        needed.extend(tagged_content(&self.store).await?);
+        let mut unneeded = self.store.list().hashes().await?;
+        unneeded.retain(|hash| !needed.contains(hash));
+        if unneeded.is_empty() {
+            return Ok(true);
+        }
+        let later = unneeded.split_off(unneeded.len().min(MOST_DELETED_AT_ONCE));
+        let is_all = later.is_empty();
+        needed.extend(later);
+
+        let (done, mut is_done) = oneshot::channel();
+        self.runs.send(Run { needed, done }).await?;
+        loop {
+            tokio::select! {
+                done = &mut is_done => {
+                    done.context("the blob store was closed")?;
+                    return Ok(is_all);
+                }
+                // An error ends the loop without a word.
+                () = tokio::time::sleep(CHECK_INTERVAL) => {
+                    self.store.list().hashes().await.context("the blob store failed")?;
+                }
+            }
+        }
+    }
+
+    #[cfg(feature = "send")]
+    pub(crate) fn is_closed(&self) -> bool {
+        self.ended.is_cancelled()
+    }
+
+    #[cfg(any(feature = "send", test))]
+    pub(crate) async fn close(&self) {
+        self.ended.cancel();
+        self.store.shutdown().await.ok();
+    }
+}
+
+impl Drop for CollectedStore {
+    fn drop(&mut self) {
+        self.ended.cancel();
+    }
+}
+
+/// The loop calls this before each run, so also after the one before.
+fn wait_for_runs(runs: mpsc::Receiver<Run>, ended: CancellationToken) -> ProtectCb {
+    struct Loop {
+        runs: mpsc::Receiver<Run>,
+        running: Option<oneshot::Sender<()>>,
+    }
+    let state = Arc::new(tokio::sync::Mutex::new(Loop {
+        runs,
+        running: None,
+    }));
+    Arc::new(move |needed| {
+        let (state, ended) = (state.clone(), ended.clone());
+        Box::pin(async move {
+            let mut state = state.lock().await;
+            if let Some(done) = state.running.take() {
+                let _ = done.send(());
+            }
+            tokio::select! {
+                biased;
+                () = ended.cancelled() => end_loop().await,
+                Some(run) = state.runs.recv() => {
+                    *needed = run.needed;
+                    state.running = Some(run.done);
+                    ProtectOutcome::Continue
+                }
+            }
+        })
+    })
+}
+
+/// The loop has no other end, and holds on to the store and its threads. Tokio
+/// ends the task, and no panic is reported.
+async fn end_loop() -> ProtectOutcome {
+    if cfg!(panic = "unwind") {
+        std::panic::resume_unwind(Box::new("the blob store was closed"));
+    }
+    std::future::pending().await
+}
+
+/// Everything that a tag keeps. The library does the same, but goes on without
+/// the files of a directory whose list it cannot read.
+async fn tagged_content(store: &Store) -> anyhow::Result<HashSet<Hash>> {
+    let mut roots = HashSet::new();
+    let mut tags = store.tags().list().await?;
+    while let Some(tag) = tags.next().await {
+        roots.insert(tag?.hash_and_format());
+    }
+    let mut temporary = store.tags().list_temp_tags().await?;
+    while let Some(content) = temporary.next().await {
+        roots.insert(content);
+    }
+    let mut needed = HashSet::new();
+    for root in roots {
+        needed.insert(root.hash);
+        let is_complete = matches!(
+            store.blobs().status(root.hash).await?,
+            BlobStatus::Complete { .. }
+        );
+        if root.format.is_hash_seq() && is_complete {
+            let list = store.get_bytes(root.hash).await;
+            let list = list.with_context(|| format!("read the directory {}", root.hash))?;
+            // A peer may have sent anything as a list.
+            needed.extend(HashSeq::try_from(list).into_iter().flatten());
+        }
+    }
+    Ok(needed)
+}
+
+#[cfg(test)]
+mod tests {
+    use iroh_blobs::store::fs::options::InlineOptions;
+
+    use super::*;
+
+    async fn open(dir: &Path) -> CollectedStore {
+        let opened = CollectedStore::open(dir, InlineOptions::default());
+        let opened = tokio::time::timeout(Duration::from_secs(20), opened).await;
+        opened.expect("the store is free").unwrap()
+    }
+
+    #[tokio::test]
+    async fn only_unneeded_content_is_deleted_and_only_until_the_loop_ends() {
+        let dir = tempfile::tempdir().unwrap();
+        let collected = open(dir.path()).await;
+        let store = collected.store().clone();
+        let mut added = Vec::new();
+        for text in ["needed", "tagged", "in use", "unneeded"] {
+            added.push(store.add_bytes(text).temp_tag().await.unwrap());
+        }
+        let hashes: Vec<_> = added.iter().map(|tag| tag.hash()).collect();
+        store
+            .tags()
+            .set("a tag", added[1].hash_and_format())
+            .await
+            .unwrap();
+        let _in_use = added.remove(2);
+        added.clear();
+
+        let needed = HashSet::from([hashes[0]]);
+        assert!(collected.delete_unneeded(needed).await.unwrap());
+
+        let mut left = Vec::new();
+        for hash in &hashes {
+            left.push(store.has(*hash).await.unwrap());
+        }
+        assert_eq!(left, [true, true, true, false]);
+
+        drop(collected);
+        // Longer than many intervals of the loop.
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(store.has(hashes[0]).await.unwrap());
+    }
+
+    /// The loop would otherwise keep it open, with all its threads.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_store_that_is_dropped_is_closed() {
+        let dir = tempfile::tempdir().unwrap();
+        drop(open(dir.path()).await);
+
+        let database = std::fs::File::open(dir.path().join("blobs.db")).unwrap();
+        tokio::time::timeout(Duration::from_secs(20), async {
+            while database.try_lock().is_err() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the database is free");
+    }
+
+    #[tokio::test]
+    async fn nothing_is_deleted_if_the_list_of_a_directory_cannot_be_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let collected = open(dir.path()).await;
+        let store = collected.store().clone();
+        let file = store.add_bytes("a file").temp_tag().await.unwrap().hash();
+        // Too long to be kept in the database.
+        let list: HashSeq = std::iter::repeat_n(file, 1000).collect();
+        let list = store.add_bytes(list).temp_tag().await.unwrap().hash();
+        let directory = iroh_blobs::HashAndFormat::hash_seq(list);
+        store.tags().set("pin-1", directory).await.unwrap();
+        collected.close().await;
+        drop((collected, store));
+        let data = dir.path().join(format!("data/{}.data", list.to_hex()));
+        std::fs::remove_file(data).unwrap();
+
+        let collected = open(dir.path()).await;
+
+        collected.delete_unneeded(HashSet::new()).await.unwrap_err();
+        assert!(collected.store().has(file).await.unwrap());
+    }
+}

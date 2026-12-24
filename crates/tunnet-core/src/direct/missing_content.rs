@@ -246,7 +246,7 @@ async fn ask_for(
         Err(_) => return Ok(Answer::Interrupted),
     };
     let stored = blobs.add_bytes(content).temp_tag().await;
-    // No tag is kept: this store is never garbage collected.
+    // No tag is kept: nothing is deleted from this store while it is in use.
     drop(stored.context("store membership content")?);
     tracing::debug!(%hash, peer = %conn.remote_id(), "fetched missing membership content");
     fetched.notify_one();
