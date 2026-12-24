@@ -5,6 +5,7 @@
 //! decides when something is deleted, and what.
 
 use std::collections::HashSet;
+use std::io::ErrorKind;
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -12,13 +13,12 @@ use std::time::{Duration, Instant};
 
 use anyhow::Context;
 use futures_util::StreamExt;
-use iroh_blobs::Hash;
-use iroh_blobs::api::Store;
 use iroh_blobs::api::blobs::BlobStatus;
 use iroh_blobs::hashseq::HashSeq;
 use iroh_blobs::store::fs::FsStore;
-use iroh_blobs::store::fs::options::{InlineOptions, Options};
+use iroh_blobs::store::fs::options::{InlineOptions, Options, PathOptions};
 use iroh_blobs::store::{GcConfig, ProtectCb, ProtectOutcome};
+use iroh_blobs::{Hash, HashAndFormat};
 use tokio::sync::{mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
 use tunnet_common::persistence::create_private_dir_all;
@@ -53,7 +53,7 @@ fn next_batch(batch: usize, took: Duration, listing: Duration) -> usize {
 
 /// Deletes what is planned, unless it has a tag by now.
 struct Run {
-    store: FsStore,
+    contents: Contents,
     plan: Plan,
     done: oneshot::Sender<()>,
 }
@@ -68,10 +68,10 @@ struct Plan {
 impl Plan {
     /// Everything else that is in the store by now, and what has come into use
     /// since the plan was made.
-    async fn kept(&self, store: &FsStore) -> anyhow::Result<HashSet<Hash>> {
+    async fn kept(&self, contents: &Contents) -> anyhow::Result<HashSet<Hash>> {
         // Before the tags: every list among it has its tag already.
-        let stored = store.list().hashes().await?;
-        let Tagged { content, arriving } = tagged_content(store).await?;
+        let stored = contents.store.list().hashes().await?;
+        let Tagged { content, arriving } = contents.tagged().await?;
         let mut kept = content;
         kept.extend(
             stored
@@ -86,7 +86,7 @@ impl Plan {
 
 /// Dropping it ends the loop. Nothing is deleted from the store after that.
 pub(crate) struct CollectedStore {
-    store: FsStore,
+    contents: Contents,
     runs: mpsc::Sender<Run>,
     ended: CancellationToken,
     /// How many files the next run may delete.
@@ -99,7 +99,9 @@ impl CollectedStore {
         let (runs, waiting) = mpsc::channel(1);
         let ended = CancellationToken::new();
         let mut options = Options::new(dir);
+        let max_inlined = inline.max_data_inlined;
         options.inline = inline;
+        let paths = options.path.clone();
         options.gc = Some(GcConfig {
             interval: Duration::from_millis(1),
             add_protected: Some(wait_for_runs(waiting, ended.clone())),
@@ -108,7 +110,11 @@ impl CollectedStore {
             .await
             .map_err(|e| anyhow::anyhow!("open the blob store {}: {e}", dir.display()))?;
         Ok(Self {
-            store,
+            contents: Contents {
+                store,
+                paths,
+                max_inlined,
+            },
             runs,
             ended,
             batch: AtomicUsize::new(FIRST_BATCH),
@@ -116,7 +122,7 @@ impl CollectedStore {
     }
 
     pub(crate) fn store(&self) -> &FsStore {
-        &self.store
+        &self.contents.store
     }
 
     /// Deletes some content that is neither in `needed` nor tagged, and returns
@@ -141,10 +147,10 @@ impl CollectedStore {
         mut needed: HashSet<Hash>,
         after: Option<Hash>,
     ) -> anyhow::Result<Option<Plan>> {
-        let Tagged { content, arriving } = tagged_content(&self.store).await?;
+        let Tagged { content, arriving } = self.contents.tagged().await?;
         needed.extend(content);
         let started = Instant::now();
-        let mut unneeded = self.store.list().hashes().await?;
+        let mut unneeded = self.store().list().hashes().await?;
         let listing = started.elapsed();
         unneeded.retain(|hash| !needed.contains(hash) && !arriving.contains(hash));
         // The library may keep some of it, so a run does not begin there again.
@@ -168,8 +174,13 @@ impl CollectedStore {
         let listing = plan.listing;
         let started = Instant::now();
         let (done, mut is_done) = oneshot::channel();
-        let store = self.store.clone();
-        self.runs.send(Run { store, plan, done }).await?;
+        let contents = self.contents.clone();
+        let run = Run {
+            contents,
+            plan,
+            done,
+        };
+        self.runs.send(run).await?;
         loop {
             tokio::select! {
                 done = &mut is_done => {
@@ -181,7 +192,7 @@ impl CollectedStore {
                 }
                 // An error ends the loop without a word.
                 () = tokio::time::sleep(CHECK_INTERVAL) => {
-                    self.store.list().hashes().await.context("the blob store failed")?;
+                    self.store().list().hashes().await.context("the blob store failed")?;
                 }
             }
         }
@@ -191,7 +202,7 @@ impl CollectedStore {
     /// transfers, except pinned ones. Keeps `needed`. Nothing may use the store
     /// yet.
     pub(crate) async fn delete_old_transfers(&self, needed: HashSet<Hash>) -> anyhow::Result<()> {
-        let tags = self.store.tags();
+        let tags = self.store().tags();
         tags.delete_range(..PIN_PREFIX).await?;
         tags.delete_range(AFTER_PINS..).await?;
         let started = Instant::now();
@@ -217,7 +228,7 @@ impl CollectedStore {
     #[cfg(any(feature = "send", test))]
     pub(crate) async fn close(&self) {
         self.ended.cancel();
-        self.store.shutdown().await.ok();
+        self.store().shutdown().await.ok();
     }
 }
 
@@ -247,9 +258,9 @@ fn wait_for_runs(runs: mpsc::Receiver<Run>, ended: CancellationToken) -> Protect
             tokio::select! {
                 biased;
                 () = ended.cancelled() => end_loop().await,
-                Some(Run { store, plan, done }) = state.runs.recv() => {
+                Some(Run { contents, plan, done }) = state.runs.recv() => {
                     // On a task, because the library wants a future that is `Sync`.
-                    let kept = tokio::spawn(async move { plan.kept(&store).await });
+                    let kept = tokio::spawn(async move { plan.kept(&contents).await });
                     let Ok(Ok(kept)) = kept.await else {
                         return ProtectOutcome::Abort;
                     };
@@ -281,38 +292,66 @@ struct Tagged {
     arriving: HashSet<Hash>,
 }
 
-/// The library follows tags too, but goes on without the files of a directory
-/// whose list it cannot read.
-async fn tagged_content(store: &Store) -> anyhow::Result<Tagged> {
-    let mut roots = HashSet::new();
-    let mut tags = store.tags().list().await?;
-    while let Some(tag) = tags.next().await {
-        roots.insert(tag?.hash_and_format());
-    }
-    let mut temporary = store.tags().list_temp_tags().await?;
-    while let Some(content) = temporary.next().await {
-        roots.insert(content);
-    }
-    let mut tagged = Tagged::default();
-    for root in roots {
-        let is_complete = matches!(
-            store.blobs().status(root.hash).await?,
-            BlobStatus::Complete { .. }
-        );
-        if root.format.is_hash_seq() && !is_complete {
-            tagged.arriving.insert(root.hash);
-            continue;
+/// A store, and where it keeps its files.
+#[derive(Clone)]
+struct Contents {
+    store: FsStore,
+    paths: PathOptions,
+    /// Content up to this size is in the database instead.
+    max_inlined: u64,
+}
+
+impl Contents {
+    /// The library follows tags too, but goes on without the files of a directory
+    /// whenever it cannot read the list.
+    async fn tagged(&self) -> anyhow::Result<Tagged> {
+        let mut roots = HashSet::new();
+        let mut tags = self.store.tags().list().await?;
+        while let Some(tag) = tags.next().await {
+            roots.insert(tag?.hash_and_format());
         }
-        tagged.content.insert(root.hash);
-        if root.format.is_hash_seq() {
-            let list = store.get_bytes(root.hash).await;
-            let list = list.with_context(|| format!("read the directory {}", root.hash))?;
-            // A peer may have sent anything as a list.
-            let files = HashSeq::try_from(list).into_iter().flatten();
-            tagged.content.extend(files);
+        let mut temporary = self.store.tags().list_temp_tags().await?;
+        while let Some(content) = temporary.next().await {
+            roots.insert(content);
         }
+        let mut tagged = Tagged::default();
+        for HashAndFormat { hash, format } in roots {
+            let status = self.store.status(hash).await?;
+            if !format.is_hash_seq() {
+                tagged.content.insert(hash);
+            } else if let BlobStatus::Complete { size } = status {
+                tagged.content.insert(hash);
+                tagged.content.extend(self.read_list(hash, size).await?);
+            } else {
+                tagged.arriving.insert(hash);
+            }
+        }
+        Ok(tagged)
     }
-    Ok(tagged)
+
+    /// The files of a directory, or none if its list is damaged: without it, they
+    /// are of no use. Fails if the list may be in order.
+    async fn read_list(&self, hash: Hash, size: u64) -> anyhow::Result<Vec<Hash>> {
+        let list = match self.store.get_bytes(hash).await {
+            Ok(list) => list,
+            Err(error) => {
+                // The store may only be short of file handles, so look at the file.
+                let list = tokio::fs::read(self.paths.data_path(&hash)).await;
+                let is_damaged = match &list {
+                    Ok(list) => Hash::new(list) != hash,
+                    Err(e) => e.kind() == ErrorKind::NotFound && size > self.max_inlined,
+                };
+                if is_damaged {
+                    tracing::warn!(%hash, "the list of a directory is damaged; its files are deleted");
+                    return Ok(Vec::new());
+                }
+                let unknown = || format!("read the directory {hash}: {error}");
+                list.with_context(unknown)?.into()
+            }
+        };
+        // A peer may have sent anything as a list.
+        Ok(HashSeq::try_from(list).into_iter().flatten().collect())
+    }
 }
 
 #[cfg(test)]
@@ -390,7 +429,7 @@ mod tests {
         let file = Hash::new("a file");
         let list: HashSeq = [file].into_iter().collect();
         let list = bytes::Bytes::from(list);
-        let directory = iroh_blobs::HashAndFormat::hash_seq(Hash::new(&list));
+        let directory = HashAndFormat::hash_seq(Hash::new(&list));
         let _downloading = store.tags().temp_tag(directory).await.unwrap();
 
         let plan = collected.plan(HashSet::new(), None).await.unwrap().unwrap();
@@ -417,7 +456,7 @@ mod tests {
 
         let plan = collected.plan(HashSet::new(), None).await.unwrap().unwrap();
         let list = store.add_bytes(list).temp_tag().await.unwrap();
-        let directory = iroh_blobs::HashAndFormat::hash_seq(list.hash());
+        let directory = HashAndFormat::hash_seq(list.hash());
         let _in_use = store.tags().temp_tag(directory).await.unwrap();
         drop(list);
         collected.run(plan).await.unwrap();
@@ -439,7 +478,7 @@ mod tests {
             let file = Hash::new(&content);
             let list = bytes::Bytes::from([file].into_iter().collect::<HashSeq>());
             let hash = Hash::new(&list);
-            let as_directory = iroh_blobs::HashAndFormat::hash_seq(hash);
+            let as_directory = HashAndFormat::hash_seq(hash);
             let _downloading = store.tags().temp_tag(as_directory).await.unwrap();
             let _the_same = store.tags().temp_tag(hash).await.unwrap();
 
@@ -528,7 +567,7 @@ mod tests {
             // Too long to be kept in the database.
             let list: HashSeq = std::iter::repeat_n(file, 1000).collect();
             let list = store.add_bytes(list).temp_tag().await.unwrap().hash();
-            let directory = iroh_blobs::HashAndFormat::hash_seq(list);
+            let directory = HashAndFormat::hash_seq(list);
             store.tags().set("pin-1", directory).await.unwrap();
             collected.close().await;
             let list_path = dir.path().join(format!("data/{}.data", list.to_hex()));
