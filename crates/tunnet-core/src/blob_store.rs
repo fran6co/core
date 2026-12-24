@@ -7,7 +7,7 @@
 use std::collections::HashSet;
 use std::path::Path;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::Context;
 use futures_util::StreamExt;
@@ -23,6 +23,12 @@ use tokio_util::sync::CancellationToken;
 
 /// Begins the name of a tag that keeps content for good. v0.10.5 does the same.
 pub(crate) const PIN_PREFIX: &str = "pin-";
+
+/// Comes right after all names that begin with [`PIN_PREFIX`].
+const AFTER_PINS: &str = "pin.";
+/// How long a start may take to delete old transfers, besides one run. A new
+/// version that starts too slowly is taken back.
+const START_LIMIT: Duration = Duration::from_secs(5);
 
 /// Whoever adds content waits for one run, so a run does not take long.
 const MOST_DELETED_AT_ONCE: usize = 5000;
@@ -90,6 +96,23 @@ impl CollectedStore {
                 }
             }
         }
+    }
+
+    /// Deletes what v0.10.5 and earlier left in a store: the files of all
+    /// transfers, except pinned ones. Keeps `needed`. Nothing may use the store
+    /// yet.
+    pub(crate) async fn delete_old_transfers(&self, needed: HashSet<Hash>) -> anyhow::Result<()> {
+        let tags = self.store.tags();
+        tags.delete_range(..PIN_PREFIX).await?;
+        tags.delete_range(AFTER_PINS..).await?;
+        let started = Instant::now();
+        while !self.delete_unneeded(needed.clone()).await? {
+            if started.elapsed() > START_LIMIT {
+                tracing::info!("the next start goes on deleting the files of old transfers");
+                break;
+            }
+        }
+        Ok(())
     }
 
     #[cfg(feature = "send")]

@@ -40,6 +40,8 @@ mod disk;
 mod half_imported;
 mod inbox;
 mod incoming;
+#[cfg(feature = "managed")]
+mod old_transfers;
 mod partial;
 mod received_name;
 mod reports;
@@ -53,6 +55,8 @@ use disk::{DiskLedger, LookAtDisk, disk_space};
 pub(crate) use half_imported::remove_half_imported_files;
 pub use inbox::{InboxError, InboxPolicy, ProcessRights};
 use incoming::{IncomingSpace, most_content, most_download};
+#[cfg(feature = "managed")]
+pub(crate) use old_transfers::delete_old_transfers;
 use partial::Partial;
 pub use received_name::UnsafeName;
 use received_name::{NameRules, check_received_name, shortened};
