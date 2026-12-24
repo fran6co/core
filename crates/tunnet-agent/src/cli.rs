@@ -52,6 +52,9 @@ pub async fn run_reset(args: ResetArgs, state_dir: Option<&str>) -> anyhow::Resu
         if !dir.exists() {
             continue;
         }
+        // For its key in the Keychain. The wipe reports a file that cannot be deleted.
+        let state = tunnet_core::StatePaths::from_dir(dir.clone());
+        let _ = tunnet_core::secret_store::clear_secrets(&state);
         tunnet_service::wipe_state_dir(dir).with_context(|| format!("wipe {}", dir.display()))?;
         println!("Wiped {}", dir.display());
         wiped_any = true;

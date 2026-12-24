@@ -306,15 +306,6 @@ fn read_existing_header(paths: &StatePaths) -> Option<SealHeader> {
     parse_envelope(&blob).ok().map(|env| env.header)
 }
 
-fn delete_keychain_if_owned(header: &SealHeader) {
-    if let SealHeader::Keychain { account } = header {
-        let acct = account
-            .as_deref()
-            .unwrap_or(platform::LEGACY_KEYCHAIN_ACCOUNT);
-        let _ = platform::delete_dek_keychain(acct);
-    }
-}
-
 /// Deletes the Keychain key that `header` names, unless `state.enc` needs it:
 /// a write can also fail after it has replaced the file. Leaves alone the key
 /// of another state directory, which this one may be a copy of, and the one
@@ -614,7 +605,8 @@ fn nonce_from_bytes(bytes: &[u8]) -> anyhow::Result<Nonce<aes_gcm::aead::consts:
     Ok(Nonce::from(arr))
 }
 
-/// Delete the sealed secrets file and any platform-held DEK it owns.
+/// Delete the sealed secrets file, and its key if that is in the Keychain and
+/// belongs to this directory. Call it before wiping the directory.
 pub fn clear_secrets(paths: &StatePaths) -> anyhow::Result<()> {
     let _saved_state = SAVED_STATE.lock();
     let previous = read_existing_header(paths);
@@ -622,8 +614,8 @@ pub fn clear_secrets(paths: &StatePaths) -> anyhow::Result<()> {
     if path.exists() {
         std::fs::remove_file(&path).with_context(|| format!("remove {}", path.display()))?;
     }
-    if let Some(header) = previous.as_ref() {
-        delete_keychain_if_owned(header);
+    if let Some(previous) = &previous {
+        delete_unused_key(paths, previous);
     }
     Ok(())
 }
