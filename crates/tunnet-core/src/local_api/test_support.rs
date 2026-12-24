@@ -239,14 +239,22 @@ async fn coordinator_node(dir: &tempfile::TempDir, rights: ProcessRights) -> Cor
     let paths = StatePaths::from_dir(dir.path().join("state"));
     let identity = AgentIdentity::generate();
     let persisted = PersistedState::Direct {
-        networks: vec![coordinated_network(&identity)],
+        networks: vec![coordinated_network(&identity, "home", &[])],
     };
     // Later saves keep this tier, so no test reaches the machine's TPM or keychain.
     let policy = SealPolicy {
         allow_encrypt: false,
     };
     persist_agent(&paths, &identity, persisted.clone(), policy).unwrap();
-    let config = CoreNodeConfig {
+    let config = offline_config(dir, rights);
+    let started = CoreNode::bootstrap(identity, persisted, paths, config).await;
+    #[cfg(feature = "managed")]
+    let started = started.map(|(node, _)| node);
+    started.unwrap()
+}
+
+pub(crate) fn offline_config(dir: &tempfile::TempDir, rights: ProcessRights) -> CoreNodeConfig {
+    CoreNodeConfig {
         hostname: "laptop".into(),
         discovery: DiscoveryOptions {
             enable_dht: false,
@@ -263,27 +271,32 @@ async fn coordinator_node(dir: &tempfile::TempDir, rights: ProcessRights) -> Cor
         },
         rights,
         ..Default::default()
-    };
-    let started = CoreNode::bootstrap(identity, persisted, paths, config).await;
-    #[cfg(feature = "managed")]
-    let started = started.map(|(node, _)| node);
-    started.unwrap()
+    }
 }
 
-fn coordinated_network(identity: &AgentIdentity) -> DirectState {
+/// A network that never ran, on addresses that `others` do not use.
+pub(crate) fn coordinated_network(
+    identity: &AgentIdentity,
+    name: &str,
+    others: &[DirectState],
+) -> DirectState {
     let endpoint_id = identity.endpoint_id_hex();
     let (signing_key, verifying_key) = generate_coordinator_keypair();
     let verifying_key = hex::encode(verifying_key.to_bytes());
     let content_key = hex::encode([7; 32]);
     let join_secret = hex::encode([8; 32]);
-    let topic_hash = topic_from_name_secret("home", &join_secret);
+    let topic_hash = topic_from_name_secret(name, &join_secret);
     let network_id = network_id_from_topic(&topic_hash);
-    let address_plan = select_peer_cidr(&[], &[]).unwrap();
+    let taken: Vec<_> = others
+        .iter()
+        .map(|other| (other.network_id, other.genesis.address_plan.peer_cidr))
+        .collect();
+    let address_plan = select_peer_cidr(&taken, &[]).unwrap();
     let now = Timestamp::now();
     let genesis = Genesis {
         schema_version: GENESIS_SCHEMA_VERSION,
         network_id,
-        network_name: "home".into(),
+        network_name: name.into(),
         coordinator_endpoint_id: endpoint_id.clone(),
         coordinator_verifying_key: verifying_key.clone(),
         address_plan,
@@ -316,7 +329,7 @@ fn coordinated_network(identity: &AgentIdentity) -> DirectState {
         coordinator: true,
     };
     DirectState {
-        network_name: "home".into(),
+        network_name: name.into(),
         join_secret,
         topic_hash,
         network_id,

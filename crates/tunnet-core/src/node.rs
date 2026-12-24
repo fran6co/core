@@ -1133,3 +1133,79 @@ async fn bootstrap_one_direct_network(
         authority,
     })
 }
+
+#[cfg(all(test, feature = "local_api"))]
+mod tests {
+    use super::*;
+    use crate::local_api::test_support::{coordinated_network, offline_config};
+    use crate::secret_store::{SealPolicy, load_agent, persist_agent};
+
+    /// A node that coordinates the networks `home` and `other` and never ran.
+    struct NewNode {
+        dir: tempfile::TempDir,
+        paths: StatePaths,
+        identity: AgentIdentity,
+        networks: Vec<DirectState>,
+    }
+
+    impl NewNode {
+        fn new() -> Self {
+            let dir = tempfile::tempdir().unwrap();
+            let identity = AgentIdentity::generate();
+            let home = coordinated_network(&identity, "home", &[]);
+            let other = coordinated_network(&identity, "other", std::slice::from_ref(&home));
+            let node = Self {
+                paths: StatePaths::from_dir(dir.path().join("state")),
+                dir,
+                identity,
+                networks: vec![home, other],
+            };
+            node.save(node.networks.clone());
+            node
+        }
+
+        fn save(&self, networks: Vec<DirectState>) {
+            let policy = SealPolicy {
+                allow_encrypt: false,
+            };
+            let state = PersistedState::Direct { networks };
+            persist_agent(&self.paths, &self.identity, state, policy).unwrap();
+        }
+
+        /// Starts on what [`Self::new`] saved.
+        async fn start(&self, opened: &mut OpenedParts) -> anyhow::Result<CoreNode> {
+            let networks = self.networks.clone();
+            let config = offline_config(&self.dir, ProcessRights::Ordinary);
+            CoreNode::start_direct(
+                self.identity.clone(),
+                PersistedState::Direct { networks },
+                self.paths.clone(),
+                config,
+                opened,
+            )
+            .await
+        }
+    }
+
+    #[tokio::test]
+    async fn a_start_does_not_undo_what_was_saved_since_it_read_the_state() {
+        let node = NewNode::new();
+        // `other` is left, and `home` changes.
+        let mut home = node.networks[0].clone();
+        home.auto_accept_firewall = true;
+        home.self_record.sequence += 1;
+        node.save(vec![home.clone()]);
+
+        let started = node.start(&mut OpenedParts::default()).await.unwrap();
+        started.shutdown().await;
+
+        let policy = SealPolicy::from_env_and_flag(false);
+        let (_, saved, _) = load_agent(&node.paths, policy).unwrap();
+        let [saved] = saved.direct_networks() else {
+            panic!("the network that was left came back");
+        };
+        assert!(saved.auto_accept_firewall);
+        assert_eq!(saved.self_record.sequence, home.self_record.sequence);
+        assert!(saved.doc_ticket.is_some() && saved.namespace_id.is_some());
+    }
+}

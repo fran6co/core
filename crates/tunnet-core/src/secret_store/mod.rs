@@ -1412,4 +1412,104 @@ mod tests {
         clear_secrets(&paths).unwrap();
         assert_eq!(keys_in_keychain(&paths), 0);
     }
+
+    type Writer = Box<dyn FnOnce(&StatePaths) + Send>;
+
+    /// Has another writer save while the first one does, unless that one keeps
+    /// others out.
+    struct Interrupted {
+        sealer: MemorySealer,
+        paths: StatePaths,
+        other: parking_lot::Mutex<Option<Writer>>,
+    }
+
+    impl Interrupted {
+        fn run_other(&self) {
+            let other = self.other.lock().take();
+            if let Some(other) = other {
+                other(&self.paths);
+            }
+        }
+    }
+
+    impl PlatformSealer for Interrupted {
+        fn wrap(&self, plaintext: &[u8]) -> Result<Vec<u8>, SealError> {
+            if !crate::state::SAVED_STATE.is_locked() {
+                self.run_other();
+            }
+            self.sealer.wrap(plaintext)
+        }
+
+        fn unwrap(&self, wrapped: &[u8]) -> Result<Vec<u8>, SealError> {
+            self.sealer.unwrap(wrapped)
+        }
+    }
+
+    /// What is saved once both are done, in whichever order they had to go.
+    fn save_during(
+        writer: impl FnOnce(&StatePaths),
+        other: impl FnOnce(&StatePaths) + Send + 'static,
+    ) -> AgentSecrets {
+        let (_tmp, paths) = test_paths();
+        paths.ensure().unwrap();
+        let interrupted = std::sync::Arc::new(Interrupted {
+            sealer: MemorySealer { key: [6u8; 32] },
+            paths: paths.clone(),
+            other: parking_lot::Mutex::new(None),
+        });
+        with_sealer(interrupted.clone(), || {
+            seal_secrets(&paths, &full_secrets(), SealTier::Keystore).unwrap();
+            *interrupted.other.lock() = Some(Box::new(other));
+            writer(&paths);
+            interrupted.run_other();
+            load_secrets(&paths).unwrap().0
+        })
+    }
+
+    fn login(access_token: &str) -> CliAuthTokens {
+        let mut tokens = full_secrets().auth.take().unwrap();
+        tokens.access_token = access_token.into();
+        tokens
+    }
+
+    #[test]
+    fn a_login_and_a_relay_token_do_not_undo_each_other() {
+        const OTHER: &str = "https://other.example.com";
+        let store_token = |paths: &StatePaths| store_relay_auth(paths, OTHER, "other").unwrap();
+
+        let logged_in = save_during(
+            |paths| store_auth(paths, login("new")).unwrap(),
+            store_token,
+        );
+        let access_token = &logged_in.auth.as_ref().unwrap().access_token;
+        assert_eq!(access_token, "new");
+        assert_eq!(logged_in.relay_auth.len(), 2);
+
+        let logged_out = save_during(|paths| clear_auth(paths).unwrap(), store_token);
+        assert!(logged_out.auth.is_none());
+        assert_eq!(logged_out.relay_auth.len(), 2);
+
+        let third = "https://third.example.com";
+        let both = save_during(
+            |paths| store_relay_auth(paths, third, "third").unwrap(),
+            store_token,
+        );
+        assert_eq!(both.relay_auth.len(), 3);
+
+        let cleared = save_during(
+            |paths| clear_relay_auth(paths).unwrap(),
+            |paths| store_auth(paths, login("new")).unwrap(),
+        );
+        assert!(cleared.relay_auth.is_empty());
+        assert_eq!(cleared.auth.as_ref().unwrap().access_token, "new");
+
+        let new_network = |paths: &StatePaths| {
+            let identity = AgentIdentity::generate();
+            let networks = Vec::new();
+            let state = crate::state::PersistedState::Direct { networks };
+            let policy = SealPolicy::from_env_and_flag(false);
+            persist_agent(paths, &identity, state, policy).unwrap();
+        };
+        assert_eq!(save_during(new_network, store_token).relay_auth.len(), 2);
+    }
 }

@@ -697,4 +697,27 @@ mod tests {
         assert_eq!(received.len(), 1, "the member was not notified");
         assert_eq!(response.status(), StatusCode::OK);
     }
+
+    #[tokio::test]
+    async fn a_new_identity_does_not_undo_what_was_saved_since_the_start() {
+        let api = ApiFixture::new().await;
+        let member = iroh::SecretKey::generate().public();
+        api.admit(member, api.address(1)).await;
+        // This node's own record is signed again.
+        api.remove(member).await;
+        let paths = &api.state.node.paths;
+        let policy = crate::secret_store::SealPolicy::from_env_and_flag(false);
+        let load = || crate::secret_store::load_agent(paths, policy).unwrap();
+        let (before, saved, _) = load();
+        let record = saved.direct_networks()[0].self_record.clone();
+        assert_eq!(record.grant.network_epoch, 1);
+
+        rotate_identity(&api.state).await.unwrap();
+
+        let (after, saved, _) = load();
+        assert_ne!(after.endpoint_id_hex(), before.endpoint_id_hex());
+        let network = &saved.direct_networks()[0];
+        assert_eq!(network.self_record.sequence, record.sequence);
+        assert!(network.coordinator_signing_key.is_some());
+    }
 }

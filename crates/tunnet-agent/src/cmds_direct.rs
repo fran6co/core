@@ -1279,23 +1279,43 @@ mod join_relays {
         assert_eq!(plan.dial.relay_urls().count(), 0);
     }
 
-    async fn created_home() -> (tempfile::TempDir, StatePaths, PersistedState) {
-        let (dir, paths) = tmp();
+    async fn create(paths: &StatePaths, name: &str) -> PersistedState {
         persist_direct_create(
             CreateArgs {
                 hostname: Some("me".into()),
                 open: false,
-                network_name: Some("home".into()),
+                network_name: Some(name.into()),
                 secret: None,
                 cidr: None,
                 no_encrypt_state: true,
             },
-            dir.path().to_str(),
+            paths.root().to_str(),
         )
         .await
         .unwrap();
-        let (_, state, _) = load_agent(&paths, SealPolicy::from_env_and_flag(true)).unwrap();
+        let (_, state, _) = load_agent(paths, SealPolicy::from_env_and_flag(true)).unwrap();
+        state
+    }
+
+    async fn created_home() -> (tempfile::TempDir, StatePaths, PersistedState) {
+        let (dir, paths) = tmp();
+        let state = create(&paths, "home").await;
         (dir, paths, state)
+    }
+
+    #[tokio::test]
+    async fn creating_another_network_keeps_the_keys_of_the_first() {
+        let (_dir, paths, before) = created_home().await;
+
+        let after = create(&paths, "other").await;
+
+        let [home, other] = after.direct_networks() else {
+            panic!("not two networks");
+        };
+        assert!(home.coordinator_signing_key.is_some());
+        let all_of = |network: &DirectState| format!("{network:?}");
+        assert_eq!(all_of(home), all_of(&before.direct_networks()[0]));
+        assert!(other.coordinator_signing_key.is_some());
     }
 
     #[tokio::test]
