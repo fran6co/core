@@ -188,6 +188,11 @@ struct SendInner {
     inbox_policy: InboxPolicy,
     /// [`DOWNLOAD_STALL_LIMIT`], except in tests.
     download_stall_limit: Mutex<Duration>,
+    /// Nothing looks at the disk yet.
+    #[allow(dead_code)]
+    disk: Arc<disk::DiskLedger>,
+    #[allow(dead_code)]
+    disk_space: Mutex<fn(&Path) -> std::io::Result<disk::DiskSpace>>,
     transfers: Mutex<HashMap<String, TransferRecord>>,
     /// Outbound sender tags kept until TTL after completion.
     retained_tags: Mutex<Vec<(String, Instant)>>,
@@ -298,6 +303,8 @@ impl SendManager {
                 config: Mutex::new(config),
                 inbox_policy,
                 download_stall_limit: Mutex::new(DOWNLOAD_STALL_LIMIT),
+                disk: Arc::default(),
+                disk_space: Mutex::new(disk::disk_space),
                 transfers: Mutex::new(HashMap::new()),
                 retained_tags: Mutex::new(Vec::new()),
                 pending: Mutex::new(HashMap::new()),
