@@ -208,9 +208,13 @@ pub(crate) struct Started {
 impl Started {
     /// As a Direct node does with every change of its membership.
     pub(super) fn set_members(&self, members: &[PeerEntry]) {
-        self.auth.forget_network(NETWORK);
         for member in members {
             self.auth.insert(member.endpoint_id.clone(), NETWORK);
+        }
+        for peer in self.routes.peers() {
+            if members.iter().all(|m| m.endpoint_id != peer.endpoint_hex) {
+                self.auth.remove_network(&peer.endpoint_hex, NETWORK);
+            }
         }
         let (dns, own_id) = (DnsConfig::default(), &self.acl.self_id.load().endpoint_hex);
         let version = self.routes.version() + 1;
@@ -303,6 +307,7 @@ impl Shell {
     }
 
     /// A process that the server has started.
+    #[cfg(target_os = "linux")]
     pub(super) fn of(pid: libc::pid_t) -> Self {
         let output = String::new();
         Self { pid, output }
