@@ -83,6 +83,12 @@ fn a_restart_by_the_old_desktop_app_keeps_this_version_on_a_disposable_machine()
     assert_eq!(machine.left(), ["inbox"]);
 }
 
+#[test]
+#[ignore = "replaces the Tunnet of this machine"]
+fn windows_starts_the_service_again_after_a_crash_on_a_disposable_machine() {
+    EarlierRelease::replaced().assert_survives_a_crash();
+}
+
 /// The old directory is open to all accounts if the app made it before this version
 /// was installed.
 #[test]

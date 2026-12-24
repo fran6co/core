@@ -1600,6 +1600,64 @@ mod tests {
         require_closed_already(old_dir);
     }
 
+    /// Another account can keep the name in use for a while.
+    #[test]
+    fn an_update_goes_on_if_the_old_directory_cannot_be_made() {
+        let Some(machine) = Machine::new() else {
+            return;
+        };
+        let program_data = machine.installation.old_dir.parent().unwrap();
+        std::fs::remove_dir_all(program_data).unwrap();
+        machine.program.replace(None);
+
+        machine.update().unwrap();
+        assert!(machine.has_new_version());
+
+        // The log gets this.
+        let error = machine.installation.finish(&machine).unwrap_err();
+        let error = format!("{error:#}");
+        assert!(error.contains("ProgramData"), "{error}");
+    }
+
+    /// `install.ps1 -InstallDir` of v0.10.5 can have put its programs there too.
+    #[test]
+    fn an_earlier_version_that_is_also_in_program_files_keeps_its_networks() {
+        let Some(machine) = Machine::new() else {
+            return;
+        };
+        let installation = &machine.installation;
+        put(&installation.programs(), DAEMON, OLD_PROGRAM);
+        let registered = std::fs::read(installation.old_dir.join(OLD_PROGRAM));
+        assert_eq!(registered.unwrap(), OLD_PROGRAM.as_bytes());
+
+        machine.update_and_finish().unwrap();
+
+        machine.assert_finished();
+        machine.assert_state("state.json");
+    }
+
+    /// The app has overwritten the program of the earlier version.
+    #[test]
+    fn an_update_is_not_taken_back_to_a_copy_of_itself() {
+        let Some(machine) = Machine::new() else {
+            return;
+        };
+        machine.update().unwrap();
+        assert!(machine.installation.can_go_back());
+        let copy = restart_with_desktop_app(&machine);
+        assert!(starts_again(&machine, &copy).unwrap());
+
+        assert!(!machine.installation.can_go_back());
+        machine.installation.go_back(&machine).unwrap_err();
+
+        assert!(machine.has_new_version());
+        machine.assert_state("state.json");
+        machine.start().unwrap();
+        machine.installation.finish(&machine).unwrap();
+        machine.assert_finished();
+        machine.assert_state("state.json");
+    }
+
     fn require_closed_already(dir: &Path) {
         assert!(dir.exists(), "every account can make it");
         require_closed(dir).unwrap();

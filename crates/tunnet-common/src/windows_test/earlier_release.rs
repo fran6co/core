@@ -156,6 +156,19 @@ impl EarlierRelease {
         assert_eq!(std::fs::read_to_string(self.photo()).unwrap(), "received");
     }
 
+    /// Fails unless Windows starts the service again after its process was killed.
+    pub fn assert_survives_a_crash(&self) {
+        let before = service_process().expect("a running service");
+        let id = before.to_string();
+        let killed = system("taskkill.exe", &["/f", "/pid", &id]);
+        wait_for("another process of the service", || {
+            let now = service_process();
+            let is_new = now.is_some_and(|now| now != before);
+            is_new.then_some(()).ok_or_else(|| killed.clone())
+        });
+        self.wait_for_networks(&self.installation.programs().join("tunnet.exe"));
+    }
+
     /// What is still in the directory of the earlier version.
     pub fn left(&self) -> Vec<OsString> {
         let entries = std::fs::read_dir(&self.installation.old_dir).unwrap();
@@ -190,7 +203,26 @@ impl Drop for EarlierRelease {
                 let last = lines[lines.len().saturating_sub(80)..].join("\n");
                 eprintln!("--- {}\\service.log\n{last}", dir.display());
             }
-            eprintln!("--- the service runs {:?}", service_command());
+            let of_the_manager = "*[System[Provider[@Name='Service Control Manager']]]";
+            for (program, args) in [
+                ("sc.exe", &["qc", "tunnet"][..]),
+                ("sc.exe", &["qfailure", "tunnet"]),
+                ("sc.exe", &["queryex", "tunnet"]),
+                ("tasklist.exe", &["/v", "/fi", "imagename eq tunnetd.exe"]),
+                (
+                    "wevtutil.exe",
+                    &[
+                        "qe",
+                        "System",
+                        &format!("/q:{of_the_manager}"),
+                        "/c:25",
+                        "/rd:true",
+                        "/f:text",
+                    ],
+                ),
+            ] {
+                eprintln!("--- {program} {args:?}\n{}", system(program, args));
+            }
         }
         let quietly = |program: &str, args: &[&str]| {
             let _ = Command::new(system_program(program)).args(args).output();
@@ -234,6 +266,24 @@ fn set_path(path: &str) -> std::io::Result<()> {
 
 fn machine_variable(name: &str) -> Option<String> {
     environment().get_value(name).ok()
+}
+
+/// What a program of Windows says.
+fn system(program: &str, args: &[&str]) -> String {
+    match Command::new(system_program(program)).args(args).output() {
+        Ok(output) => [output.stdout, output.stderr]
+            .map(|text| String::from_utf8_lossy(&text).into_owned())
+            .concat(),
+        Err(error) => error.to_string(),
+    }
+}
+
+/// The process of the service, if it runs.
+fn service_process() -> Option<u32> {
+    let status = system("sc.exe", &["queryex", "tunnet"]);
+    let line = status.lines().find(|line| line.trim().starts_with("PID"))?;
+    let id = line.split(':').nth(1)?.trim().parse().ok()?;
+    (id != 0).then_some(id)
 }
 
 /// What the registered service runs.
