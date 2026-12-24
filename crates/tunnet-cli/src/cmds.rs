@@ -71,11 +71,11 @@ pub fn run_service_install(
         }
         tunnet_service::take_over(state_dir)?;
     }
-    tunnet_service::install(state_dir)?;
+    let state_dir = tunnet_service::install(state_dir)?;
     if operators.is_empty() {
         return Ok(());
     }
-    let paths = tunnet_core::StatePaths::resolve(state_dir);
+    let paths = tunnet_core::StatePaths::from_dir(state_dir);
     let mut cfg = tunnet_core::TunnetConfig::ensure(&paths)?;
     cfg.add_local_api_admin_users(operators);
     cfg.save(&paths)?;

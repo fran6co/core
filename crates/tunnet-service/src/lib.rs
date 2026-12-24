@@ -91,7 +91,8 @@ impl ServiceProbe {
     }
 }
 
-pub fn install(state_dir: Option<&str>) -> anyhow::Result<()> {
+/// Returns the state directory of the service.
+pub fn install(state_dir: Option<&str>) -> anyhow::Result<std::path::PathBuf> {
     install_inner(state_dir, true)
 }
 
@@ -120,7 +121,7 @@ fn warn_about(not_used: Vec<tunnet_common::installation::NotUsed>) {
     }
 }
 
-fn install_inner(state_dir: Option<&str>, announce: bool) -> anyhow::Result<()> {
+fn install_inner(state_dir: Option<&str>, announce: bool) -> anyhow::Result<std::path::PathBuf> {
     #[cfg(windows)]
     {
         use tunnet_common::installation::{Installation, Service, require_closed};
@@ -178,8 +179,9 @@ fn install_inner(state_dir: Option<&str>, announce: bool) -> anyhow::Result<()> 
         let _ = (exe, state_dir);
         anyhow::bail!("service install is not supported on this OS");
     }
+    let state_dir = resolve_state_dir(state_dir);
     if announce {
-        let dir = resolve_state_dir(state_dir).display().to_string();
+        let dir = state_dir.display();
         #[cfg(windows)]
         {
             println!("Service installed (state dir {dir}). Start with `tunnet service start`.");
@@ -191,7 +193,7 @@ fn install_inner(state_dir: Option<&str>, announce: bool) -> anyhow::Result<()> 
             );
         }
     }
-    Ok(())
+    Ok(state_dir)
 }
 
 /// What to tell a person whose networks were not taken over from an earlier
@@ -647,8 +649,26 @@ fn systemd_unit_presence() -> SystemdUnitPresence {
 /// The state directory for the service: the chosen one, or else that in
 /// `installed`, its present unit or plist.
 #[cfg(any(test, target_os = "linux", target_os = "macos"))]
-fn service_state_dir(chosen: Option<&str>, _installed: Option<&str>) -> Option<String> {
-    chosen.map(str::to_owned)
+fn service_state_dir(chosen: Option<&str>, installed: Option<&str>) -> Option<String> {
+    let in_unit = |line: &str| {
+        let variable = line.trim().strip_prefix("Environment=")?.trim_matches('"');
+        variable
+            .strip_prefix("TUNNET_STATE_DIR=")
+            .map(str::to_owned)
+    };
+    let in_plist = |plist: &str| {
+        let (_, after) = plist.split_once("<key>TUNNET_STATE_DIR</key>")?;
+        let value = after.trim_start().strip_prefix("<string>")?;
+        Some(value.split_once("</string>")?.0.to_owned())
+    };
+    let kept = || {
+        installed?
+            .lines()
+            .find_map(in_unit)
+            .or_else(|| in_plist(installed?))
+    };
+    let chosen = chosen.filter(|dir| !dir.is_empty()).map(str::to_owned);
+    chosen.or_else(kept)
 }
 
 #[cfg(any(test, target_os = "linux"))]
