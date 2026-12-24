@@ -171,8 +171,22 @@ fn set_winsize(master: &impl AsRawFd, cols: u16, rows: u16) {
     }
 }
 
+/// What a test runs instead of an SFTP server.
+#[cfg(test)]
+pub static SFTP_STAND_IN: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+
+fn sftp_command() -> anyhow::Result<Command> {
+    #[cfg(test)]
+    if let Some(script) = SFTP_STAND_IN.get() {
+        let mut cmd = Command::new("/bin/sh");
+        cmd.arg("-c").arg(script);
+        return Ok(cmd);
+    }
+    session_child()
+}
+
 pub fn spawn_sftp(account: &LocalAccount) -> anyhow::Result<tokio::process::Child> {
-    let mut cmd = tokio::process::Command::from(session_child()?);
+    let mut cmd = tokio::process::Command::from(sftp_command()?);
     cmd.env_clear();
     cmd.env("PATH", sanitized_path());
     cmd.env("HOME", &account.home_dir);

@@ -21,6 +21,7 @@ use tunnet_core::{AclEngine, ConnPool, RoutingTable, SelfIdentity, StatePaths};
 use uuid::Uuid;
 
 use super::authorize::BindingPolicy;
+use super::exec::unix::SFTP_STAND_IN;
 use super::{SshBinding, SshIntercept, SshServeDeps, SshServer, start_ssh_server};
 use crate::actors::ssh_registry::{KillSession, SshRegistryActor};
 
@@ -388,6 +389,30 @@ async fn a_shell_ends_when_its_client_closes_the_channel(
     shell.ends().await;
     assert_eq!(ssh.next_end(&session).await, "ended");
     assert!(!client.is_closed());
+    ssh.server.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_sftp_process_runs_for_as_long_as_its_client_needs_it() {
+    let mesh = Mesh::new().await;
+    let ssh = mesh.start(true, USER).await.unwrap();
+    SFTP_STAND_IN.set(program("cat")).unwrap();
+    let (client, _) = mesh.log_in().await;
+    let mut channel = client.channel_open_session().await.unwrap();
+    channel.request_subsystem(true, "sftp").await.unwrap();
+
+    channel.data(&b"a request"[..]).await.unwrap();
+
+    let answer = async {
+        loop {
+            match channel.wait().await.expect("the channel stays open") {
+                ChannelMsg::Data { data } => break data,
+                _ => continue,
+            }
+        }
+    };
+    let answer = tokio::time::timeout(PATIENCE, answer).await;
+    assert_eq!(&answer.expect("nothing answers")[..], b"a request");
     ssh.server.stop().await;
 }
 
