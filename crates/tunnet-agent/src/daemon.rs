@@ -138,7 +138,26 @@ fn init_service_logging(
         .with_ansi(false)
         .with_writer(writer)
         .try_init();
+    if let Err(error) = send_errors_to(&path) {
+        tracing::warn!(%error, "a panic will not be in this log");
+    }
     Some(guard)
+}
+
+/// Appends what this process writes to its error stream, which a service does
+/// not have, to the file at `path`. That includes the message of a panic, and
+/// that of a stack that is used up.
+#[cfg(windows)]
+fn send_errors_to(path: &std::path::Path) -> std::io::Result<()> {
+    use std::os::windows::io::IntoRawHandle;
+    use windows_sys::Win32::System::Console::{STD_ERROR_HANDLE, SetStdHandle};
+
+    let log = std::fs::File::options().append(true).open(path)?;
+    // SAFETY: nobody closes the handle, so it stays valid.
+    match unsafe { SetStdHandle(STD_ERROR_HANDLE, log.into_raw_handle()) } {
+        0 => Err(std::io::Error::last_os_error()),
+        _ => Ok(()),
+    }
 }
 
 /// Size-rotated file appender behind a bounded lossy queue.
@@ -457,6 +476,27 @@ mod tests {
             total <= (MAX_FILES as u64 + 1) * MAX_FILE_BYTES as u64,
             "disk use must stay bounded, found {total} bytes"
         );
+    }
+
+    /// Such as the message of a panic, which the test runner would catch.
+    #[cfg(windows)]
+    #[test]
+    fn what_a_service_writes_to_its_error_stream_is_in_its_log() {
+        use windows_sys::Win32::System::Console::{GetStdHandle, STD_ERROR_HANDLE, SetStdHandle};
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("service.log");
+        std::fs::write(&path, "before\n").unwrap();
+        // SAFETY: it is put back as it was.
+        let before = unsafe { GetStdHandle(STD_ERROR_HANDLE) };
+
+        super::send_errors_to(&path).unwrap();
+        std::io::stderr().write_all(b"why it ended\n").unwrap();
+        // SAFETY: the handle is still open.
+        unsafe { SetStdHandle(STD_ERROR_HANDLE, before) };
+
+        let log = std::fs::read_to_string(&path).unwrap();
+        assert_eq!(log, "before\nwhy it ended\n");
     }
 
     /// Below capacity nothing is dropped: guard shutdown flushes every line.

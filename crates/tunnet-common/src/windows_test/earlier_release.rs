@@ -145,6 +145,7 @@ impl Drop for EarlierRelease {
                 eprintln!("--- {}\\service.log\n{last}", dir.display());
             }
             eprintln!("--- the service runs {:?}", service_command());
+            eprintln!("--- events\n{}", events());
         }
         let quietly = |program: &str, args: &[&str]| {
             let _ = Command::new(system_program(program)).args(args).output();
@@ -188,6 +189,22 @@ fn set_path(path: &str) -> std::io::Result<()> {
 
 fn machine_variable(name: &str) -> Option<String> {
     environment().get_value(name).ok()
+}
+
+/// What Windows noted about Tunnet, such as the exception that ended a process.
+fn events() -> String {
+    const SCRIPT: &str = "Get-WinEvent -FilterHashtable @{ LogName = 'Application', 'System'; \
+        StartTime = (Get-Date).AddMinutes(-10) } -ErrorAction SilentlyContinue | \
+        Where-Object Message -Match 'tunnet' | Select-Object -First 20 | \
+        Format-List TimeCreated, ProviderName, Id, Message | Out-String -Width 200";
+    let output = Command::new(crate::windows_security::powershell())
+        .args(["-NoProfile", "-NonInteractive", "-Command", SCRIPT])
+        .env_remove("PSModulePath")
+        .output();
+    output.map_or_else(
+        |error| error.to_string(),
+        |output| String::from_utf8_lossy(&output.stdout).into_owned(),
+    )
 }
 
 /// What the registered service runs.

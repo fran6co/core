@@ -14,7 +14,9 @@ use windows_service::service::{
     ServiceAccess, ServiceErrorControl, ServiceInfo, ServiceStartType, ServiceState, ServiceType,
 };
 use windows_service::service_manager::{ServiceManager, ServiceManagerAccess};
-use windows_sys::Win32::Foundation::{ERROR_SERVICE_DOES_NOT_EXIST, WAIT_OBJECT_0};
+use windows_sys::Win32::Foundation::{
+    ERROR_PROCESS_ABORTED, ERROR_SERVICE_DOES_NOT_EXIST, WAIT_OBJECT_0,
+};
 use windows_sys::Win32::System::Threading::{
     OpenProcess, PROCESS_SYNCHRONIZE, WaitForSingleObject,
 };
@@ -269,8 +271,15 @@ fn wait_for_running(
                     ServiceExitCode::ServiceSpecific(c) => c,
                 };
                 let log = service_log_path();
+                let why = match win32 {
+                    ERROR_PROCESS_ABORTED => {
+                        " Its process ended without a word, which Windows notes in the \
+                         Application log of the Event Viewer."
+                    }
+                    _ => "",
+                };
                 anyhow::bail!(
-                    "tunnet service exited during startup (win32={win32}).\n\
+                    "tunnet service exited during startup (win32={win32}).{why}\n\
                      Check {} or run interactively:\n\
                        tunnetd\n",
                     log.display()
