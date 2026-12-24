@@ -7,6 +7,8 @@ publish = false
 
 [dependencies]
 anyhow.workspace = true
+tokio.workspace = true
+tunnet-client.workspace = true
 tunnet-common.workspace = true
 
 [target.'cfg(unix)'.dependencies]
