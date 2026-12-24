@@ -3292,6 +3292,92 @@ async fn someone_removed_since_the_backup_is_not_let_in_with_an_old_invite() {
     restored.shutdown().await;
 }
 
+/// Whether someone who asks with `invite` waits for a person, or is let in.
+async fn needs_approval(joiner: &Joiner, coord: &NodeFixture, invite: &str) -> bool {
+    let is_listed = async || {
+        let pending = coord.authority.as_ref().unwrap().pending().await;
+        pending.iter().any(|join| join.endpoint_id == joiner.id())
+    };
+    let listed = async {
+        while !is_listed().await {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    };
+    tokio::select! {
+        answer = joiner.join(coord, invite) => {
+            assert_eq!(answer.status, JoinStatus::Admitted, "{answer:?}");
+            false
+        }
+        () = listed => true,
+    }
+}
+
+async fn an_invite_used_since_the_backup_needs_approval() {
+    let mut invite = String::new();
+    let network = BackedUp::new(async |net: &SharedDocument| {
+        // Neither runs, so neither could answer.
+        for member in [&net.alice, &net.bob] {
+            net.coord.docs.kick_peer(&member.endpoint_id).await.unwrap();
+        }
+        invite = one_time_invite(&net.coord).await;
+    })
+    .await;
+    let erin = Joiner::new().await;
+    let joined = erin.join(&network.net.coord, &invite).await;
+    assert_eq!(joined.status, JoinStatus::Admitted);
+    network.net.coord.docs.rebuild_from_doc().await.unwrap();
+    wait_until("erin at dave", || {
+        member_ids(&network.dave).contains(&erin.id())
+    })
+    .await;
+    // She does not run either.
+    network.remove(&erin.id()).await;
+
+    let mut restored = network.restore().await;
+    restored.reach_dave();
+    let frank = Joiner::new().await;
+    assert!(needs_approval(&frank, &restored.coord, &invite).await);
+
+    // It has all it lacked by now, so nothing shows that it was restored.
+    restored.coord = restored
+        .coord
+        .restart_on(
+            &restored.disco,
+            Transport::Authenticated,
+            Some(restored.coord_sk.clone()),
+            |_| {},
+        )
+        .await;
+    let grace = Joiner::new().await;
+    let still = needs_approval(&frank, &restored.coord, &invite).await;
+    assert!(still, "forgot that it was restored");
+    let new_invite = one_time_invite(&restored.coord).await;
+    assert!(!needs_approval(&grace, &restored.coord, &new_invite).await);
+    restored.shutdown().await;
+}
+
+async fn an_invite_from_before_the_document_was_lost_needs_approval() {
+    let net = SharedDocument::new().await;
+    let invite = one_time_invite(&net.coord).await;
+    let ticket = net.coord.docs.share_write_ticket().await.unwrap();
+    // A copy, because nothing has its files open.
+    let stopped = net.coord.stop().await.copy();
+    let paths = StatePaths::from_dir(stopped.state_dir.path().to_path_buf());
+    std::fs::remove_dir_all(paths.docs_root_dir()).unwrap();
+    let disco = MemoryLookup::new();
+
+    let coord = stopped
+        .start_on(&disco, Transport::Open, Some(net.coord_sk), |state| {
+            state.doc_ticket = Some(ticket);
+            // With it, the network would not start.
+            state.namespace_id = None;
+        })
+        .await;
+
+    assert!(needs_approval(&Joiner::new().await, &coord, &invite).await);
+    coord.shutdown().await;
+}
+
 async fn a_removal_on_a_restored_coordinator_signs_nobody_from_old_records() {
     let network = BackedUp::new(async |_: &SharedDocument| {}).await;
     network.remove(&network.net.bob.endpoint_id).await;
@@ -3427,6 +3513,8 @@ on_both_runtimes! {
     a_left_out_node_does_not_publish_its_record_again_when_it_restarts,
     a_node_left_out_as_it_starts_publishes_its_ssh_host_key,
     someone_removed_since_the_backup_is_not_let_in_with_an_old_invite,
+    an_invite_used_since_the_backup_needs_approval,
+    an_invite_from_before_the_document_was_lost_needs_approval,
     a_removal_on_a_restored_coordinator_signs_nobody_from_old_records,
     a_start_that_ends_during_the_first_sync_leads_to_no_repair,
 }
