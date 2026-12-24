@@ -3091,6 +3091,25 @@ mod tests {
         }
     }
 
+    /// She has left, but her daemon still runs for another network.
+    #[tokio::test]
+    async fn a_peer_that_refuses_this_node_has_not_answered() {
+        let coordinator = OpenedCoordinator::new().await;
+        let docs = &coordinator.docs;
+        let erin = endpoint(7).to_string();
+        coordinator.admit_endpoint(&erin, "erin", 2).await;
+        coordinator.start_catching_up();
+
+        // What iroh-docs makes of a refused connection.
+        for started in [0, 9, 18] {
+            let error = anyhow::anyhow!("connection lost");
+            docs.note_answer(&dialled(started, Err(ConnectError::Close { error })));
+        }
+        docs.try_catch_up(true).await;
+
+        assert!(!docs.has_caught_up(), "took a refusal for an answer");
+    }
+
     #[tokio::test]
     async fn content_that_never_arrives_holds_up_a_removal_only_until_the_limit() {
         let coordinator = OpenedCoordinator::new().await;
