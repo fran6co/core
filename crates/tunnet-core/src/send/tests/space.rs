@@ -304,12 +304,13 @@ async fn a_directory_of_small_files_goes_on_with_what_is_there() {
     assert!(local.unwrap().is_complete());
 }
 
-/// A power cut can do this to small files, which are not written through.
+/// A power cut can do this, because no content is written through to the disk.
 #[rstest]
-#[case::cut_short(false)]
-#[case::missing(true)]
 #[tokio::test]
-async fn a_damaged_file_is_never_saved_and_downloaded_again(#[case] is_missing: bool) {
+async fn a_damaged_file_is_never_saved_and_downloaded_again(
+    #[values(false, true)] is_list: bool,
+    #[values(false, true)] is_missing: bool,
+) {
     let (sender, receiver) = Node::spawn_pair().await;
     let source = sender.tmp.path().join("notes");
     std::fs::create_dir(&source).unwrap();
@@ -323,8 +324,11 @@ async fn a_damaged_file_is_never_saved_and_downloaded_again(#[case] is_missing: 
     assert_eq!(ends, [TransferStatus::Failed; 2]);
     std::fs::remove_file(&inbox).unwrap();
     std::fs::rename(inbox.with_file_name("moved"), &inbox).unwrap();
-    let hash = Hash::new("damaged").to_hex();
-    let data = format!("blobs/data/{hash}.data");
+    let hash = match is_list {
+        true => content_of(&receiver.finished_transfer().await).hash,
+        false => Hash::new("damaged"),
+    };
+    let data = format!("blobs/data/{}.data", hash.to_hex());
     let data = receiver.tmp.path().join(data);
     receiver.mgr.inner.store.wait_idle().await.unwrap();
     if is_missing {
@@ -374,15 +378,17 @@ async fn serve_anything(endpoint: Endpoint, size: u64, content: Vec<u8>) {
 }
 
 #[rstest]
-#[case::another_file(6, b"PIXELS".to_vec())]
-#[case::a_longer_one(6, vec![b'x'; 10 * MIB])]
-#[case::a_shorter_one(6, b"pix".to_vec())]
-#[case::another_size(3, b"pix".to_vec())]
-#[case::nothing(0, vec![])]
+#[case::the_right_one(6, b"pixels".to_vec(), true)]
+#[case::another_file(6, b"PIXELS".to_vec(), false)]
+#[case::a_longer_one(6, vec![b'x'; 10 * MIB], false)]
+#[case::a_shorter_one(6, b"pix".to_vec(), false)]
+#[case::another_size(3, b"pix".to_vec(), false)]
+#[case::nothing(0, vec![], false)]
 #[tokio::test]
-async fn a_small_file_that_is_not_the_right_one_never_counts_as_there(
+async fn only_the_right_small_file_counts_as_there(
     #[case] size: u64,
     #[case] content: Vec<u8>,
+    #[case] is_right: bool,
 ) {
     let lookup = MemoryLookup::new();
     let receiver = Node::spawn(&lookup).await;
@@ -400,8 +406,8 @@ async fn a_small_file_that_is_not_the_right_one_never_counts_as_there(
     let download = mgr.download_from_peer(id, expected, BlobFormat::Raw, 6, "t");
     let ended = tokio::time::timeout(Duration::from_secs(20), download).await;
 
-    ended.expect("the download ends").unwrap_err();
-    assert!(!mgr.inner.store.has(expected).await.unwrap());
+    assert_eq!(ended.expect("the download ends").is_ok(), is_right);
+    assert_eq!(mgr.inner.store.has(expected).await.unwrap(), is_right);
     serving.abort();
 }
 
