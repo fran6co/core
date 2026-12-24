@@ -68,13 +68,17 @@ impl Terminal {
     }
 }
 
-/// This program again, which becomes the user before it runs the shell.
-#[cfg(not(test))]
-fn session_command(_: &LaunchRequest) -> anyhow::Result<Command> {
-    let exe = std::env::current_exe().context("resolve tunnetd for SSH session")?;
-    let mut cmd = Command::new(exe);
+/// This program again, which becomes the user before it does anything else.
+fn session_child() -> anyhow::Result<Command> {
+    let program = std::env::current_exe().context("resolve tunnetd for a session")?;
+    let mut cmd = Command::new(program);
     cmd.arg(child_argv());
     Ok(cmd)
+}
+
+#[cfg(not(test))]
+fn session_command(_: &LaunchRequest) -> anyhow::Result<Command> {
+    session_child()
 }
 
 /// The shell alone: the test program is not `tunnetd`.
@@ -153,9 +157,7 @@ fn set_winsize(master: &impl AsRawFd, cols: u16, rows: u16) {
 }
 
 pub fn spawn_sftp(account: &LocalAccount) -> anyhow::Result<tokio::process::Child> {
-    let exe = std::env::current_exe().context("resolve tunnetd for SFTP session")?;
-    let mut cmd = tokio::process::Command::new(exe);
-    cmd.arg(child_argv());
+    let mut cmd = tokio::process::Command::from(session_child()?);
     cmd.env_clear();
     cmd.env("PATH", sanitized_path());
     cmd.env("HOME", &account.home_dir);
@@ -297,7 +299,7 @@ pub fn exec_shell(
 
 #[cfg(test)]
 mod tests {
-    use super::{Terminal, apply_shell_env, drop_privileges, open_pty};
+    use super::{Terminal, apply_shell_env, drop_privileges, open_pty, session_child, spawn_sftp};
     use crate::ssh::account::LocalAccount;
     use crate::ssh::exec::LaunchRequest;
     use std::collections::HashMap;
@@ -325,6 +327,41 @@ mod tests {
 
     fn envs(cmd: &Command) -> HashMap<&OsStr, Option<&OsStr>> {
         cmd.get_envs().collect()
+    }
+
+    /// Set in a copy of this program that may replace its own file.
+    const IS_COPY: &str = "TUNNET_TEST_IS_COPY";
+
+    /// The daemon may run on for long: it may not be a service, or its restart
+    /// may be refused, which brings the old version back as another file.
+    #[tokio::test]
+    async fn sessions_start_after_an_update_has_replaced_the_program() {
+        let program = std::env::current_exe().unwrap();
+        if std::env::var_os(IS_COPY).is_none() {
+            let dir = tempfile::tempdir().unwrap();
+            let copy = dir.path().join("tunnetd");
+            std::fs::copy(program, &copy).unwrap();
+            let (_, module) = module_path!().split_once("::").unwrap();
+            let test = "sessions_start_after_an_update_has_replaced_the_program";
+            let test = format!("{module}::{test}");
+            let mut run = Command::new(copy);
+            run.args(["--exact", &test, "--nocapture"]).env(IS_COPY, "");
+            let run = run.output().unwrap();
+            let output = [run.stdout, run.stderr].concat();
+            let output = String::from_utf8_lossy(&output);
+            assert!(run.status.success(), "{output}");
+            assert!(output.contains("1 passed"), "{output}");
+            return;
+        }
+        let update = program.with_extension("new");
+        std::fs::copy(&program, &update).unwrap();
+        std::fs::rename(update, program).unwrap();
+
+        let sftp = spawn_sftp(&request(Vec::new(), None).account);
+        let shell = session_child().unwrap().arg("--list").output();
+
+        sftp.expect("SFTP starts");
+        shell.expect("a shell starts");
     }
 
     #[test]
