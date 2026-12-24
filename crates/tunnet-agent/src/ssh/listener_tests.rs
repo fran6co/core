@@ -314,13 +314,17 @@ impl Shell {
         Self { pid, output }
     }
 
-    /// Also if it has ended, but nobody waited for it.
+    /// Whether it still runs. tokio sometimes only takes note of the end of a
+    /// killed process when the next one ends.
     pub(super) fn is_there(&self) -> bool {
         let options = libc::WEXITED | libc::WNOHANG | libc::WNOWAIT;
         // SAFETY: `info` is valid for writes, and the shell keeps its state.
         unsafe {
             let mut info = std::mem::zeroed();
-            libc::waitid(libc::P_PID, self.pid as libc::id_t, &mut info, options) == 0
+            let is_child =
+                libc::waitid(libc::P_PID, self.pid as libc::id_t, &mut info, options) == 0;
+            // Only the end of the process sets it.
+            is_child && info.si_signo == 0
         }
     }
 
