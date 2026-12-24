@@ -103,7 +103,7 @@ enum ReceiveError {
 }
 
 /// The store cannot read what it takes for complete. A power cut can damage
-/// small files like that, because they are not written through to the disk.
+/// files like that, because their content is not written through to the disk.
 #[derive(Debug, thiserror::Error)]
 #[error("read the blob store: {0}")]
 struct Unreadable(String);

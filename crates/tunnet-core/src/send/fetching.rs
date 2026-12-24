@@ -3,11 +3,11 @@
 //! The library gives each file that arrives three files in the store and writes
 //! them through to the disk before it goes on. For a directory of small files
 //! that takes far longer than the download, so those are added in one piece.
-//! After a power cut, the store may then take a damaged file for complete. It
-//! checks what it reads, so nobody gets wrong content; see [`Unreadable`].
+//! What it writes through is empty at that time, so after a power cut the store
+//! may take a damaged file of any size for complete. It checks what it reads, so
+//! nobody gets wrong content; see [`Unreadable`].
 //!
 //! [`Remote::execute_get`]: iroh_blobs::api::remote::Remote::execute_get
-//! [`Unreadable`]: super::Unreadable
 
 use std::num::NonZeroU64;
 
@@ -21,6 +21,8 @@ use iroh_blobs::get::fsm::{
 use iroh_blobs::hashseq::HashSeq;
 use iroh_blobs::protocol::GetRequest;
 use tokio::sync::mpsc;
+
+use super::Unreadable;
 
 /// The most of a file that is held in memory, one at a time.
 const SMALL_FILE_BYTES: u64 = 16 * 1024;
@@ -56,7 +58,10 @@ pub(super) async fn fetch(
         };
         let files = match &mut files {
             Some(files) => files,
-            None => files.insert(HashSeq::try_from(store.get_bytes(root).await?)?),
+            None => {
+                let list = store.get_bytes(root).await.map_err(Unreadable::new)?;
+                files.insert(HashSeq::try_from(list)?)
+            }
         };
         // The root is number 0.
         let index = usize::try_from(child.offset() - 1)?;
@@ -107,7 +112,8 @@ impl Fetch<'_> {
             }
         };
         let stored = async { anyhow::Ok(import.rx.await??) };
-        let (end, ()) = tokio::try_join!(received, stored)?;
+        // First, because its error is the cause if both fail.
+        let ((), end) = tokio::try_join!(stored, received)?;
         Ok(end)
     }
 }
