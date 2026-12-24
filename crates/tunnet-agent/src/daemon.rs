@@ -535,8 +535,8 @@ mod update_tests {
     }
 
     impl Daemon {
-        fn start(install: &TestInstall) -> Self {
-            let config = AgentConfig {
+        fn config(install: &TestInstall) -> AgentConfig {
+            AgentConfig {
                 metrics_bind: "127.0.0.1:0".into(),
                 no_mdns: true,
                 no_encrypt_state: true,
@@ -547,7 +547,11 @@ mod update_tests {
                 ..AgentConfig::new(install.paths().root())
                     .with_hostname("updated")
                     .with_data_plane(DataPlaneMode::Disabled)
-            };
+            }
+        }
+
+        fn start(install: &TestInstall) -> Self {
+            let config = Self::config(install);
             let shutdown = CancellationToken::new();
             let (ready_tx, ready) = oneshot::channel();
             Self {
@@ -690,6 +694,38 @@ mod update_tests {
         Daemon::start(&install).ended_by_itself().await;
         assert_rolled_back(&install);
         assert_eq!(state_of_v0_10_5::files(&paths), before);
+    }
+
+    /// Windows gives a service's own thread, and the main thread, 1 MiB. In debug
+    /// builds, starting a network needs more.
+    #[test]
+    fn a_daemon_with_a_network_starts_on_the_small_stack_of_a_windows_service() {
+        let start = || {
+            let runtime = tokio::runtime::Runtime::new().unwrap();
+            runtime.block_on(async {
+                let _guard = ONE_DAEMON.lock().await;
+                let install = TestInstall::new(ServiceManager::Systemd, "new");
+                tunnet_core::local_api::transport::set_api_path_override(
+                    install.runtime_dir().join("tunnetd.sock"),
+                );
+                state_of_v0_10_5::unpack("coordinator", install.paths().root());
+                let shutdown = CancellationToken::new();
+                let (ready_tx, ready) = oneshot::channel();
+                let daemon = run_daemon(
+                    Daemon::config(&install),
+                    install.host(),
+                    Some(shutdown.clone()),
+                    Some(ready_tx),
+                );
+                let stop = async {
+                    ready.await.expect("the daemon starts");
+                    shutdown.cancel();
+                };
+                tokio::join!(daemon, stop).0.unwrap();
+            });
+        };
+        let thread = std::thread::Builder::new().stack_size(1 << 20);
+        thread.spawn(start).unwrap().join().unwrap();
     }
 
     /// `install.sh` keeps that program next to the one that it installs.
