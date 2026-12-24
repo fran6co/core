@@ -216,3 +216,278 @@ async fn next_change(settings: Option<&mut watch::Receiver<DirectSshSection>>) {
     }
     std::future::pending().await
 }
+
+#[cfg(test)]
+mod tests {
+    use std::net::Ipv4Addr;
+
+    use tunnet_common::policy::{PolicyBundle, Selector, SshAction, SshPolicyRule};
+    use tunnet_common::{DnsConfig, PeerEntry};
+    use tunnet_core::SelfIdentity;
+    use uuid::Uuid;
+
+    use super::*;
+
+    const HOME: Uuid = Uuid::from_u128(1);
+    const OFFICE: Uuid = Uuid::from_u128(2);
+    const ADDRESS: Ipv4Addr = Ipv4Addr::new(10, 7, 0, 2);
+    const OTHER_ADDRESS: Ipv4Addr = Ipv4Addr::new(10, 7, 0, 3);
+    const OFFICE_ADDRESS: Ipv4Addr = Ipv4Addr::new(10, 8, 0, 2);
+
+    fn new_id() -> String {
+        iroh::SecretKey::generate().public().to_string()
+    }
+
+    fn entry(id: &str, ip: Ipv4Addr, tag: &str) -> PeerEntry {
+        PeerEntry {
+            ip,
+            endpoint_id: id.into(),
+            hostname: "peer".into(),
+            tags: vec![tag.into()],
+            ssh_host_key: None,
+        }
+    }
+
+    fn only(user: &str) -> DirectSshSection {
+        DirectSshSection {
+            enabled: true,
+            users: vec![user.into()],
+        }
+    }
+
+    /// Accepts those with `tag`.
+    fn policy(tag: &str) -> PolicyBundle {
+        let rule = SshPolicyRule {
+            src: Selector::Tag(tag.into()),
+            dst: Selector::Any,
+            action: SshAction::Accept,
+            users: vec!["alice".into()],
+            record: false,
+            recorder: None,
+            enforce_recorder: false,
+            check_period_secs: None,
+            priority: 1,
+        };
+        PolicyBundle {
+            ssh_rules: vec![rule],
+            ..Default::default()
+        }
+    }
+
+    /// Asks for `alice` on the server of `home`, from [`ADDRESS`].
+    struct Fixture {
+        access: Access,
+        settings: watch::Sender<DirectSshSection>,
+        id: String,
+    }
+
+    impl Fixture {
+        fn new(is_direct: bool, from: Ipv4Addr) -> Self {
+            let routes = RoutingTable::new();
+            let own = SelfIdentity {
+                endpoint_hex: new_id(),
+                ip: Ipv4Addr::new(10, 7, 0, 1),
+                tags: vec![],
+                network: "home".into(),
+            };
+            let settings = watch::Sender::new(only("alice"));
+            let policy = if is_direct {
+                BindingPolicy::Direct {
+                    settings: settings.subscribe(),
+                }
+            } else {
+                BindingPolicy::Managed
+            };
+            let access = Access {
+                acl: AclEngine::new(own, routes.clone(), PolicyBundle::default()),
+                routes,
+                direct_auth: is_direct.then(AuthCache::new),
+                binding: SshBinding {
+                    address: "10.7.0.1:22".parse().unwrap(),
+                    network_id: HOME,
+                    network_name: "home".into(),
+                    policy,
+                },
+                peer_addr: (from, 50_000).into(),
+                login: Arc::new(watch::Sender::new(Login::NotYet)),
+            };
+            Self {
+                access,
+                settings,
+                id: new_id(),
+            }
+        }
+
+        fn direct() -> Self {
+            Self::new(true, ADDRESS)
+        }
+
+        fn route(&self, network: Uuid, members: &[PeerEntry]) {
+            let own_id = &self.access.acl.self_id.load().endpoint_hex;
+            let (name, dns) = (network.to_string(), DnsConfig::default());
+            self.access
+                .routes
+                .replace_network(network, members, &dns, &name, own_id, 1);
+        }
+
+        /// As a member with a record that has arrived.
+        fn admit(&self, network: Uuid, address: Ipv4Addr) {
+            let auth = self.access.direct_auth.as_ref().unwrap();
+            auth.insert(self.id.clone(), network);
+            self.route(network, &[entry(&self.id, address, "ops")]);
+        }
+
+        fn remove(&self, network: Uuid) {
+            let auth = self.access.direct_auth.as_ref().unwrap();
+            auth.remove_network(&self.id, network);
+            self.route(network, &[]);
+        }
+
+        fn requested() -> RequestedAccount {
+            RequestedAccount {
+                name: "alice".into(),
+                is_interactive: false,
+            }
+        }
+
+        fn log_in(&self) -> MeshSource {
+            let (source, _) = self.access.decide(&Self::requested(), None).unwrap();
+            assert_eq!(source.endpoint, self.id);
+            source
+        }
+
+        fn ask_again(&self, source: &MeshSource) -> Result<(), AuthzFailure> {
+            let decision = self.access.decide(&Self::requested(), Some(source));
+            decision.map(|_| ())
+        }
+    }
+
+    #[test]
+    fn a_login_needs_an_account_on_this_machine() {
+        let missing = "missing-user-xyz";
+        let expected = AuthzFailure::AccountMissing {
+            requested: missing.into(),
+        };
+
+        let direct = Fixture::direct();
+        direct.admit(HOME, ADDRESS);
+        direct.settings.send_replace(only(missing));
+        assert_eq!(direct.access.ask(missing).unwrap_err(), expected);
+
+        let managed = Fixture::new(false, ADDRESS);
+        managed.route(HOME, &[entry(&managed.id, ADDRESS, "ops")]);
+        let mut rules = policy("ops");
+        rules.ssh_rules[0].users = vec![missing.into()];
+        managed.access.acl.replace_bundle(rules);
+        assert_eq!(managed.access.ask(missing).unwrap_err(), expected);
+    }
+
+    #[test]
+    fn a_member_whose_new_record_has_not_arrived_stays_logged_in() {
+        let fixture = Fixture::direct();
+        fixture.admit(HOME, ADDRESS);
+        let source = fixture.log_in();
+
+        fixture.route(HOME, &[]);
+
+        assert_eq!(fixture.ask_again(&source), Ok(()));
+        fixture.settings.send_replace(only("bob"));
+        let refused = fixture.ask_again(&source).unwrap_err();
+        assert!(matches!(refused, AuthzFailure::UserNotAllowed { .. }));
+        fixture.settings.send_replace(only("alice"));
+        fixture.remove(HOME);
+        let removed = fixture.ask_again(&source);
+        assert_eq!(removed, Err(AuthzFailure::NoLongerMember));
+    }
+
+    #[test]
+    fn a_login_ends_when_the_member_loses_the_address() {
+        let fixture = Fixture::direct();
+        fixture.admit(HOME, ADDRESS);
+        let source = fixture.log_in();
+        let lost = Err(AuthzFailure::AddressLost);
+
+        // Left out by a clash.
+        fixture.route(HOME, &[entry(&new_id(), ADDRESS, "ops")]);
+        assert_eq!(fixture.ask_again(&source), lost);
+
+        fixture.admit(HOME, OTHER_ADDRESS);
+        assert_eq!(fixture.ask_again(&source), lost);
+    }
+
+    #[test]
+    fn only_the_network_of_the_server_counts() {
+        let fixture = Fixture::direct();
+        fixture.admit(HOME, ADDRESS);
+        fixture.admit(OFFICE, OFFICE_ADDRESS);
+        let source = fixture.log_in();
+
+        fixture.remove(OFFICE);
+        assert_eq!(fixture.ask_again(&source), Ok(()));
+
+        fixture.admit(OFFICE, OFFICE_ADDRESS);
+        fixture.remove(HOME);
+        let removed = fixture.ask_again(&source);
+        assert_eq!(removed, Err(AuthzFailure::NoLongerMember));
+    }
+
+    /// They came from an address of the one and are members of the other.
+    #[test]
+    fn a_missing_record_in_either_network_ends_nothing() {
+        let fixture = Fixture::new(true, OFFICE_ADDRESS);
+        fixture.admit(HOME, ADDRESS);
+        fixture.admit(OFFICE, OFFICE_ADDRESS);
+        let source = fixture.log_in();
+
+        fixture.route(OFFICE, &[]);
+        assert_eq!(fixture.ask_again(&source), Ok(()));
+
+        fixture.admit(OFFICE, OFFICE_ADDRESS);
+        fixture.route(HOME, &[]);
+        assert_eq!(fixture.ask_again(&source), Ok(()));
+
+        fixture.admit(HOME, ADDRESS);
+        fixture.remove(OFFICE);
+        let removed = fixture.ask_again(&source);
+        assert_eq!(removed, Err(AuthzFailure::AddressLost));
+    }
+
+    /// Neither fits what the other was before.
+    #[test]
+    fn a_policy_and_tags_that_change_together_end_nothing() {
+        let fixture = Fixture::new(false, ADDRESS);
+        let acl = &fixture.access.acl;
+        fixture.route(HOME, &[entry(&fixture.id, ADDRESS, "ops")]);
+        acl.replace_bundle(policy("ops"));
+        let source = fixture.log_in();
+        let (started, has_started) = std::sync::mpsc::channel();
+
+        let answer = std::thread::scope(|scope| {
+            let asking = acl.change_together(|| {
+                fixture.route(HOME, &[entry(&fixture.id, ADDRESS, "admin")]);
+                let asking = scope.spawn(|| {
+                    started.send(()).unwrap();
+                    fixture.ask_again(&source)
+                });
+                has_started.recv().unwrap();
+                acl.replace_bundle(policy("admin"));
+                asking
+            });
+            asking.join().unwrap()
+        });
+
+        assert_eq!(answer, Ok(()));
+    }
+
+    #[test]
+    fn nobody_is_logged_out_while_the_control_plane_is_away() {
+        let fixture = Fixture::new(false, ADDRESS);
+        fixture.route(HOME, &[entry(&fixture.id, ADDRESS, "ops")]);
+        fixture.access.acl.replace_bundle(policy("ops"));
+        let source = fixture.log_in();
+
+        fixture.access.acl.mark_stale();
+
+        assert_eq!(fixture.ask_again(&source), Ok(()));
+    }
+}
