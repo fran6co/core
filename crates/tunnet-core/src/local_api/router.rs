@@ -1483,6 +1483,26 @@ mod tests {
         assert!(!auth.contains(&member.to_string()));
     }
 
+    #[tokio::test]
+    async fn whoever_removes_is_told_if_the_rest_of_it_cannot_be_saved() {
+        let member = iroh::SecretKey::generate().public();
+        let api = ApiFixture::catching_up(member).await;
+        let network = api.state.node.direct.values().next().unwrap();
+        let network_id = network.docs.current_grant().unwrap().network_id;
+        let queue = api.state.node.paths.pending_kick_file(network_id);
+        std::fs::create_dir_all(queue.join("in the way")).unwrap();
+
+        let path = format!("/v1/direct/peers/{member}/kick");
+        let request = json_request(Method::POST, &path, json!({}));
+        let response = api.call(ApiRouter::Mesh, PeerIdentity::Owner, request);
+        let removed = body_text(response.await).await;
+
+        let revoked = network.docs.revoked_snapshot();
+        assert!(revoked.contains(&member.to_string()));
+        assert!(removed.contains("they are out"), "{removed}");
+        assert!(removed.contains("could not be saved"), "{removed}");
+    }
+
     /// An upload of one empty file.
     fn upload_request(name: &str) -> Request<Body> {
         let request = SendFileRequest {
