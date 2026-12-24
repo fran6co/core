@@ -441,6 +441,22 @@ mod crash_tests {
         }
     }
 
+    /// A node that has only a login runs without its key, and updates itself.
+    #[test]
+    fn another_update_keeps_the_only_program_that_gets_the_key() {
+        let (install, steps) = staged_install();
+        let paths = install.paths();
+        state_of_v0_10_5::unpack("coordinator", paths.root());
+        state_of_v0_10_5::seal_with_keychain(&paths);
+        write_unit(&paths.update_previous_dir(), "0.10.5");
+
+        run(&install, &steps);
+        run(&install, &steps);
+
+        let kept = std::fs::read_to_string(install.install_dir().join("tunnetd.v0.10.5"));
+        assert!(kept.is_ok_and(|kept| kept.contains("tunnetd 0.10.5")));
+    }
+
     #[test]
     fn restoring_the_installed_programs_writes_nothing_to_them() {
         let (install, steps) = staged_install();

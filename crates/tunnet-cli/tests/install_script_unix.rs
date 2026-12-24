@@ -126,6 +126,25 @@ fn nothing_is_replaced_if_the_daemon_of_v0_10_5_cannot_be_kept() {
     assert_eq!(read(&mac.kept()), "#!/bin/sh\necho tunnetd 0.10.5\n");
 }
 
+/// macOS remembers the signature of a file that it has run, and ends a program
+/// whose file was changed since.
+#[test]
+fn a_kept_program_is_replaced_by_a_new_file() {
+    use std::os::unix::fs::MetadataExt;
+
+    let mac = Mac::new("keychain");
+    program(&mac.kept(), "echo tunnetd 0.10.4");
+    let before = std::fs::File::open(mac.kept()).unwrap();
+
+    mac.install("99.0.0");
+
+    assert_eq!(read(&mac.kept()), "#!/bin/sh\necho tunnetd 0.10.5\n");
+    let now = std::fs::metadata(mac.kept()).unwrap().ino();
+    assert_ne!(now, before.metadata().unwrap().ino());
+    let left = std::fs::read_dir(mac.bin()).unwrap().count();
+    assert_eq!(left, 3, "something else is left there");
+}
+
 #[test]
 fn nothing_is_kept_if_the_new_version_does_not_need_it() {
     let mac = Mac::new("plaintext");

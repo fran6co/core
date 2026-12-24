@@ -233,6 +233,26 @@ mod tests {
         assert!(!kept.exists());
     }
 
+    /// As for a daemon that a person starts without `sudo`.
+    #[tokio::test]
+    async fn the_kept_program_stays_if_the_state_cannot_be_read() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let install = installed_by_hand("coordinator");
+        let kept = install.install_dir().join(KEPT);
+        write_program(&install.install_dir(), KEPT, "exit 1");
+        let secrets = install.paths().secrets_file();
+        std::fs::set_permissions(&secrets, PermissionsExt::from_mode(0o000)).unwrap();
+        if std::fs::read(&secrets).is_ok() {
+            // Permissions do not stop root.
+            return;
+        }
+
+        take(&install.host(), PLAINTEXT).await;
+
+        assert!(kept.exists());
+    }
+
     #[tokio::test]
     async fn secrets_in_plain_form_that_a_crash_left_are_deleted() {
         let install = TestInstall::new(ServiceManager::Launchd, "new");
