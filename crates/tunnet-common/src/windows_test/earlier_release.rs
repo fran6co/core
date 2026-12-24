@@ -1,5 +1,6 @@
-//! A machine on which the released v0.10.5 is installed.
+//! A machine on which the released v0.10.5 is installed, or was before this version.
 
+use std::ffi::OsString;
 use std::fs::File;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -25,6 +26,8 @@ const ENVIRONMENT: &str = r"SYSTEM\CurrentControlSet\Control\Session Manager\Env
 pub struct EarlierRelease {
     pub installation: Installation,
     pub built: PathBuf,
+    /// The programs of v0.10.5.
+    released: PathBuf,
     /// The node and its networks.
     node: Vec<String>,
     path_before: String,
@@ -33,6 +36,22 @@ pub struct EarlierRelease {
 
 impl EarlierRelease {
     pub fn install() -> Self {
+        let machine = Self::unused_machine();
+        let bin = machine.old_bin();
+        // It copies itself to the search path, and cannot do that from there.
+        let client = machine.released.join("tunnet.exe");
+        machine.with_network(&client, &bin)
+    }
+
+    /// A machine with this version, a network, and what an earlier version leaves.
+    pub fn replaced() -> Self {
+        let machine = Self::unused_machine();
+        let bin = machine.installation.programs();
+        let client = machine.built.join("tunnet.exe");
+        machine.with_network(&client, &bin)
+    }
+
+    fn unused_machine() -> Self {
         let is_disposable = std::env::var_os("TUNNET_TEST_DISPOSABLE_MACHINE");
         assert!(
             is_disposable.is_some_and(|value| value == "yes"),
@@ -50,28 +69,30 @@ impl EarlierRelease {
         assert!(service_command().is_none(), "Tunnet is in use here");
 
         // From here on, dropping it cleans up.
-        let mut earlier = Self {
+        Self {
             installation,
             built,
+            released,
             node: Vec::new(),
             path_before: machine_variable("Path").unwrap(),
             _turn: turn,
-        };
-        let bin = earlier.old_bin();
-        let path = format!("{};{}", earlier.path_before, bin.display());
-        set_path(&path).unwrap();
-        // It copies itself to the search path, and cannot do that from there.
-        let client = released.join("tunnet.exe");
-        run(&client, &["service", "install"]);
-        run(&client, &["service", "start"]);
-        run(&client, &["create", "--name", "before-the-update"]);
-        let photo = earlier.photo();
+        }
+    }
+
+    /// Installs the service with `client`, whose programs go to `bin`, and creates a
+    /// network.
+    fn with_network(mut self, client: &Path, bin: &Path) -> Self {
+        set_path(&format!("{};{}", self.path_before, bin.display())).unwrap();
+        run(client, &["service", "install"]);
+        run(client, &["service", "start"]);
+        run(client, &["create", "--name", "before-the-update"]);
+        let photo = self.photo();
         std::fs::create_dir_all(photo.parent().unwrap()).unwrap();
         std::fs::write(photo, "received").unwrap();
-        earlier.node = wait_for("a network", || {
-            node(&client).and_then(|node| (node.len() == 2).then_some(node).ok_or("none".into()))
+        self.node = wait_for("a network", || {
+            node(client).and_then(|node| (node.len() == 2).then_some(node).ok_or("none".into()))
         });
-        earlier
+        self
     }
 
     fn old_bin(&self) -> PathBuf {
@@ -89,6 +110,28 @@ impl EarlierRelease {
             let differ = || format!("before: {:?}, now: {now:?}", self.node);
             is_same.then_some(()).ok_or_else(differ)
         });
+    }
+
+    /// Restarts the service as the desktop app 0.2.1 does. That is built with
+    /// `tunnet-service` v0.10.0, which is the same as in this release. Like the app,
+    /// the client has no daemon next to it, and finds the installed one through the
+    /// search path. Returns what it said: it may see the service end.
+    pub fn restart_with_desktop_app(&self) -> String {
+        let dir = std::env::temp_dir().join(format!("tunnet-app-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&dir).unwrap();
+        let app = dir.join("tunnet.exe");
+        std::fs::copy(self.released.join("tunnet.exe"), &app).unwrap();
+        let mut path = self.installation.programs().into_os_string();
+        path.push(";");
+        path.push(std::env::var_os("PATH").unwrap());
+        let output = Command::new(&app)
+            .args(["service", "restart"])
+            .env("PATH", path)
+            .env_remove("TUNNET_STATE_DIR")
+            .output()
+            .unwrap();
+        let _ = std::fs::remove_dir_all(dir);
+        format!("{output:#?}")
     }
 
     /// Fails unless the new version runs with the same networks, and has cleaned
@@ -110,12 +153,15 @@ impl EarlierRelease {
             .map(|dir| path.split(';').any(|entry| Path::new(entry) == dir));
         assert!(new && !old, "{path}");
         assert_eq!(machine_variable("TUNNET_STATE_DIR"), None);
-        let left: Vec<_> = std::fs::read_dir(&self.installation.old_dir)
-            .unwrap()
-            .map(|entry| entry.unwrap().file_name())
-            .collect();
-        assert_eq!(left, ["inbox"]);
         assert_eq!(std::fs::read_to_string(self.photo()).unwrap(), "received");
+    }
+
+    /// What is still in the directory of the earlier version.
+    pub fn left(&self) -> Vec<OsString> {
+        let entries = std::fs::read_dir(&self.installation.old_dir).unwrap();
+        let mut left: Vec<_> = entries.map(|entry| entry.unwrap().file_name()).collect();
+        left.sort();
+        left
     }
 
     /// Fails unless v0.10.5 runs with the same networks, and goes on to.

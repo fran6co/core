@@ -8,7 +8,7 @@
 use std::io::Write;
 
 use tunnet_common::local_api::API_VERSION;
-use tunnet_common::windows_test::EarlierRelease;
+use tunnet_common::windows_test::{EarlierRelease, OrdinaryAccount};
 
 use super::*;
 
@@ -68,6 +68,48 @@ async fn an_update_keeps_the_networks_on_a_disposable_machine() {
     update(&earlier, API_VERSION, built).await.unwrap();
 
     earlier.assert_replaced();
+    assert_eq!(earlier.left(), ["inbox"]);
+}
+
+#[test]
+#[ignore = "replaces the Tunnet of this machine"]
+fn a_restart_by_the_old_desktop_app_keeps_this_version_on_a_disposable_machine() {
+    let machine = EarlierRelease::replaced();
+
+    let said = machine.restart_with_desktop_app();
+
+    eprintln!("the client of the desktop app: {said}");
+    machine.assert_replaced();
+    assert_eq!(machine.left(), ["inbox"]);
+}
+
+/// The old directory is open to all accounts if the app has made it again.
+#[test]
+#[ignore = "replaces the Tunnet of this machine"]
+fn nothing_planted_is_used_after_a_restart_by_the_app_on_a_disposable_machine() {
+    let user = OrdinaryAccount::create().unwrap();
+    let machine = EarlierRelease::replaced();
+    let Installation { old_dir, .. } = &machine.installation;
+    std::fs::create_dir(old_dir.join("bin")).unwrap();
+    user.act(|| {
+        // A program that loads one of these does not start.
+        for library in ["version.dll", "userenv.dll", "bcrypt.dll", "iphlpapi.dll"] {
+            std::fs::write(old_dir.join("bin").join(library), "planted").unwrap();
+        }
+        for name in ["state.json", "tunnet.toml"] {
+            std::fs::write(old_dir.join(name), "planted").unwrap();
+        }
+    });
+
+    let said = machine.restart_with_desktop_app();
+
+    eprintln!("the client of the desktop app: {said}");
+    machine.assert_replaced();
+    assert_eq!(machine.left(), ["inbox", "state.json", "tunnet.toml"]);
+    let config = std::fs::read_to_string(machine.installation.state_dir().join("tunnet.toml"));
+    assert!(!config.is_ok_and(|config| config.contains("planted")));
+    let added = user.act(|| std::fs::write(old_dir.join("added"), ""));
+    assert!(added.is_err(), "the old directory is open");
 }
 
 /// Its daemon ends at once, as with a library that is missing.

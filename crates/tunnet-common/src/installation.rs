@@ -263,6 +263,22 @@ impl Installation {
             && is_trusted)
     }
 
+    /// Whether the service, whose program is `running`, was registered with another
+    /// one instead and has to start again.
+    pub fn correct_service(
+        &self,
+        _service: &dyn Service,
+        _state_dir: &Path,
+        _running: &Path,
+    ) -> Result<bool> {
+        Ok(false)
+    }
+
+    /// What to tell a person whose service does not run the installed program.
+    pub fn runs_elsewhere(&self, _service: &dyn Service) -> Option<String> {
+        None
+    }
+
     /// Whether the earlier version can still run in place of this one.
     pub fn can_go_back(&self) -> bool {
         self.moved_from_file().exists()
@@ -1311,6 +1327,204 @@ mod tests {
         machine.update().unwrap();
 
         machine.assert_state("state.json");
+    }
+
+    /// Does what the desktop app 0.2.1 does to start or restart the service: it
+    /// copies the installed programs to the old directory, and registers the copy.
+    pub(super) fn restart_with_desktop_app(machine: &Machine) -> PathBuf {
+        let copy = machine.installation.old_dir.join(OLD_PROGRAM);
+        let content = std::fs::read_to_string(machine.installation.daemon()).unwrap();
+        put(&machine.installation.old_dir, OLD_PROGRAM, &content);
+        machine.program.replace(Some(copy.clone()));
+        copy
+    }
+
+    /// Whether the service is told to start again.
+    pub(super) fn starts_again(machine: &Machine, running: &Path) -> Result<bool> {
+        let state_dir = machine.installation.state_dir();
+        machine
+            .installation
+            .correct_service(machine, &state_dir, running)
+    }
+
+    #[test]
+    fn a_service_that_a_desktop_app_moved_back_is_put_right() {
+        let mut stops = 0;
+        loop {
+            let Some(machine) = Machine::new() else {
+                return;
+            };
+            machine.update_and_finish().unwrap();
+            let copy = restart_with_desktop_app(&machine);
+
+            let stopped = stop_after(stops, || {
+                ensure!(starts_again(&machine, &copy)?, "it serves from the copy");
+                machine.installation.finish(&machine)
+            });
+
+            // The next start of the service.
+            if !machine.has_new_version() {
+                assert!(
+                    starts_again(&machine, &copy).unwrap(),
+                    "it serves from the copy"
+                );
+            }
+            assert!(!starts_again(&machine, &machine.installation.daemon()).unwrap());
+            machine.installation.finish(&machine).unwrap();
+            machine.assert_finished();
+            machine.assert_state("state.json");
+            if !stopped {
+                break;
+            }
+            stops += 1;
+        }
+        assert!(stops > 3, "only {stops} steps were tried");
+    }
+
+    /// The person installed this version and has not joined a network yet.
+    #[test]
+    fn a_service_without_networks_is_put_right_too() {
+        let Some(machine) = Machine::new() else {
+            return;
+        };
+        std::fs::remove_dir_all(&machine.installation.old_dir).unwrap();
+        machine.program.replace(None);
+        machine.update().unwrap();
+        let copy = restart_with_desktop_app(&machine);
+
+        assert!(starts_again(&machine, &copy).unwrap());
+
+        machine.installation.finish(&machine).unwrap();
+        assert!(machine.has_new_version());
+        assert_eq!(machine.old_files(), Files::new());
+    }
+
+    /// It may be all that is left of a network, or planted. Nobody can tell.
+    #[test]
+    fn state_next_to_a_copied_program_is_neither_used_nor_deleted() {
+        let Some(machine) = Machine::new() else {
+            return;
+        };
+        machine.update_and_finish().unwrap();
+        let old_dir = &machine.installation.old_dir;
+        for name in ["state.json", "posture.d/check.ps1", "bin/version.dll"] {
+            put(old_dir, name, "planted");
+        }
+        let copy = restart_with_desktop_app(&machine);
+
+        assert!(starts_again(&machine, &copy).unwrap());
+        machine.installation.finish(&machine).unwrap();
+
+        machine.assert_state("state.json");
+        let left: Vec<_> = machine.old_files().into_keys().collect();
+        let expected = [RECEIVED, "posture.d/check.ps1", "state.json"].map(PathBuf::from);
+        assert_eq!(left, expected);
+    }
+
+    fn assert_refused(machine: &Machine, running: &Path) {
+        let before = machine.program.borrow().clone();
+        let refusal = starts_again(machine, running).unwrap_err().to_string();
+        assert!(refusal.contains("tunnet service install"), "{refusal}");
+        assert_eq!(*machine.program.borrow(), before);
+        assert!(!machine.installation.state_dir().join(LEFT_BEHIND).exists());
+    }
+
+    /// The new version was only put on the search path. Its first installation
+    /// takes over the networks.
+    #[test]
+    fn a_copy_next_to_networks_of_an_earlier_version_does_not_serve() {
+        let Some(machine) = Machine::new() else {
+            return;
+        };
+        let copy = machine.installation.old_dir.join(OLD_PROGRAM);
+        assert_refused(&machine, &copy);
+        put(&machine.installation.programs(), DAEMON, "new");
+        assert_refused(&machine, &copy);
+
+        machine.update_and_finish().unwrap();
+        machine.assert_state("state.json");
+    }
+
+    /// Somebody registered it on purpose, such as a developer.
+    #[test]
+    fn a_service_from_any_other_place_does_not_serve_and_stays_registered() {
+        let Some(machine) = Machine::new() else {
+            return;
+        };
+        machine.update_and_finish().unwrap();
+        let built = machine.installation.old_dir.with_file_name("debug");
+        put(&built, DAEMON, "built");
+        assert_eq!(machine.installation.runs_elsewhere(&machine), None);
+        machine.program.replace(Some(built.join(DAEMON)));
+
+        assert_refused(&machine, &built.join(DAEMON));
+
+        let message = machine.installation.runs_elsewhere(&machine).unwrap();
+        assert!(message.contains("tunnet service install"), "{message}");
+    }
+
+    /// Another service has this program: that of the machine is not touched.
+    #[test]
+    fn a_copy_that_is_not_the_registered_program_changes_nothing() {
+        let Some(machine) = Machine::new() else {
+            return;
+        };
+        machine.update_and_finish().unwrap();
+        let copy = restart_with_desktop_app(&machine);
+        for registered in [None, Some(machine.installation.daemon())] {
+            machine.program.replace(registered);
+            assert_refused(&machine, &copy);
+        }
+    }
+
+    /// The app sets the variable for the state directory to the default, but the
+    /// service may still have the one before.
+    #[test]
+    fn a_service_with_a_chosen_state_directory_is_put_right_too() {
+        let Some(machine) = Machine::new() else {
+            return;
+        };
+        let installation = &machine.installation;
+        let chosen = installation.old_dir.with_file_name("chosen");
+        platform::create_closed(&chosen).unwrap();
+        installation
+            .change_over(&machine, &chosen, || {
+                std::fs::write(installation.daemon(), "new")?;
+                Ok(())
+            })
+            .unwrap();
+        let copy = restart_with_desktop_app(&machine);
+
+        let corrected = installation.correct_service(&machine, &chosen, &copy);
+
+        assert!(corrected.unwrap() && machine.has_new_version());
+    }
+
+    /// The desktop app is installed in the same directory. These are the names that
+    /// its installer uses.
+    #[test]
+    fn the_files_of_the_desktop_app_stay() {
+        let Some(machine) = Machine::new() else {
+            return;
+        };
+        let dir = &machine.installation.dir;
+        let of_the_app = ["tunnet-desktop.exe", "uninstall.exe", "resources/icon.ico"];
+        for name in of_the_app {
+            put(dir, name, name);
+        }
+
+        machine.update().unwrap();
+        machine.installation.go_back(&machine).unwrap();
+        machine.update_and_finish().unwrap();
+        machine.update_and_finish().unwrap();
+        let copy = restart_with_desktop_app(&machine);
+        let _ = starts_again(&machine, &copy);
+        machine.installation.finish(&machine).unwrap();
+
+        for name in of_the_app {
+            let content = std::fs::read_to_string(dir.join(name)).unwrap();
+            assert_eq!(content, name);
+        }
     }
 
     #[test]
