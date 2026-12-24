@@ -12,7 +12,7 @@ use tokio::task::JoinHandle;
 use tunnet_common::local_api::{MetaInfo, NetworkJoinRequest, NodeModeApi};
 
 use crate::TunnetClient;
-use crate::daemon::{Daemon, is_same_pipe};
+use crate::daemon::Daemon;
 use crate::listener::{ADMINISTRATORS, Caller, SYSTEM, may_serve};
 
 const SECRET: &str = "the plans";
@@ -273,6 +273,7 @@ async fn a_daemon_of_the_same_account_is_used() {
 }
 
 /// Whoever named the path chose who listens there.
+#[cfg(unix)]
 #[tokio::test]
 async fn a_daemon_on_a_named_path_is_used_whoever_runs_it() {
     let daemon = Listener::start();
@@ -348,18 +349,6 @@ fn only_administrators_and_the_caller_may_serve_a_pipe(
     assert_eq!(judged.is_ok(), trusted, "{judged:?}");
 }
 
-#[rstest]
-#[case::itself(r"\\.\pipe\tunnetd", true)]
-#[case::in_capitals(r"\\.\PIPE\TUNNETD", true)]
-#[case::with_slashes("//./pipe/tunnetd", true)]
-#[case::another(r"\\.\pipe\tunnetd-test", false)]
-fn windows_knows_a_pipe_by_more_than_one_name(#[case] name: &str, #[case] is_usual: bool) {
-    assert_eq!(
-        is_same_pipe(name.as_ref(), r"\\.\pipe\tunnetd".as_ref()),
-        is_usual
-    );
-}
-
 #[cfg(windows)]
 mod windows {
     use std::path::Path;
@@ -376,35 +365,64 @@ mod windows {
         file
     }
 
-    /// Every daemon listens on the usual pipe, whatever path its clients name, and
+    fn client_of(named: PathBuf, caller: fn() -> io::Result<Caller>) -> TunnetClient {
+        TunnetClient::of(Daemon {
+            named: Some(named),
+            places: vec![],
+            caller,
+        })
+    }
+
+    /// A daemon always listens on the same pipe, whatever path its clients name, and
     /// anyone can take that one while the daemon is down.
     #[rstest]
     #[tokio::test]
-    async fn the_usual_pipe_is_checked_if_it_is_named(
-        #[values("in a file", "itself", "in capitals")] named: &str,
+    async fn a_pipe_is_checked_if_it_is_named_as_well(
+        #[values(true, false)] in_a_file: bool,
         #[values(Asked::Send, Asked::Join, Asked::Events, Asked::IsRunning)] asked: Asked,
     ) {
         let impostor = Listener::start();
-        let usual = impostor.place();
-        let file = file_with(&usual);
-        let client = TunnetClient::of(Daemon {
-            named: Some(match named {
-                "in a file" => file.to_path_buf(),
-                "itself" => usual.clone(),
-                _ => {
-                    let name = usual.file_name().unwrap().to_str().unwrap();
-                    format!(r"\\.\pipe\{}", name.to_uppercase()).into()
-                }
-            }),
-            places: vec![usual],
-            caller: someone_else,
-        });
+        let file = file_with(&impostor.place());
+        let named = if in_a_file {
+            file.to_path_buf()
+        } else {
+            impostor.place()
+        };
 
-        let answered = asked.of(&client).await;
+        let answered = asked.of(&client_of(named.clone(), someone_else)).await;
 
         assert_eq!(impostor.got(), "", "what the other account got");
         let refusal = answered.expect_err("the client trusted it").to_string();
-        assert!(refusal.contains("refused to talk to"), "{refusal}");
+        assert!(refusal.contains("the pipe belongs to neither"), "{refusal}");
+        let own = client_of(named, Caller::current);
+        assert!(own.is_daemon_running().await.unwrap());
+    }
+
+    /// An account has the same SID on every machine if it is SYSTEM or that of the
+    /// administrators, so the owner of a pipe on another one proves nothing.
+    #[rstest]
+    #[tokio::test]
+    async fn a_name_that_may_lead_to_another_machine_is_refused(
+        #[values(true, false)] in_a_file: bool,
+        #[values(
+            r"\\localhost\pipe\tunnet-test-nobody",
+            r"\\?\pipe\tunnet-test-nobody",
+            r"\\.\pipe\..\UNC\localhost\pipe\tunnet-test-nobody",
+            "//localhost/pipe/tunnet-test-nobody"
+        )]
+        name: &str,
+    ) {
+        let file = file_with(Path::new(name));
+        let named = if in_a_file {
+            file.to_path_buf()
+        } else {
+            name.into()
+        };
+
+        let answered = client_of(named, Caller::current).is_daemon_running().await;
+
+        let refusal = answered.expect_err("the client looked for it").to_string();
+        assert!(refusal.contains("not a pipe of this machine"), "{refusal}");
     }
 
     /// The daemon that wrote the name there is gone.

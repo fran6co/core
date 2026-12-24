@@ -311,6 +311,9 @@ mod tests {
 
 #[cfg(all(test, windows))]
 mod windows_tests {
+    use std::time::Duration;
+
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::windows::named_pipe::{ClientOptions, NamedPipeClient};
 
     use super::*;
@@ -341,18 +344,46 @@ mod windows_tests {
         listener.accept().await.unwrap();
     }
 
+    /// Its request would run with the rights of the other client, and the other one
+    /// would get its answer.
     #[tokio::test]
-    async fn the_api_goes_on_after_windows_could_not_make_another_pipe() {
+    async fn a_client_that_has_no_pipe_after_it_is_not_mixed_up_with_the_next() {
         let dir = tempfile::tempdir().unwrap();
         let mut listener = listener(&dir);
-        let _client = connect_to(&listener);
+        let mut first = connect_to(&listener);
+        first.write_all(b"first").await.unwrap();
         // Windows makes no pipe with this name, as if it had no handle left.
         let pipe = std::mem::replace(&mut listener.windows.pipe, "not a pipe".into());
         assert!(listener.accept().await.is_err());
         listener.windows.pipe = pipe;
+        let second = async {
+            loop {
+                // All are busy until the first client is accepted.
+                match ClientOptions::new().open(&listener.windows.pipe) {
+                    Ok(client) => break client,
+                    Err(_) => tokio::time::sleep(Duration::from_millis(10)).await,
+                }
+            }
+        };
 
-        let _client = connect_to(&listener);
+        let both = async { tokio::join!(listener.accept(), second) };
+        let both = tokio::time::timeout(Duration::from_secs(20), both).await;
 
-        listener.accept().await.unwrap();
+        let (accepted, mut second) = both.expect("the API has ended");
+        let ApiStream::Windows(mut to_first) = accepted.unwrap();
+        let mut request = [0; 5];
+        to_first.read_exact(&mut request).await.unwrap();
+        assert_eq!(&request, b"first");
+        to_first.write_all(b"answer").await.unwrap();
+        let mut answer = [0; 6];
+        let answered = first.read_exact(&mut answer).await;
+        answered.expect("the request of the first client came from the second one");
+        assert_eq!(&answer, b"answer");
+
+        second.write_all(b"second").await.unwrap();
+        let ApiStream::Windows(mut to_second) = listener.accept().await.unwrap();
+        let mut request = [0; 6];
+        to_second.read_exact(&mut request).await.unwrap();
+        assert_eq!(&request, b"second");
     }
 }
