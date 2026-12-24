@@ -250,6 +250,130 @@ async fn pinned_content_stays(#[case] is_directory: bool) {
     assert_eq!(sender.held_bytes(content).await, 0);
 }
 
+/// The library makes three files for each file that arrives, writes them through
+/// to the disk one by one, and forgets one of them. A directory of many small
+/// files took minutes on a slow disk.
+#[rstest]
+#[case::file(false)]
+#[case::directory(true)]
+#[tokio::test]
+async fn small_files_leave_no_file_behind(#[case] is_directory: bool) {
+    let (sender, receiver) = Node::spawn_pair().await;
+    let source = sender.tmp.path().join("notes");
+    if is_directory {
+        std::fs::create_dir(&source).unwrap();
+        for name in ["1.txt", "2.txt", "empty"] {
+            let text = if name == "empty" { "" } else { name };
+            std::fs::write(source.join(name), text.repeat(2000)).unwrap();
+        }
+    } else {
+        std::fs::write(&source, "a note").unwrap();
+    }
+
+    let ends = sender.send_to(&receiver, &source).await;
+
+    assert_eq!(ends, [TransferStatus::Completed; 2]);
+    receiver.delete_unused().await;
+    let data = receiver.tmp.path().join("blobs/data");
+    let left = std::fs::read_dir(data).unwrap();
+    let left: Vec<_> = left.map(|file| file.unwrap().file_name()).collect();
+    assert!(left.is_empty(), "{left:?}");
+}
+
+/// A power cut can do this to small files, which are not written through.
+#[rstest]
+#[case::cut_short(false)]
+#[case::missing(true)]
+#[tokio::test]
+async fn a_damaged_file_is_never_saved_and_downloaded_again(#[case] is_missing: bool) {
+    let (sender, receiver) = Node::spawn_pair().await;
+    let source = sender.tmp.path().join("notes");
+    std::fs::create_dir(&source).unwrap();
+    std::fs::write(source.join("1.txt"), "a note").unwrap();
+    std::fs::write(source.join("2.txt"), "damaged").unwrap();
+    // All of it arrives, but it cannot be saved yet.
+    let inbox = receiver.mgr.inbox_path();
+    std::fs::rename(&inbox, inbox.with_file_name("moved")).unwrap();
+    std::fs::write(&inbox, "in the way").unwrap();
+    let ends = sender.send_to(&receiver, &source).await;
+    assert_eq!(ends, [TransferStatus::Failed; 2]);
+    std::fs::remove_file(&inbox).unwrap();
+    std::fs::rename(inbox.with_file_name("moved"), &inbox).unwrap();
+    let hash = Hash::new("damaged").to_hex();
+    let data = format!("blobs/data/{hash}.data");
+    let data = receiver.tmp.path().join(data);
+    receiver.mgr.inner.store.wait_idle().await.unwrap();
+    if is_missing {
+        std::fs::remove_file(data).unwrap();
+    } else {
+        File::options()
+            .write(true)
+            .open(data)
+            .unwrap()
+            .set_len(3)
+            .unwrap();
+    }
+
+    // The store takes it for complete, so the damage shows when it is read.
+    let ends = sender.send_to(&receiver, &source).await;
+    assert_eq!(ends, [TransferStatus::Failed; 2]);
+    assert_eq!(receiver.received(), []);
+
+    receiver.delete_unused().await;
+    let ends = sender.send_to(&receiver, &source).await;
+    assert_eq!(ends, [TransferStatus::Completed; 2]);
+    let expected = [
+        directory("inbox/notes"),
+        file("inbox/notes/1.txt", "a note"),
+        file("inbox/notes/2.txt", "damaged"),
+    ];
+    assert_eq!(receiver.received(), expected);
+}
+
+/// Answers one request for content with `size` and `content`, whatever it asks for.
+async fn serve_anything(endpoint: Endpoint, size: u64, content: Vec<u8>) {
+    let conn = endpoint.accept().await.unwrap().await.unwrap();
+    let (mut send, mut request) = conn.accept_bi().await.unwrap();
+    request.read_to_end(10_000).await.unwrap();
+    // The receiver may stop listening.
+    let _ = send.write_all(&size.to_le_bytes()).await;
+    let _ = send.write_all(&content).await;
+    let _ = send.finish();
+    conn.closed().await;
+}
+
+#[rstest]
+#[case::another_file(6, b"PIXELS".to_vec())]
+#[case::a_longer_one(6, vec![b'x'; 10 * MIB])]
+#[case::a_shorter_one(6, b"pix".to_vec())]
+#[case::another_size(3, b"pix".to_vec())]
+#[case::nothing(0, vec![])]
+#[tokio::test]
+async fn a_small_file_that_is_not_the_right_one_never_counts_as_there(
+    #[case] size: u64,
+    #[case] content: Vec<u8>,
+) {
+    let lookup = MemoryLookup::new();
+    let receiver = Node::spawn(&lookup).await;
+    let peer = Endpoint::builder(iroh::endpoint::presets::Minimal)
+        .alpns(vec![iroh_blobs::ALPN.to_vec()])
+        .bind()
+        .await
+        .unwrap();
+    lookup.add_endpoint_info(peer.addr());
+    let id = peer.id();
+    let serving = tokio::spawn(serve_anything(peer, size, content));
+    let expected = Hash::new("pixels");
+
+    let mgr = &receiver.mgr;
+    let download = mgr.download_from_peer(id, expected, BlobFormat::Raw, 6, "t");
+    let ended = tokio::time::timeout(Duration::from_secs(20), download).await;
+
+    ended.expect("the download ends").unwrap_err();
+    assert!(!mgr.inner.store.has(expected).await.unwrap());
+    serving.abort();
+}
+
 /// The two sides do not learn at the same time that a transfer has ended.
 #[tokio::test]
 async fn a_peer_can_finish_its_download_after_the_transfer_has_ended_here() {
