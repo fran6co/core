@@ -517,9 +517,7 @@ mod tests {
     use tokio::net::TcpListener;
 
     use super::*;
-    use crate::routing::RoutingTable;
     use crate::stream::TUNNEL_STREAM_ALPN;
-    use crate::transport_auth::TransportAuth;
 
     /// macOS has only one loopback address, which the app has already.
     #[cfg(not(target_os = "macos"))]
@@ -566,6 +564,8 @@ mod tests {
     #[cfg(not(target_os = "macos"))]
     #[tokio::test]
     async fn a_removal_ends_the_inspected_connections_of_that_member() {
+        use crate::routing::RoutingTable;
+        use crate::transport_auth::TransportAuth;
         use tokio::io::AsyncReadExt;
         use tunnet_common::{DnsConfig, PeerEntry};
 

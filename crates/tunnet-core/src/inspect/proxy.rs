@@ -8,6 +8,7 @@ use std::net::{Ipv4Addr, SocketAddr};
 use std::sync::Arc;
 
 use anyhow::{Context, bail};
+use futures_util::future::OptionFuture;
 use tokio::net::TcpListener;
 use tokio::sync::oneshot;
 
@@ -40,14 +41,8 @@ pub async fn run_local_proxy(
                 let tid = tunnel_id.clone();
                 let removal = members.as_ref().map(|members| members.removal_at(peer));
                 tasks.spawn(async move {
-                    let removal = async {
-                        match removal {
-                            Some(removal) => removal.await,
-                            None => std::future::pending().await,
-                        }
-                    };
                     tokio::select! {
-                        () = removal => {}
+                        Some(()) = OptionFuture::from(removal) => {}
                         proxied = proxy_one(client, upstream, store, tid) => {
                             if let Err(e) = proxied {
                                 tracing::debug!(?e, %peer, "inspect connection ended");
