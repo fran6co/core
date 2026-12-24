@@ -120,15 +120,20 @@ impl Access {
         }
     }
 
-    /// Returns why once [`Self::enforce`] has ended the login.
-    pub async fn withdrawn(&self) -> AuthzFailure {
+    /// Returns once [`Self::enforce`] has ended the login.
+    pub async fn withdrawn(&self) {
         let mut login = self.login.subscribe();
-        loop {
-            if let Login::Withdrawn(reason) = &*login.borrow_and_update() {
-                return reason.clone();
-            }
-            // Never fails, because `self` can still change it.
-            let _ = login.changed().await;
+        // Never fails, because `self` can still change it.
+        let _ = login
+            .wait_for(|login| matches!(login, Login::Withdrawn(_)))
+            .await;
+    }
+
+    /// Why [`Self::enforce`] has ended the login, if it has.
+    pub fn withdrawal(&self) -> Option<AuthzFailure> {
+        match &*self.login.borrow() {
+            Login::Withdrawn(reason) => Some(reason.clone()),
+            Login::NotYet | Login::In(_) => None,
         }
     }
 

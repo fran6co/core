@@ -380,11 +380,8 @@ impl SshHandler {
                 std::future::pending().await
             };
             let mut was_killed = false;
-            let mut withdrawn = None;
             tokio::select! {
-                // The others can follow from it, and it is the reason to report.
-                biased;
-                reason = access.withdrawn() => withdrawn = Some(reason.log_message()),
+                () = access.withdrawn() => {}
                 () = killed.cancelled() => was_killed = true,
                 () = closed.cancelled() => {}
                 () = print => {}
@@ -392,6 +389,8 @@ impl SshHandler {
             }
             // First, because a client that reads nothing holds up the rest.
             drop((process, inputs));
+            // The other ends can follow from it.
+            let withdrawn = access.withdrawal().map(|reason| reason.log_message());
             let _ = sessions.tell(SessionEnded { id: session_id }).send().await;
             // Otherwise the whole connection is closed.
             if withdrawn.is_none() {
@@ -684,7 +683,7 @@ impl Handler for SshHandler {
                         std::future::pending().await
                     };
                     tokio::select! {
-                        _ = access.withdrawn() => {}
+                        () = access.withdrawn() => {}
                         () = closed.cancelled() => {}
                         _ = download => {}
                         () = upload => {}
