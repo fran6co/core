@@ -1679,6 +1679,81 @@ mod tests {
         machine.assert_state("state.json");
     }
 
+    /// Makes sure that nobody else can read `path` until the returned file is
+    /// closed. `None` for root, whom permissions do not stop.
+    fn make_unreadable(path: &Path) -> Option<File> {
+        let mut options = File::options();
+        options.read(true);
+        #[cfg(windows)]
+        std::os::windows::fs::OpenOptionsExt::share_mode(&mut options, 0);
+        let file = options.open(path).unwrap();
+        #[cfg(unix)]
+        file.set_permissions(std::os::unix::fs::PermissionsExt::from_mode(0o000))
+            .unwrap();
+        File::open(path).is_err().then_some(file)
+    }
+
+    /// The service would then run a program that may not start.
+    #[test]
+    fn an_update_is_not_taken_back_to_a_program_that_cannot_be_read() {
+        let Some(machine) = Machine::new() else {
+            return;
+        };
+        machine.update().unwrap();
+        let earlier = machine.installation.old_dir.join(OLD_PROGRAM);
+        let Some(_locked) = make_unreadable(&earlier) else {
+            return;
+        };
+
+        assert!(!machine.installation.can_go_back());
+        machine.installation.go_back(&machine).unwrap_err();
+
+        assert!(machine.has_new_version());
+        machine.assert_state("state.json");
+    }
+
+    /// Windows starts a service again by itself if it crashed, and may just do so.
+    struct StartsTheSecondTime<'a> {
+        machine: &'a Machine,
+        has_failed: Cell<bool>,
+    }
+
+    impl Service for StartsTheSecondTime<'_> {
+        fn program(&self) -> Result<Option<PathBuf>> {
+            self.machine.program()
+        }
+
+        fn stop(&self) -> Result<bool> {
+            self.machine.stop()
+        }
+
+        fn use_program(&self, program: &Path) -> Result<()> {
+            self.machine.use_program(program)
+        }
+
+        fn start(&self) -> Result<()> {
+            ensure!(self.has_failed.replace(true), "it is started already");
+            self.machine.start()
+        }
+    }
+
+    #[test]
+    fn an_earlier_version_whose_start_fails_once_is_started_again() {
+        let Some(machine) = Machine::new() else {
+            return;
+        };
+        machine.update().unwrap();
+        let service = StartsTheSecondTime {
+            machine: &machine,
+            has_failed: Cell::new(false),
+        };
+
+        machine.installation.go_back(&service).unwrap();
+
+        assert!(machine.runs.get());
+        assert!(!machine.has_new_version());
+    }
+
     /// Such as by a virus scanner that blocks a new program.
     #[test]
     fn an_update_whose_program_cannot_be_read_can_be_taken_back() {
@@ -1689,24 +1764,9 @@ mod tests {
         let daemon = machine.installation.daemon();
         // Of the same length, so that only their contents can tell them apart.
         std::fs::write(&daemon, "N".repeat(OLD_PROGRAM.len())).unwrap();
-        #[cfg(windows)]
-        let _in_use = {
-            use std::os::windows::fs::OpenOptionsExt;
-            File::options()
-                .read(true)
-                .share_mode(0)
-                .open(&daemon)
-                .unwrap()
-        };
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&daemon, PermissionsExt::from_mode(0o000)).unwrap();
-        }
-        if File::open(&daemon).is_ok() {
-            // Permissions do not stop root.
+        let Some(_locked) = make_unreadable(&daemon) else {
             return;
-        }
+        };
 
         assert!(machine.installation.can_go_back());
         machine.installation.go_back(&machine).unwrap();

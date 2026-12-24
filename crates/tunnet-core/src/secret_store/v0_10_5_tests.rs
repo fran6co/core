@@ -335,6 +335,37 @@ fn a_key_that_cannot_be_read_is_not_taken_for_damage() {
     }
 }
 
+/// macOS gives a key that v0.10.5 stored after an installation by hand to the
+/// program at its path, which is the new one by then. The next version would not
+/// get it.
+#[test]
+fn a_key_that_is_given_to_this_program_is_not_needed_twice() {
+    let (_dir, paths) = KEYCHAIN.on_disk();
+    std::fs::write(paths.state_file(), NETWORKS).unwrap();
+
+    assert!(save_while_key_is_given(&paths, DEFAULT).unwrap());
+
+    let tier = assert_nothing_lost(&paths, "what was saved once");
+    assert_eq!(tier, DEFAULT.pick_tier());
+    assert!(is_taken_over(&paths));
+    assert!(!save_while_key_is_given(&paths, DEFAULT).unwrap());
+}
+
+#[test]
+fn state_that_later_versions_open_too_is_not_saved_without_need() {
+    let (_dir, withheld) = KEYCHAIN.on_disk();
+    platform::delete_dek_keychain(platform::LEGACY_KEYCHAIN_ACCOUNT).unwrap();
+    assert!(!save_while_key_is_given(&withheld, DEFAULT).unwrap());
+    assert_eq!(
+        std::fs::read(withheld.secrets_file()).unwrap(),
+        KEYCHAIN.file
+    );
+
+    let (_dir, derived) = DERIVED.on_disk();
+    assert!(!save_while_key_is_given(&derived, DEFAULT).unwrap());
+    assert_eq!(std::fs::read(derived.secrets_file()).unwrap(), DERIVED.file);
+}
+
 /// What was kept for v0.10.5 is used up by a rollback, also by one that is cut
 /// short and done again.
 #[test]

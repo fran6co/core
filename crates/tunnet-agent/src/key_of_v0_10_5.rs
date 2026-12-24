@@ -253,6 +253,38 @@ mod tests {
         assert!(kept.exists());
     }
 
+    /// The error then says to put it back, and the program is needed again.
+    #[tokio::test]
+    async fn the_kept_program_stays_if_only_a_part_of_the_state_is_gone() {
+        let install = installed_by_hand("coordinator");
+        write_program(&install.install_dir(), KEPT, "exit 1");
+        std::fs::remove_file(install.paths().root().join("state.enc.meta")).unwrap();
+
+        take(&install.host(), PLAINTEXT).await;
+
+        assert!(install.install_dir().join(KEPT).exists());
+    }
+
+    /// If it is not that of v0.10.5, it finds itself there, and would run itself
+    /// again and again.
+    #[tokio::test]
+    async fn a_program_that_is_run_for_the_key_runs_no_other() {
+        let install = installed_by_hand("coordinator");
+        install_stand_in(&install.install_dir().join(KEPT));
+        let copy = StatePaths::from_dir(install.paths().root().join("v0.10.5-key/state"));
+        copy.ensure().unwrap();
+        copy_secrets_of_v0_10_5(&install.paths(), &copy).unwrap();
+        let before = files(&copy);
+        let host = UpdateHost {
+            paths: copy.clone(),
+            ..install.host()
+        };
+
+        assert!(!take(&host, PLAINTEXT).await);
+
+        assert_eq!(files(&copy), before);
+    }
+
     #[tokio::test]
     async fn secrets_in_plain_form_that_a_crash_left_are_deleted() {
         let install = TestInstall::new(ServiceManager::Launchd, "new");

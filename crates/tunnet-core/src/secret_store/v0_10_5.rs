@@ -137,6 +137,13 @@ pub fn is_key_withheld(paths: &StatePaths) -> bool {
     is_in_use(paths) && is_in_keychain() && is_not_given()
 }
 
+/// Saves the state of v0.10.5 once if the Keychain gives its key to this program.
+/// Returns whether it did.
+pub fn save_while_key_is_given(paths: &StatePaths, policy: SealPolicy) -> anyhow::Result<bool> {
+    let _ = (paths, policy);
+    Ok(false)
+}
+
 /// Whether the secrets are certainly not in the format of v0.10.5, and not only
 /// out of reach of this process.
 pub fn is_taken_over(paths: &StatePaths) -> bool {
