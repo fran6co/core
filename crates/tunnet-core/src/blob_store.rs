@@ -317,13 +317,14 @@ mod tests {
         let quick = Duration::from_millis(1);
         let slow = Duration::from_secs(10);
 
-        assert_eq!(next_batch(FIRST_BATCH, quick, none), 2 * FIRST_BATCH);
+        // Few runs are lost on the way to large ones.
+        assert_eq!(next_batch(FIRST_BATCH, quick, none), 4 * FIRST_BATCH);
         assert_eq!(next_batch(MOST, quick, none), MOST);
         assert_eq!(next_batch(MOST, slow, none), MOST / 2);
         // A slow disk still gets somewhere,
         assert_eq!(next_batch(FIRST_BATCH, slow, none), FIRST_BATCH);
         // and so does a store that takes long to list.
-        assert_eq!(next_batch(FIRST_BATCH, slow, slow), 2 * FIRST_BATCH);
+        assert_eq!(next_batch(FIRST_BATCH, slow, slow), 4 * FIRST_BATCH);
     }
 
     async fn open(dir: &Path) -> CollectedStore {
