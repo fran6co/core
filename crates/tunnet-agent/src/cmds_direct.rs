@@ -738,7 +738,9 @@ pub async fn persist_direct_join(
     }
     let outcome = DirectJoinOutcome::of(&joined);
     let policy = SealPolicy::from_env_and_flag(args.no_encrypt_state);
-    change_agent(&paths, policy, |saved| saved.add_network(joined))?;
+    change_agent(&paths, policy, |saved| saved.add_network(joined)).context(
+        "the network was not saved, but its coordinator may already list this node as a member",
+    )?;
     let mut cfg = TunnetConfig::from_persisted(&paths)?;
     cfg.upsert_direct(&outcome.network_name, &join.hostname, false, false);
     cfg.save(&paths)?;

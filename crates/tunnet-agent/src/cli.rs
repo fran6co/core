@@ -31,6 +31,12 @@ pub async fn run_reset(args: ResetArgs, state_dir: Option<&str>) -> anyhow::Resu
         for dir in &targets {
             eprintln!("  {}", dir.display());
         }
+        if cfg!(target_os = "macos") {
+            eprintln!(
+                "This also deletes their keys from the Keychain. A copy of such a directory \
+                 that no program has saved in yet can then no longer be opened."
+            );
+        }
         return Ok(());
     }
 
