@@ -83,9 +83,8 @@ pub fn unwrap_dek_tpm(_wrapped: &[u8]) -> anyhow::Result<[u8; 32]> {
 
 pub const LEGACY_KEYCHAIN_ACCOUNT: &str = "state-dek";
 
-/// Deterministic Keychain account name scoped to a state directory so
-/// multiple state directories for the same user do not overwrite each
-/// other's DEK.
+/// Keychain account name scoped to a state directory. It held the one DEK of
+/// that directory, and starts the name of every [`new_keychain_account`].
 pub fn keychain_account(state_dir: &std::path::Path) -> String {
     use sha2::{Digest, Sha256};
     let canonical = std::fs::canonicalize(state_dir).unwrap_or_else(|_| state_dir.to_path_buf());
@@ -94,6 +93,12 @@ pub fn keychain_account(state_dir: &std::path::Path) -> String {
     hasher.update(canonical.as_os_str().as_encoded_bytes());
     let digest = hasher.finalize();
     format!("state-dek-{}", hex::encode(&digest[..16]))
+}
+
+/// An account that no DEK is stored under yet.
+pub fn new_keychain_account(state_dir: &std::path::Path) -> String {
+    let unique: [u8; 8] = rand::random();
+    format!("{}-{}", keychain_account(state_dir), hex::encode(unique))
 }
 
 #[cfg(test)]

@@ -11,6 +11,9 @@
 //! or salt. Every byte before the nonce is AES-GCM associated data, so the
 //! header cannot be altered without failing decryption.
 //!
+//! A DEK in the Keychain is outside of the file, so every save stores its own
+//! and the header names it. The one before stays until the new file is durable.
+//!
 //! Tiers (best available wins unless plaintext forced):
 //! 1. `tpm` - Windows DPAPI (TPM-backed when present) or Linux TPM 2.0 via `/dev/tpmrm0`
 //! 2. `keystore` - Android Keystore AES-256-GCM wrapping key (non-exportable)
@@ -194,8 +197,8 @@ enum SealHeader {
     },
     /// The DEK lives in the Keychain.
     Keychain {
-        /// Per-state-directory account name. Absent in envelopes written before
-        /// per-directory accounts were introduced (which used `"state-dek"`).
+        /// The account name of the key, which belongs to this file alone.
+        /// Absent in envelopes that used the shared `"state-dek"`.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         account: Option<String>,
     },
@@ -312,6 +315,26 @@ fn delete_keychain_if_owned(header: &SealHeader) {
     }
 }
 
+/// Deletes the Keychain key that `header` names, unless `state.enc` needs it:
+/// a write can also fail after it has replaced the file. Leaves the shared key
+/// alone, which other state directories may need.
+fn delete_unused_key(paths: &StatePaths, header: &SealHeader) {
+    let SealHeader::Keychain {
+        account: Some(unused),
+    } = header
+    else {
+        return;
+    };
+    let needed = match read_existing_header(paths) {
+        Some(SealHeader::Keychain { account }) => account.is_none_or(|account| account == *unused),
+        Some(_) => false,
+        None => !matches!(paths.secrets_file().try_exists(), Ok(false)),
+    };
+    if !needed {
+        let _ = platform::delete_dek_keychain(unused);
+    }
+}
+
 /// Save secrets, preserving the existing seal tier unless plaintext is
 /// explicitly requested.
 pub fn save_secrets(
@@ -391,13 +414,17 @@ fn seal_secrets(
     blob.extend_from_slice(&nonce);
     blob.extend_from_slice(&ciphertext);
 
-    tunnet_common::persistence::atomic_write_private(paths.secrets_file(), &blob)
-        .with_context(|| format!("write {}", paths.secrets_file().display()))?;
-
-    if tier != SealTier::Keychain
-        && let Some(prev) = previous.as_ref()
+    if let Err(error) =
+        tunnet_common::persistence::atomic_write_private(paths.secrets_file(), &blob)
     {
-        delete_keychain_if_owned(prev);
+        delete_unused_key(paths, &header);
+        return Err(error).with_context(|| format!("write {}", paths.secrets_file().display()));
+    }
+    // Until then a power cut may bring the previous file back.
+    if let Some(previous) = &previous
+        && tunnet_common::persistence::sync_directory(paths.root()).is_ok()
+    {
+        delete_unused_key(paths, previous);
     }
 
     tracing::info!(tier = %tier.as_str(), "agent secrets sealed");
@@ -468,7 +495,7 @@ fn seal_header(paths: &StatePaths, tier: SealTier, dek: &[u8]) -> anyhow::Result
             ),
         },
         SealTier::Keychain => {
-            let account = platform::keychain_account(paths.root());
+            let account = platform::new_keychain_account(paths.root());
             platform::store_dek_keychain(&account, dek)?;
             SealHeader::Keychain {
                 account: Some(account),
