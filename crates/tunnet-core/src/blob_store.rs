@@ -33,7 +33,8 @@ const AFTER_PINS: &str = "pin.";
 const START_LIMIT: Duration = Duration::from_secs(5);
 
 /// Whoever adds content waits for one run, so a run should not take longer. The
-/// time depends on the disk and the size of the files, so the first is small.
+/// time depends on the disk and the size of the files, so the first is small. No
+/// run is smaller than that, or a slow disk would fill faster than it empties.
 const SHORT_RUN: Duration = Duration::from_millis(500);
 const FIRST_BATCH: usize = 16;
 const MOST_DELETED_AT_ONCE: usize = 5000;
@@ -42,11 +43,11 @@ const CHECK_INTERVAL: Duration = Duration::from_secs(5);
 
 /// How many files the next run may delete, after one of `batch` that `took` so
 /// long. To list the store takes `listing`, which every run does as well.
-fn next_batch(batch: usize, took: Duration, _listing: Duration) -> usize {
-    if took < SHORT_RUN {
+fn next_batch(batch: usize, took: Duration, listing: Duration) -> usize {
+    if took.saturating_sub(listing) < SHORT_RUN {
         (batch * 2).min(MOST_DELETED_AT_ONCE)
     } else {
-        (batch / 2).max(1)
+        (batch / 2).max(FIRST_BATCH)
     }
 }
 
