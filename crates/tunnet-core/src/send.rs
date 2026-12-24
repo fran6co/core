@@ -1026,14 +1026,8 @@ impl SendManager {
 
     /// Returns once `peer` is not a member of the network.
     async fn removal_of(&self, peer: EndpointId) {
-        let peer_hex = peer.to_string();
-        // Every removal changes the routes. In a Direct network that comes last.
-        let mut changes = self.inner.routes.subscribe_changes();
-        while self.is_member(&peer_hex) {
-            if changes.changed().await.is_err() {
-                return;
-            }
-        }
+        let members = self.inner.transport.lock().clone();
+        members.removal_of(&peer.to_string()).await;
     }
 
     /// Accepts the offer, then downloads it and saves it to the inbox.

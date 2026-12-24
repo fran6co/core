@@ -30,7 +30,7 @@ use tunnet_core::direct::{
     run_auth_server,
 };
 use tunnet_core::stream::{StreamHandler, StreamProtocolHandler, TUNNEL_STREAM_ALPN};
-use tunnet_core::{AclEngine, ConnPool, RoutingTable, SendManager, StatePaths};
+use tunnet_core::{AclEngine, ConnPool, RoutingTable, SendManager, StatePaths, TransportAuth};
 use uuid::Uuid;
 
 use crate::actors::dataplane::PublishedPlane;
@@ -47,6 +47,7 @@ pub struct AcceptDeps {
     pub metrics: AgentMetrics,
     pub tun: PublishedPlane,
     pub stream_handler: StreamHandler,
+    pub members: TransportAuth,
     #[cfg(feature = "ssh")]
     pub cp_tx: Option<tokio::sync::mpsc::Sender<ClientMsg>>,
     #[cfg(feature = "ssh")]
@@ -87,7 +88,7 @@ pub fn spawn(deps: AcceptDeps) -> Router {
         #[cfg(feature = "ssh")]
         ssh_intercept: deps.ssh_intercept,
     };
-    let stream = StreamProtocolHandler::new(deps.stream_handler);
+    let stream = StreamProtocolHandler::new(deps.stream_handler, deps.members);
     let auth_server_ctx = deps.auth_server_ctx.clone();
     let auth = AuthHandler {
         direct_auth: deps.direct_auth.clone(),

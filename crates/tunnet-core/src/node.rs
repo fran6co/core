@@ -892,6 +892,15 @@ impl CoreNode {
         self.gossip.clone()
     }
 
+    /// Says who is a member.
+    pub fn transport_auth(&self) -> TransportAuth {
+        #[cfg(feature = "direct")]
+        if let Some(auth) = &self.direct_auth {
+            return TransportAuth::direct(auth, &self.routes);
+        }
+        TransportAuth::managed(&self.routes)
+    }
+
     pub fn endpoint_id_hex(&self) -> String {
         self.identity.endpoint_id_hex()
     }

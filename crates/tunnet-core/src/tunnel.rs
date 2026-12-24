@@ -91,6 +91,7 @@ impl TunnelManager {
             mesh_ip,
             local_port,
             inspect_addr,
+            self.pool.transport_auth(),
             &self.tasks,
         )
         .await?;

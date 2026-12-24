@@ -11,6 +11,8 @@ use iroh::protocol::{AcceptError, ProtocolHandler};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::task::JoinSet;
 
+use crate::transport_auth::{CLOSE_NOT_MEMBER, CLOSE_NOT_MEMBER_REASON, TransportAuth};
+
 pub const TUNNEL_STREAM_ALPN: &[u8] = b"tunnet/stream/1";
 
 pub const PROTO_VERSION: u8 = 1;
@@ -124,15 +126,17 @@ pub async fn serve_stream_connection(conn: Connection, handler: StreamHandler) {
     }
 }
 
-/// [`ProtocolHandler`] for [`TUNNEL_STREAM_ALPN`].
+/// [`ProtocolHandler`] for [`TUNNEL_STREAM_ALPN`]. Closes the connection of
+/// whoever is not a member any more.
 #[derive(Clone)]
 pub struct StreamProtocolHandler {
     handler: StreamHandler,
+    members: TransportAuth,
 }
 
 impl StreamProtocolHandler {
-    pub fn new(handler: StreamHandler) -> Self {
-        Self { handler }
+    pub fn new(handler: StreamHandler, members: TransportAuth) -> Self {
+        Self { handler, members }
     }
 }
 
@@ -145,7 +149,13 @@ impl fmt::Debug for StreamProtocolHandler {
 
 impl ProtocolHandler for StreamProtocolHandler {
     async fn accept(&self, connection: Connection) -> Result<(), AcceptError> {
-        serve_stream_connection(connection, self.handler.clone()).await;
+        let peer_hex = connection.remote_id().to_string();
+        tokio::select! {
+            () = self.members.removal_of(&peer_hex) => {
+                connection.close(CLOSE_NOT_MEMBER.into(), CLOSE_NOT_MEMBER_REASON);
+            }
+            () = serve_stream_connection(connection.clone(), self.handler.clone()) => {}
+        }
         Ok(())
     }
 }
@@ -202,6 +212,8 @@ mod tests {
     use tokio::sync::mpsc;
 
     use super::*;
+    use crate::direct::AuthCache;
+    use crate::routing::RoutingTable;
 
     /// As one that waits for a machine on the LAN, which says nothing.
     #[tokio::test]
@@ -218,10 +230,14 @@ mod tests {
         });
         let node = Endpoint::bind(presets::Minimal).await.unwrap();
         let address = node.addr();
-        let router = Router::builder(node)
-            .accept(TUNNEL_STREAM_ALPN, StreamProtocolHandler::new(handler))
-            .spawn();
         let client = Endpoint::bind(presets::Minimal).await.unwrap();
+        let auth = AuthCache::new();
+        auth.insert(client.id().to_string(), uuid::Uuid::nil());
+        let members = TransportAuth::direct(&auth, &RoutingTable::new());
+        let handler = StreamProtocolHandler::new(handler, members);
+        let router = Router::builder(node)
+            .accept(TUNNEL_STREAM_ALPN, handler)
+            .spawn();
         let connection = client.connect(address, TUNNEL_STREAM_ALPN).await.unwrap();
         let (mut send, _recv) = connection.open_bi().await.unwrap();
         let header = StreamHeader {

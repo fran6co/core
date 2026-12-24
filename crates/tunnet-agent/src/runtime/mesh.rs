@@ -713,6 +713,7 @@ async fn compose_mesh(
         metrics: metrics.clone(),
         tun: published.clone(),
         stream_handler,
+        members: node.transport_auth(),
         #[cfg(feature = "ssh")]
         cp_tx: {
             #[cfg(feature = "local-api")]

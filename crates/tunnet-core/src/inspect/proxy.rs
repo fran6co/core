@@ -16,6 +16,7 @@ use super::http_tee::inspect_bidirectional;
 use super::store::ExchangeStore;
 use crate::accept::next_connection;
 use crate::task_group::TaskGroup;
+use crate::transport_auth::TransportAuth;
 
 /// Accept connections on `listener`, tee HTTP through the inspector, forward to `upstream`.
 pub async fn run_local_proxy(
@@ -23,6 +24,7 @@ pub async fn run_local_proxy(
     upstream: SocketAddr,
     store: ExchangeStore,
     tunnel_id: String,
+    members: Option<TransportAuth>,
     mut stop: oneshot::Receiver<()>,
     tasks: TaskGroup,
 ) {
@@ -36,9 +38,21 @@ pub async fn run_local_proxy(
                 let _ = client.set_nodelay(true);
                 let store = store.clone();
                 let tid = tunnel_id.clone();
+                let removal = members.as_ref().map(|members| members.removal_at(peer));
                 tasks.spawn(async move {
-                    if let Err(e) = proxy_one(client, upstream, store, tid).await {
-                        tracing::debug!(?e, %peer, "inspect connection ended");
+                    let removal = async {
+                        match removal {
+                            Some(removal) => removal.await,
+                            None => std::future::pending().await,
+                        }
+                    };
+                    tokio::select! {
+                        () = removal => {}
+                        proxied = proxy_one(client, upstream, store, tid) => {
+                            if let Err(e) = proxied {
+                                tracing::debug!(?e, %peer, "inspect connection ended");
+                            }
+                        }
                     }
                 });
             }
@@ -81,6 +95,7 @@ pub async fn start_local_inspect_session(
     mesh_ip: Ipv4Addr,
     port: u16,
     inspect_addr: Option<&str>,
+    members: Option<TransportAuth>,
     tasks: &TaskGroup,
 ) -> anyhow::Result<(String, String, oneshot::Sender<()>)> {
     if mesh_ip.is_unspecified() {
@@ -110,7 +125,16 @@ pub async fn start_local_inspect_session(
 
     let connections = tasks.clone();
     tasks.spawn(async move {
-        run_local_proxy(listener, upstream, store, tid, stop_rx, connections).await;
+        run_local_proxy(
+            listener,
+            upstream,
+            store,
+            tid,
+            members,
+            stop_rx,
+            connections,
+        )
+        .await;
         hub.unregister_tunnel(&tid_cleanup);
     });
 

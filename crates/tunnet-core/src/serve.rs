@@ -487,8 +487,12 @@ async fn run_tcp_proxy(
                         peer_hostname,
                     },
                 );
+                let removal = members.removal_at(peer);
                 connections.spawn(async move {
-                    let result = proxy_tcp(inbound, local).await;
+                    let result = tokio::select! {
+                        () = removal => Ok((0, 0)),
+                        result = proxy_tcp(inbound, local) => result,
+                    };
                     let (bytes_in, bytes_out) = result.unwrap_or((0, 0));
                     report(
                         &client_tx,
@@ -555,24 +559,18 @@ async fn run_tls_proxy(
                         peer_hostname,
                     },
                 );
+                let removal = members.removal_at(peer);
                 connections.spawn(async move {
-                    let tls = match acceptor.accept(inbound).await {
-                        Ok(s) => s,
-                        Err(e) => {
+                    let serve = async {
+                        let tls = acceptor.accept(inbound).await.inspect_err(|e| {
                             tracing::debug!(?e, %peer, "TLS handshake failed");
-                            report(
-                                &client_tx,
-                                ClientMsg::ServePeerLeft {
-                                    serve_id,
-                                    peer_endpoint_id,
-                                    bytes_in: 0,
-                                    bytes_out: 0,
-                                },
-                            );
-                            return;
-                        }
+                        })?;
+                        proxy_tls(tls, local).await
                     };
-                    let result = proxy_tls(tls, local).await;
+                    let result = tokio::select! {
+                        () = removal => Ok((0, 0)),
+                        result = serve => result,
+                    };
                     let (bytes_in, bytes_out) = result.unwrap_or((0, 0));
                     report(
                         &client_tx,

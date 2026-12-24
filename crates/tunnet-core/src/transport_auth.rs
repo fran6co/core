@@ -5,6 +5,7 @@
 //! where real flow context exists, never here.
 
 use std::fmt;
+use std::net::{IpAddr, SocketAddr};
 
 use iroh::EndpointAddr;
 use iroh::endpoint::{
@@ -90,6 +91,33 @@ impl TransportAuth {
             TransportAuthInner::Managed { routes } => routes.lookup_endpoint(peer_hex).is_some(),
             #[cfg(feature = "direct")]
             TransportAuthInner::Direct { auth, .. } => auth.contains(peer_hex),
+        }
+    }
+
+    /// Returns once `peer_hex` is not a member.
+    pub async fn removal_of(&self, peer_hex: &str) {
+        // Every removal changes the routes. In a Direct network that comes last.
+        let mut changes = self.routes().subscribe_changes();
+        while self.allows(peer_hex) {
+            if changes.changed().await.is_err() {
+                return;
+            }
+        }
+    }
+
+    /// Returns once whoever has `address` now, at the call, is not a member.
+    /// Never, if no member has it.
+    pub fn removal_at(&self, address: SocketAddr) -> impl Future<Output = ()> + Send + use<> {
+        let peer = match address.ip() {
+            IpAddr::V4(ip) => self.routes().lookup_ip(&ip),
+            IpAddr::V6(_) => None,
+        };
+        let members = self.clone();
+        async move {
+            match peer {
+                Some(peer) => members.removal_of(&peer.endpoint_hex).await,
+                None => std::future::pending().await,
+            }
         }
     }
 
@@ -308,6 +336,25 @@ mod tests {
         assert!(!is_authorization_close(0, b"tie_break"));
         assert!(!is_authorization_close(1, b"dataplane_down"));
         assert!(!is_authorization_close(403, b"something_else"));
+    }
+
+    /// The routes lack a member while its new record has not arrived.
+    #[cfg(feature = "direct")]
+    #[tokio::test]
+    async fn a_member_without_a_route_is_not_removed() {
+        let (cache, routes) = (AuthCache::new(), RoutingTable::new());
+        let auth = TransportAuth::direct(&cache, &routes);
+        let peer = "bb".repeat(32);
+        cache.insert(peer.clone(), uuid::Uuid::nil());
+        let mut removal = std::pin::pin!(auth.removal_of(&peer));
+        assert!(futures_util::poll!(&mut removal).is_pending());
+
+        routes.remove_network(uuid::Uuid::nil());
+        assert!(futures_util::poll!(&mut removal).is_pending());
+
+        cache.remove(&peer);
+        routes.remove_network(uuid::Uuid::nil());
+        assert!(futures_util::poll!(&mut removal).is_ready());
     }
 
     #[cfg(feature = "direct")]
