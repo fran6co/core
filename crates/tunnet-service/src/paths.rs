@@ -213,16 +213,21 @@ fn same_artifact(a: &Path, b: &Path) -> bool {
     }
 }
 
-/// The daemon for a client that has none next to it, such as the desktop app.
+/// The daemon for a client that has none next to it, such as the desktop app. It is
+/// about to run with all rights, so it never comes from `open_dir`.
 fn installed_or_on_path(
     name: &str,
     installed: Option<PathBuf>,
-    _open_dir: Option<&Path>,
+    open_dir: Option<&Path>,
     search_path: &OsStr,
 ) -> Option<PathBuf> {
-    std::env::split_paths(search_path)
-        .map(|dir| dir.join(name))
-        .chain(installed)
+    let open_dir = open_dir.and_then(|dir| dir.canonicalize().ok());
+    let on_path = std::env::split_paths(search_path)
+        .filter(|dir| open_dir.is_none() || dir.canonicalize().ok() != open_dir)
+        .map(|dir| dir.join(name));
+    installed
+        .into_iter()
+        .chain(on_path)
         .find(|candidate| candidate.is_file())
 }
 
