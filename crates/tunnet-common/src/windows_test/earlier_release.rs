@@ -15,7 +15,7 @@ use crate::windows_security::system_program;
 
 const ENVIRONMENT: &str = r"SYSTEM\CurrentControlSet\Control\Session Manager\Environment";
 
-/// v0.10.5 with a network, installed as its install script does. This changes the
+/// v0.10.5 with a network, whose client installed the service. This changes the
 /// service, the search path and the directories of the machine, so the tests that
 /// use it are ignored by default, and need these variables:
 ///
@@ -58,13 +58,10 @@ impl EarlierRelease {
             _turn: turn,
         };
         let bin = earlier.old_bin();
-        std::fs::create_dir_all(&bin).unwrap();
-        for program in ["tunnet.exe", "tunnetd.exe"] {
-            std::fs::copy(released.join(program), bin.join(program)).unwrap();
-        }
         let path = format!("{};{}", earlier.path_before, bin.display());
         set_path(&path).unwrap();
-        let client = bin.join("tunnet.exe");
+        // It copies itself to the search path, and cannot do that from there.
+        let client = released.join("tunnet.exe");
         run(&client, &["service", "install"]);
         run(&client, &["service", "start"]);
         run(&client, &["create", "--name", "before-the-update"]);
