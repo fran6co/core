@@ -404,6 +404,35 @@ mod tests {
         assert_eq!(left, [false, true, true]);
     }
 
+    #[tokio::test]
+    async fn the_database_gives_back_the_space_of_small_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let collected = open(dir.path()).await;
+        let store = collected.store().clone();
+        let add = async |index: u32| {
+            let mut content = vec![b'x'; 10_000];
+            content[..4].copy_from_slice(&index.to_le_bytes());
+            store.add_bytes(content).temp_tag().await.unwrap()
+        };
+        let added = futures_util::stream::iter(0..3000).map(add);
+        let added: Vec<_> = added.buffer_unordered(100).collect().await;
+        let size = || dir.path().join("blobs.db").metadata().unwrap().len();
+        let full = size();
+        assert!(full > 30_000_000);
+        drop(added);
+
+        let mut after = None;
+        while {
+            after = collected
+                .delete_unneeded(HashSet::new(), after)
+                .await
+                .unwrap();
+            after.is_some()
+        } {}
+
+        assert!(size() < full / 2, "{} of {full} bytes are left", size());
+    }
+
     /// The run looks at what is in use once more, so a plan can be out of date.
     #[tokio::test]
     async fn an_old_file_that_a_new_directory_needs_after_the_plan_is_kept() {

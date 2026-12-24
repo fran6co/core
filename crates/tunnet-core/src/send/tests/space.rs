@@ -111,8 +111,9 @@ async fn transfers_that_have_ended_leave_nothing_in_the_store() {
     std::fs::write(&small, "last").unwrap();
     assert_eq!(sender.send_to(&receiver, &small).await, completed);
 
+    // The database keeps a few MiB to write in, whatever has gone through it.
     for (node, before) in [&sender, &receiver].into_iter().zip(before) {
-        node.expect_at_most(before + 2 * MIB as u64).await;
+        node.expect_at_most(before + 8 * MIB as u64).await;
     }
 }
 
@@ -248,6 +249,30 @@ async fn pinned_content_stays(#[case] is_directory: bool) {
     assert!(is_whole(next_start.store()).await);
     sender.delete_unused().await;
     assert_eq!(sender.held_bytes(content).await, 0);
+}
+
+/// The store writes each file of its own to the disk three times before it goes
+/// on, so a directory of many small ones would take minutes on a slow disk.
+#[tokio::test]
+async fn small_files_do_not_become_files_in_the_store() {
+    let (sender, receiver) = Node::spawn_pair().await;
+    let change = SendConfigChange {
+        pin_blobs: Some(true),
+        ..Default::default()
+    };
+    receiver.mgr.change_config(change).unwrap();
+    let source = sender.tmp.path().join("notes");
+    std::fs::create_dir(&source).unwrap();
+    for name in ["1.txt", "2.txt", "3.txt"] {
+        std::fs::write(source.join(name), name.repeat(2000)).unwrap();
+    }
+
+    let ends = sender.send_to(&receiver, &source).await;
+
+    assert_eq!(ends, [TransferStatus::Completed; 2]);
+    let content = content_of(&receiver.finished_transfer().await);
+    assert!(receiver.held_bytes(content).await > 30_000);
+    assert_eq!(bytes_in(&receiver.tmp.path().join("blobs/data")), 0);
 }
 
 /// The two sides do not learn at the same time that a transfer has ended.
