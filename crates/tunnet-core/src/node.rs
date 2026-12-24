@@ -793,6 +793,9 @@ impl CoreNode {
                         error = ?e,
                         "skipping Direct network (leave it or re-join with a fresh invite)"
                     );
+                    // Nothing here processes its removals.
+                    auth.forget_network(direct.network_id);
+                    routes.remove_network(direct.network_id);
                     skipped.push(network_name);
                     persisted_networks.push(direct);
                 }

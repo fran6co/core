@@ -676,12 +676,12 @@ impl DocsMembership {
     }
 
     /// Returns the membership, the ticket if the document is new, and the
-    /// document's namespace.
+    /// document's namespace. If it fails, nothing of it is running, but the
+    /// caller has to take back the routes and the access of the members.
     pub async fn bootstrap(
         cfg: DocsBootstrap<'_>,
     ) -> anyhow::Result<(Self, Option<String>, String)> {
         let (membership, replica) = Self::open(&cfg).await?;
-        let stop_if_this_fails = membership.stopping().drop_guard();
         if let Err(e) = membership.apply_pending_kicks().await {
             tracing::warn!(?e, "apply pending kicks");
         }
@@ -704,7 +704,7 @@ impl DocsMembership {
         let bg = membership.downgrade();
         let cancel = membership.inner.stopping.clone();
         let content_requests = membership.content_requests();
-        tokio::spawn(async move {
+        let background = tokio::spawn(async move {
             let mut kick_tick = tokio::time::interval(std::time::Duration::from_secs(5));
             tokio::pin!(events);
             loop {
@@ -773,8 +773,13 @@ impl DocsMembership {
             anyhow::ensure!(!fails, "made to fail by a test");
             Ok(())
         });
-        syncing.context("start syncing the membership document")?;
-        stop_if_this_fails.disarm();
+        if let Err(error) = syncing {
+            // So that nothing projects this membership any more once this
+            // returns.
+            membership.stop();
+            background.await.ok();
+            return Err(error.context("start syncing the membership document"));
+        }
         Ok((membership, replica.created_ticket, replica.namespace))
     }
 
