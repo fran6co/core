@@ -29,6 +29,7 @@ impl StableMachineId {
 pub fn derive_wrap_key(salt: &[u8]) -> anyhow::Result<[u8; 32]> {
     #[cfg(test)]
     if let Some(id) = STAND_IN_MACHINE_ID.get() {
+        anyhow::ensure!(!id.is_empty(), "no machine-id found");
         return derive_wrap_key_for_machine(&StableMachineId::new(id), salt);
     }
     derive_wrap_key_for_machine(&read_machine_id()?, salt)
@@ -36,7 +37,7 @@ pub fn derive_wrap_key(salt: &[u8]) -> anyhow::Result<[u8; 32]> {
 
 #[cfg(test)]
 thread_local! {
-    /// Makes this thread run on another machine.
+    /// Makes this thread run on another machine. The empty one has no id.
     pub(super) static STAND_IN_MACHINE_ID: std::cell::Cell<Option<&'static str>> =
         const { std::cell::Cell::new(None) };
 }

@@ -242,7 +242,7 @@ const WHAT_TO_DO: [&str; 3] = ["state.enc.meta", "from the same backup", "tunnet
 
 #[test]
 fn files_that_do_not_belong_together_are_refused() {
-    for sealed in [PLAINTEXT, DERIVED] {
+    for sealed in [PLAINTEXT, DERIVED, KEYCHAIN] {
         let (_dir, paths) = sealed.on_disk();
         std::fs::write(paths.secrets_file(), TPM.file).unwrap();
         assert_refused(&paths, "the state.enc of another save", &WHAT_TO_DO);
@@ -287,6 +287,34 @@ fn damaged_files_are_refused() {
     for meta in ["", "{", r#"{"version":2,"tier":"plaintext"}"#] {
         std::fs::write(meta_file(&paths), meta).unwrap();
         assert_refused(&paths, "a changed state.enc.meta", &WHAT_TO_DO);
+    }
+}
+
+/// A reset would delete an identity that opens once the key can be read again.
+#[test]
+fn a_key_that_cannot_be_read_is_not_taken_for_damage() {
+    let assert_only_the_key = |sealed: Sealed, paths: &StatePaths, says: &[&str]| {
+        assert_refused(paths, sealed.tier.as_str(), says);
+        let error = format!("{:#}", load_secrets(paths).err().unwrap());
+        assert!(!error.contains("reset"), "{error}");
+    };
+
+    let (_dir, paths) = DERIVED.on_disk();
+    derived::STAND_IN_MACHINE_ID.set(Some(""));
+    let says = ["the key of state.enc cannot be read", "no machine-id found"];
+    assert_only_the_key(DERIVED, &paths, &says);
+
+    let (_dir, paths) = KEYCHAIN.on_disk();
+    platform::delete_dek_keychain(platform::LEGACY_KEYCHAIN_ACCOUNT).unwrap();
+    let says = ["only to the program that stored it", "no such key"];
+    assert_only_the_key(KEYCHAIN, &paths, &says);
+
+    // Sealed by DPAPI elsewhere, or by nothing that it knows.
+    #[cfg(windows)]
+    {
+        let (_dir, paths) = TPM.on_disk();
+        std::fs::write(meta_file(&paths), TPM.meta).unwrap();
+        assert_only_the_key(TPM, &paths, &["the key of state.enc cannot be read"]);
     }
 }
 
