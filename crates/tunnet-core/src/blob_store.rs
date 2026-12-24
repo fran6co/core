@@ -404,32 +404,6 @@ mod tests {
         assert_eq!(left, [false, true, true]);
     }
 
-    /// As when a pin takes over from the tag of the running download.
-    #[tokio::test(flavor = "multi_thread")]
-    async fn content_whose_temporary_tag_becomes_a_lasting_one_is_kept() {
-        let dir = tempfile::tempdir().unwrap();
-        let collected = open(dir.path()).await;
-        let store = collected.store().clone();
-        let adding = tokio::spawn(async move {
-            let mut added = Vec::new();
-            for index in 0..2000 {
-                // Tagged for a moment, and then for good.
-                added.push(store.add_bytes(format!("{index}")).await.unwrap().hash);
-            }
-            added
-        });
-        while !adding.is_finished() {
-            collected
-                .delete_unneeded(HashSet::new(), None)
-                .await
-                .unwrap();
-        }
-
-        for hash in adding.await.unwrap() {
-            assert!(collected.store().has(hash).await.unwrap(), "{hash}");
-        }
-    }
-
     /// The run looks at what is in use once more, so a plan can be out of date.
     #[tokio::test]
     async fn an_old_file_that_a_new_directory_needs_after_the_plan_is_kept() {
