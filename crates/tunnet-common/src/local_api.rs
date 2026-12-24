@@ -110,7 +110,8 @@ pub const PIPE: &str = r"\\.\pipe\tunnetd";
 /// or no file at all.
 #[cfg(windows)]
 pub fn pipe_of(path: &Path) -> Option<PathBuf> {
-    if path.to_string_lossy().starts_with(r"\\.\pipe\") {
+    let shown = path.to_string_lossy().replace('/', r"\").to_lowercase();
+    if shown.starts_with(r"\\.\pipe\") {
         return Some(path.into());
     }
     let name = std::fs::read_to_string(path).ok()?;

@@ -12,7 +12,8 @@ use crate::transport::{ClientStream, connect};
 #[derive(Clone, Debug)]
 pub(crate) struct Daemon {
     /// The path that the user of this client named. Whoever listens there is
-    /// the daemon, and nobody else is.
+    /// the daemon, and nobody else is. On Windows, others may take the usual pipe
+    /// also if it is named, and a daemon listens on no other.
     pub(crate) named: Option<PathBuf>,
     /// Where a daemon usually listens. Other accounts may listen there too.
     pub(crate) places: Vec<PathBuf>,
@@ -45,13 +46,14 @@ impl Daemon {
     /// Checks who listens on the very connection that it returns.
     pub(crate) async fn connect(&self) -> Result<ClientStream, ConnectError> {
         if let Some(path) = &self.named {
-            let place = self.place_of(path);
+            let place = place_of(path).ok_or(ConnectError::NotRunning)?;
             let stream = connect(&place).await;
             let stream = stream.map_err(|_| ConnectError::NotRunning)?;
-            if leads_nowhere_else(path) {
-                return Ok(stream);
+            let is_usual = |usual: &PathBuf| is_same_pipe(usual, &place);
+            if cfg!(windows) && self.places.iter().any(is_usual) {
+                return self.trusted(&place, stream).map_err(ConnectError::Refused);
             }
-            return self.trusted(path, stream).map_err(ConnectError::Refused);
+            return Ok(stream);
         }
         let mut silent = Vec::new();
         let mut refusals = Vec::new();
@@ -71,18 +73,6 @@ impl Daemon {
         Err(ConnectError::Refused(refusals.join("; ")))
     }
 
-    /// Where a named path leads.
-    #[cfg(windows)]
-    fn place_of(&self, path: &Path) -> PathBuf {
-        let usual = || self.places.first().cloned().unwrap_or_default();
-        tunnet_common::local_api::pipe_of(path).unwrap_or_else(usual)
-    }
-
-    #[cfg(not(windows))]
-    fn place_of(&self, path: &Path) -> PathBuf {
-        path.into()
-    }
-
     fn trusted(&self, place: &Path, stream: ClientStream) -> Result<ClientStream, String> {
         let caller = (self.caller)().map_err(anyhow::Error::from);
         match caller.and_then(|caller| caller.check(&stream)) {
@@ -95,23 +85,25 @@ impl Daemon {
     }
 }
 
-/// Whether [`connect`] goes where the user said. On Windows, a path is that of a
-/// pipe or of a file with its name, and without the file the usual pipe is opened.
+/// The one place that a named path leads to, if any.
 #[cfg(windows)]
-fn leads_nowhere_else(path: &Path) -> bool {
-    path.to_string_lossy().starts_with(r"\\.\pipe\")
-        || std::fs::read_to_string(path).is_ok_and(|name| !name.trim().is_empty())
+fn place_of(path: &Path) -> Option<PathBuf> {
+    tunnet_common::local_api::pipe_of(path)
 }
 
 #[cfg(not(windows))]
-fn leads_nowhere_else(_: &Path) -> bool {
-    true
+fn place_of(path: &Path) -> Option<PathBuf> {
+    Some(path.into())
 }
 
-/// Nothing asks this yet.
-#[cfg(test)]
+/// Windows ignores the case of a pipe's name, and there are several ways to write
+/// what comes before it.
 pub(crate) fn is_same_pipe(a: &Path, b: &Path) -> bool {
-    a == b
+    let name = |path: &Path| {
+        let path = path.to_string_lossy().to_lowercase();
+        path.rsplit(['\\', '/']).next().map(str::to_owned)
+    };
+    name(a) == name(b)
 }
 
 #[cfg(unix)]
