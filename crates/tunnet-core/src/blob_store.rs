@@ -60,11 +60,28 @@ struct Run {
 
 struct Plan {
     unneeded: HashSet<Hash>,
-    /// See [`Tagged::arriving`].
-    arriving: HashSet<Hash>,
     listing: Duration,
     /// Where another run goes on, if anything is left for it.
     next: Option<Hash>,
+}
+
+impl Plan {
+    /// Everything else that is in the store by now, and what has come into use
+    /// since the plan was made.
+    async fn kept(&self, store: &FsStore) -> anyhow::Result<HashSet<Hash>> {
+        // Before the tags: every list among it has its tag already.
+        let stored = store.list().hashes().await?;
+        let Tagged { content, arriving } = tagged_content(store).await?;
+        let mut kept = content;
+        kept.extend(
+            stored
+                .into_iter()
+                .filter(|hash| !self.unneeded.contains(hash)),
+        );
+        // The loop skips the files of a list that it is told to keep.
+        kept.retain(|hash| !arriving.contains(hash));
+        Ok(kept)
+    }
 }
 
 /// Dropping it ends the loop. Nothing is deleted from the store after that.
@@ -142,7 +159,6 @@ impl CollectedStore {
         let next = unneeded.last().copied().filter(|_| !is_all);
         Ok(Some(Plan {
             unneeded: unneeded.into_iter().collect(),
-            arriving,
             listing,
             next,
         }))
@@ -232,17 +248,12 @@ fn wait_for_runs(runs: mpsc::Receiver<Run>, ended: CancellationToken) -> Protect
                 biased;
                 () = ended.cancelled() => end_loop().await,
                 Some(Run { store, plan, done }) = state.runs.recv() => {
-                    // Also what has arrived since the plan was made. On a task,
-                    // because the library wants a future that is `Sync`.
-                    let listing = tokio::spawn(async move { store.list().hashes().await });
-                    let Ok(Ok(stored)) = listing.await else {
+                    // On a task, because the library wants a future that is `Sync`.
+                    let kept = tokio::spawn(async move { plan.kept(&store).await });
+                    let Ok(Ok(kept)) = kept.await else {
                         return ProtectOutcome::Abort;
                     };
-                    let stays = |hash: &Hash| {
-                        // The loop skips the files of a list that it is told to keep.
-                        !plan.unneeded.contains(hash) && !plan.arriving.contains(hash)
-                    };
-                    needed.extend(stored.into_iter().filter(stays));
+                    *needed = kept;
                     state.running = Some(done);
                     ProtectOutcome::Continue
                 }
