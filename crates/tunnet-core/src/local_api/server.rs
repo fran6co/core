@@ -277,6 +277,42 @@ mod tests {
 }
 
 #[cfg(all(test, unix))]
+mod shortage_tests {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    use super::*;
+    use crate::handle_shortage::{Shortage, run_alone};
+
+    #[test]
+    fn the_local_api_waits_when_file_handles_run_out() {
+        let test =
+            "local_api::server::shortage_tests::the_local_api_waits_when_file_handles_run_out";
+        run_alone(test, async {
+            let dir = tempfile::tempdir().unwrap();
+            let socket = dir.path().join("api.sock");
+            let (listener, path) = ApiListener::bind_test(socket.clone()).unwrap();
+            let client = std::os::unix::net::UnixStream::connect(socket).unwrap();
+            client.set_nonblocking(true).unwrap();
+            let mut client = tokio::net::UnixStream::from_std(client).unwrap();
+            let shortage = Shortage::begin();
+            let admins = AdminUsers::from_config_file(dir.path().join("tunnet.toml"));
+            let server = spawn_bound_listener(listener, path, admins, |_| Router::new());
+
+            shortage.expect_patience().await;
+
+            drop(shortage);
+            let request = b"GET / HTTP/1.1\r\nHost: tunnet\r\nConnection: close\r\n\r\n";
+            client.write_all(request).await.unwrap();
+            let mut answer = String::new();
+            client.read_to_string(&mut answer).await.unwrap();
+            assert!(answer.starts_with("HTTP/1.1 404"), "{answer}");
+            drop(client);
+            server.shutdown().await;
+        });
+    }
+}
+
+#[cfg(all(test, unix))]
 mod switching_tests {
     use std::path::PathBuf;
 

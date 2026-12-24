@@ -14,6 +14,7 @@ use tokio::sync::mpsc;
 use tunnet_common::policy::PolicyBundle;
 use tunnet_common::ws::ClientMsg;
 use tunnet_common::{DnsConfig, PeerEntry};
+use tunnet_core::handle_shortage::{Shortage, run_alone};
 use tunnet_core::stream::TUNNEL_STREAM_ALPN;
 use tunnet_core::{AclEngine, ConnPool, RoutingTable, SelfIdentity, StatePaths};
 use uuid::Uuid;
@@ -615,4 +616,28 @@ async fn a_shell_that_cannot_be_killed_loses_its_terminal() {
 
     shell.ends().await;
     ssh.server.stop().await;
+}
+
+#[test]
+fn the_ssh_server_waits_when_file_handles_run_out() {
+    let test = "ssh::listener_tests::the_ssh_server_waits_when_file_handles_run_out";
+    run_alone(test, async {
+        let mesh = Mesh::new().await;
+        let ssh = mesh.start(true, USER).await.unwrap();
+        // The endpoint may give some handles back, but not one for each.
+        let clients = [(); 8].map(|()| tokio::net::TcpSocket::new_v4().unwrap());
+        let shortage = Shortage::begin();
+        let mut connected = Vec::new();
+        for client in clients {
+            connected.push(client.connect(mesh.address.into()).await.unwrap());
+        }
+
+        shortage.expect_patience().await;
+
+        drop(shortage);
+        drop(connected);
+        let (_, is_in) = mesh.log_in().await;
+        assert!(is_in);
+        ssh.server.stop().await;
+    });
 }

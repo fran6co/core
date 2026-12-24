@@ -900,4 +900,56 @@ mod tests {
         assert!(manager.list().is_empty());
         TcpListener::bind(address).await.unwrap();
     }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_serve_goes_on_after_file_handles_ran_out() {
+        use crate::handle_shortage::{Shortage, run_alone};
+        use tokio::io::AsyncReadExt;
+
+        let test = "serve::tests::a_serve_goes_on_after_file_handles_ran_out";
+        run_alone(test, async {
+            let app = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+            let mesh = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+            let address = mesh.local_addr().unwrap();
+            drop(mesh);
+            let routes = routes_with(&[peer_entry(&"aa".repeat(32), "127.0.0.1")]);
+            let manager = ServeManager::new(Ipv4Addr::LOCALHOST, routes);
+            let acl = ServeAcl {
+                access_mode: "all_peers".into(),
+                ..Default::default()
+            };
+            let target = Some(app.local_addr().unwrap());
+            let port = address.port();
+            manager
+                .start(
+                    "app".into(),
+                    port,
+                    "tcp",
+                    "host",
+                    None,
+                    None,
+                    acl,
+                    target,
+                    false,
+                )
+                .await
+                .unwrap();
+            let client = tokio::net::TcpSocket::new_v4().unwrap();
+            let shortage = Shortage::begin();
+            let mut client = client.connect(address).await.unwrap();
+
+            // The serve takes its turn meanwhile, and cannot accept the client.
+            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+
+            drop(shortage);
+            let served = tokio::time::timeout(std::time::Duration::from_secs(20), app.accept());
+            let (mut served, _) = served.await.expect("the serve has ended").unwrap();
+            served.write_all(b"hello").await.unwrap();
+            let mut greeting = [0; 5];
+            client.read_exact(&mut greeting).await.unwrap();
+            assert_eq!(&greeting, b"hello");
+            manager.shutdown().await;
+        });
+    }
 }
