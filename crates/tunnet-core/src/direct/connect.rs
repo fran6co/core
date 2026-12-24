@@ -633,6 +633,34 @@ mod tests {
         expect_not_a_member(response).await;
     }
 
+    #[tokio::test]
+    async fn this_node_still_resolves_its_own_name_after_a_connect() {
+        let api = ApiFixture::new().await;
+        let contact = Contact::reachable_from(&api).await;
+        let address = api.address(1);
+        api.admit(contact.endpoint.id(), address).await;
+        let resolved = || {
+            let routes = &api.state.node.routes;
+            let own = api.state.node.self_ipv4;
+            let name = routes.resolve_dns_ptr(own).expect("this node has no name");
+            assert_eq!(routes.resolve_dns_a(&name), Some(own));
+        };
+        resolved();
+
+        let request = ask_to_connect(&api, PeerIdentity::OtherUser, &contact);
+        let (response, _) = contact.watch("accepted", request).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        resolved();
+
+        // Taking a route back must not cost it either.
+        api.docs()
+            .kick_peer(&contact.endpoint.id().to_string())
+            .await
+            .unwrap();
+        install_peer_route(&api.state, contact.endpoint.id(), "contact", address).unwrap_err();
+        resolved();
+    }
+
     /// The removal comes after the check that every caller makes first.
     #[tokio::test]
     async fn a_contact_removed_before_its_route_is_written_is_not_put_back() {
