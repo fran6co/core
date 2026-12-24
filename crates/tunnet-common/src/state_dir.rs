@@ -7,8 +7,11 @@
 use std::fmt;
 use std::path::Path;
 
-/// The name of a file that says which old directory still has to be emptied. It
-/// was `moved-from` until this version worked.
+/// The name of a file in a copied state directory while the earlier version can
+/// still run. It says where the copy comes from.
+pub const MOVED_FROM: &str = "moved-from";
+/// What that file is called from when this version works until the old directory
+/// is emptied.
 pub const LEFT_BEHIND: &str = "left-behind";
 
 /// The SID of the account that Windows services run as by default.
@@ -311,20 +314,14 @@ fn holds_programs(relative: &Path) -> bool {
     first_name(relative) == "posture.d"
 }
 
-/// What stays in the state directory of an earlier version. The daemon makes it
-/// again when it needs it, except for the received files.
-pub const STAYS_BEHIND: [&str; 6] = [
-    "bin",
-    "ipc",
-    "runtime",
-    "update",
-    "uploads",
-    crate::send::INBOX_DIR_NAME,
-];
-
 /// Whether `relative` in the state directory of an earlier version stays there.
+/// The daemon makes most of it again when it needs it. No earlier version has
+/// written the last two, which decide what is deleted.
 pub fn stays_behind(relative: &Path) -> bool {
-    STAYS_BEHIND.contains(&first_name(relative).as_str())
+    let made_again = ["bin", "ipc", "runtime", "update", "uploads"];
+    let name = first_name(relative);
+    made_again.contains(&name.as_str())
+        || [crate::send::INBOX_DIR_NAME, MOVED_FROM, LEFT_BEHIND].contains(&name.as_str())
 }
 
 /// The program that the command line of a service starts.

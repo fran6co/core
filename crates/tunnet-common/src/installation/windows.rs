@@ -375,16 +375,9 @@ mod tests {
     /// Does what the message about old state tells an administrator to do.
     fn follow_advice(machine: &Machine) {
         let message = machine.installation.state_not_taken_over(machine).unwrap();
-        let command = message
-            .lines()
-            .find(|line| line.starts_with("robocopy "))
-            .unwrap();
-        let output = Command::new("cmd")
-            .raw_arg(format!("/d /s /c \"{command}\""))
-            .output()
-            .unwrap();
-        // Below 8 it has copied everything.
-        assert!(output.status.code().unwrap() < 8, "{command}: {output:?}");
+        assert!(message.contains("install --take-over"), "{message}");
+        let taken_over = machine.installation.take_over(machine, || Ok(()));
+        taken_over.unwrap();
     }
 
     #[test]

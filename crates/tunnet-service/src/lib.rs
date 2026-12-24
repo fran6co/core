@@ -95,6 +95,31 @@ pub fn install(state_dir: Option<&str>) -> anyhow::Result<()> {
     install_inner(state_dir, true)
 }
 
+/// Installs the service with the state that an earlier version left in
+/// `%ProgramData%\tunnet`, although no service runs from there.
+#[cfg(windows)]
+pub fn take_over(state_dir: Option<&str>) -> anyhow::Result<()> {
+    win_service::ensure_elevated()?;
+    let installation = tunnet_common::installation::Installation::system();
+    anyhow::ensure!(
+        resolve_state_dir(state_dir) == installation.state_dir(),
+        "nothing is taken over into a state directory that you chose"
+    );
+    let service = InstalledService::new(&installation.state_dir());
+    warn_about(installation.take_over(&service, paths::stage_programs)?);
+    Ok(())
+}
+
+#[cfg(windows)]
+fn warn_about(not_used: Vec<tunnet_common::installation::NotUsed>) {
+    for (entry, why) in not_used {
+        eprintln!(
+            "warning: {} of the earlier version stays there and is not used: {why}",
+            entry.display()
+        );
+    }
+}
+
 fn install_inner(state_dir: Option<&str>, announce: bool) -> anyhow::Result<()> {
     #[cfg(windows)]
     {
@@ -111,12 +136,7 @@ fn install_inner(state_dir: Option<&str>, announce: bool) -> anyhow::Result<()> 
             service.use_program(&installation.daemon())?;
         } else {
             let put_programs = paths::stage_programs;
-            for (entry, why) in installation.change_over(&service, &state_dir, put_programs)? {
-                eprintln!(
-                    "warning: {} of the earlier version stays there and is not used: {why}",
-                    entry.display()
-                );
-            }
+            warn_about(installation.change_over(&service, &state_dir, put_programs)?);
         }
         if let Some(message) = state_not_taken_over() {
             eprintln!("warning: {message}");

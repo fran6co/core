@@ -21,7 +21,7 @@ use uuid::Uuid;
 
 use crate::send::INBOX_DIR_NAME;
 use crate::state_dir::{
-    ADMINISTRATORS, Before, Distrust, Kind, LEFT_BEHIND, Readers, STAYS_BEHIND, SYSTEM, readers,
+    ADMINISTRATORS, Before, Distrust, Kind, LEFT_BEHIND, MOVED_FROM, Readers, SYSTEM, readers,
     stays_behind,
 };
 
@@ -34,9 +34,9 @@ mod platform;
 
 const DAEMON: &str = "tunnetd.exe";
 
-/// In a copied state directory while the earlier version can still run. Holds a
-/// [`MovedFrom`].
-const MOVED_FROM: &str = "moved-from";
+/// Every daemon that has networks has one of these.
+const STATE_FILES: [&str; 2] = ["state.json", "state.enc"];
+
 /// Free space for the programs, besides the state.
 const ROOM_FOR_PROGRAMS: u64 = 256 << 20;
 
@@ -60,7 +60,8 @@ pub struct Installation {
     pub old_dir: PathBuf,
 }
 
-/// Where a copied state comes from.
+/// Where a copied state comes from: the content of [`MOVED_FROM`] and
+/// [`LEFT_BEHIND`].
 #[derive(Serialize, Deserialize)]
 struct MovedFrom {
     /// The program of the earlier version.
@@ -120,11 +121,54 @@ impl Installation {
         state_dir: &Path,
         put_programs: impl FnOnce() -> Result<()>,
     ) -> Result<Vec<NotUsed>> {
-        // All that can be known before is checked while the service still runs.
         let earlier = self.earlier_version(service, state_dir)?;
-        match &earlier {
-            Some(program) => self.check_space(program)?,
-            None => require_closed(state_dir)?,
+        if earlier.is_none() {
+            require_closed(state_dir)?;
+        }
+        self.change(service, earlier.as_deref(), MOVED_FROM, put_programs)
+    }
+
+    /// Like [`Self::change_over`], for a person who knows that the state in the old
+    /// directory is theirs, although no service runs from there.
+    ///
+    /// Nothing goes back to a program there, because any account can have put it
+    /// there.
+    pub fn take_over(
+        &self,
+        service: &dyn Service,
+        put_programs: impl FnOnce() -> Result<()>,
+    ) -> Result<Vec<NotUsed>> {
+        let state_dir = self.state_dir();
+        let is_registered = self.earlier_version(service, &state_dir)?.is_some();
+        let was_interrupted = has_state(&state_dir) && state_dir.join(LEFT_BEHIND).exists();
+        if is_registered || was_interrupted {
+            return self.change_over(service, &state_dir, put_programs);
+        }
+        ensure!(
+            !has_state(&state_dir),
+            "nothing is taken over, because this version already has networks"
+        );
+        let old = self.old_dir.display();
+        ensure!(
+            self.has_trusted_old_state()?,
+            "{old} has no state that belongs to an administrator"
+        );
+        let program = self.old_dir.join("bin").join(DAEMON);
+        self.change(service, Some(&program), LEFT_BEHIND, put_programs)
+    }
+
+    /// Copies the state of the version that had the program `earlier`, if any, and
+    /// writes where it comes from to a file called `note`.
+    fn change(
+        &self,
+        service: &dyn Service,
+        earlier: Option<&Path>,
+        note: &str,
+        put_programs: impl FnOnce() -> Result<()>,
+    ) -> Result<Vec<NotUsed>> {
+        // All that can be known before is checked while the service still runs.
+        if let Some(program) = earlier {
+            self.check_space(program)?;
         }
         let ran = match service.stop() {
             Ok(ran) => ran,
@@ -136,7 +180,7 @@ impl Installation {
         };
         let change = || {
             let not_used = match &earlier {
-                Some(program) => self.copy_state(program)?,
+                Some(program) => self.copy_state(program, note)?,
                 None => Vec::new(),
             };
             std::fs::create_dir_all(self.programs())?;
@@ -145,7 +189,8 @@ impl Installation {
             Ok(not_used)
         };
         let changed = change();
-        if changed.is_err() && earlier.is_some() && service.program().ok() == Some(earlier) {
+        let is_unchanged = || service.program().is_ok_and(|now| now.as_deref() == earlier);
+        if changed.is_err() && (note == LEFT_BEHIND || earlier.is_some() && is_unchanged()) {
             // It may have filled the disk.
             let _ = self.discard_copies();
         }
@@ -177,24 +222,41 @@ impl Installation {
     /// What to tell a person whose networks may be in the old directory, while this
     /// version has none. They are not taken over if no service ran from there.
     pub fn state_not_taken_over(&self, service: &dyn Service) -> Option<String> {
+        let state_dir = self.state_dir();
         let program = service.program().ok()?;
         let is_earlier = program.is_some_and(|program| runs_from(&program, &self.old_dir));
-        if is_earlier || has_state(&self.state_dir()) || !has_state(&self.old_dir) {
+        let is_moving = self.can_go_back() || state_dir.join(LEFT_BEHIND).exists();
+        if is_earlier || is_moving || has_state(&state_dir) || !self.has_trusted_old_state().ok()? {
             return None;
         }
-        let old = shown(&self.old_dir);
-        let excluded = STAYS_BEHIND
-            .map(|name| format!("\"{old}\\{name}\""))
-            .join(" ");
         Some(format!(
-            "{old} has state of an earlier version. It is not used, because no service ran from \
-             there and every account can put files there. If it is yours, keep its networks with \
-             these commands, as an administrator:\n\
-             tunnet service stop\n\
-             robocopy \"{old}\" \"{}\" /e /xj /xd {excluded}\n\
-             tunnet service start",
-            shown(&self.state_dir())
+            "{} has state of an earlier version. It is not used, because no service runs from \
+             there. To keep its networks, run as an administrator:\n\
+             tunnet service install --take-over",
+            shown(&self.old_dir)
         ))
+    }
+
+    /// Whether an administrator could have left state in the old directory. That of
+    /// other accounts is never used.
+    fn has_trusted_old_state(&self) -> io::Result<bool> {
+        let look = |path: &Path| platform::look_at(&platform::open(path, false)?);
+        let administrators = platform::administrators()?;
+        let root = platform::exact(&self.old_dir);
+        let dir = match look(&root) {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
+            dir => dir?,
+        };
+        let before = dir.before(&administrators);
+        let is_trusted = |name: &&str| {
+            look(&root.join(name)).is_ok_and(|file| {
+                let distrust = file.distrust(Path::new(name), before, &administrators);
+                distrust.is_none()
+            })
+        };
+        Ok(dir.kind == Kind::Directory
+            && dir.distrust_as_state_dir(&administrators).is_none()
+            && STATE_FILES.iter().any(is_trusted))
     }
 
     /// Whether the earlier version can still run in place of this one.
@@ -252,7 +314,10 @@ impl Installation {
         }
         let MovedFrom { program, not_used } = read(&left_behind)?;
         step()?;
-        Old::hold(old_root(&program))?.delete_all_but(&not_used)?;
+        let old_root = old_root(&program);
+        if old_root.try_exists()? {
+            Old::hold(old_root)?.delete_all_but(&not_used)?;
+        }
         step()?;
         std::fs::remove_file(left_behind)?;
         Ok(self.earlier_inbox())
@@ -278,7 +343,7 @@ impl Installation {
 
     /// Copies the state of the stopped earlier version. The copy gets its name
     /// last, so one that has it is complete.
-    fn copy_state(&self, program: &Path) -> Result<Vec<NotUsed>> {
+    fn copy_state(&self, program: &Path, note: &str) -> Result<Vec<NotUsed>> {
         self.discard_copies()?;
         let old = Old::hold(old_root(program))?;
         let copy = self.unfinished();
@@ -291,7 +356,7 @@ impl Installation {
         };
         step()?;
         let moved_from = serde_json::to_vec(&moved_from)?;
-        write(&copy.join(MOVED_FROM), &mut moved_from.as_slice())?;
+        write(&copy.join(note), &mut moved_from.as_slice())?;
         if self.state_dir().try_exists()? {
             // It has no networks, but may have received files.
             let kept = self.dir.join(format!("earlier-state-{}", Uuid::new_v4()));
@@ -518,7 +583,7 @@ fn all_in(root: &Path, wanted: impl Fn(&Path) -> bool) -> Vec<PathBuf> {
 
 /// Whether a daemon has state in `dir`, as far as this account can tell.
 fn has_state(dir: &Path) -> bool {
-    ["state.json", "state.enc"].iter().any(|name| {
+    STATE_FILES.iter().any(|name| {
         let found = std::fs::symlink_metadata(dir.join(name));
         !found.is_err_and(|error| error.kind() == io::ErrorKind::NotFound)
     })
@@ -1088,6 +1153,69 @@ mod tests {
 
         let new = installation.programs().display().to_string();
         assert_eq!(platform::MACHINE_PATH.take(), new);
+    }
+
+    fn take_over(machine: &Machine) -> Result<Vec<NotUsed>> {
+        let daemon = machine.installation.daemon();
+        machine.installation.take_over(machine, || {
+            step()?;
+            std::fs::write(daemon, "new")?;
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn taking_over_state_without_a_service_can_stop_anywhere() {
+        let mut stops = 0;
+        loop {
+            let Some(machine) = Machine::new() else {
+                return;
+            };
+            machine.program.replace(None);
+            machine.update().unwrap();
+            assert!(
+                machine
+                    .installation
+                    .state_not_taken_over(&machine)
+                    .is_some()
+            );
+            let before = machine.old_files();
+
+            let stopped = stop_after(stops, || take_over(&machine));
+
+            // Any account can have put a program there.
+            assert!(!machine.installation.can_go_back());
+            assert_eq!(machine.old_files(), before, "after {stops} steps");
+            if stopped {
+                take_over(&machine).unwrap();
+            }
+            machine.start().unwrap();
+            machine.installation.finish(&machine).unwrap();
+            machine.assert_finished();
+            machine.assert_state("state.json");
+            if !stopped {
+                break;
+            }
+            stops += 1;
+        }
+        assert!(stops > STATE.len(), "only {stops} steps were tried");
+    }
+
+    #[test]
+    fn taking_over_does_not_replace_networks() {
+        let Some(machine) = Machine::new() else {
+            return;
+        };
+        machine.program.replace(None);
+        machine.update().unwrap();
+        let state_dir = machine.installation.state_dir();
+        put(&state_dir, "state.json", "of this version");
+
+        take_over(&machine).unwrap_err();
+
+        assert_eq!(machine.installation.state_not_taken_over(&machine), None);
+        let state = std::fs::read_to_string(state_dir.join("state.json"));
+        assert_eq!(state.unwrap(), "of this version");
     }
 
     /// They say which directory to delete, and go back to which program.

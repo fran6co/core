@@ -20,7 +20,26 @@ pub struct ServiceInstallArgs {
     /// admin_users` in tunnet.toml. Lifecycle commands still need elevation.
     #[arg(long = "operator", value_name = "USER")]
     pub operators: Vec<String>,
+    /// Keep the networks that an earlier version left in %ProgramData%\tunnet if
+    /// its service is gone. Says first what to check, and then needs --yes.
+    #[cfg(windows)]
+    #[arg(long)]
+    pub take_over: bool,
+    #[cfg(windows)]
+    #[arg(long, requires = "take_over")]
+    pub yes: bool,
 }
+
+/// What a person has to judge, because the program cannot.
+#[cfg(windows)]
+const BEFORE_TAKING_OVER: &str = "\
+No service shows that the state in %ProgramData%\\tunnet is yours. An account that \
+prepared that directory before Tunnet was installed can have put its own networks, \
+settings and scripts there, and the service would use them with full rights.\n\
+Take it over only if an earlier version of Tunnet ran on this machine and you know the \
+networks in its state.json. What belongs to ordinary accounts is not copied. Once this \
+version works, the rest is deleted there, except for the files you received.\n\
+If that is what you want, run: tunnet service install --take-over --yes";
 
 /// `tunnet service install`: install the service, then record `--operator`
 /// accounts in `tunnet.toml`. The running daemon picks the change up on the
@@ -36,6 +55,14 @@ pub fn run_service_install(
             tunnet_core::local_account::exists(user),
             "--operator {user}: no such local account"
         );
+    }
+    #[cfg(windows)]
+    if args.take_over {
+        if !args.yes {
+            println!("{BEFORE_TAKING_OVER}");
+            return Ok(());
+        }
+        tunnet_service::take_over(state_dir)?;
     }
     tunnet_service::install(state_dir)?;
     if operators.is_empty() {
