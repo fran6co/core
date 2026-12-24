@@ -283,9 +283,7 @@ mod shortage_tests {
             let dir = tempfile::tempdir().unwrap();
             let socket = dir.path().join("api.sock");
             let (listener, path) = ApiListener::bind_test(socket.clone()).unwrap();
-            let client = std::os::unix::net::UnixStream::connect(socket).unwrap();
-            client.set_nonblocking(true).unwrap();
-            let mut client = tokio::net::UnixStream::from_std(client).unwrap();
+            let waiting = std::os::unix::net::UnixStream::connect(&socket).unwrap();
             let shortage = Shortage::begin();
             let admins = AdminUsers::from_config_file(dir.path().join("tunnet.toml"));
             let server = spawn_bound_listener(listener, path, admins, |_| Router::new());
@@ -293,6 +291,9 @@ mod shortage_tests {
             shortage.expect_patience().await;
 
             drop(shortage);
+            // macOS drops a connection that it has no handle for.
+            drop(waiting);
+            let mut client = tokio::net::UnixStream::connect(socket).await.unwrap();
             let request = b"GET / HTTP/1.1\r\nHost: tunnet\r\nConnection: close\r\n\r\n";
             client.write_all(request).await.unwrap();
             let mut answer = String::new();

@@ -934,17 +934,27 @@ mod tests {
                 )
                 .await
                 .unwrap();
-            let client = tokio::net::TcpSocket::new_v4().unwrap();
+            let waiting = tokio::net::TcpSocket::new_v4().unwrap();
             let shortage = Shortage::begin();
-            let mut client = client.connect(address).await.unwrap();
+            let waiting = waiting.connect(address).await.unwrap();
 
-            // The serve takes its turn meanwhile, and cannot accept the client.
-            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+            // One thread runs everything, so the serve has had its turn after a
+            // few of these, and could not accept the client.
+            for _ in 0..10 {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
 
             drop(shortage);
-            let served = tokio::time::timeout(std::time::Duration::from_secs(20), app.accept());
-            let (mut served, _) = served.await.expect("the serve has ended").unwrap();
-            served.write_all(b"hello").await.unwrap();
+            // macOS drops a connection that it has no handle for.
+            drop(waiting);
+            tokio::spawn(async move {
+                loop {
+                    let (mut served, _) = app.accept().await.unwrap();
+                    served.write_all(b"hello").await.ok();
+                }
+            });
+            let client = tokio::net::TcpStream::connect(address).await;
+            let mut client = client.expect("the serve goes on");
             let mut greeting = [0; 5];
             client.read_exact(&mut greeting).await.unwrap();
             assert_eq!(&greeting, b"hello");

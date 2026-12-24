@@ -87,30 +87,26 @@ async fn a_log_that_grew_while_v0_10_5_offered_it_arrives() {
     assert!(receiver.received() == [file("inbox/log.txt", &text)]);
 }
 
-/// Their names, hashes and seals take more than the tolerance, and the size of
-/// the directory is that of its files.
+/// The size of a directory is that of its files alone. No disk takes such names,
+/// but a few of them make up for thousands of files.
 #[tokio::test]
-async fn a_directory_of_many_empty_files_with_long_names_arrives() {
+async fn the_names_in_a_directory_do_not_count_as_more_than_was_offered() {
     let (sender, receiver) = Node::spawn_pair().await;
-    let key = Some("5a".repeat(32));
-    sender.mgr.set_content_key(key.clone());
-    receiver.mgr.set_content_key(key);
-    let source = sender.tmp.path().join("photos");
-    std::fs::create_dir(&source).unwrap();
-    for number in 0..6000 {
-        std::fs::write(source.join(format!("{number:0200}")), "").unwrap();
-    }
+    let names = ["a", "b", "c"].map(|letter| letter.repeat(MIB));
+    let (offer, hash) = sender
+        .directory_offer(&names.each_ref().map(|name| (name.as_str(), "")))
+        .await;
+    assert_eq!(offer.size, 0);
+    let peer = sender.mgr.inner.self_endpoint_id.parse().unwrap();
 
-    let sent = sender
+    let format = BlobFormat::HashSeq;
+    let downloaded = receiver
         .mgr
-        .send_file(&source, "receiver", None)
-        .await
-        .unwrap();
+        .download_from_peer(peer, hash, format, offer.size, "t")
+        .await;
 
-    assert_eq!(sent[0].size, 0);
-    let received = receiver.finished_transfer().await;
-    assert_eq!(received.status, TransferStatus::Completed, "{received:?}");
-    assert_eq!(receiver.received().len(), 1 + 6000);
+    downloaded.unwrap();
+    assert_eq!(receiver.mgr.content_size(&offer, hash).await.unwrap(), 0);
 }
 
 /// The node may use 500 bytes of it.
@@ -119,6 +115,17 @@ fn nearly_full_disk(_: &Path) -> std::io::Result<DiskSpace> {
         available: 1000,
         total: 10_000,
     })
+}
+
+/// Offers a file of `size` bytes to a node with such a disk, prepared by
+/// `prepare`. Every offer needs a new connection, so a new pair of nodes too.
+async fn offer_to_a_full_disk(size: usize, prepare: impl AsyncFnOnce(&Node, &str)) -> TransferDone {
+    let (sender, receiver) = Node::spawn_pair().await;
+    *receiver.mgr.inner.disk_space.lock() = nearly_full_disk;
+    let text = "x".repeat(size);
+    prepare(&receiver, &text).await;
+    let (offer, _) = sender.file_offer("a.txt", &text).await;
+    sender.offer(&receiver, offer).await
 }
 
 /// A file is in the store and in the inbox once it is saved.
@@ -130,27 +137,15 @@ async fn a_transfer_must_leave_the_spare_disk_space_free(
     #[case] is_here: bool,
     #[case] fits: usize,
 ) {
-    let (sender, receiver) = Node::spawn_pair().await;
-    *receiver.mgr.inner.disk_space.lock() = nearly_full_disk;
-    let offer = async |size| {
-        let text = "x".repeat(size);
-        if is_here {
-            receiver
-                .mgr
-                .inner
-                .store
-                .add_bytes(text.clone())
-                .await
-                .unwrap();
-        }
-        sender.file_offer("a.txt", &text).await.0
-    };
-
-    let answer = sender.offer(&receiver, offer(fits + 1).await).await;
-    expect_refusal(&receiver, answer, NO_ROOM).await;
-
-    let answer = sender.offer(&receiver, offer(fits).await).await;
-    assert_eq!(answer.error, None);
+    for (size, refusal) in [(fits, None), (fits + 1, Some(NO_ROOM))] {
+        let answer = offer_to_a_full_disk(size, async |receiver, text| {
+            if is_here {
+                let store = &receiver.mgr.inner.store;
+                store.add_bytes(text.to_owned()).await.unwrap();
+            }
+        });
+        assert_eq!(answer.await.error.as_deref(), refusal, "{size} bytes");
+    }
 }
 
 #[tokio::test]
@@ -168,18 +163,14 @@ async fn a_transfer_too_large_for_the_disk_is_refused_before_it_arrives() {
 }
 
 #[tokio::test]
-async fn transfers_and_uploads_share_the_free_disk_space() {
-    let (sender, receiver) = Node::spawn_pair().await;
-    let inner = &receiver.mgr.inner;
-    *inner.disk_space.lock() = nearly_full_disk;
-    let mut upload = DiskClaim::new(inner.disk.clone());
-    upload.change_to(400, || Ok(500)).unwrap().unwrap();
-
-    let (offer, _) = sender.file_offer("a.txt", &"x".repeat(51)).await;
-    let answer = sender.offer(&receiver, offer).await;
-    expect_refusal(&receiver, answer, NO_ROOM).await;
-
-    drop(upload);
-    let (offer, _) = sender.file_offer("a.txt", &"x".repeat(51)).await;
-    assert_eq!(sender.offer(&receiver, offer).await.error, None);
+async fn a_transfer_leaves_the_disk_space_that_uploads_have_claimed() {
+    for (size, refusal) in [(50, None), (51, Some(NO_ROOM))] {
+        let mut upload = None;
+        let answer = offer_to_a_full_disk(size, async |receiver, _| {
+            let mut claim = DiskClaim::new(receiver.mgr.inner.disk.clone());
+            claim.change_to(400, || Ok(500)).unwrap().unwrap();
+            upload = Some(claim);
+        });
+        assert_eq!(answer.await.error.as_deref(), refusal, "{size} bytes");
+    }
 }

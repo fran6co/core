@@ -30,8 +30,8 @@ use tunnet_core::direct::{
 };
 use tunnet_core::local_api::bootstrap::BootstrapOps;
 use tunnet_core::{
-    AgentIdentity, DirectState, PersistedState, SealPolicy, SendConfigChange, StatePaths,
-    TunnetConfig, leave_direct_network, load_agent, persist_agent,
+    AgentIdentity, DirectState, PersistedState, ProcessRights, SealPolicy, SendConfigChange,
+    StatePaths, TunnetConfig, leave_direct_network, load_agent, persist_agent,
 };
 
 use super::handle::Phase;
@@ -172,6 +172,8 @@ impl StateDir {
             metrics_bind: "127.0.0.1:0".into(),
             no_mdns: true,
             no_encrypt_state: true,
+            // On Windows, an elevated daemon takes no inbox but the default one.
+            rights: ProcessRights::Ordinary,
             send: tunnet_core::SendConfig {
                 inbox: Some(self.0.path().join("inbox")),
                 ..Default::default()
