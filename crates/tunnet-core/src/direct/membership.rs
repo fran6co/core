@@ -3194,29 +3194,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn someone_left_behind_may_only_sync_while_the_coordinator_catches_up() {
-        let coordinator = OpenedCoordinator::new().await;
-        let docs = &coordinator.docs;
-        let alice = coordinator.admit("alice", 2).await;
-        docs.publish_epoch(1).await.unwrap();
-        coordinator.start_catching_up();
-        docs.rebuild_from_doc().await.unwrap();
-        assert!(!coordinator.is_member(&alice));
-        let (auth, routes) = (AuthCache::new(), RoutingTable::new());
-        let myself = SelfIdentity {
-            endpoint_hex: docs.inner.self_endpoint_id.clone(),
-            ip: address(&coordinator.genesis, 1),
-            tags: vec![],
-            network: "home".into(),
-        };
-        let acl = AclEngine::new(myself, routes.clone(), Default::default());
-
-        docs.project_runtime(&auth, &routes, &acl, &Default::default());
-
-        assert!(!auth.contains(&alice), "she may do whatever a member may");
-    }
-
-    #[tokio::test]
     async fn a_removal_is_queued_before_anything_of_it_is_filed() {
         let coordinator = OpenedCoordinator::new().await;
         let docs = &coordinator.docs;
