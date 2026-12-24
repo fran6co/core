@@ -2,9 +2,10 @@
 
 use std::convert::Infallible;
 use std::sync::Arc;
+use std::time::Duration;
 
-use axum::extract::{Extension, Path, Query, State};
-use axum::http::StatusCode;
+use axum::extract::{Extension, Path, Query, Request, State};
+use axum::http::{StatusCode, header};
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post};
@@ -25,17 +26,24 @@ use tunnet_common::local_api::{
     DirectRelayTokenRequest, DirectRelaysResponse, DirectRelaysSetRequest, MetaInfo,
     NetworkCreateRequest, NetworkJoinRequest, NetworkLeaveRequest, NetworksResponse, NodeSummary,
     OkResponse, PeersResponse, ResetRequest, RouteAddRequest, RouteAddedResponse,
-    SendAcceptRequest, SendFileRequest, SendRejectRequest, SendSetConfigRequest, ServeStartRequest,
-    ServesResponse, SshAuthPollRequest, SshAuthPollResponse, SshCastResponse, SshRecordingsParams,
+    SendAcceptRequest, SendRejectRequest, SendSetConfigRequest, ServeStartRequest, ServesResponse,
+    SshAuthPollRequest, SshAuthPollResponse, SshCastResponse, SshRecordingsParams,
     SshRecordingsResponse, SshSessionsParams, SshSessionsResponse, TransfersResponse,
     TunnelOffRequest, TunnelStartRequest, TunnelsResponse, UpdateRequest, ValidateConfigRequest,
 };
+use tunnet_common::send::SendConsentMode;
+use tunnet_common::upload::UPLOAD_CONTENT_TYPE;
 
 use super::auth::PeerIdentity;
 use super::handlers::{self, map_anyhow, result_ok};
+use super::server::{Successor, until_replaced};
 use super::state::LocalApiState;
+use crate::send::SendConfigChange;
 
 type ApiState = Arc<LocalApiState>;
+
+/// How long a client whose upload was refused may go on writing.
+const REFUSAL_GRACE: Duration = Duration::from_secs(5);
 
 pub fn app(state: ApiState) -> Router {
     let router = Router::new()
@@ -349,6 +357,7 @@ async fn network_firewall_show(
 async fn events_stream(
     Extension(peer): Extension<PeerIdentity>,
     State(state): State<ApiState>,
+    successor: Option<Extension<Successor>>,
 ) -> ApiResult<Sse<impl futures_util::Stream<Item = Result<Event, Infallible>>>> {
     peer.require_cap(EVENTS_READ)?;
     let rx = state.events.subscribe();
@@ -364,6 +373,7 @@ async fn events_stream(
             }
         }
     });
+    let stream = until_replaced(stream, successor);
     Ok(Sse::new(stream).keep_alive(KeepAlive::default()))
 }
 
@@ -675,17 +685,37 @@ async fn transfers_list(
 async fn transfers_send(
     Extension(peer): Extension<PeerIdentity>,
     State(state): State<ApiState>,
-    Json(body): Json<SendFileRequest>,
+    request: Request,
 ) -> ApiResult<Json<TransfersResponse>> {
-    peer.require_cap(SEND)?;
-    let records = state
-        .send
-        .send_file(std::path::Path::new(&body.path), &body.target, body.message)
-        .await
-        .map_err(map_anyhow)?;
-    Ok(Json(TransfersResponse {
-        transfers: records.into_iter().map(handlers::transfer_info).collect(),
-    }))
+    let content_type = request.headers().get(header::CONTENT_TYPE).cloned();
+    let mut body = request.into_body().into_data_stream();
+    let sent = async {
+        peer.require_cap(SEND)?;
+        if content_type.is_none_or(|t| t != UPLOAD_CONTENT_TYPE) {
+            return Err(handlers::api_err(
+                ApiErrorCode::InvalidRequest,
+                "this daemon only sends files whose contents the client uploads; update the client",
+            ));
+        }
+        state
+            .uploads
+            .receive(&state.send, &mut body)
+            .await
+            .map_err(handlers::upload_error)
+    }
+    .await;
+    match sent {
+        Ok(records) => Ok(Json(TransfersResponse {
+            transfers: records.into_iter().map(handlers::transfer_info).collect(),
+        })),
+        Err(refusal) => {
+            // Closing the connection while the client still writes could lose the answer.
+            tokio::spawn(tokio::time::timeout(REFUSAL_GRACE, async move {
+                while let Some(Ok(_)) = body.next().await {}
+            }));
+            Err(refusal.into())
+        }
+    }
 }
 
 async fn transfers_history(
@@ -735,12 +765,7 @@ async fn send_config(
     State(state): State<ApiState>,
 ) -> ApiResult<Json<tunnet_common::local_api::SendConfigInfo>> {
     peer.require_cap(SEND)?;
-    let cfg = state.send.config();
-    Ok(Json(tunnet_common::local_api::SendConfigInfo {
-        consent: cfg.consent.as_str().into(),
-        inbox_path: cfg.inbox_path.display().to_string(),
-        pin_blobs: cfg.pin_blobs,
-    }))
+    Ok(Json(handlers::send_config_info(&state.send)))
 }
 
 async fn send_set_config(
@@ -748,32 +773,24 @@ async fn send_set_config(
     State(state): State<ApiState>,
     Json(body): Json<SendSetConfigRequest>,
 ) -> ApiResult<Json<tunnet_common::local_api::SendConfigInfo>> {
-    peer.require_cap(SEND)?;
-    let mut cfg = state.send.config();
-    if let Some(c) = body.consent {
-        match tunnet_common::send::SendConsentMode::parse(&c) {
-            Some(m) => cfg.consent = m,
-            None => {
-                return Err(handlers::api_err(
-                    ApiErrorCode::InvalidRequest,
-                    format!("invalid consent mode: {c}"),
-                )
-                .into());
-            }
-        }
-    }
-    if let Some(p) = body.inbox_path {
-        cfg.inbox_path = std::path::PathBuf::from(p);
-    }
-    if let Some(p) = body.pin_blobs {
-        cfg.pin_blobs = p;
-    }
-    state.send.set_config(cfg.clone());
-    Ok(Json(tunnet_common::local_api::SendConfigInfo {
-        consent: cfg.consent.as_str().into(),
-        inbox_path: cfg.inbox_path.display().to_string(),
-        pin_blobs: cfg.pin_blobs,
-    }))
+    peer.require_elevated()?;
+    let refused = |reason: String| handlers::api_err(ApiErrorCode::InvalidRequest, reason);
+    let consent = match body.consent {
+        Some(mode) => Some(
+            SendConsentMode::parse(&mode)
+                .ok_or_else(|| refused(format!("invalid consent mode: {mode}")))?,
+        ),
+        None => None,
+    };
+    state
+        .send
+        .change_config(SendConfigChange {
+            consent,
+            inbox: body.inbox_path.map(Into::into),
+            pin_blobs: body.pin_blobs,
+        })
+        .map_err(|e| refused(format!("cannot use the inbox: {e}")))?;
+    Ok(Json(handlers::send_config_info(&state.send)))
 }
 
 async fn direct_invite(
@@ -1048,7 +1065,7 @@ async fn direct_connect(
     State(state): State<ApiState>,
     Json(body): Json<DirectConnectRequest>,
 ) -> ApiResult<Json<OkResponse>> {
-    peer.require_cap(STATUS_READ)?;
+    peer.require_cap(SEND)?;
     let message = crate::direct::connect::request_connect(&state, &body.contact_id)
         .await
         .map_err(map_anyhow)?;
@@ -1060,7 +1077,7 @@ async fn direct_connect_allow(
     State(state): State<ApiState>,
     Json(body): Json<DirectConnectContactRequest>,
 ) -> ApiResult<Json<OkResponse>> {
-    peer.require_cap(STATUS_READ)?;
+    peer.require_cap(NETWORK_ADMIT)?;
     let message =
         crate::direct::connect::allow_contact(&state, &body.contact_id).map_err(map_anyhow)?;
     Ok(Json(result_ok(message)))
@@ -1101,7 +1118,7 @@ async fn direct_connect_rotate(
     Extension(peer): Extension<PeerIdentity>,
     State(state): State<ApiState>,
 ) -> ApiResult<Json<DirectContactResponse>> {
-    peer.require_cap(STATUS_READ)?;
+    peer.require_elevated()?;
     let contact_id = crate::direct::connect::rotate_identity(&state)
         .await
         .map_err(map_anyhow)?;
@@ -1257,5 +1274,547 @@ mod managed_routes {
     ) -> ApiResult<Json<JsonPayload>> {
         peer.require_cap(POLICY_WRITE)?;
         Ok(Json(state.bootstrap.policy_op(body).await?))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use axum::body::Body;
+    use axum::http::Method;
+    use rstest::rstest;
+    use serde_json::json;
+    use tunnet_common::local_api::permissions::LIFECYCLE;
+    use tunnet_common::upload::{SendContent, SendFileRequest, UploadEntry, encode_upload_header};
+
+    use super::super::test_support::{
+        ApiFixture, ApiRouter, body_text, expect_denied, json_request,
+    };
+    use super::*;
+    use crate::agent_config::load_connect_allowlist;
+    use crate::direct::contact::{contact_id_from_endpoint, contact_id_from_hex};
+    use crate::direct::{JoinDecision, JoinPublisher};
+
+    #[rstest]
+    #[tokio::test]
+    async fn replacing_the_identity_is_refused_without_the_administrator_role(
+        #[values(
+            PeerIdentity::OtherUser,
+            PeerIdentity::AdminUser,
+            PeerIdentity::Unverified
+        )]
+        caller: PeerIdentity,
+    ) {
+        let api = ApiFixture::new().await;
+        let before = api.stored_endpoint_id();
+
+        let request = json_request(Method::POST, "/v1/direct/connect/rotate", json!({}));
+        let response = api.call(ApiRouter::Mesh, caller, request).await;
+
+        expect_denied(response, LIFECYCLE).await;
+        assert_eq!(api.stored_endpoint_id(), before);
+    }
+
+    #[rstest]
+    #[tokio::test]
+    async fn an_administrator_replaces_the_identity(
+        #[values(PeerIdentity::Elevated, PeerIdentity::Owner)] caller: PeerIdentity,
+    ) {
+        let api = ApiFixture::new().await;
+        let before = api.stored_endpoint_id();
+
+        let request = json_request(Method::POST, "/v1/direct/connect/rotate", json!({}));
+        let response = api.call(ApiRouter::Mesh, caller, request).await;
+
+        assert_eq!(response.status(), StatusCode::OK);
+        let replaced: DirectContactResponse =
+            serde_json::from_str(&body_text(response).await).unwrap();
+        let after = api.stored_endpoint_id();
+        assert_ne!(after, before);
+        assert_eq!(replaced.contact_id, contact_id_from_hex(&after).unwrap());
+    }
+
+    #[rstest]
+    #[tokio::test]
+    async fn changing_the_send_settings_is_refused_without_the_administrator_role(
+        #[values(PeerIdentity::OtherUser, PeerIdentity::AdminUser)] caller: PeerIdentity,
+        #[values(
+            json!({ "consent": "auto_accept" }),
+            json!({ "inbox_path": "/dev/null/inbox" }),
+            json!({ "pin_blobs": true })
+        )]
+        change: serde_json::Value,
+    ) {
+        let api = ApiFixture::new().await;
+        let before = send_settings(&api).await;
+
+        let request = json_request(Method::PUT, "/v1/send/config", change);
+        let response = api.call(ApiRouter::Mesh, caller, request).await;
+
+        expect_denied(response, LIFECYCLE).await;
+        assert_eq!(send_settings(&api).await, before);
+    }
+
+    #[rstest]
+    #[tokio::test]
+    async fn an_administrator_changes_the_send_settings(
+        #[values(PeerIdentity::Elevated, PeerIdentity::Owner)] caller: PeerIdentity,
+    ) {
+        let api = ApiFixture::new().await;
+        let before = send_settings(&api).await;
+
+        let change = json!({ "consent": "deny", "pin_blobs": true });
+        let request = json_request(Method::PUT, "/v1/send/config", change);
+        let response = api.call(ApiRouter::Mesh, caller, request).await;
+
+        assert_eq!(response.status(), StatusCode::OK);
+        let changed = json!({
+            "consent": "deny",
+            "inbox_path": before["inbox_path"],
+            "pin_blobs": true,
+        });
+        assert_eq!(send_settings(&api).await, changed);
+    }
+
+    #[tokio::test]
+    async fn a_request_to_send_a_path_is_refused_whatever_the_path_leads_to() {
+        let api = ApiFixture::new().await;
+        api.add_peer("receiver");
+        let dir = tempfile::tempdir().unwrap();
+        let secret = dir.path().join("secret.txt");
+        std::fs::write(&secret, "secret").unwrap();
+        let mut answers = Vec::new();
+
+        for path in [secret, dir.path().join("missing.txt")] {
+            let body = json!({ "path": path, "target": "receiver" });
+            let request = json_request(Method::POST, "/v1/transfers/send", body);
+            let response = api
+                .call(ApiRouter::Mesh, PeerIdentity::OtherUser, request)
+                .await;
+            answers.push((response.status(), body_text(response).await));
+        }
+
+        assert!(answers[0].0.is_client_error(), "not refused: {answers:?}");
+        assert_eq!(answers[0], answers[1], "the daemon looked at the path");
+        let send = &api.state.send;
+        let transfers = [send.list_active(), send.list_history()].concat();
+        assert!(transfers.is_empty(), "{transfers:?}");
+    }
+
+    async fn join_requests(api: &ApiFixture) -> Vec<serde_json::Value> {
+        let request = Request::builder()
+            .uri("/v1/direct/requests")
+            .body(Body::empty())
+            .unwrap();
+        let response = api.call(ApiRouter::Mesh, PeerIdentity::Owner, request);
+        let answer: serde_json::Value =
+            serde_json::from_str(&body_text(response.await).await).unwrap();
+        answer["requests"].as_array().unwrap().clone()
+    }
+
+    #[tokio::test]
+    async fn a_join_by_someone_who_may_have_been_removed_is_marked_for_the_approver() {
+        let api = ApiFixture::new().await;
+        let network = api.state.node.direct.values().next().unwrap();
+        let (docs, authority) = (&network.docs, network.authority.as_ref().unwrap());
+        let expires = jiff::Span::new().hours(1);
+        let invite = authority.issue_invite("c", true, true, expires).await;
+        let secret = invite.unwrap().invite_secret;
+        let [removed, newcomer] = [7, 8].map(|seed| {
+            let key = ed25519_dalek::SigningKey::from_bytes(&[seed; 32]);
+            hex::encode(key.verifying_key().to_bytes())
+        });
+        for endpoint_id in [&removed, &newcomer] {
+            let asked = authority
+                .decide(endpoint_id, "h".into(), &secret, &docs.snapshot())
+                .await;
+            assert!(matches!(asked, JoinDecision::Pending));
+        }
+        let doubts = async || -> Vec<serde_json::Value> {
+            let requests = join_requests(&api).await;
+            requests.iter().map(|r| r["doubt"].clone()).collect()
+        };
+        assert_eq!(doubts().await, [json!(null), json!(null)]);
+
+        // It arrives while they wait, as it does at a restored coordinator.
+        let engine = docs.docs_protocol();
+        let doc = engine.open(docs.namespace_id()).await.unwrap().unwrap();
+        let author = engine.author_default().await.unwrap();
+        let content = iroh_blobs::Hash::new("not arrived");
+        doc.set_hash(author, format!("revocations/{}", &removed[..6]), content, 9)
+            .await
+            .unwrap();
+        docs.rebuild_from_doc().await.unwrap();
+
+        assert_eq!(
+            doubts().await,
+            [json!("may_have_been_removed"), json!(null)]
+        );
+    }
+
+    /// Their removal arrives while they wait, as it does at a restored coordinator.
+    #[tokio::test]
+    async fn someone_removed_can_no_longer_be_approved() {
+        let api = ApiFixture::new().await;
+        let network = api.state.node.direct.values().next().unwrap();
+        let (docs, authority) = (&network.docs, network.authority.as_ref().unwrap());
+        let expires = jiff::Span::new().hours(1);
+        let invite = authority.issue_invite("c", true, true, expires).await;
+        let secret = invite.unwrap().invite_secret;
+        let removed = iroh::SecretKey::generate().public();
+        let ask_to_join = async || {
+            let id = removed.to_string();
+            let snapshot = docs.snapshot();
+            authority.decide(&id, "h".into(), &secret, &snapshot).await
+        };
+        assert!(matches!(ask_to_join().await, JoinDecision::Pending));
+        assert_eq!(join_requests(&api).await.len(), 1);
+
+        api.remove(removed).await;
+
+        assert_eq!(join_requests(&api).await, [] as [serde_json::Value; 0]);
+        let path = format!("/v1/direct/requests/{removed}/accept");
+        let request = json_request(Method::POST, &path, json!({}));
+        let response = api.call(ApiRouter::Mesh, PeerIdentity::Owner, request);
+        let answer = body_text(response.await).await;
+        assert!(answer.contains("was removed"), "{answer}");
+        // Nor does the request stay once they ask again.
+        assert_eq!(authority.pending().await.len(), 1);
+        let asked = ask_to_join().await;
+        assert!(matches!(asked, JoinDecision::Denied { reason: "revoked" }));
+        assert_eq!(authority.pending().await.len(), 0);
+    }
+
+    #[tokio::test]
+    async fn whoever_approves_or_removes_is_told_that_the_coordinator_catches_up() {
+        let member = iroh::SecretKey::generate().public();
+        let api = ApiFixture::catching_up(member).await;
+        let network = api.state.node.direct.values().next().unwrap();
+        let authority = network.authority.as_ref().unwrap();
+        let expires = jiff::Span::new().hours(1);
+        let invite = authority.issue_invite("c", true, true, expires).await;
+        let secret = invite.unwrap().invite_secret;
+        let joiner = iroh::SecretKey::generate().public().to_string();
+        authority
+            .decide(&joiner, "h".into(), &secret, &network.docs.snapshot())
+            .await;
+        let ask = async |path: String| {
+            let request = json_request(Method::POST, &path, json!({}));
+            let response = api.call(ApiRouter::Mesh, PeerIdentity::Owner, request);
+            let answer: serde_json::Value =
+                serde_json::from_str(&body_text(response.await).await).unwrap();
+            answer["message"].as_str().unwrap().to_string()
+        };
+
+        let approved = ask(format!("/v1/direct/requests/{joiner}/accept")).await;
+        assert!(approved.contains("once it has caught up"), "{approved}");
+        let removed = ask(format!("/v1/direct/peers/{member}/kick")).await;
+        assert!(removed.contains("they are out"), "{removed}");
+        assert!(removed.contains("new records once"), "{removed}");
+        let revoked = network.docs.revoked_snapshot();
+        assert!(revoked.contains(&member.to_string()));
+        let auth = api.state.node.direct_auth.as_ref().unwrap();
+        assert!(!auth.contains(&member.to_string()));
+    }
+
+    #[tokio::test]
+    async fn whoever_removes_is_told_if_the_rest_of_it_cannot_be_saved() {
+        let member = iroh::SecretKey::generate().public();
+        let api = ApiFixture::catching_up(member).await;
+        let network = api.state.node.direct.values().next().unwrap();
+        let network_id = network.docs.current_grant().unwrap().network_id;
+        let queue = api.state.node.paths.pending_kick_file(network_id);
+        std::fs::create_dir_all(queue.join("in the way")).unwrap();
+
+        let path = format!("/v1/direct/peers/{member}/kick");
+        let request = json_request(Method::POST, &path, json!({}));
+        let response = api.call(ApiRouter::Mesh, PeerIdentity::Owner, request);
+        let removed = body_text(response.await).await;
+
+        let revoked = network.docs.revoked_snapshot();
+        assert!(revoked.contains(&member.to_string()));
+        assert!(removed.contains("they are out"), "{removed}");
+        assert!(removed.contains("could not be saved"), "{removed}");
+    }
+
+    /// An upload of one empty file.
+    fn upload_request(name: &str) -> Request<Body> {
+        let request = SendFileRequest {
+            target: "receiver".into(),
+            message: None,
+            name: name.into(),
+            content: SendContent::File { size: 0 },
+        };
+        let headers = [
+            encode_upload_header(&request).unwrap(),
+            encode_upload_header(&UploadEntry::End).unwrap(),
+        ];
+        Request::builder()
+            .method(Method::POST)
+            .uri("/v1/transfers/send")
+            .header(header::CONTENT_TYPE, UPLOAD_CONTENT_TYPE)
+            .body(Body::from(headers.concat()))
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn an_ordinary_account_uploads_a_file_to_send() {
+        let api = ApiFixture::new().await;
+        api.add_peer("receiver");
+
+        let request = upload_request("photo.jpg");
+        let response = api
+            .call(ApiRouter::Mesh, PeerIdentity::OtherUser, request)
+            .await;
+
+        assert_eq!(response.status(), StatusCode::OK);
+        let sent: TransfersResponse = serde_json::from_str(&body_text(response).await).unwrap();
+        assert_eq!(sent.transfers[0].file_name, "photo.jpg");
+    }
+
+    #[tokio::test]
+    async fn an_upload_with_an_unsafe_name_is_an_invalid_request() {
+        let api = ApiFixture::new().await;
+        api.add_peer("receiver");
+
+        let request = upload_request("../x");
+        let response = api
+            .call(ApiRouter::Mesh, PeerIdentity::OtherUser, request)
+            .await;
+
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        let error: ApiError = serde_json::from_str(&body_text(response).await).unwrap();
+        assert_eq!(error.code, ApiErrorCode::InvalidRequest);
+        let reason = r#"unsafe file name "../x": it has a `.` or `..` component"#;
+        assert_eq!(error.message, reason);
+    }
+
+    #[tokio::test]
+    async fn an_upload_is_refused_to_a_caller_without_the_right_to_send() {
+        let api = ApiFixture::new().await;
+        api.add_peer("receiver");
+
+        let request = upload_request("photo.jpg");
+        let response = api
+            .call(ApiRouter::Mesh, PeerIdentity::Unverified, request)
+            .await;
+
+        expect_denied(response, SEND).await;
+        assert!(api.state.send.list_active().is_empty());
+    }
+
+    #[rstest]
+    #[tokio::test]
+    async fn a_request_to_validate_a_path_is_refused(
+        #[values(ApiRouter::Mesh, ApiRouter::Bootstrap)] router: ApiRouter,
+        #[values(
+            json!({ "path": "/etc/shadow" }),
+            json!({ "path": "/etc/shadow", "contents": "" })
+        )]
+        body: serde_json::Value,
+    ) {
+        let api = ApiFixture::new().await;
+
+        let request = json_request(Method::POST, "/v1/config/validate", body);
+        let response = api.call(router, PeerIdentity::OtherUser, request).await;
+
+        let status = response.status();
+        let answer = body_text(response).await;
+        assert!(status.is_client_error(), "let through: {status} {answer}");
+        assert!(answer.contains("unknown field `path`"), "{answer}");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_privileged_daemon_refuses_an_unsafe_inbox_and_keeps_its_settings() {
+        use crate::send::ProcessRights;
+        use std::os::unix::fs::PermissionsExt;
+
+        let api = ApiFixture::with_rights(ProcessRights::Privileged).await;
+        let before = send_settings(&api).await;
+        let inbox = api.state.node.paths.root().with_file_name("open to all");
+        std::fs::create_dir(&inbox).unwrap();
+        std::fs::set_permissions(&inbox, std::fs::Permissions::from_mode(0o777)).unwrap();
+
+        let change = json!({ "consent": "auto_accept", "inbox_path": inbox, "pin_blobs": true });
+        let request = json_request(Method::PUT, "/v1/send/config", change);
+        let response = api
+            .call(ApiRouter::Mesh, PeerIdentity::Elevated, request)
+            .await;
+
+        let status = response.status();
+        let body = body_text(response).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "not refused: {body}");
+        let error: ApiError = serde_json::from_str(&body).unwrap();
+        assert_eq!(error.code, ApiErrorCode::InvalidRequest);
+        let reason = error
+            .message
+            .strip_prefix("cannot use the inbox: ")
+            .unwrap();
+        // The user running the tests owns the first step of the path that is refused.
+        let foreign = reason.contains(" is owned by uid ");
+        assert!(
+            foreign || reason.ends_with(" is writable by group or others"),
+            "{reason}"
+        );
+        assert_eq!(send_settings(&api).await, before);
+    }
+
+    /// The send settings, as the API shows them to an ordinary account.
+    async fn send_settings(api: &ApiFixture) -> serde_json::Value {
+        let request = json_request(Method::GET, "/v1/send/config", json!(null));
+        let response = api
+            .call(ApiRouter::Mesh, PeerIdentity::OtherUser, request)
+            .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        serde_json::from_str(&body_text(response).await).unwrap()
+    }
+
+    #[rstest]
+    #[tokio::test]
+    async fn preapproving_a_contact_is_refused_to_callers_who_may_not_accept_one(
+        #[values(PeerIdentity::OtherUser, PeerIdentity::Unverified)] caller: PeerIdentity,
+    ) {
+        let api = ApiFixture::new().await;
+        let contact = contact_id_from_endpoint(&iroh::SecretKey::generate().public());
+        let mut refusals = Vec::new();
+
+        for (path, body) in [
+            (
+                format!("/v1/direct/connect/pending/{contact}/accept"),
+                json!({}),
+            ),
+            (
+                format!("/v1/direct/connect/pending/{contact}/deny"),
+                json!({}),
+            ),
+            (
+                "/v1/direct/connect/allow".into(),
+                json!({ "contact_id": contact }),
+            ),
+        ] {
+            let request = json_request(Method::POST, &path, body);
+            let response = api.call(ApiRouter::Mesh, caller, request).await;
+            refusals.push(expect_denied(response, NETWORK_ADMIT).await.message);
+        }
+
+        assert_eq!(refusals[2], refusals[0]);
+        assert_eq!(refusals[2], refusals[1]);
+        assert!(load_connect_allowlist(&api.state.node.paths).is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_local_api_admin_user_preapproves_a_contact() {
+        let api = ApiFixture::new().await;
+        let contact = contact_id_from_endpoint(&iroh::SecretKey::generate().public());
+
+        let request = json_request(
+            Method::POST,
+            "/v1/direct/connect/allow",
+            json!({ "contact_id": contact }),
+        );
+        let response = api
+            .call(ApiRouter::Mesh, PeerIdentity::AdminUser, request)
+            .await;
+
+        assert_eq!(response.status(), StatusCode::OK);
+        assert!(load_connect_allowlist(&api.state.node.paths).contains(&contact));
+    }
+
+    #[tokio::test]
+    async fn a_reload_applies_the_ssh_users() {
+        let api = ApiFixture::new().await;
+        let node = &api.state.node;
+        let network = node.direct.values().next().unwrap();
+        let mut config = crate::TunnetConfig::ensure(&node.paths).unwrap();
+        let section = config.direct.entry(network.state.network_name.clone());
+        let ssh = &mut section.or_default().ssh;
+        ssh.enabled = true;
+        ssh.users = vec!["alice".into()];
+        let expected = ssh.clone();
+        config.save(&node.paths).unwrap();
+
+        let request = json_request(Method::POST, "/v1/reload", json!({}));
+        let response = api
+            .call(ApiRouter::Mesh, PeerIdentity::Elevated, request)
+            .await;
+
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(*network.ssh.borrow(), expected);
+    }
+
+    /// Whatever else it wrote back would be as old as when it was read, and could
+    /// undo a removal.
+    #[cfg(feature = "managed")]
+    #[tokio::test]
+    async fn a_reload_of_a_managed_node_changes_only_the_dns_settings() {
+        let mut api = ApiFixture::new().await;
+        // Only a Direct node has any.
+        Arc::get_mut(&mut api.state).unwrap().node.direct.clear();
+        let node = &api.state.node;
+        let gateway = iroh::SecretKey::generate().public().to_string();
+        let address = "10.0.0.2".parse().unwrap();
+        let dns = |suffix: &str| tunnet_common::DnsConfig {
+            suffix: suffix.into(),
+            ..Default::default()
+        };
+        let peer = tunnet_common::PeerEntry {
+            ip: address,
+            endpoint_id: gateway.clone(),
+            hostname: "gateway".into(),
+            tags: vec![],
+            ssh_host_key: None,
+        };
+        let subnet = tunnet_common::SubnetRoute {
+            cidr: "192.168.7.0/24".parse().unwrap(),
+            via_endpoint_id: gateway.clone(),
+            via_ip: address,
+        };
+        node.routes.replace(
+            &[peer],
+            &[subnet],
+            &[],
+            &[],
+            &Default::default(),
+            &dns("before"),
+            node.persisted.primary_network_name().unwrap(),
+            node.persisted.primary_network_id().unwrap(),
+            &node.endpoint_id_hex(),
+            1,
+        );
+
+        let request = json_request(Method::POST, "/v1/reload", json!({}));
+        let response = api.call(ApiRouter::Mesh, PeerIdentity::Elevated, request);
+
+        assert_eq!(response.await.status(), StatusCode::OK);
+        assert_eq!(node.routes.dns_suffix(), dns("tunnet").suffix);
+        let through = |address: &str| {
+            let peer = node.routes.lookup_ip(&address.parse().unwrap());
+            peer.map(|peer| peer.endpoint_hex.clone())
+        };
+        assert_eq!(through("10.0.0.2"), Some(gateway.clone()));
+        assert_eq!(through("192.168.7.1"), Some(gateway));
+    }
+
+    #[tokio::test]
+    async fn removing_a_member_by_hostname_is_refused() {
+        let api = ApiFixture::new().await;
+        let network_id = api.state.node.persisted.primary_network_id().unwrap();
+        let epoch = || api.state.node.docs_for(network_id).unwrap().network_epoch();
+        assert_eq!(epoch(), 0);
+
+        let request = json_request(
+            Method::POST,
+            "/v1/direct/peers/some-hostname/kick",
+            json!({}),
+        );
+        let response = api
+            .call(ApiRouter::Mesh, PeerIdentity::Elevated, request)
+            .await;
+
+        let status = response.status();
+        let body = body_text(response).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        assert!(body.contains("full endpoint id"), "{body}");
+        assert_eq!(epoch(), 0);
     }
 }

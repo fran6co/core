@@ -5,12 +5,17 @@
 //! Request and response types live in [`tunnet_common::local_api`].
 
 mod client;
+mod daemon;
+mod listener;
+#[cfg(all(test, any(unix, windows)))]
+mod listener_tests;
 #[cfg(feature = "managed")]
 mod managed;
+mod source_dir;
 mod transport;
+mod upload;
 
 pub use client::TunnetClient;
-pub use transport::{default_api_path, endpoint_reachable};
 
 pub use tunnet_common::local_api::{
     ApiError, ApiErrorCode, DirectFirewallResponse, DirectPendingResponse, LocalEvent,

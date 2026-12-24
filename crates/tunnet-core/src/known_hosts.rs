@@ -36,7 +36,7 @@ pub fn known_hosts_line(hosts: &[&str], openssh_pubkey: &str) -> Option<String> 
 /// Rewrite the Tunnet `known_hosts` file from peers that advertise an SSH host key.
 pub fn sync_known_hosts(path: &Path, peers: &[PeerEntry], dns_suffix: &str) -> anyhow::Result<()> {
     if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)
+        tunnet_common::persistence::create_state_dir(parent)
             .with_context(|| format!("create known_hosts dir {}", parent.display()))?;
     }
 
@@ -75,7 +75,7 @@ pub fn sync_known_hosts(path: &Path, peers: &[PeerEntry], dns_suffix: &str) -> a
     if !body.is_empty() {
         body.push('\n');
     }
-    tunnet_common::persistence::atomic_write(path, body)
+    tunnet_common::persistence::atomic_write_shared(path, body)
         .with_context(|| format!("write {}", path.display()))?;
     Ok(())
 }
@@ -90,7 +90,7 @@ pub fn upsert_known_hosts_entry(
         return Ok(());
     };
     if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
+        tunnet_common::persistence::create_state_dir(parent)?;
     }
 
     let existing = std::fs::read_to_string(path).unwrap_or_default();
@@ -118,7 +118,7 @@ pub fn upsert_known_hosts_entry(
     if !body.is_empty() {
         body.push('\n');
     }
-    tunnet_common::persistence::atomic_write(path, body)?;
+    tunnet_common::persistence::atomic_write_shared(path, body)?;
     Ok(())
 }
 
@@ -155,5 +155,29 @@ mod tests {
         assert!(body.contains("10.21.0.2"));
         assert!(body.contains("db.tunnet"));
         assert!(body.contains("ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITest"));
+    }
+    /// SSH runs as the person who connects.
+    #[cfg(windows)]
+    #[test]
+    fn everyone_reads_the_hosts_in_a_directory_closed_to_users() {
+        use tunnet_common::windows_test::{OrdinaryAccount, create_dir};
+
+        let Some(user) = OrdinaryAccount::create() else {
+            return;
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let state_dir = dir.path().join("tunnet");
+        create_dir(&state_dir, "O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)");
+        let file = state_dir.join("known_hosts");
+
+        let key = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITest";
+        // The second write replaces the file.
+        for host in ["db", "web"] {
+            upsert_known_hosts_entry(&file, &[host], key).unwrap();
+        }
+
+        let hosts = user.act(|| std::fs::read_to_string(&file)).unwrap();
+        assert!(hosts.contains("db ") && hosts.contains("web "), "{hosts}");
+        assert!(user.act(|| std::fs::write(&file, "")).is_err());
     }
 }

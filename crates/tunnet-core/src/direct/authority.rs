@@ -13,9 +13,11 @@ use anyhow::Context;
 use jiff::{Span, Timestamp};
 use serde::{Deserialize, Serialize};
 use tokio::sync::Mutex;
+use tunnet_common::local_api::JoinDoubt;
 use uuid::Uuid;
 
-use super::addrplan::{AddressPlan, allocate_peer_ip};
+use super::addrplan::{AddressPlan, AddressPlanError, allocate_peer_ip};
+use super::effective_membership::may_have_been_removed;
 use super::grants::Genesis;
 use super::invite::{InviteAdmission, InviteCode, invite_secret_hash};
 use super::membership::MembershipEntry;
@@ -23,11 +25,13 @@ use crate::state::StatePaths;
 
 /// Finds a pending peer by endpoint id, or by hostname when exactly one pending
 /// peer has it: hostnames are chosen by the joining device and need not be
-/// unique.
+/// unique. One can even be the endpoint id of someone else.
 fn pending_index(pending: &[PendingJoin], key: &str) -> anyhow::Result<usize> {
     if let Some(idx) = pending.iter().position(|p| p.endpoint_id == key) {
         return Ok(idx);
     }
+    let is_id = key.parse::<iroh::EndpointId>().is_ok();
+    anyhow::ensure!(!is_id, "pending peer not found");
     let mut named = pending
         .iter()
         .enumerate()
@@ -45,6 +49,9 @@ pub struct PendingJoin {
     pub endpoint_id: String,
     pub hostname: String,
     pub invite_hash: String,
+    /// As of when they last asked.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub doubt: Option<JoinDoubt>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -57,7 +64,6 @@ struct InviteRecord {
     revoked: bool,
     /// One-time: first presenter is bound so retries recover and other endpoints fail.
     bound_endpoint: Option<String>,
-    allocated_ip: Option<Ipv4Addr>,
     claimed: bool,
     created_at: Timestamp,
 }
@@ -71,6 +77,76 @@ struct AuthorityDisk {
     /// Invite hash → endpoint ids denied on that invite. Blocks reconnect re-pending.
     #[serde(default)]
     rejected: HashMap<String, HashSet<String>>,
+    /// The address of each endpoint that was let in, from before its member
+    /// record is published until it is removed. Asking to join reserves none.
+    #[serde(default)]
+    reservations: HashMap<String, Ipv4Addr>,
+    /// When the coordinator last started on a backup, as far as it knows. Nobody
+    /// can tell which older invites were used or revoked since that backup.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    restored_at: Option<Timestamp>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    catching_up: Option<CatchingUpSince>,
+}
+
+/// Where the coordinator stood before it began to catch up, across restarts
+/// until it has. Its own entries from between the two times were written before
+/// that and are not from its backup, so finding one proves a restore.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+struct CatchingUpSince {
+    /// When the newest of its own entries was written, in microseconds.
+    newest_entry: u64,
+    started: Timestamp,
+}
+
+impl CatchingUpSince {
+    fn covers(&self, written: u64) -> bool {
+        let started = u64::try_from(self.started.as_microsecond()).unwrap_or_default();
+        self.newest_entry < written && written < started
+    }
+}
+
+impl AuthorityDisk {
+    fn note_restore(&mut self, restored_at: Timestamp) {
+        self.restored_at = self.restored_at.max(Some(restored_at));
+        self.catching_up = None;
+    }
+
+    /// Reserves an address that no other member holds and that is reserved for
+    /// nobody else: the one `endpoint_id` already has, if it still is.
+    fn reserve_address(
+        &mut self,
+        genesis: &Genesis,
+        endpoint_id: &str,
+        snapshot: &JoinSnapshot,
+    ) -> Result<Ipv4Addr, AddressPlanError> {
+        self.reservations
+            .retain(|id, _| !snapshot.revoked.contains(id));
+        let reserved = self.reservations.iter().map(|(id, ip)| (id.as_str(), *ip));
+        let taken: HashSet<Ipv4Addr> = snapshot
+            .holders()
+            .chain(reserved)
+            .filter(|(id, _)| *id != endpoint_id)
+            .map(|(_, ip)| ip)
+            .collect();
+        let held = || snapshot.holders().find(|(id, _)| *id == endpoint_id);
+        let own = self
+            .reservations
+            .get(endpoint_id)
+            .copied()
+            .or_else(|| held().map(|(_, ip)| ip));
+        let ip = match own.filter(|ip| !taken.contains(ip)) {
+            Some(ip) => ip,
+            None => allocate_peer_ip(
+                &genesis.address_plan,
+                &genesis.network_id,
+                endpoint_id,
+                &taken,
+            )?,
+        };
+        self.reservations.insert(endpoint_id.to_string(), ip);
+        Ok(ip)
+    }
 }
 
 struct Inner {
@@ -88,10 +164,63 @@ pub struct DirectAuthority {
     topic_hash: String,
 }
 
-#[derive(Debug, Clone)]
+/// What the coordinator knows of the membership as it decides on a join.
+#[derive(Debug, Clone, Default)]
 pub struct JoinSnapshot {
     pub members: Vec<MembershipEntry>,
+    /// The addresses of others who are admitted, and the coordinator's own.
+    pub also_held: Vec<(String, Ipv4Addr)>,
+    /// Everyone the coordinator removed, even if it cannot read by which
+    /// revocation.
     pub revoked: HashSet<String>,
+    /// The rest may be out of date, so nobody is let in on it.
+    pub catching_up: bool,
+}
+
+impl JoinSnapshot {
+    fn holders(&self) -> impl Iterator<Item = (&str, Ipv4Addr)> {
+        let members = self
+            .members
+            .iter()
+            .map(|m| (m.endpoint_id.as_str(), m.ipv4));
+        members.chain(self.also_held.iter().map(|(id, ip)| (id.as_str(), *ip)))
+    }
+
+    /// Why a person has to decide on `endpoint_id` whatever the invite: it
+    /// cannot be told from someone removed.
+    pub(crate) fn doubt(&self, endpoint_id: &str) -> Option<JoinDoubt> {
+        may_have_been_removed(&self.revoked, endpoint_id).then_some(JoinDoubt::MayHaveBeenRemoved)
+    }
+
+    /// Whether an admission decided on earlier may still be published.
+    pub(super) fn check_still_valid(
+        &self,
+        entry: &MembershipEntry,
+    ) -> Result<(), OutdatedDecision> {
+        if self.revoked.contains(&entry.endpoint_id) {
+            return Err(OutdatedDecision::Removed(entry.endpoint_id.clone()));
+        }
+        let is_own =
+            |m: &MembershipEntry| m.endpoint_id == entry.endpoint_id && m.ipv4 == entry.ipv4;
+        if !self.members.iter().any(is_own)
+            && self
+                .holders()
+                .any(|(id, ip)| ip == entry.ipv4 && id != entry.endpoint_id)
+        {
+            return Err(OutdatedDecision::AddressTaken(entry.ipv4));
+        }
+        Ok(())
+    }
+}
+
+/// Why an admission is not published: the membership has changed since it was
+/// decided on, so it has to be decided on again.
+#[derive(Debug, thiserror::Error)]
+pub enum OutdatedDecision {
+    #[error("{0} was removed from the network")]
+    Removed(String),
+    #[error("another member holds {0}")]
+    AddressTaken(Ipv4Addr),
 }
 
 #[derive(Debug, Clone)]
@@ -99,7 +228,10 @@ pub enum JoinDecision {
     Denied {
         reason: &'static str,
     },
+    /// A person has to decide.
     Pending,
+    /// See [`JoinSnapshot::catching_up`].
+    CatchingUp,
     Admit {
         entry: MembershipEntry,
         /// Membership record already exists; republish artifacts only.
@@ -128,6 +260,9 @@ impl DirectAuthority {
                 pending: Vec::new(),
                 approved: HashSet::new(),
                 rejected: HashMap::new(),
+                reservations: HashMap::new(),
+                restored_at: None,
+                catching_up: None,
             }
         };
         Ok(Self {
@@ -188,7 +323,6 @@ impl DirectAuthority {
             expires_at,
             revoked: false,
             bound_endpoint: None,
-            allocated_ip: None,
             claimed: false,
             created_at: Timestamp::now(),
         };
@@ -219,6 +353,45 @@ impl DirectAuthority {
         tx.subscribe()
     }
 
+    /// Call before the first sync, with the times at which the coordinator's own
+    /// entries were written. Returns whether they prove that it was restored.
+    ///
+    /// If that cannot be saved, it still holds until the coordinator stops, and
+    /// is saved with the next change.
+    pub(super) async fn start_catching_up(&self, written: &[u64], started: Timestamp) -> bool {
+        let mut g = self.inner.lock().await;
+        let since = *g.disk.catching_up.get_or_insert(CatchingUpSince {
+            newest_entry: written.iter().copied().max().unwrap_or_default(),
+            started,
+        });
+        let is_restored = written.is_empty() || written.iter().any(|at| since.covers(*at));
+        if is_restored {
+            g.disk.note_restore(started);
+        }
+        if let Err(error) = persist(&g) {
+            tracing::warn!(?error, network_id = %self.network_id, is_restored, "save join state");
+        }
+        is_restored
+    }
+
+    pub(super) async fn finish_catching_up(&self) -> anyhow::Result<()> {
+        let mut g = self.inner.lock().await;
+        if g.disk.catching_up.take().is_some() {
+            persist(&g)?;
+        }
+        Ok(())
+    }
+
+    /// From now on, joins with an invite issued before `restored_at` need approval.
+    pub(super) async fn distrust_invites_before(
+        &self,
+        restored_at: Timestamp,
+    ) -> anyhow::Result<()> {
+        let mut g = self.inner.lock().await;
+        g.disk.note_restore(restored_at);
+        persist(&g)
+    }
+
     pub async fn revoke_invite_secret(&self, invite_secret: &str) -> anyhow::Result<()> {
         let hash = invite_secret_hash(invite_secret);
         let mut g = self.inner.lock().await;
@@ -239,6 +412,13 @@ impl DirectAuthority {
             notify(&g, &id);
         }
         Ok(())
+    }
+
+    /// The endpoint id of whoever waits under `key`, their id or hostname.
+    #[cfg(feature = "local_api")]
+    pub(crate) async fn pending_id(&self, key: &str) -> anyhow::Result<String> {
+        let pending = &self.inner.lock().await.disk.pending;
+        Ok(pending[pending_index(pending, key)?].endpoint_id.clone())
     }
 
     pub async fn approve(&self, endpoint_id: &str) -> anyhow::Result<PendingJoin> {
@@ -266,7 +446,6 @@ impl DirectAuthority {
             && !rec.claimed
         {
             rec.bound_endpoint = None;
-            rec.allocated_ip = None;
         }
         persist(&g)?;
         notify(&g, &pending.endpoint_id);
@@ -278,7 +457,7 @@ impl DirectAuthority {
         self.inner.lock().await.disk.invites.contains_key(&hash)
     }
 
-    /// Persist invite bind / IP reservation. Caller publishes membership, then [`Self::confirm`].
+    /// Persist invite bind / address reservation. Caller publishes membership, then [`Self::confirm`].
     pub async fn decide(
         &self,
         endpoint_id: &str,
@@ -300,14 +479,13 @@ impl DirectAuthority {
         }
     }
 
-    pub async fn confirm(&self, endpoint_id: &str, ipv4: Ipv4Addr) -> anyhow::Result<()> {
+    pub async fn confirm(&self, endpoint_id: &str) -> anyhow::Result<()> {
         let mut g = self.inner.lock().await;
         g.disk.approved.remove(endpoint_id);
         g.disk.pending.retain(|p| p.endpoint_id != endpoint_id);
         for rec in g.disk.invites.values_mut() {
             if rec.bound_endpoint.as_deref() == Some(endpoint_id) {
                 rec.claimed = true;
-                rec.allocated_ip = Some(ipv4);
             }
         }
         persist(&g)
@@ -316,7 +494,7 @@ impl DirectAuthority {
 
 fn persist(inner: &Inner) -> anyhow::Result<()> {
     if let Some(parent) = inner.path.parent() {
-        std::fs::create_dir_all(parent)?;
+        tunnet_common::persistence::create_private_dir_all(parent)?;
     }
     tunnet_common::persistence::atomic_write(&inner.path, serde_json::to_vec_pretty(&inner.disk)?)?;
     Ok(())
@@ -339,7 +517,8 @@ fn decide_locked(
     let hash = invite_secret_hash(invite_secret);
     let now = Timestamp::now();
 
-    let (reusable, admission, expired, revoked_invite) = {
+    let restored_at = inner.disk.restored_at;
+    let (reusable, admission, expired, revoked_invite, from_before_restore) = {
         let rec = inner
             .disk
             .invites
@@ -350,6 +529,7 @@ fn decide_locked(
             rec.admission,
             rec.expires_at < now,
             rec.revoked,
+            restored_at.is_some_and(|restored_at| rec.created_at < restored_at),
         )
     };
     if revoked_invite {
@@ -361,6 +541,11 @@ fn decide_locked(
         return Err("invite_expired");
     }
     if snapshot.revoked.contains(endpoint_id) {
+        let pending = inner.disk.pending.len();
+        inner.disk.pending.retain(|p| p.endpoint_id != endpoint_id);
+        if inner.disk.pending.len() < pending {
+            persist(inner).map_err(|_| "persist_failed")?;
+        }
         return Err("revoked");
     }
     if inner
@@ -379,12 +564,18 @@ fn decide_locked(
             .get_mut(&hash)
             .ok_or("invalid_or_used_invite")?;
         if !reusable {
+            let is_new = rec.bound_endpoint.as_deref() != Some(endpoint_id);
+            // Someone removed may have taken it before the coordinator knew.
             if let Some(bound) = rec.bound_endpoint.as_deref()
-                && bound != endpoint_id
+                && is_new
+                && (rec.claimed || !snapshot.revoked.contains(bound))
             {
                 return Err("invite_claimed");
             }
             rec.bound_endpoint = Some(endpoint_id.to_string());
+            if is_new && snapshot.catching_up {
+                persist(inner).map_err(|_| "persist_failed")?;
+            }
         }
     }
 
@@ -393,8 +584,10 @@ fn decide_locked(
         .iter()
         .find(|m| m.endpoint_id == endpoint_id && m.status != "kicked")
     {
+        if snapshot.catching_up {
+            return Ok(JoinDecision::CatchingUp);
+        }
         if let Some(rec) = inner.disk.invites.get_mut(&hash) {
-            rec.allocated_ip = Some(existing.ipv4);
             rec.claimed = true;
         }
         persist(inner).map_err(|_| "persist_failed")?;
@@ -406,59 +599,43 @@ fn decide_locked(
         });
     }
 
-    let reserved = inner.disk.invites.get(&hash).and_then(|rec| {
-        if !rec.reusable && rec.claimed && rec.bound_endpoint.as_deref() == Some(endpoint_id) {
-            rec.allocated_ip
-        } else {
-            None
-        }
-    });
-    if let Some(ip) = reserved {
-        persist(inner).map_err(|_| "persist_failed")?;
-        return Ok(JoinDecision::Admit {
-            entry: MembershipEntry {
-                endpoint_id: endpoint_id.to_string(),
-                hostname,
-                ipv4: ip,
-                tags: vec![],
-                joined_at: existing_joined_or_now(snapshot, endpoint_id),
-                coordinator: false,
-                status: "active".into(),
-                ssh_host_key: None,
-            },
-            recover: false,
-        });
-    }
-
     let approved = inner.disk.approved.contains(endpoint_id);
-    if admission == InviteAdmission::ApprovalRequired && !approved {
-        inner.disk.pending.retain(|p| p.endpoint_id != endpoint_id);
-        inner.disk.pending.push(PendingJoin {
-            endpoint_id: endpoint_id.to_string(),
-            hostname,
-            invite_hash: hash,
-        });
-        persist(inner).map_err(|_| "persist_failed")?;
-        return Ok(JoinDecision::Pending);
+    let doubt = snapshot
+        .doubt(endpoint_id)
+        .or(from_before_restore.then_some(JoinDoubt::InviteFromBeforeRestore));
+    if let Some(reason) = doubt
+        && !approved
+    {
+        if !inner
+            .disk
+            .pending
+            .iter()
+            .any(|p| p.endpoint_id == endpoint_id)
+        {
+            tracing::warn!(
+                peer = endpoint_id,
+                %reason,
+                "join needs approval whatever the invite"
+            );
+        }
+        return wait_for_approval(inner, endpoint_id, hostname, hash, doubt);
     }
 
-    let occupied: HashSet<Ipv4Addr> = snapshot.members.iter().map(|m| m.ipv4).collect();
-    let ipv4 = if let Some(ip) = inner.disk.invites.get(&hash).and_then(|r| r.allocated_ip) {
-        ip
-    } else {
-        allocate_peer_ip(
-            &genesis.address_plan,
-            &genesis.network_id,
-            endpoint_id,
-            &occupied,
-        )
-        .map_err(|_| "pool_exhausted")?
-    };
-    if let Some(rec) = inner.disk.invites.get_mut(&hash) {
-        rec.allocated_ip = Some(ipv4);
-        if !reusable {
-            rec.claimed = true;
-        }
+    // Bound to this endpoint, which needs no second approval to retry.
+    let redeemed = !reusable && inner.disk.invites.get(&hash).is_some_and(|rec| rec.claimed);
+    if admission == InviteAdmission::ApprovalRequired && !approved && !redeemed {
+        return wait_for_approval(inner, endpoint_id, hostname, hash, doubt);
+    }
+    if snapshot.catching_up {
+        return Ok(JoinDecision::CatchingUp);
+    }
+
+    let ipv4 = inner
+        .disk
+        .reserve_address(genesis, endpoint_id, snapshot)
+        .map_err(|_| "pool_exhausted")?;
+    if !reusable && let Some(rec) = inner.disk.invites.get_mut(&hash) {
+        rec.claimed = true;
     }
     persist(inner).map_err(|_| "persist_failed")?;
 
@@ -477,13 +654,22 @@ fn decide_locked(
     })
 }
 
-fn existing_joined_or_now(snapshot: &JoinSnapshot, endpoint_id: &str) -> Timestamp {
-    snapshot
-        .members
-        .iter()
-        .find(|m| m.endpoint_id == endpoint_id)
-        .map(|m| m.joined_at)
-        .unwrap_or_else(Timestamp::now)
+fn wait_for_approval(
+    inner: &mut Inner,
+    endpoint_id: &str,
+    hostname: String,
+    invite_hash: String,
+    doubt: Option<JoinDoubt>,
+) -> Result<JoinDecision, &'static str> {
+    inner.disk.pending.retain(|p| p.endpoint_id != endpoint_id);
+    inner.disk.pending.push(PendingJoin {
+        endpoint_id: endpoint_id.to_string(),
+        hostname,
+        invite_hash,
+        doubt,
+    });
+    persist(inner).map_err(|_| "persist_failed")?;
+    Ok(JoinDecision::Pending)
 }
 
 #[cfg(test)]
@@ -495,13 +681,16 @@ mod tests {
     };
 
     fn genesis() -> Genesis {
+        genesis_of(Uuid::new_v4(), select_peer_cidr(&[], &[]).unwrap())
+    }
+
+    fn genesis_of(network_id: Uuid, cidr: AddressPlan) -> Genesis {
         let (sk, vk) = generate_coordinator_keypair();
-        let cidr = select_peer_cidr(&[], &[]).unwrap();
         sign_genesis(
             &sk,
             Genesis {
                 schema_version: GENESIS_SCHEMA_VERSION,
-                network_id: Uuid::new_v4(),
+                network_id,
                 network_name: "t".into(),
                 coordinator_endpoint_id: "aa".repeat(32),
                 coordinator_verifying_key: hex::encode(vk.to_bytes()),
@@ -514,18 +703,23 @@ mod tests {
     }
 
     fn tmp_auth() -> (tempfile::TempDir, DirectAuthority, Genesis) {
+        tmp_auth_of(genesis())
+    }
+
+    fn tmp_auth_of(g: Genesis) -> (tempfile::TempDir, DirectAuthority, Genesis) {
         let dir = tempfile::tempdir().unwrap();
-        let paths = StatePaths::from_dir(dir.path().to_path_buf());
-        let g = genesis();
-        let auth = DirectAuthority::load(&paths, g.network_id, g.clone(), "tt".into()).unwrap();
+        let auth = load(&dir, &g);
         (dir, auth, g)
     }
 
+    /// What a coordinator does as it starts.
+    fn load(dir: &tempfile::TempDir, g: &Genesis) -> DirectAuthority {
+        let paths = StatePaths::from_dir(dir.path().to_path_buf());
+        DirectAuthority::load(&paths, g.network_id, g.clone(), "tt".into()).unwrap()
+    }
+
     fn empty_snap() -> JoinSnapshot {
-        JoinSnapshot {
-            members: vec![],
-            revoked: HashSet::new(),
-        }
+        JoinSnapshot::default()
     }
 
     async fn issue_now(
@@ -536,6 +730,238 @@ mod tests {
         auth.issue_invite("c", reusable, require_approval, Span::new().hours(24))
             .await
             .unwrap()
+    }
+
+    fn members(members: &[&MembershipEntry]) -> JoinSnapshot {
+        JoinSnapshot {
+            members: members.iter().copied().cloned().collect(),
+            ..empty_snap()
+        }
+    }
+
+    /// Decides on a join, with the approval of a person if it needs one.
+    async fn admit(
+        auth: &DirectAuthority,
+        endpoint_id: &str,
+        invite: &InviteCode,
+        snapshot: &JoinSnapshot,
+    ) -> MembershipEntry {
+        let ask = || auth.decide(endpoint_id, "h".into(), &invite.invite_secret, snapshot);
+        let mut decision = ask().await;
+        if matches!(decision, JoinDecision::Pending) {
+            auth.approve(endpoint_id).await.unwrap();
+            decision = ask().await;
+        }
+        let JoinDecision::Admit { entry, .. } = decision else {
+            panic!("{endpoint_id}: {decision:?}");
+        };
+        entry
+    }
+
+    /// Two endpoints that an empty network would give the same address.
+    fn colliding_endpoints(g: &Genesis) -> [String; 2] {
+        let mut preferred = HashMap::new();
+        for i in 0.. {
+            let endpoint_id = format!("endpoint-{i}");
+            let ip = allocate_peer_ip(
+                &g.address_plan,
+                &g.network_id,
+                &endpoint_id,
+                &HashSet::new(),
+            );
+            if let Some(other) = preferred.insert(ip.unwrap(), endpoint_id.clone()) {
+                return [other, endpoint_id];
+            }
+        }
+        unreachable!()
+    }
+
+    #[tokio::test]
+    async fn everyone_on_a_reusable_invite_gets_another_address() {
+        let (_d, auth, _) = tmp_auth();
+        let inv = issue_now(&auth, true, true).await;
+        let alice = admit(&auth, "endpoint-a", &inv, &empty_snap()).await;
+        auth.confirm("endpoint-a").await.unwrap();
+
+        let bob = admit(&auth, "endpoint-b", &inv, &members(&[&alice])).await;
+
+        assert_ne!(bob.ipv4, alice.ipv4);
+    }
+
+    #[tokio::test]
+    async fn a_member_who_presents_a_reusable_invite_does_not_affect_the_next_address() {
+        let (_d, auth, _) = tmp_auth();
+        let own_invite = issue_now(&auth, false, false).await;
+        let alice = admit(&auth, "endpoint-a", &own_invite, &empty_snap()).await;
+        auth.confirm("endpoint-a").await.unwrap();
+        let inv = issue_now(&auth, true, true).await;
+        let again = admit(&auth, "endpoint-a", &inv, &members(&[&alice])).await;
+        assert_eq!(again.ipv4, alice.ipv4);
+
+        let bob = admit(&auth, "endpoint-b", &inv, &members(&[&alice])).await;
+
+        assert_ne!(bob.ipv4, alice.ipv4);
+    }
+
+    #[tokio::test]
+    async fn overlapping_joins_get_different_addresses() {
+        let (dir, auth, g) = tmp_auth();
+        let [first, second] = colliding_endpoints(&g);
+        let third = colliding_with(&g, &first, &second);
+        let mut invites = Vec::new();
+        for _ in 0..3 {
+            invites.push(issue_now(&auth, false, false).await);
+        }
+
+        // Neither is a member by the time the next one is decided on.
+        let first = admit(&auth, &first, &invites[0], &empty_snap()).await;
+        let second = admit(&auth, &second, &invites[1], &empty_snap()).await;
+        assert_ne!(first.ipv4, second.ipv4);
+
+        let restarted = load(&dir, &g);
+        let third = admit(&restarted, &third, &invites[2], &empty_snap()).await;
+        assert!(![first.ipv4, second.ipv4].contains(&third.ipv4));
+    }
+
+    /// Someone else whom an empty network would give the address of `first`.
+    fn colliding_with(g: &Genesis, first: &str, second: &str) -> String {
+        let preferred = |endpoint_id: &str| {
+            let free = HashSet::new();
+            allocate_peer_ip(&g.address_plan, &g.network_id, endpoint_id, &free).unwrap()
+        };
+        (0..)
+            .map(|i| format!("other-{i}"))
+            .find(|id| preferred(id) == preferred(first) && id != second)
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_retry_gets_the_same_address_before_and_after_a_restart() {
+        for reusable in [false, true] {
+            let (dir, auth, g) = tmp_auth();
+            let inv = issue_now(&auth, reusable, reusable).await;
+            // It is never published: the coordinator stops before that.
+            let first = admit(&auth, "endpoint-a", &inv, &empty_snap()).await;
+            let retry = admit(&auth, "endpoint-a", &inv, &empty_snap()).await;
+            assert_eq!(retry.ipv4, first.ipv4);
+
+            let restarted = load(&dir, &g);
+            let retry = admit(&restarted, "endpoint-a", &inv, &empty_snap()).await;
+            assert_eq!(retry.ipv4, first.ipv4);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_reserved_address_that_another_member_holds_is_not_given_out() {
+        let (_d, auth, _) = tmp_auth();
+        let inv = issue_now(&auth, false, false).await;
+        let reserved = admit(&auth, "endpoint-a", &inv, &empty_snap()).await;
+        let mut other = reserved.clone();
+        other.endpoint_id = "endpoint-b".into();
+
+        let retry = admit(&auth, "endpoint-a", &inv, &members(&[&other])).await;
+
+        assert_ne!(retry.ipv4, other.ipv4);
+        let again = admit(&auth, "endpoint-a", &inv, &empty_snap()).await;
+        assert_eq!(again.ipv4, retry.ipv4, "the new address was not reserved");
+    }
+
+    /// The smallest network has 14 addresses.
+    #[tokio::test]
+    async fn only_those_let_in_and_not_removed_use_up_addresses() {
+        let smallest = AddressPlan {
+            peer_cidr: "10.31.0.0/28".parse().unwrap(),
+        };
+        let (_d, auth, _) = tmp_auth_of(genesis_of(Uuid::new_v4(), smallest));
+        let inv = issue_now(&auth, true, true).await;
+        let secret = &inv.invite_secret;
+        for i in 0..50 {
+            let asked = auth
+                .decide(&format!("stranger-{i}"), "h".into(), secret, &empty_snap())
+                .await;
+            assert!(matches!(asked, JoinDecision::Pending));
+        }
+
+        let mut given = HashSet::new();
+        for i in 0..14 {
+            let id = format!("endpoint-{i}");
+            given.insert(admit(&auth, &id, &inv, &empty_snap()).await.ipv4);
+        }
+        assert_eq!(given.len(), 14);
+
+        let full = auth.decide("late", "h".into(), secret, &empty_snap()).await;
+        assert!(matches!(full, JoinDecision::Pending));
+        auth.approve("late").await.unwrap();
+        let full = auth.decide("late", "h".into(), secret, &empty_snap()).await;
+        let expected = "pool_exhausted";
+        assert!(
+            matches!(full, JoinDecision::Denied { reason } if reason == expected),
+            "{full:?}"
+        );
+
+        let removed = JoinSnapshot {
+            revoked: HashSet::from(["endpoint-3".into()]),
+            ..empty_snap()
+        };
+        assert!(given.contains(&admit(&auth, "late", &inv, &removed).await.ipv4));
+    }
+
+    /// Written by v0.10.5 itself, with a reusable invite that let alice in and
+    /// remembers her address, dave let in by a one-time invite, bob approved
+    /// and not back yet, carol waiting, and mallory denied.
+    const SAVED_BY_V0_10_5: &str = include_str!("fixtures/authority-v0.10.5.json");
+
+    #[tokio::test]
+    async fn state_saved_by_v0_10_5_loads_and_gives_the_next_person_a_free_address() {
+        const REUSABLE: &str = "b81b039fd772526416eb1842f5fee8ae827681d105dee5710f4d4adf01fa36b9";
+        const ALICE: &str = "8139770ea87d175f56a35466c34c7ecccb8d8a91b4ee37a25df60f5b8fc9b394";
+        const BOB: &str = "ed4928c628d1c2c6eae90338905995612959273a5c63f93636c14614ac8737d1";
+        const CAROL: &str = "ca93ac1705187071d67b83c7ff0efe8108e8ec4530575d7726879333dbdabe7c";
+        const DAVE: &str = "6e7a1cdd29b0b78fd13af4c5598feff4ef2a97166e3ca6f2e4fbfccd80505bf1";
+        const MALLORY: &str = "8a875fff1eb38451577acd5afee405456568dd7c89e090863a0557bc7af49f17";
+        let network_id = "0f67356f-c91e-4c02-ba3d-10c8a23879b9".parse().unwrap();
+        let plan = AddressPlan {
+            peer_cidr: "10.31.0.0/24".parse().unwrap(),
+        };
+        let g = genesis_of(network_id, plan);
+        let dir = tempfile::tempdir().unwrap();
+        let paths = StatePaths::from_dir(dir.path().to_path_buf());
+        paths.ensure_network_dirs(network_id).unwrap();
+        std::fs::write(paths.authority_file(network_id), SAVED_BY_V0_10_5).unwrap();
+        let member = |endpoint_id: &str, ipv4: [u8; 4]| MembershipEntry {
+            endpoint_id: endpoint_id.into(),
+            hostname: "h".into(),
+            ipv4: ipv4.into(),
+            tags: vec![],
+            joined_at: Timestamp::now(),
+            coordinator: false,
+            status: "active".into(),
+            ssh_host_key: None,
+        };
+        let alice = member(ALICE, [10, 31, 0, 98]);
+        let dave = member(DAVE, [10, 31, 0, 188]);
+        let snapshot = members(&[&alice, &dave]);
+
+        let auth = load(&dir, &g);
+
+        let pending: Vec<String> = auth
+            .pending()
+            .await
+            .into_iter()
+            .map(|p| p.endpoint_id)
+            .collect();
+        assert_eq!(pending, [CAROL]);
+        let denied = auth.decide(MALLORY, "h".into(), REUSABLE, &snapshot).await;
+        assert!(matches!(
+            denied,
+            JoinDecision::Denied { reason: "rejected" }
+        ));
+        // Approved before the upgrade.
+        let bob = auth.decide(BOB, "bob".into(), REUSABLE, &snapshot).await;
+        let JoinDecision::Admit { entry: bob, .. } = bob else {
+            panic!("{bob:?}");
+        };
+        assert!(![alice.ipv4, dave.ipv4].contains(&bob.ipv4));
     }
 
     #[tokio::test]
@@ -551,6 +977,107 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_join_waits_while_the_coordinator_catches_up_and_keeps_its_invite() {
+        let (dir, auth, g) = tmp_auth();
+        let catching_up = JoinSnapshot {
+            catching_up: true,
+            ..empty_snap()
+        };
+        let ask = async |auth: &DirectAuthority, id: &str, invite: &InviteCode, snap| {
+            auth.decide(id, "h".into(), &invite.invite_secret, snap)
+                .await
+        };
+        let one_time = issue_now(&auth, false, false).await;
+        let waits = ask(&auth, "endpoint-a", &one_time, &catching_up).await;
+        assert!(matches!(waits, JoinDecision::CatchingUp), "{waits:?}");
+        assert!(auth.pending().await.is_empty(), "nobody has to decide");
+        assert!(auth.inner.lock().await.disk.reservations.is_empty());
+
+        // Someone who needs a person is listed at once, and waits all the same.
+        let reusable = issue_now(&auth, true, true).await;
+        let listed = ask(&auth, "endpoint-b", &reusable, &catching_up).await;
+        assert!(matches!(listed, JoinDecision::Pending));
+        auth.approve("endpoint-b").await.unwrap();
+        let waits = ask(&auth, "endpoint-b", &reusable, &catching_up).await;
+        assert!(matches!(waits, JoinDecision::CatchingUp));
+
+        // As does a member: its new record could replace a newer one.
+        let member = MembershipEntry {
+            endpoint_id: "endpoint-c".into(),
+            ..admit(&auth, "endpoint-d", &reusable, &empty_snap()).await
+        };
+        let rejoins = JoinSnapshot {
+            catching_up: true,
+            ..members(&[&member])
+        };
+        let own_invite = issue_now(&auth, false, false).await;
+        let waits = ask(&auth, "endpoint-c", &own_invite, &rejoins).await;
+        assert!(matches!(waits, JoinDecision::CatchingUp));
+
+        let (auth, caught_up) = (load(&dir, &g), empty_snap());
+        let other = ask(&auth, "endpoint-e", &one_time, &caught_up).await;
+        let expected = "invite_claimed";
+        assert!(matches!(other, JoinDecision::Denied { reason } if reason == expected));
+        for (id, invite) in [("endpoint-a", &one_time), ("endpoint-b", &reusable)] {
+            let joined = ask(&auth, id, invite, &caught_up).await;
+            assert!(matches!(joined, JoinDecision::Admit { .. }), "{joined:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn someone_removed_does_not_use_up_an_invite_while_the_coordinator_catches_up() {
+        let (_d, auth, _) = tmp_auth();
+        let invite = issue_now(&auth, false, false).await;
+        let secret = &invite.invite_secret;
+        let catching_up = JoinSnapshot {
+            catching_up: true,
+            ..empty_snap()
+        };
+        auth.decide("endpoint-a", "a".into(), secret, &catching_up)
+            .await;
+        let caught_up = JoinSnapshot {
+            revoked: HashSet::from(["endpoint-a".into()]),
+            ..empty_snap()
+        };
+
+        let joined = auth
+            .decide("endpoint-b", "b".into(), secret, &caught_up)
+            .await;
+
+        assert!(matches!(joined, JoinDecision::Admit { .. }), "{joined:?}");
+    }
+
+    #[tokio::test]
+    async fn only_invites_from_before_a_restore_need_approval() {
+        let (dir, auth, g) = tmp_auth();
+        let before = issue_now(&auth, false, false).await;
+        auth.distrust_invites_before(Timestamp::now())
+            .await
+            .unwrap();
+        let after = issue_now(&auth, false, false).await;
+
+        let auth = load(&dir, &g);
+        let asked = auth
+            .decide(
+                "endpoint-a",
+                "a".into(),
+                &before.invite_secret,
+                &empty_snap(),
+            )
+            .await;
+        assert!(matches!(asked, JoinDecision::Pending), "{asked:?}");
+        let doubt = auth.pending().await[0].doubt;
+        assert_eq!(doubt, Some(JoinDoubt::InviteFromBeforeRestore));
+        auth.approve("endpoint-a").await.unwrap();
+        for (id, invite) in [("endpoint-a", &before), ("endpoint-b", &after)] {
+            let joined = auth
+                .decide(id, "h".into(), &invite.invite_secret, &empty_snap())
+                .await;
+            assert!(matches!(joined, JoinDecision::Admit { .. }), "{joined:?}");
+        }
+    }
+
+    #[tokio::test]
     async fn one_time_retry_same_endpoint_reuses_ip() {
         let (_d, auth, _) = tmp_auth();
         let inv = issue_now(&auth, false, false).await;
@@ -561,12 +1088,9 @@ mod tests {
             panic!("{d1:?}");
         };
         assert!(!recover);
-        auth.confirm("endpoint-a", entry.ipv4).await.unwrap();
+        auth.confirm("endpoint-a").await.unwrap();
 
-        let snap = JoinSnapshot {
-            members: vec![entry.clone()],
-            revoked: HashSet::new(),
-        };
+        let snap = members(&[&entry]);
         let d2 = auth
             .decide("endpoint-a", "a".into(), &inv.invite_secret, &snap)
             .await;
@@ -585,13 +1109,8 @@ mod tests {
     async fn one_time_replay_other_endpoint_denied() {
         let (_d, auth, _) = tmp_auth();
         let inv = issue_now(&auth, false, false).await;
-        let JoinDecision::Admit { entry, .. } = auth
-            .decide("endpoint-a", "a".into(), &inv.invite_secret, &empty_snap())
-            .await
-        else {
-            panic!("expected admit");
-        };
-        auth.confirm("endpoint-a", entry.ipv4).await.unwrap();
+        admit(&auth, "endpoint-a", &inv, &empty_snap()).await;
+        auth.confirm("endpoint-a").await.unwrap();
         let d = auth
             .decide("endpoint-b", "b".into(), &inv.invite_secret, &empty_snap())
             .await;
@@ -794,13 +1313,91 @@ mod tests {
         let (_d, auth, _) = tmp_auth();
         let inv = issue_now(&auth, false, false).await;
         let snap = JoinSnapshot {
-            members: vec![],
             revoked: HashSet::from(["kicked-peer".into()]),
+            ..empty_snap()
         };
         let d = auth
             .decide("kicked-peer", "h".into(), &inv.invite_secret, &snap)
             .await;
         assert!(matches!(d, JoinDecision::Denied { reason: "revoked" }));
+    }
+
+    /// Up to v0.10.5 a removal by part of an id deleted the revocations of
+    /// those whose id it starts, and nothing else says that they were removed.
+    #[tokio::test]
+    async fn someone_who_may_have_been_removed_needs_approval_whatever_the_invite() {
+        let (_d, auth, _) = tmp_auth();
+        let inv = issue_now(&auth, false, false).await;
+        let secret = &inv.invite_secret;
+        let joined = auth
+            .decide("endpoint-a", "a".into(), secret, &empty_snap())
+            .await;
+        let JoinDecision::Admit { entry, .. } = joined else {
+            panic!("expected admit");
+        };
+        auth.confirm("endpoint-a").await.unwrap();
+        let snap = JoinSnapshot {
+            revoked: HashSet::from(["endpoint".into()]),
+            ..empty_snap()
+        };
+
+        // An address is still reserved for them, and the invite is theirs.
+        for _ in 0..2 {
+            let again = auth.decide("endpoint-a", "a".into(), secret, &snap).await;
+            assert!(matches!(again, JoinDecision::Pending), "{again:?}");
+        }
+        assert_eq!(auth.pending().await.len(), 1);
+        let newcomer_invite = issue_now(&auth, false, false).await;
+        let secret_b = &newcomer_invite.invite_secret;
+        let newcomer = auth.decide("endpoint-b", "b".into(), secret_b, &snap).await;
+        assert!(matches!(newcomer, JoinDecision::Pending), "{newcomer:?}");
+
+        for (endpoint_id, secret) in [("endpoint-a", secret), ("endpoint-b", secret_b)] {
+            auth.approve(endpoint_id).await.unwrap();
+            let approved = auth.decide(endpoint_id, "h".into(), secret, &snap).await;
+            assert!(matches!(approved, JoinDecision::Admit { .. }));
+        }
+
+        // Someone who is a member was not removed.
+        let member = JoinSnapshot {
+            members: vec![entry],
+            ..snap.clone()
+        };
+        auth.confirm("endpoint-a").await.unwrap();
+        let retry = auth.decide("endpoint-a", "a".into(), secret, &member).await;
+        assert!(matches!(retry, JoinDecision::Admit { recover: true, .. }));
+    }
+
+    /// The network may not run by the time someone looks at the list.
+    #[tokio::test]
+    async fn someone_who_may_have_been_removed_stays_marked_after_a_restart() {
+        let (dir, auth, g) = tmp_auth();
+        let inv = issue_now(&auth, true, true).await;
+        let snap = JoinSnapshot {
+            revoked: HashSet::from(["endpoint".into()]),
+            ..empty_snap()
+        };
+        for id in ["endpoint-a", "newcomer"] {
+            auth.decide(id, "h".into(), &inv.invite_secret, &snap).await;
+        }
+
+        let pending = load(&dir, &g).pending().await;
+
+        let doubts: Vec<_> = pending.iter().map(|p| p.doubt).collect();
+        assert_eq!(doubts, [Some(JoinDoubt::MayHaveBeenRemoved), None]);
+    }
+
+    /// Whoever waits chooses the hostname.
+    #[tokio::test]
+    async fn approve_takes_an_endpoint_id_for_nobodys_hostname() {
+        let (_d, auth, _) = tmp_auth();
+        let inv = issue_now(&auth, true, true).await;
+        let alice = iroh::SecretKey::generate().public().to_string();
+        auth.decide("mallory", alice.clone(), &inv.invite_secret, &empty_snap())
+            .await;
+
+        assert!(auth.approve(&alice).await.is_err());
+        assert!(auth.approve("mallory").await.is_ok());
     }
 
     #[tokio::test]

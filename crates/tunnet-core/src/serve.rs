@@ -19,7 +19,10 @@ use tokio::sync::{mpsc, oneshot};
 use tokio_rustls::TlsAcceptor;
 use tunnet_common::ws::ClientMsg;
 
+use crate::accept::next_connection;
 use crate::routing::RoutingTable;
+use crate::task_group::TaskGroup;
+use crate::transport_auth::TransportAuth;
 use tunnet_common::local_api::ServeInfo;
 
 #[derive(Debug, Clone)]
@@ -43,10 +46,13 @@ impl Default for ServeAcl {
 pub struct ServeManager {
     inner: Arc<Mutex<Inner>>,
     mesh_ip: Ipv4Addr,
-    routes: RoutingTable,
+    members: TransportAuth,
     /// Optional WS client channel for ServePeerJoined / ServePeerLeft.
     client_tx: Arc<Mutex<Option<mpsc::Sender<ClientMsg>>>>,
     next_generation: Arc<AtomicU64>,
+    /// Serves and their connections. A connection outlives its serve, but not
+    /// the node.
+    tasks: TaskGroup,
 }
 
 struct Inner {
@@ -69,15 +75,16 @@ struct ActiveServe {
 }
 
 impl ServeManager {
-    pub fn new(mesh_ip: Ipv4Addr, routes: RoutingTable) -> Self {
+    pub fn new(mesh_ip: Ipv4Addr, members: TransportAuth) -> Self {
         Self {
             inner: Arc::new(Mutex::new(Inner {
                 serves: HashMap::new(),
             })),
             mesh_ip,
-            routes,
+            members,
             client_tx: Arc::new(Mutex::new(None)),
             next_generation: Arc::new(AtomicU64::new(1)),
+            tasks: TaskGroup::default(),
         }
     }
 
@@ -114,6 +121,7 @@ impl ServeManager {
         // When true, this serve is owned by the control plane and subject to reconcile.
         managed: bool,
     ) -> anyhow::Result<ServeInfo> {
+        self.tasks.ensure_running()?;
         let local = target_addr.unwrap_or_else(|| SocketAddr::from((Ipv4Addr::LOCALHOST, port)));
 
         // Access-control-only updates must not rebind: on Windows, stopping and
@@ -172,26 +180,28 @@ impl ServeManager {
         let (finished_tx, finished_rx) = oneshot::channel();
         let (ready_tx, ready_rx) = oneshot::channel::<anyhow::Result<()>>();
         let bind = SocketAddr::from((self.mesh_ip, port));
-        let routes = self.routes.clone();
+        let members = self.members.clone();
         let acl_slot = Arc::new(ArcSwap::from_pointee(acl));
         let acl_for_task = acl_slot.clone();
         let client_tx = self.client_tx.clone();
         let serve_id = id.clone();
         let generation = self.next_generation.fetch_add(1, Ordering::Relaxed);
+        let connections = self.tasks.clone();
         let mgr = self.clone();
         let port_c = port;
 
         if protocol == "tcp" {
-            tokio::spawn(async move {
+            self.tasks.spawn(async move {
                 let result = run_tcp_proxy(
                     bind,
                     local,
-                    routes,
+                    members,
                     acl_for_task,
                     serve_id,
                     client_tx,
                     stop_rx,
                     ready_tx,
+                    connections,
                 )
                 .await;
                 if let Err(e) = &result {
@@ -204,17 +214,18 @@ impl ServeManager {
             let cert_pem = certificate_pem.context("HTTPS serve requires certificate_pem")?;
             let key_pem = private_key_pem.context("HTTPS serve requires private_key_pem")?;
             let acceptor = build_tls_acceptor(cert_pem, key_pem)?;
-            tokio::spawn(async move {
+            self.tasks.spawn(async move {
                 let result = run_tls_proxy(
                     bind,
                     local,
                     acceptor,
-                    routes,
+                    members,
                     acl_for_task,
                     serve_id,
                     client_tx,
                     stop_rx,
                     ready_tx,
+                    connections,
                 )
                 .await;
                 if let Err(e) = &result {
@@ -234,24 +245,29 @@ impl ServeManager {
             }
             Err(_) => {
                 let _ = finished_rx.await;
+                self.tasks.ensure_running()?;
                 bail!("serve task exited before bind completed");
             }
         }
 
-        self.inner.lock().serves.insert(
-            port,
-            ActiveServe {
-                info: info.clone(),
-                protocol: protocol.to_string(),
-                target_addr: local,
-                internal_hostname: internal_hostname.to_string(),
-                managed,
-                acl: acl_slot,
-                generation,
-                stop: Some(stop_tx),
-                finished: Some(finished_rx),
-            },
-        );
+        {
+            let mut inner = self.inner.lock();
+            self.tasks.ensure_running()?;
+            inner.serves.insert(
+                port,
+                ActiveServe {
+                    info: info.clone(),
+                    protocol: protocol.to_string(),
+                    target_addr: local,
+                    internal_hostname: internal_hostname.to_string(),
+                    managed,
+                    acl: acl_slot,
+                    generation,
+                    stop: Some(stop_tx),
+                    finished: Some(finished_rx),
+                },
+            );
+        }
 
         tracing::info!(%url, port, protocol, managed, "serve active");
         Ok(info)
@@ -312,6 +328,12 @@ impl ServeManager {
         }
         info.status = "stopped".into();
         Ok(info)
+    }
+
+    /// Stops every serve and ends its connections. None can start any more.
+    pub async fn shutdown(&self) {
+        self.tasks.stop().await;
+        self.inner.lock().serves.clear();
     }
 }
 
@@ -422,12 +444,13 @@ fn build_tls_acceptor(cert_pem: &str, key_pem: &str) -> anyhow::Result<TlsAccept
 async fn run_tcp_proxy(
     bind: SocketAddr,
     local: SocketAddr,
-    routes: RoutingTable,
+    members: TransportAuth,
     acl: Arc<ArcSwap<ServeAcl>>,
     serve_id: String,
     client_tx: Arc<Mutex<Option<mpsc::Sender<ClientMsg>>>>,
     mut stop: oneshot::Receiver<()>,
     ready: oneshot::Sender<anyhow::Result<()>>,
+    connections: TaskGroup,
 ) -> anyhow::Result<()> {
     let listener = match TcpListener::bind(bind).await {
         Ok(l) => {
@@ -447,14 +470,18 @@ async fn run_tcp_proxy(
                 tracing::info!(%bind, "serve TCP stopped");
                 break;
             }
-            accepted = listener.accept() => {
-                let (mut inbound, peer) = accepted?;
-                if !allow_peer(&routes, &acl.load(), peer) {
+            (mut inbound, peer) = next_connection("serve TCP", || listener.accept()) => {
+                if !allow_peer(members.routes(), &acl.load(), peer) {
                     tracing::debug!(%peer, "serve ACL denied");
                     let _ = inbound.shutdown().await;
                     continue;
                 }
-                let (peer_endpoint_id, peer_hostname) = peer_identity(&routes, peer);
+                let Some(removal) = members.removal_at(peer) else {
+                    tracing::debug!(%peer, "no member has this address");
+                    let _ = inbound.shutdown().await;
+                    continue;
+                };
+                let (peer_endpoint_id, peer_hostname) = peer_identity(members.routes(), peer);
                 let serve_id = serve_id.clone();
                 let client_tx = client_tx.clone();
                 report(
@@ -465,8 +492,11 @@ async fn run_tcp_proxy(
                         peer_hostname,
                     },
                 );
-                tokio::spawn(async move {
-                    let result = proxy_tcp(inbound, local).await;
+                connections.spawn(async move {
+                    let result = tokio::select! {
+                        () = removal => Ok((0, 0)),
+                        result = proxy_tcp(inbound, local) => result,
+                    };
                     let (bytes_in, bytes_out) = result.unwrap_or((0, 0));
                     report(
                         &client_tx,
@@ -489,12 +519,13 @@ async fn run_tls_proxy(
     bind: SocketAddr,
     local: SocketAddr,
     acceptor: TlsAcceptor,
-    routes: RoutingTable,
+    members: TransportAuth,
     acl: Arc<ArcSwap<ServeAcl>>,
     serve_id: String,
     client_tx: Arc<Mutex<Option<mpsc::Sender<ClientMsg>>>>,
     mut stop: oneshot::Receiver<()>,
     ready: oneshot::Sender<anyhow::Result<()>>,
+    connections: TaskGroup,
 ) -> anyhow::Result<()> {
     let listener = match TcpListener::bind(bind).await {
         Ok(l) => {
@@ -514,14 +545,18 @@ async fn run_tls_proxy(
                 tracing::info!(%bind, "serve HTTPS stopped");
                 break;
             }
-            accepted = listener.accept() => {
-                let (mut inbound, peer) = accepted?;
-                if !allow_peer(&routes, &acl.load(), peer) {
+            (mut inbound, peer) = next_connection("serve HTTPS", || listener.accept()) => {
+                if !allow_peer(members.routes(), &acl.load(), peer) {
                     tracing::debug!(%peer, "serve ACL denied");
                     let _ = inbound.shutdown().await;
                     continue;
                 }
-                let (peer_endpoint_id, peer_hostname) = peer_identity(&routes, peer);
+                let Some(removal) = members.removal_at(peer) else {
+                    tracing::debug!(%peer, "no member has this address");
+                    let _ = inbound.shutdown().await;
+                    continue;
+                };
+                let (peer_endpoint_id, peer_hostname) = peer_identity(members.routes(), peer);
                 let serve_id = serve_id.clone();
                 let client_tx = client_tx.clone();
                 let acceptor = acceptor.clone();
@@ -533,24 +568,17 @@ async fn run_tls_proxy(
                         peer_hostname,
                     },
                 );
-                tokio::spawn(async move {
-                    let tls = match acceptor.accept(inbound).await {
-                        Ok(s) => s,
-                        Err(e) => {
+                connections.spawn(async move {
+                    let serve = async {
+                        let tls = acceptor.accept(inbound).await.inspect_err(|e| {
                             tracing::debug!(?e, %peer, "TLS handshake failed");
-                            report(
-                                &client_tx,
-                                ClientMsg::ServePeerLeft {
-                                    serve_id,
-                                    peer_endpoint_id,
-                                    bytes_in: 0,
-                                    bytes_out: 0,
-                                },
-                            );
-                            return;
-                        }
+                        })?;
+                        proxy_tls(tls, local).await
                     };
-                    let result = proxy_tls(tls, local).await;
+                    let result = tokio::select! {
+                        () = removal => Ok((0, 0)),
+                        result = serve => result,
+                    };
                     let (bytes_in, bytes_out) = result.unwrap_or((0, 0));
                     report(
                         &client_tx,
@@ -663,7 +691,10 @@ mod tests {
         let port = listener.local_addr().unwrap().port();
         drop(listener);
 
-        let mgr = ServeManager::new(Ipv4Addr::LOCALHOST, RoutingTable::new());
+        let mgr = ServeManager::new(
+            Ipv4Addr::LOCALHOST,
+            TransportAuth::managed(&RoutingTable::new()),
+        );
         let info = mgr
             .start(
                 "serve-1".into(),
@@ -731,7 +762,10 @@ mod tests {
         let port = listener.local_addr().unwrap().port();
         drop(listener);
 
-        let mgr = ServeManager::new(Ipv4Addr::LOCALHOST, RoutingTable::new());
+        let mgr = ServeManager::new(
+            Ipv4Addr::LOCALHOST,
+            TransportAuth::managed(&RoutingTable::new()),
+        );
         mgr.start(
             "managed-1".into(),
             port,
@@ -761,7 +795,10 @@ mod tests {
         let port = listener.local_addr().unwrap().port();
         drop(listener);
 
-        let mgr = ServeManager::new(Ipv4Addr::LOCALHOST, RoutingTable::new());
+        let mgr = ServeManager::new(
+            Ipv4Addr::LOCALHOST,
+            TransportAuth::managed(&RoutingTable::new()),
+        );
         mgr.start(
             "serve-2".into(),
             port,
@@ -797,5 +834,236 @@ mod tests {
         .expect("rebind after awaited stop must succeed");
 
         mgr.stop(port).await.unwrap();
+    }
+
+    /// Reads until the server ends the connection.
+    async fn is_ended(mut client: tokio::net::TcpStream) -> bool {
+        use tokio::io::AsyncReadExt;
+        let mut rest = Vec::new();
+        let read = client.read_to_end(&mut rest);
+        tokio::time::timeout(std::time::Duration::from_secs(10), read)
+            .await
+            .is_ok()
+    }
+
+    #[tokio::test]
+    async fn a_connection_does_not_outlive_the_serves_of_a_node() {
+        let app = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let mesh = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let port = mesh.local_addr().unwrap().port();
+        drop(mesh);
+        let routes = routes_with(&[peer_entry(&"aa".repeat(32), "127.0.0.1")]);
+        let manager = ServeManager::new(Ipv4Addr::LOCALHOST, TransportAuth::managed(&routes));
+        let acl = ServeAcl {
+            access_mode: "all_peers".into(),
+            ..Default::default()
+        };
+        let target = Some(app.local_addr().unwrap());
+        manager
+            .start(
+                "app".into(),
+                port,
+                "tcp",
+                "host",
+                None,
+                None,
+                acl,
+                target,
+                false,
+            )
+            .await
+            .unwrap();
+        let client = tokio::net::TcpStream::connect((Ipv4Addr::LOCALHOST, port))
+            .await
+            .unwrap();
+        let _served = app.accept().await.unwrap();
+
+        manager.shutdown().await;
+
+        assert!(is_ended(client).await, "the connection is still served");
+    }
+
+    #[rstest]
+    #[case::tcp("tcp")]
+    #[case::before_a_tls_handshake("https")]
+    #[tokio::test]
+    async fn a_removal_ends_the_served_connections_of_that_member(#[case] protocol: &str) {
+        let app = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let mesh = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let port = mesh.local_addr().unwrap().port();
+        drop(mesh);
+        let member = peer_entry(&"aa".repeat(32), "127.0.0.1");
+        let routes = routes_with(std::slice::from_ref(&member));
+        let manager = ServeManager::new(Ipv4Addr::LOCALHOST, TransportAuth::managed(&routes));
+        let (reporter, mut reports) = mpsc::channel(8);
+        manager.set_client_tx(reporter);
+        let acl = ServeAcl {
+            access_mode: "all_peers".into(),
+            ..Default::default()
+        };
+        let target = Some(app.local_addr().unwrap());
+        // Fails if another test was faster.
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let tls = rcgen::generate_simple_self_signed(["host".to_string()]).unwrap();
+        manager
+            .start(
+                "app".into(),
+                port,
+                protocol,
+                "host",
+                Some(&tls.cert.pem()),
+                Some(&tls.signing_key.serialize_pem()),
+                acl,
+                target,
+                false,
+            )
+            .await
+            .unwrap();
+        let client = tokio::net::TcpStream::connect((Ipv4Addr::LOCALHOST, port))
+            .await
+            .unwrap();
+        let joined = reports.recv().await.unwrap();
+        assert!(matches!(joined, ClientMsg::ServePeerJoined { .. }));
+
+        let (id, added) = (Uuid::nil(), []);
+        routes.apply_peer_delta(id, &added, &[member.endpoint_id], 2, "self", "net");
+
+        assert!(is_ended(client).await, "the connection is still served");
+        let left = reports.recv().await.unwrap();
+        assert!(matches!(left, ClientMsg::ServePeerLeft { .. }));
+        manager.shutdown().await;
+    }
+
+    /// As right after a removal, which such a connection would not notice.
+    #[tokio::test]
+    async fn nobody_is_served_at_an_address_that_no_member_has() {
+        let app = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let mesh = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let port = mesh.local_addr().unwrap().port();
+        drop(mesh);
+        let routes = routes_with(&[peer_entry(&"aa".repeat(32), "10.7.0.2")]);
+        let manager = ServeManager::new(Ipv4Addr::LOCALHOST, TransportAuth::managed(&routes));
+        let acl = ServeAcl {
+            access_mode: "all_peers".into(),
+            ..Default::default()
+        };
+        let target = Some(app.local_addr().unwrap());
+        manager
+            .start(
+                "app".into(),
+                port,
+                "tcp",
+                "host",
+                None,
+                None,
+                acl,
+                target,
+                false,
+            )
+            .await
+            .unwrap();
+
+        let client = tokio::net::TcpStream::connect((Ipv4Addr::LOCALHOST, port)).await;
+
+        assert!(is_ended(client.unwrap()).await, "the connection is served");
+        manager.shutdown().await;
+    }
+
+    /// The next node on this address could not have the port.
+    #[rstest]
+    #[case::asked_before_the_stop(true)]
+    #[case::asked_after_the_stop(false)]
+    #[tokio::test]
+    async fn a_node_that_has_stopped_starts_no_serve(#[case] is_asked_before: bool) {
+        let mesh = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let address = mesh.local_addr().unwrap();
+        drop(mesh);
+        let manager = ServeManager::new(
+            Ipv4Addr::LOCALHOST,
+            TransportAuth::managed(&RoutingTable::new()),
+        );
+        let mut start = std::pin::pin!(manager.start(
+            "app".into(),
+            address.port(),
+            "tcp",
+            "host",
+            None,
+            None,
+            ServeAcl::default(),
+            None,
+            false,
+        ));
+        if is_asked_before {
+            assert!(futures_util::poll!(&mut start).is_pending());
+        }
+
+        manager.shutdown().await;
+
+        let started = start.await;
+        assert!(started.is_err(), "{started:?}");
+        assert!(manager.list().is_empty());
+        TcpListener::bind(address).await.unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_serve_goes_on_after_file_handles_ran_out() {
+        use crate::handle_shortage::{Shortage, run_alone};
+        use tokio::io::AsyncReadExt;
+
+        let test = "serve::tests::a_serve_goes_on_after_file_handles_ran_out";
+        run_alone(test, async {
+            let app = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+            let mesh = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+            let address = mesh.local_addr().unwrap();
+            drop(mesh);
+            let routes = routes_with(&[peer_entry(&"aa".repeat(32), "127.0.0.1")]);
+            let manager = ServeManager::new(Ipv4Addr::LOCALHOST, TransportAuth::managed(&routes));
+            let acl = ServeAcl {
+                access_mode: "all_peers".into(),
+                ..Default::default()
+            };
+            let target = Some(app.local_addr().unwrap());
+            let port = address.port();
+            manager
+                .start(
+                    "app".into(),
+                    port,
+                    "tcp",
+                    "host",
+                    None,
+                    None,
+                    acl,
+                    target,
+                    false,
+                )
+                .await
+                .unwrap();
+            let waiting = tokio::net::TcpSocket::new_v4().unwrap();
+            let shortage = Shortage::begin();
+            let waiting = waiting.connect(address).await.unwrap();
+
+            // One thread runs everything, so the serve has had its turn after a
+            // few of these, and could not accept the client.
+            for _ in 0..10 {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+
+            drop(shortage);
+            // macOS drops a connection that it has no handle for.
+            drop(waiting);
+            tokio::spawn(async move {
+                loop {
+                    let (mut served, _) = app.accept().await.unwrap();
+                    served.write_all(b"hello").await.ok();
+                }
+            });
+            let client = tokio::net::TcpStream::connect(address).await;
+            let mut client = client.expect("the serve goes on");
+            let mut greeting = [0; 5];
+            client.read_exact(&mut greeting).await.unwrap();
+            assert_eq!(&greeting, b"hello");
+            manager.shutdown().await;
+        });
     }
 }

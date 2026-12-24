@@ -16,9 +16,9 @@ use tunnet_core::direct::grants::{
 };
 use tunnet_core::direct::{
     AUTH_ALPN, AuthCache, DirectAuthority, JOIN_ALPN, JoinAdmission, JoinPublisher, JoinSnapshot,
-    JoinStatus, MEMBER_SCHEMA_VERSION, MemberRole, MembershipEntry, NetworkGrant,
-    decode_and_preflight, grant_expiry, preflight_invite, run_auth_client, run_auth_server,
-    run_join_client, run_join_client_notified, verify_admission,
+    JoinStatus, MEMBER_SCHEMA_VERSION, MemberRole, MembershipEntry, NetworkGrant, decode_invite,
+    grant_expiry, preflight_invite, run_auth_client, run_auth_server, run_join_client,
+    run_join_client_notified, verify_admission,
 };
 use tunnet_core::direct::{AuthServerContext, SharedAuthServerContext};
 use tunnet_core::state::StatePaths;
@@ -82,6 +82,7 @@ impl JoinPublisher for MemNet {
         JoinSnapshot {
             members: g.members.values().cloned().collect(),
             revoked: g.revoked.clone(),
+            ..JoinSnapshot::default()
         }
     }
 
@@ -536,7 +537,7 @@ async fn auth_pending_once(h: &Harness, peer: &Endpoint, secret: &str) -> () {
     let conn = peer.connect(h.coord.id(), JOIN_ALPN).await.expect("dial");
     let pending = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let flag = pending.clone();
-    let join = run_join_client_notified(&conn, secret, "wait", move || {
+    let join = run_join_client_notified(&conn, secret, "wait", move |_| {
         flag.store(true, std::sync::atomic::Ordering::SeqCst);
     });
     tokio::select! {
@@ -625,7 +626,8 @@ async fn create_invite_join_verified_membership_and_auth() {
         .await
         .unwrap();
     let encoded = tunnet_core::direct::encode_invite(&invite).unwrap();
-    let decoded = decode_and_preflight(&encoded, &[], &[]).unwrap();
+    let decoded = decode_invite(&encoded).unwrap();
+    preflight_invite(&decoded, &[], &[]).unwrap();
     let a = peer_endpoint(&h.disco).await;
     let resp = join_once(&a, &h.coord, &decoded.invite_secret, "node").await;
     assert_eq!(resp.status, JoinStatus::Admitted);

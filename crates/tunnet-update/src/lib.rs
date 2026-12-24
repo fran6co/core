@@ -1,4 +1,5 @@
 use std::path::Path;
+use std::time::Duration;
 
 use anyhow::{Context, ensure};
 use serde::{Deserialize, Serialize};
@@ -8,6 +9,20 @@ pub const CHANNEL_URL: &str = "https://get.tunnet.io/core/latest.json";
 const MANIFEST_SCHEMA_VERSION: u32 = 1;
 const REPOSITORY_OWNER: &str = "tunnetio";
 const RELEASE_WORKFLOW: &str = ".github/workflows/release-binaries.yml";
+
+const CONNECT_WAIT: Duration = Duration::from_secs(30);
+/// How long a small request may take in all.
+const REQUEST_WAIT: Duration = Duration::from_secs(60);
+/// How long a download may go on without receiving anything.
+const PROGRESS_WAIT: Duration = Duration::from_secs(60);
+
+/// How long to wait for a server.
+enum Patience {
+    /// The whole exchange has to end in time.
+    Whole(Duration),
+    /// Something has to arrive in time, again and again.
+    Progress(Duration),
+}
 
 /// Repository whose release workflow may publish Core artifacts. Each artifact
 /// is attested by the workflow of the repository it is downloaded from.
@@ -86,6 +101,11 @@ impl CoreArtifact {
             ArchiveFormat::TarGz
         }
     }
+
+    /// Name the archive is saved under while the update is staged.
+    pub fn staged_file_name(&self) -> String {
+        format!("core.{}", self.archive_format().extension())
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -97,7 +117,7 @@ pub struct CoreManifest {
 }
 
 pub async fn fetch_manifest(user_agent: &str) -> anyhow::Result<(Vec<u8>, CoreManifest)> {
-    let raw = client(user_agent)?
+    let raw = request_client(user_agent)?
         .get(CHANNEL_URL)
         .send()
         .await?
@@ -251,7 +271,7 @@ async fn fetch_attestation_bundles(
     user_agent: &str,
 ) -> anyhow::Result<Vec<String>> {
     let endpoint = repository.attestations_url(sha256);
-    let http = client(user_agent)?;
+    let http = request_client(user_agent)?;
     let response: GitHubAttestationsResponse = http
         .get(endpoint)
         .header("Accept", "application/vnd.github+json")
@@ -291,13 +311,30 @@ async fn fetch_attestation_bundles(
     Ok(bundles)
 }
 
-fn client(user_agent: &str) -> anyhow::Result<reqwest::Client> {
-    Ok(reqwest::Client::builder().user_agent(user_agent).build()?)
+/// Client for downloading a release archive, however long that takes.
+pub fn download_client(user_agent: &str) -> anyhow::Result<reqwest::Client> {
+    client(user_agent, Patience::Progress(PROGRESS_WAIT))
+}
+
+fn request_client(user_agent: &str) -> anyhow::Result<reqwest::Client> {
+    client(user_agent, Patience::Whole(REQUEST_WAIT))
+}
+
+fn client(user_agent: &str, patience: Patience) -> anyhow::Result<reqwest::Client> {
+    let client = reqwest::Client::builder()
+        .user_agent(user_agent)
+        .connect_timeout(CONNECT_WAIT);
+    let client = match patience {
+        Patience::Whole(limit) => client.timeout(limit),
+        Patience::Progress(limit) => client.read_timeout(limit),
+    };
+    Ok(client.build()?)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     #[test]
     fn manifest_accepts_newer_target_api_and_enforces_immutable_repository_urls() {
@@ -381,6 +418,63 @@ mod tests {
                 parse_manifest(&serde_json::to_vec(&manifest).unwrap()).is_err(),
                 "{url}"
             );
+        }
+    }
+
+    const WAIT: Duration = Duration::from_secs(1);
+
+    /// Serves one response: a piece of the body every 150 ms, then silence.
+    async fn slow_server(pieces: usize, content_length: usize) -> String {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut request = [0; 1024];
+            let _ = stream.read(&mut request).await;
+            let head = format!("HTTP/1.1 200 OK\r\nContent-Length: {content_length}\r\n\r\n");
+            let _ = stream.write_all(head.as_bytes()).await;
+            for _ in 0..pieces {
+                tokio::time::sleep(Duration::from_millis(150)).await;
+                let _ = stream.write_all(b"x").await;
+            }
+            std::future::pending::<()>().await
+        });
+        url
+    }
+
+    /// The outcome of a request, or a panic if it never ends.
+    async fn fetch(patience: Patience, url: &str) -> reqwest::Result<usize> {
+        let request = client("test", patience).unwrap().get(url).send();
+        let body = async { Ok(request.await?.bytes().await?.len()) };
+        tokio::time::timeout(WAIT * 5, body)
+            .await
+            .expect("the request gives up")
+    }
+
+    #[tokio::test]
+    async fn a_download_may_be_slow_but_not_stall() {
+        let slow = slow_server(10, 10).await;
+        assert_eq!(fetch(Patience::Progress(WAIT), &slow).await.unwrap(), 10);
+
+        let stalled = slow_server(10, 11).await;
+        let error = fetch(Patience::Progress(WAIT), &stalled).await.unwrap_err();
+        assert!(error.is_timeout(), "{error:?}");
+    }
+
+    #[tokio::test]
+    async fn a_small_request_has_to_end_in_time() {
+        let slow = slow_server(10, 10).await;
+        let error = fetch(Patience::Whole(WAIT), &slow).await.unwrap_err();
+        assert!(error.is_timeout(), "{error:?}");
+    }
+
+    #[tokio::test]
+    async fn a_server_that_never_answers_is_given_up() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        for patience in [Patience::Whole(WAIT), Patience::Progress(WAIT)] {
+            let error = fetch(patience, &url).await.unwrap_err();
+            assert!(error.is_timeout(), "{error:?}");
         }
     }
 }

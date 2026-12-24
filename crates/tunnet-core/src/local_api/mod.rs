@@ -25,6 +25,8 @@ pub mod router;
 pub mod server;
 #[cfg(feature = "local_api")]
 pub mod state;
+#[cfg(all(test, feature = "local_api"))]
+pub(crate) mod test_support;
 #[cfg(feature = "local_api")]
 pub mod transport;
 
@@ -50,8 +52,6 @@ pub use state::LocalApiState;
 pub mod observe;
 #[cfg(feature = "local_api")]
 pub use observe::{MeshObservation, ObservedNetwork};
-#[cfg(feature = "local_api")]
-pub use transport::{default_api_path, endpoint_reachable};
 
 #[cfg(all(feature = "local_api", feature = "managed"))]
 const CONNECT_HINT: &str = "Use `tunnet create` for Direct or `tunnet enroll` for Managed";

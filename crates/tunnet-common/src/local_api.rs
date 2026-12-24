@@ -8,12 +8,16 @@
 use std::collections::BTreeMap;
 #[cfg(feature = "managed")]
 use std::collections::HashMap;
+use std::ffi::OsString;
 use std::net::Ipv4Addr;
+#[cfg(any(windows, test))]
+use std::path::Path;
+use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 
 /// Local Management API major version (URL prefix `/v1/`).
-pub const API_VERSION: u32 = 2;
+pub const API_VERSION: u32 = 3;
 
 // ---------------------------------------------------------------------------
 // Permissions (capability strings for auth)
@@ -85,6 +89,36 @@ pub fn format_api_error(code: &ApiErrorCode, message: &str) -> String {
 #[serde(rename_all = "snake_case")]
 pub struct OkResponse {
     pub message: String,
+}
+
+/// Where the user of this process wants the Local API to be: at a socket, or on
+/// Windows at a pipe.
+pub fn named_api_path() -> Option<PathBuf> {
+    path_in(std::env::var_os("TUNNET_API_PATH"))
+}
+
+fn path_in(variable: Option<OsString>) -> Option<PathBuf> {
+    variable.filter(|path| !path.is_empty()).map(PathBuf::from)
+}
+
+/// The usual pipe of the daemon on Windows.
+#[cfg(windows)]
+pub const PIPE: &str = r"\\.\pipe\tunnetd";
+
+/// Fails unless Windows can only look on this machine for a pipe at `path`. Opening
+/// anything else could tell a stranger who asks, and the owner of a pipe elsewhere
+/// proves nothing: SYSTEM has the same SID on every machine.
+#[cfg(any(windows, test))]
+pub fn ensure_local_pipe(path: &Path) -> anyhow::Result<()> {
+    let name = path
+        .to_str()
+        .and_then(|path| path.strip_prefix(r"\\.\pipe\"));
+    anyhow::ensure!(
+        name.is_some_and(|name| !name.is_empty() && !name.contains(['\\', '/'])),
+        r"{} is not a pipe of this machine, such as \\.\pipe\tunnetd",
+        path.display()
+    );
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------
@@ -535,10 +569,9 @@ pub struct JsonPayload {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
 pub struct ValidateConfigRequest {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub path: Option<String>,
+    /// The TOML to validate, or `None` for the daemon's own configuration.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub contents: Option<String>,
 }
@@ -720,15 +753,6 @@ pub struct SshAuthPollRequest {
 // ---------------------------------------------------------------------------
 // File transfer (send)
 // ---------------------------------------------------------------------------
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub struct SendFileRequest {
-    pub path: String,
-    pub target: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub message: Option<String>,
-}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -1026,6 +1050,34 @@ pub struct DirectConnectPendingInfo {
 pub struct DirectPendingInfo {
     pub endpoint_id: String,
     pub hostname: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub doubt: Option<JoinDoubt>,
+}
+
+/// Why whoever decides on a join should look at it twice.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum JoinDoubt {
+    /// The network has a removal by part of an endpoint id, which this one
+    /// starts with. Up to v0.10.5 that deleted the removal of the full id.
+    MayHaveBeenRemoved,
+    /// The coordinator was restored from a backup since it issued the invite.
+    InviteFromBeforeRestore,
+}
+
+impl std::fmt::Display for JoinDoubt {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::MayHaveBeenRemoved => f.write_str(
+                "may have been removed from this network: an earlier removal names only the \
+                 start of this endpoint id",
+            ),
+            Self::InviteFromBeforeRestore => f.write_str(
+                "this coordinator was restored from a backup after it issued the invite, which \
+                 may have been used or revoked in the meantime",
+            ),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1341,6 +1393,28 @@ fn default_enroll_wait_secs() -> u64 {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn only_a_plain_name_is_that_of_a_local_pipe() {
+        let is_local = |path: &str| super::ensure_local_pipe(path.as_ref()).is_ok();
+        assert!(is_local(r"\\.\pipe\tunnetd"));
+        for path in [
+            r"\\.\pipe\",
+            r"\\server\pipe\tunnetd",
+            r"\\.\pipe\..\UNC\server\pipe\tunnetd",
+            r"\??\pipe\tunnetd",
+            r"C:\tunnetd",
+        ] {
+            assert!(!is_local(path), "{path}");
+        }
+    }
+
+    #[test]
+    fn an_empty_variable_names_no_path() {
+        assert_eq!(super::path_in(None), None);
+        assert_eq!(super::path_in(Some("".into())), None);
+        assert_eq!(super::path_in(Some("a".into())), Some("a".into()));
+    }
+
     use super::*;
 
     #[test]

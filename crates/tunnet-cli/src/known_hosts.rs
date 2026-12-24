@@ -31,6 +31,15 @@ pub fn known_hosts_line(hosts: &[&str], openssh_pubkey: &str) -> Option<String> 
     Some(format!("{} {} {}", host_list.join(","), key_type, key_data))
 }
 
+/// Creates the directory of the `known_hosts` file. On Windows only the service
+/// does: it refuses a state directory that belongs to another account.
+pub fn create_state_dir(state_dir: &Path) -> std::io::Result<()> {
+    if cfg!(windows) {
+        return Ok(());
+    }
+    tunnet_common::persistence::create_state_dir(state_dir)
+}
+
 /// Upsert one peer's host key into an existing known_hosts file (gossip path).
 pub fn upsert_known_hosts_entry(
     state_dir: &Path,
@@ -41,9 +50,7 @@ pub fn upsert_known_hosts_entry(
         return Ok(());
     };
     let path = state_dir.join("known_hosts");
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
+    create_state_dir(state_dir)?;
 
     let existing = std::fs::read_to_string(&path).unwrap_or_default();
     let host_set: std::collections::HashSet<&str> = hosts.iter().copied().collect();
@@ -70,7 +77,7 @@ pub fn upsert_known_hosts_entry(
     if !body.is_empty() {
         body.push('\n');
     }
-    tunnet_common::persistence::atomic_write(&path, body)
+    tunnet_common::persistence::atomic_write_shared(&path, body)
         .with_context(|| format!("write {}", path.display()))?;
     Ok(())
 }
@@ -78,6 +85,37 @@ pub fn upsert_known_hosts_entry(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The service refuses a state directory that belongs to someone else.
+    #[cfg(windows)]
+    #[test]
+    fn a_client_does_not_make_the_state_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        let state_dir = dir.path().join("tunnet");
+
+        let written = upsert_known_hosts_entry(&state_dir, &["db"], "ssh-ed25519 AAAA");
+
+        assert!(!state_dir.exists(), "made by the client: {written:?}");
+        assert!(written.is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn others_cannot_list_a_state_directory_that_a_client_makes() {
+        use std::os::unix::fs::MetadataExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let state_dir = dir.path().join("lib").join("tunnet");
+        let mode = |dir: &Path| dir.metadata().unwrap().mode() & 0o777;
+        let ordinary_dir = dir.path().join("ordinary");
+        std::fs::create_dir(&ordinary_dir).unwrap();
+        let umask_allows = mode(&ordinary_dir);
+
+        create_state_dir(&state_dir).unwrap();
+
+        assert_eq!(mode(&state_dir), 0o711 & umask_allows);
+        assert_eq!(mode(state_dir.parent().unwrap()), umask_allows);
+    }
 
     #[test]
     fn formats_known_hosts_line() {

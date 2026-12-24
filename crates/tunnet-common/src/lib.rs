@@ -1,5 +1,7 @@
 pub mod agent_policy;
 pub mod edge;
+#[cfg(any(windows, test))]
+pub mod installation;
 pub mod invite;
 pub mod ipv6;
 pub mod local_api;
@@ -11,6 +13,12 @@ pub mod recording;
 pub mod relay_config;
 pub mod send;
 pub mod signing;
+pub mod state_dir;
+pub mod upload;
+#[cfg(windows)]
+pub mod windows_security;
+#[cfg(all(windows, any(test, feature = "test-util")))]
+pub mod windows_test;
 pub mod ws;
 
 pub use agent_policy::{

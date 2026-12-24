@@ -27,7 +27,19 @@ impl StableMachineId {
 }
 
 pub fn derive_wrap_key(salt: &[u8]) -> anyhow::Result<[u8; 32]> {
+    #[cfg(test)]
+    if let Some(id) = STAND_IN_MACHINE_ID.get() {
+        anyhow::ensure!(!id.is_empty(), "no machine-id found");
+        return derive_wrap_key_for_machine(&StableMachineId::new(id), salt);
+    }
     derive_wrap_key_for_machine(&read_machine_id()?, salt)
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Makes this thread run on another machine. The empty one has no id.
+    pub(super) static STAND_IN_MACHINE_ID: std::cell::Cell<Option<&'static str>> =
+        const { std::cell::Cell::new(None) };
 }
 
 #[cfg_attr(
@@ -78,15 +90,16 @@ fn read_machine_id() -> anyhow::Result<StableMachineId> {
     }
     #[cfg(windows)]
     {
-        let out = std::process::Command::new("reg")
-            .args([
-                "query",
-                r"HKLM\SOFTWARE\Microsoft\Cryptography",
-                "/v",
-                "MachineGuid",
-            ])
-            .output()
-            .context("reg query MachineGuid")?;
+        let out =
+            std::process::Command::new(tunnet_common::windows_security::system_program("reg.exe"))
+                .args([
+                    "query",
+                    r"HKLM\SOFTWARE\Microsoft\Cryptography",
+                    "/v",
+                    "MachineGuid",
+                ])
+                .output()
+                .context("reg query MachineGuid")?;
         let text = String::from_utf8_lossy(&out.stdout);
         for line in text.lines() {
             if line.contains("MachineGuid") {

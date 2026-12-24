@@ -137,8 +137,14 @@ impl TunnetNode {
 
     async fn start(cfg: TunnetNodeBuilder) -> Result<Self> {
         let paths = StatePaths::resolve(cfg.state_dir.as_deref());
+        paths.close_to_others();
         let policy = tunnet_core::SealPolicy::from_env_and_flag(false);
 
+        if tunnet_core::secret_store::secrets_exist(&paths) {
+            // Enrolling would replace an identity that may only need its backup.
+            tunnet_core::secret_store::load_secrets(&paths)
+                .map_err(|error| Error::Internal(format!("{error:#}")))?;
+        }
         let identity = match tunnet_core::load_agent(&paths, policy) {
             Ok((id, _, _)) => id,
             Err(_) => {
@@ -636,7 +642,7 @@ fn spawn_stream_acceptor(
 
     let builder = Router::builder(node.endpoint.clone()).accept(
         tunnet_core::TUNNEL_STREAM_ALPN,
-        StreamProtocolHandler::new(handler),
+        StreamProtocolHandler::new(handler, node.transport_auth()),
     );
 
     #[cfg(feature = "send")]
@@ -698,4 +704,25 @@ fn spawn_stream_acceptor(
 
     tracing::info!("SDK unified ALPN acceptor started");
     builder.spawn()
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+    use super::*;
+
+    #[tokio::test]
+    async fn a_start_closes_the_state_to_other_accounts() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path().join("state.json");
+        std::fs::write(&state, "{}").unwrap();
+        std::fs::set_permissions(&state, PermissionsExt::from_mode(0o644)).unwrap();
+
+        let builder = TunnetNode::builder().state_dir(dir.path().to_str().unwrap());
+        let started = builder.start().await;
+
+        assert!(started.is_err(), "it belongs to no network");
+        assert_eq!(state.metadata().unwrap().mode() & 0o777, 0o600);
+    }
 }

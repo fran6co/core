@@ -22,6 +22,7 @@ use tunnet_common::local_api::{
 use super::auth::PeerIdentity;
 use super::bootstrap::BootstrapOps;
 use super::handlers;
+use super::server::{Successor, until_replaced};
 
 #[derive(Clone)]
 pub struct BootstrapApiState {
@@ -102,6 +103,7 @@ async fn idle_node(
 async fn idle_events(
     Extension(peer): Extension<PeerIdentity>,
     State(state): State<ApiState>,
+    successor: Option<Extension<Successor>>,
 ) -> ApiResult<Sse<impl futures_util::Stream<Item = Result<Event, Infallible>>>> {
     peer.require_cap(EVENTS_READ)?;
     let rx = state.events.subscribe();
@@ -117,6 +119,7 @@ async fn idle_events(
             }
         }
     });
+    let stream = until_replaced(stream, successor);
     Ok(Sse::new(stream).keep_alive(KeepAlive::default()))
 }
 

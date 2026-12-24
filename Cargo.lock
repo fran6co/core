@@ -2463,6 +2463,7 @@ dependencies = [
  "http",
  "http-body",
  "pin-project-lite",
+ "tokio",
 ]
 
 [[package]]
@@ -7780,6 +7781,7 @@ dependencies = [
  "jiff",
  "serde",
  "serde_json",
+ "tempfile",
  "thiserror 2.0.21",
  "tokio",
  "tracing",
@@ -7811,6 +7813,7 @@ dependencies = [
  "iroh",
  "iroh-blobs",
  "iroh-gossip",
+ "iroh-relay",
  "jiff",
  "kameo",
  "libc",
@@ -7870,6 +7873,7 @@ dependencies = [
  "semver",
  "serde",
  "serde_json",
+ "tempfile",
  "tokio",
  "tracing",
  "tracing-subscriber",
@@ -7891,8 +7895,12 @@ dependencies = [
  "http-body-util",
  "hyper",
  "hyper-util",
+ "parking_lot",
+ "rstest",
+ "rustix",
  "serde",
  "serde_json",
+ "tempfile",
  "tokio",
  "tracing",
  "tunnet-common",
@@ -7921,6 +7929,8 @@ dependencies = [
  "tempfile",
  "thiserror 2.0.21",
  "uuid",
+ "windows 0.62.2",
+ "winreg",
 ]
 
 [[package]]
@@ -7961,8 +7971,10 @@ dependencies = [
  "parking_lot",
  "prefix-trie 0.10.1",
  "rand 0.10.3",
+ "rcgen",
  "reqwest",
  "rstest",
+ "rustix",
  "rustls",
  "rustls-pemfile",
  "security-framework",
@@ -7979,6 +7991,8 @@ dependencies = [
  "toml",
  "tower",
  "tracing",
+ "tracing-subscriber",
+ "tunnet-client",
  "tunnet-common",
  "uuid",
  "windows 0.62.2",
@@ -8082,6 +8096,9 @@ version = "0.10.5"
 dependencies = [
  "anyhow",
  "libc",
+ "tempfile",
+ "tokio",
+ "tunnet-client",
  "tunnet-common",
  "windows-service",
  "windows-sys 0.61.2",
@@ -8099,6 +8116,7 @@ dependencies = [
  "serde_json",
  "sha2 0.11.0",
  "sigstore-verify",
+ "tokio",
  "tunnet-common",
 ]
 

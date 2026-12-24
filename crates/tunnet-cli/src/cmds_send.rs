@@ -3,9 +3,7 @@
 use anyhow::Context;
 use clap::{Args, Subcommand};
 use tunnet_client::TunnetClient;
-use tunnet_common::local_api::{
-    SendConfigInfo, SendFileRequest, SendSetConfigRequest, TransferInfo,
-};
+use tunnet_common::local_api::{SendConfigInfo, SendSetConfigRequest, TransferInfo};
 
 use crate::output::Output;
 
@@ -72,8 +70,12 @@ pub struct ConfigArgs {
     /// Consent mode: auto_accept | prompt | deny
     #[arg(long)]
     pub consent: Option<String>,
+    /// Directory for received files. A daemon with administrator rights refuses
+    /// one that other accounts could change
     #[arg(long)]
     pub inbox: Option<String>,
+    /// Keep a second copy of every file received from now on, until this device
+    /// is reset
     #[arg(long)]
     pub pin_blobs: Option<bool>,
     #[arg(long)]
@@ -129,12 +131,9 @@ pub async fn run(args: SendArgs) -> anyhow::Result<()> {
             let target = args.target.context("usage: tunnet send <path> <target>")?;
             let out = Output::new(args.json);
             let client = api_client(&args.state_dir).await?;
-            let body = SendFileRequest {
-                path,
-                target,
-                message: args.message,
-            };
-            let resp = client.transfers_send(&body).await?;
+            let resp = client
+                .transfers_send(path.as_ref(), &target, args.message)
+                .await?;
             print_transfers(&out, &resp.transfers)?;
         }
     }

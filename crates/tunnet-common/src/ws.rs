@@ -208,6 +208,9 @@ pub enum ClientMsg {
         status: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         duration_ms: Option<u64>,
+        /// Set if the node ended it because the source may not have it any more.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reason: Option<String>,
     },
 
     /// Recorder node: a session recording was saved locally (and cast uploaded separately).

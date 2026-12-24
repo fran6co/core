@@ -2,86 +2,119 @@
 
 use std::borrow::Cow;
 use std::collections::HashMap;
-use std::io::{Read, Write};
 use std::net::SocketAddr;
 use std::sync::Arc;
+use std::time::Duration;
 
-use parking_lot::Mutex;
 use russh::server::{Auth, ChannelOpenHandle, Handler, Msg, Session};
 use russh::{Channel, ChannelId, MethodKind, MethodSet, Pty};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc};
+use tokio_util::sync::{CancellationToken, DropGuard};
 use tunnet_common::ws::ClientMsg;
-use tunnet_core::{AclEngine, ConnPool, RoutingTable};
+use tunnet_core::direct::AuthCache;
+use tunnet_core::{AclEngine, ConnPool, RoutingTable, TaskGroup};
 use uuid::Uuid;
 
-use super::authorize::{
-    AuthorizedSession, AuthzFailure, BindingPolicy, CheckState, identify_source,
-};
-use super::exec::{self, LaunchRequest};
+use super::access::Access;
+use super::authorize::{AuthorizedSession, BindingPolicy, CheckState};
+use super::exec::{self, LaunchRequest, SessionProcess};
 use super::listener::SshBinding;
 use super::tee::{
     RecorderTarget, RecordingTee, make_meta, recorder_unavailable, resolve_recorder_target,
 };
-use crate::actors::ssh_registry::{RegisterSession, SessionEnded, SshRegistryActor};
+use crate::actors::ssh_registry::{RegisterSession, SessionEnded, SessionMeta, SshRegistryActor};
 use crate::recorder::RecordingStore;
 
-type PtyInTx = std::sync::mpsc::Sender<Vec<u8>>;
-type PtyResizeTx = std::sync::mpsc::Sender<(u16, u16)>;
-type PtyInMap = HashMap<ChannelId, PtyInTx>;
-type PtyResizeMap = HashMap<ChannelId, PtyResizeTx>;
+/// What a client does to the terminal of its shell.
+enum TerminalInput {
+    Data(Vec<u8>),
+    Size { cols: u16, rows: u16 },
+    End,
+}
+
+/// How many bytes may wait for one shell. Far more than a paste, or a file that
+/// someone pipes into a command, which can arrive faster than a terminal takes
+/// it. russh has no way to make the client of a single channel wait.
+const WAITING_INPUT: usize = 16 << 20;
+/// What a message counts for beside its data.
+const COST_OF_INPUT: usize = 128;
+
+struct OpenShell {
+    /// Each message holds its share of `room` until the terminal has taken it.
+    input: mpsc::UnboundedSender<(TerminalInput, OwnedSemaphorePermit)>,
+    room: Arc<Semaphore>,
+    /// Ends the session when dropped.
+    _end: DropGuard,
+}
 
 #[derive(Clone)]
 pub struct SshServeDeps {
     pub routes: RoutingTable,
     pub acl: AclEngine,
+    /// Who is authenticated, in Direct mode.
+    pub direct_auth: Option<AuthCache>,
     pub sessions: kameo::actor::ActorRef<SshRegistryActor>,
-    pub cp_tx: Option<tokio::sync::mpsc::Sender<ClientMsg>>,
+    pub cp_tx: Option<mpsc::Sender<ClientMsg>>,
     pub pool: ConnPool,
     pub store: Option<Arc<RecordingStore>>,
     pub signed: Option<crate::managed::ControlClient>,
     pub hostname: String,
+    /// How long a client may do nothing before its connection ends.
+    pub idle_limit: Duration,
     #[allow(dead_code)]
     pub network_name: String,
+}
+
+/// Someone who may log in once the control plane has checked them.
+struct PendingReauth {
+    session: AuthorizedSession,
+    period_secs: u64,
+    url: String,
 }
 
 pub struct SshHandler {
     deps: SshServeDeps,
     binding: SshBinding,
+    access: Access,
     peer_addr: SocketAddr,
     local_addr: SocketAddr,
-    authorized: Option<AuthorizedSession>,
-    pending_reauth_url: Option<String>,
-    check_period_secs: u64,
+    pending_reauth: Option<PendingReauth>,
     channels: HashMap<ChannelId, Channel<Msg>>,
-    pty_in: Arc<Mutex<PtyInMap>>,
-    pty_resize: Arc<Mutex<PtyResizeMap>>,
+    /// They end with this handler, which is dropped when its connection ends.
+    shells: HashMap<ChannelId, OpenShell>,
+    /// The same for the SFTP sessions.
+    transfers: HashMap<ChannelId, DropGuard>,
     term: String,
     width: u16,
     height: u16,
     env_vars: Vec<(String, String)>,
+    tasks: TaskGroup,
 }
 
 impl SshHandler {
     pub fn new(
         deps: SshServeDeps,
         binding: SshBinding,
+        access: Access,
         peer_addr: SocketAddr,
         local_addr: SocketAddr,
+        tasks: TaskGroup,
     ) -> Self {
         Self {
             deps,
             binding,
+            access,
             peer_addr,
             local_addr,
-            authorized: None,
-            pending_reauth_url: None,
-            check_period_secs: 3600,
+            pending_reauth: None,
             channels: HashMap::new(),
-            pty_in: Arc::new(Mutex::new(HashMap::new())),
-            pty_resize: Arc::new(Mutex::new(HashMap::new())),
+            shells: HashMap::new(),
+            transfers: HashMap::new(),
             term: "xterm-256color".into(),
             width: 80,
             height: 24,
             env_vars: Vec::new(),
+            tasks,
         }
     }
 
@@ -90,30 +123,6 @@ impl SshHandler {
             return;
         };
         let _ = tx.try_send(msg);
-    }
-
-    fn authorize(&self, user: &str) -> Result<AuthorizedSession, AuthzFailure> {
-        let source = identify_source(self.peer_addr, self.binding.network_id, &self.deps.routes)?;
-        match &self.binding.policy {
-            BindingPolicy::Direct { allowed_users } => super::authorize::authorize_direct(
-                &source,
-                self.binding.network_id,
-                user,
-                allowed_users,
-            ),
-            BindingPolicy::Managed => {
-                let self_id = self.deps.acl.self_id.load();
-                super::authorize::authorize_managed(
-                    &source,
-                    self.binding.network_id,
-                    &self.binding.network_name,
-                    &self_id.endpoint_hex,
-                    &self_id.tags,
-                    user,
-                    &self.deps.acl.bundle.load().ssh_rules,
-                )
-            }
-        }
     }
 
     fn reject_direct() -> Auth {
@@ -144,28 +153,65 @@ impl SshHandler {
             .map(|s| s.to_string())
     }
 
+    /// Never waits, because russh would then notice nothing else of the
+    /// connection. Ends the session once too much is waiting for its shell.
+    fn type_in(
+        &mut self,
+        channel: ChannelId,
+        input: TerminalInput,
+        session: &mut Session,
+    ) -> Result<(), russh::Error> {
+        let Some(shell) = self.shells.get(&channel) else {
+            return Ok(());
+        };
+        let data = match &input {
+            TerminalInput::Data(data) => data.len(),
+            TerminalInput::Size { .. } | TerminalInput::End => 0,
+        };
+        let cost = u32::try_from(data + COST_OF_INPUT).unwrap_or(u32::MAX);
+        if let Ok(room) = shell.room.clone().try_acquire_many_owned(cost) {
+            // Fails if the session has just ended.
+            let _ = shell.input.send((input, room));
+            return Ok(());
+        }
+        self.shells.remove(&channel);
+        tracing::warn!(peer = %self.peer_addr, "ended an SSH session that takes no input");
+        let limit = WAITING_INPUT >> 20;
+        let reason = format!(
+            "tunnet: session ended: the command does not take its input, and over {limit} MiB \
+             are waiting\r\n"
+        );
+        const STDERR: u32 = 1;
+        session.extended_data(channel, STDERR, reason.into_bytes())
+    }
+
     async fn start_shell(
         &mut self,
         channel: ChannelId,
         command: Option<String>,
         session: &mut Session,
     ) -> Result<(), russh::Error> {
-        let Some(authorized) = self.authorized.clone() else {
+        let Some((authorized, permission)) = self.access.current() else {
             let _ = session.channel_failure(channel);
             return Ok(());
         };
-        if command.is_some() && !authorized.capabilities.exec {
+        // A channel is taken out once it has a session.
+        if !self.channels.contains_key(&channel) {
             let _ = session.channel_failure(channel);
             return Ok(());
         }
-        if command.is_none() && !authorized.capabilities.shell {
+        if command.is_some() && !permission.capabilities.exec {
+            let _ = session.channel_failure(channel);
+            return Ok(());
+        }
+        if command.is_none() && !permission.capabilities.shell {
             let _ = session.channel_failure(channel);
             return Ok(());
         }
 
-        let recorded = authorized.recording.record;
-        let enforce_recorder = authorized.recording.enforce_recorder;
-        let recorder_selector = authorized.recording.recorder.clone();
+        let recorded = permission.recording.record;
+        let enforce_recorder = permission.recording.enforce_recorder;
+        let recorder_selector = permission.recording.recorder.clone();
         let session_id = Uuid::new_v4();
         let mut tee: Option<RecordingTee> = None;
         if recorded {
@@ -185,9 +231,9 @@ impl SshHandler {
                     if let Some(store) = self.deps.store.as_ref() {
                         let meta = make_meta(
                             &session_id.to_string(),
-                            &authorized.source_endpoint,
-                            authorized.source_hostname.clone(),
-                            &authorized.dest_user,
+                            &authorized.source.endpoint,
+                            authorized.source.hostname.clone(),
+                            &authorized.account.username,
                             &self.deps.hostname,
                             &self.binding.network_name,
                             self.width,
@@ -212,9 +258,9 @@ impl SshHandler {
                 Some(RecorderTarget::Remote(peer)) => {
                     let meta = make_meta(
                         &session_id.to_string(),
-                        &authorized.source_endpoint,
-                        authorized.source_hostname.clone(),
-                        &authorized.dest_user,
+                        &authorized.source.endpoint,
+                        authorized.source.hostname.clone(),
+                        &authorized.account.username,
                         &self.deps.hostname,
                         &self.binding.network_name,
                         self.width,
@@ -235,7 +281,12 @@ impl SshHandler {
             }
         }
 
-        let launched = match exec::spawn_shell(&LaunchRequest {
+        // The recorder may have kept them waiting.
+        if self.access.current().is_none() {
+            let _ = session.channel_failure(channel);
+            return Ok(());
+        }
+        let process = match exec::spawn_shell(&LaunchRequest {
             account: authorized.account.clone(),
             term: self.term.clone(),
             width: self.width,
@@ -246,10 +297,9 @@ impl SshHandler {
             Ok(p) => p,
             Err(e) => {
                 tracing::warn!(
-                    peer = %authorized.source_endpoint,
-                    source_network = %authorized.source_network,
-                    dest_network = %authorized.dest_network,
-                    mode = ?authorized.mode,
+                    peer = %authorized.source.endpoint,
+                    network = %self.binding.network_id,
+                    mode = ?permission.mode,
                     error = %e,
                     "SSH session execution failed"
                 );
@@ -261,55 +311,36 @@ impl SshHandler {
         let _ = session.channel_success(channel);
         self.emit_cp(ClientMsg::SshSessionStarted {
             session_id: session_id.to_string(),
-            src_endpoint_id: authorized.source_endpoint.clone(),
-            target_user: authorized.dest_user.clone(),
-            src_hostname: authorized.source_hostname.clone(),
+            src_endpoint_id: authorized.source.endpoint.clone(),
+            target_user: authorized.account.username.clone(),
+            src_hostname: authorized.source.hostname.clone(),
             recorded: tee.is_some(),
         });
 
+        let killed = CancellationToken::new();
+        let meta = SessionMeta {
+            id: session_id,
+            peer_hex: authorized.source.endpoint.clone(),
+            target_user: authorized.account.username.clone(),
+        };
+        let kill = killed.clone().drop_guard();
         let _ = self
             .deps
             .sessions
-            .tell(RegisterSession {
-                id: session_id,
-                peer_hex: authorized.source_endpoint.clone(),
-                target_user: authorized.dest_user.clone(),
-                killer: launched.killer,
-            })
+            .tell(RegisterSession { meta, kill })
             .send()
             .await;
 
-        let (pty_out_tx, mut pty_out_rx) = tokio::sync::mpsc::channel::<Vec<u8>>(256);
-        let (pty_in_tx, pty_in_rx) = std::sync::mpsc::channel::<Vec<u8>>();
-        self.pty_in.lock().insert(channel, pty_in_tx);
-        if let Some(resize) = launched.resize {
-            self.pty_resize.lock().insert(channel, resize);
-        }
-
-        let mut reader = launched.reader;
-        std::thread::spawn(move || {
-            let mut buf = [0u8; 16 * 1024];
-            loop {
-                match reader.read(&mut buf) {
-                    Ok(0) => break,
-                    Ok(n) => {
-                        if pty_out_tx.blocking_send(buf[..n].to_vec()).is_err() {
-                            break;
-                        }
-                    }
-                    Err(_) => break,
-                }
-            }
-        });
-        let mut writer = launched.writer;
-        std::thread::spawn(move || {
-            while let Ok(chunk) = pty_in_rx.recv() {
-                if writer.write_all(&chunk).is_err() {
-                    break;
-                }
-                let _ = writer.flush();
-            }
-        });
+        // Nobody reads it, and russh waits for that.
+        self.channels.remove(&channel);
+        let closed = CancellationToken::new();
+        let (input, mut inputs) = mpsc::unbounded_channel();
+        let open = OpenShell {
+            input,
+            room: Arc::new(Semaphore::new(WAITING_INPUT)),
+            _end: closed.clone().drop_guard(),
+        };
+        self.shells.insert(channel, open);
 
         let handle = session.handle();
         let sessions = self.deps.sessions.clone();
@@ -317,40 +348,64 @@ impl SshHandler {
         let store = self.deps.store.clone();
         let signed = self.deps.signed.clone();
         let acl = self.deps.acl.clone();
-        let peer_hex = authorized.source_endpoint.clone();
-        let pty_in = self.pty_in.clone();
-        let pty_resize = self.pty_resize.clone();
+        let access = self.access.clone();
+        let peer_hex = authorized.source.endpoint.clone();
         let started = std::time::Instant::now();
 
-        tokio::spawn(async move {
+        self.tasks.spawn_finishing(async move {
             let mut tee = tee;
-            while let Some(chunk) = pty_out_rx.recv().await {
-                if let Some(t) = tee.as_mut()
-                    && let Err(e) = t.write_output(&chunk)
-                {
-                    tracing::warn!(?e, "recording write failed");
-                    if enforce_recorder {
+            let SessionProcess { terminal, .. } = &process;
+            let print = async {
+                while let Some(chunk) = terminal.read().await {
+                    if let Some(t) = tee.as_mut()
+                        && let Err(e) = t.write_output(&chunk)
+                    {
+                        tracing::warn!(?e, "recording write failed");
+                        if enforce_recorder {
+                            break;
+                        }
+                        tee = None;
+                    }
+                    let chunk = bytes::Bytes::from(chunk);
+                    if handle.data(channel, chunk).await.is_err() {
                         break;
                     }
-                    tee = None;
                 }
-                if handle
-                    .data(channel, bytes::Bytes::from(chunk))
-                    .await
-                    .is_err()
-                {
-                    break;
+            };
+            let take_input = async {
+                while let Some((input, _room)) = inputs.recv().await {
+                    match input {
+                        TerminalInput::Data(data) => terminal.write(data).await,
+                        TerminalInput::Size { cols, rows } => terminal.resize(cols, rows),
+                        TerminalInput::End => terminal.write(exec::END_OF_INPUT.into()).await,
+                    }
                 }
+                std::future::pending().await
+            };
+            let mut was_killed = false;
+            tokio::select! {
+                () = access.withdrawn() => {}
+                () = killed.cancelled() => was_killed = true,
+                () = closed.cancelled() => {}
+                () = print => {}
+                () = take_input => {}
             }
-            let _ = handle.eof(channel).await;
-            let _ = handle.close(channel).await;
-            pty_in.lock().remove(&channel);
-            pty_resize.lock().remove(&channel);
-            let killed = sessions
-                .ask(SessionEnded { id: session_id })
-                .await
-                .unwrap_or(false);
+            // First, because a client that reads nothing holds up the rest.
+            drop((process, inputs));
+            // The other ends can follow from it.
+            let withdrawn = access.withdrawal().map(|reason| reason.log_message());
+            let _ = sessions.tell(SessionEnded { id: session_id }).send().await;
+            // Otherwise the whole connection is closed.
+            if withdrawn.is_none() {
+                let _ = handle.eof(channel).await;
+                let _ = handle.close(channel).await;
+            }
             let duration_ms = started.elapsed().as_millis() as u64;
+            if let (Some(t), Some(reason)) = (tee.as_mut(), &withdrawn)
+                && let Err(e) = t.write_marker(&format!("session ended: {reason}"))
+            {
+                tracing::warn!(?e, "recording write failed");
+            }
             if let Some(t) = tee {
                 match t.finish(store.as_deref(), duration_ms) {
                     Ok(Some((meta, finalized))) => {
@@ -382,12 +437,13 @@ impl SshHandler {
             if let Some(tx) = &cp_tx {
                 let _ = tx.try_send(ClientMsg::SshSessionEnded {
                     session_id: session_id.to_string(),
-                    status: if killed {
+                    status: if was_killed {
                         "killed".into()
                     } else {
                         "ended".into()
                     },
                     duration_ms: Some(duration_ms),
+                    reason: withdrawn,
                 });
             }
             tracing::debug!(%peer_hex, %session_id, "ssh session finished");
@@ -425,7 +481,7 @@ impl Handler for SshHandler {
     type Error = russh::Error;
 
     async fn auth_none(&mut self, user: &str) -> Result<Auth, Self::Error> {
-        match self.authorize(user) {
+        match self.access.ask(user) {
             Err(failure) => {
                 tracing::info!(
                     addr = %self.peer_addr,
@@ -437,26 +493,28 @@ impl Handler for SshHandler {
                 );
                 Ok(Self::reject_direct())
             }
-            Ok(session) => match session.check {
+            Ok(session) => match session.permission.check {
                 CheckState::None => {
-                    self.authorized = Some(session);
+                    self.access.log_in(session);
                     Ok(Auth::Accept)
                 }
                 CheckState::Required { period_secs } => {
-                    self.check_period_secs = period_secs;
                     if self
-                        .verify_check(&session.source_endpoint, period_secs)
+                        .verify_check(&session.source.endpoint, period_secs)
                         .await
                     {
-                        self.authorized = Some(session);
+                        self.access.log_in(session);
                         return Ok(Auth::Accept);
                     }
                     if let Some(url) = self
-                        .mint_reauth_url(&session.source_endpoint, period_secs)
+                        .mint_reauth_url(&session.source.endpoint, period_secs)
                         .await
                     {
-                        self.pending_reauth_url = Some(url);
-                        self.authorized = Some(session);
+                        self.pending_reauth = Some(PendingReauth {
+                            session,
+                            period_secs,
+                            url,
+                        });
                         let mut methods = MethodSet::empty();
                         methods.push(MethodKind::KeyboardInteractive);
                         Ok(Auth::Reject {
@@ -480,12 +538,10 @@ impl Handler for SshHandler {
         if !matches!(self.binding.policy, BindingPolicy::Managed) {
             return Ok(Self::reject_direct());
         }
-        let Some(url) = self.pending_reauth_url.clone() else {
+        let Some(pending) = self.pending_reauth.as_ref() else {
             return Ok(Auth::reject());
         };
-        let Some(session) = self.authorized.as_ref() else {
-            return Ok(Auth::reject());
-        };
+        let url = &pending.url;
         if response.is_none() {
             return Ok(Auth::Partial {
                 name: Cow::Borrowed("Tunnet"),
@@ -496,10 +552,11 @@ impl Handler for SshHandler {
             });
         }
         if self
-            .verify_check(&session.source_endpoint, self.check_period_secs)
+            .verify_check(&pending.session.source.endpoint, pending.period_secs)
             .await
         {
-            self.pending_reauth_url = None;
+            self.access.log_in(pending.session.clone());
+            self.pending_reauth = None;
             Ok(Auth::Accept)
         } else {
             Ok(Auth::Partial {
@@ -518,6 +575,7 @@ impl Handler for SshHandler {
         reply: ChannelOpenHandle,
         _session: &mut Session,
     ) -> Result<(), Self::Error> {
+        self.shells.retain(|_, shell| !shell.input.is_closed());
         self.channels.insert(channel.id(), channel);
         reply.accept().await;
         Ok(())
@@ -549,9 +607,9 @@ impl Handler for SshHandler {
         session: &mut Session,
     ) -> Result<(), Self::Error> {
         if !self
-            .authorized
-            .as_ref()
-            .is_some_and(|s| s.capabilities.env_forward)
+            .access
+            .current()
+            .is_some_and(|(_, permission)| permission.capabilities.env_forward)
         {
             session.channel_success(channel)?;
             return Ok(());
@@ -567,11 +625,11 @@ impl Handler for SshHandler {
         name: &str,
         session: &mut Session,
     ) -> Result<(), Self::Error> {
-        let Some(authorized) = self.authorized.as_ref() else {
+        let Some((authorized, permission)) = self.access.current() else {
             let _ = session.channel_failure(channel);
             return Ok(());
         };
-        if name != "sftp" || !authorized.capabilities.sftp {
+        if name != "sftp" || !permission.capabilities.sftp {
             let _ = session.channel_failure(channel);
             return Ok(());
         }
@@ -580,11 +638,17 @@ impl Handler for SshHandler {
             return Ok(());
         };
         match exec::spawn_sftp(&authorized.account) {
-            Ok(mut child) => {
+            Ok(child) => {
+                let closed = CancellationToken::new();
+                self.transfers.insert(channel, closed.clone().drop_guard());
                 let _ = session.channel_success(channel);
                 let stream = ch.into_stream();
-                tokio::spawn(async move {
+                let access = self.access.clone();
+                let idle_limit = self.deps.idle_limit;
+                self.tasks.spawn_finishing(async move {
                     use tokio::io::{AsyncReadExt, AsyncWriteExt};
+                    // All of it, not only its pipes: whoever drops it kills it.
+                    let mut child = child;
                     let mut stdin = match child.stdin.take() {
                         Some(s) => s,
                         None => return,
@@ -594,7 +658,9 @@ impl Handler for SshHandler {
                         None => return,
                     };
                     let (mut reader, mut writer) = tokio::io::split(stream);
-                    let upload = async {
+                    // Its input ends with that of the client, and it then ends
+                    // by itself.
+                    let upload = async move {
                         let mut buf = [0u8; 8192];
                         loop {
                             let n = reader.read(&mut buf).await?;
@@ -605,6 +671,8 @@ impl Handler for SshHandler {
                         }
                         Ok::<_, std::io::Error>(())
                     };
+                    // While a client takes no answers, the library may notice
+                    // nothing else, such as that the client has left.
                     let download = async {
                         let mut buf = [0u8; 8192];
                         loop {
@@ -612,12 +680,21 @@ impl Handler for SshHandler {
                             if n == 0 {
                                 break;
                             }
-                            writer.write_all(&buf[..n]).await?;
+                            let answer = writer.write_all(&buf[..n]);
+                            tokio::time::timeout(idle_limit, answer).await??;
                         }
                         Ok::<_, std::io::Error>(())
                     };
-                    let _ = tokio::try_join!(upload, download);
-                    let _ = child.kill().await;
+                    let upload = async {
+                        let _ = upload.await;
+                        std::future::pending().await
+                    };
+                    tokio::select! {
+                        () = access.withdrawn() => {}
+                        () = closed.cancelled() => {}
+                        _ = download => {}
+                        () = upload => {}
+                    }
                 });
             }
             Err(e) => {
@@ -657,9 +734,11 @@ impl Handler for SshHandler {
     ) -> Result<(), Self::Error> {
         self.width = col_width.max(1) as u16;
         self.height = row_height.max(1) as u16;
-        if let Some(tx) = self.pty_resize.lock().get(&channel) {
-            let _ = tx.send((self.width, self.height));
-        }
+        let size = TerminalInput::Size {
+            cols: self.width,
+            rows: self.height,
+        };
+        self.type_in(channel, size, session)?;
         session.channel_success(channel)?;
         Ok(())
     }
@@ -668,12 +747,13 @@ impl Handler for SshHandler {
         &mut self,
         channel: ChannelId,
         data: &[u8],
-        _session: &mut Session,
+        session: &mut Session,
     ) -> Result<(), Self::Error> {
-        if let Some(tx) = self.pty_in.lock().get(&channel) {
-            let _ = tx.send(data.to_vec());
+        // SFTP gets its data elsewhere.
+        if !self.shells.contains_key(&channel) {
+            return Ok(());
         }
-        Ok(())
+        self.type_in(channel, TerminalInput::Data(data.to_vec()), session)
     }
 
     async fn channel_eof(
@@ -681,9 +761,25 @@ impl Handler for SshHandler {
         channel: ChannelId,
         session: &mut Session,
     ) -> Result<(), Self::Error> {
-        self.pty_in.lock().remove(&channel);
-        self.pty_resize.lock().remove(&channel);
-        session.close(channel)?;
+        // A shell or an SFTP process may still have something to do, and ends
+        // the session itself.
+        if self.shells.contains_key(&channel) {
+            self.type_in(channel, TerminalInput::End, session)
+        } else if self.transfers.contains_key(&channel) {
+            Ok(())
+        } else {
+            session.close(channel)
+        }
+    }
+
+    async fn channel_close(
+        &mut self,
+        channel: ChannelId,
+        _session: &mut Session,
+    ) -> Result<(), Self::Error> {
+        self.channels.remove(&channel);
+        self.shells.remove(&channel);
+        self.transfers.remove(&channel);
         Ok(())
     }
 }

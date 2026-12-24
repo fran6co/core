@@ -11,6 +11,9 @@
 //! or salt. Every byte before the nonce is AES-GCM associated data, so the
 //! header cannot be altered without failing decryption.
 //!
+//! A DEK in the Keychain is outside of the file, so every save stores its own
+//! and the header names it. The one before stays until the new file is durable.
+//!
 //! Tiers (best available wins unless plaintext forced):
 //! 1. `tpm` - Windows DPAPI (TPM-backed when present) or Linux TPM 2.0 via `/dev/tpmrm0`
 //! 2. `keystore` - Android Keystore AES-256-GCM wrapping key (non-exportable)
@@ -25,10 +28,20 @@ mod linux_tpm;
 mod persist;
 mod platform;
 mod sealer;
+mod v0_10_5;
+#[cfg(test)]
+mod v0_10_5_tests;
 
-pub use persist::{load_agent, persist_agent};
+pub use persist::{SavedAgent, change_agent, load_agent, persist_agent, persist_new_agent};
+#[cfg(feature = "direct")]
+pub(crate) use persist::{persist_joined_again, write_agent};
 pub use sealer::{
     PlatformSealer, SealError, SealErrorKind, clear_platform_sealer, set_platform_sealer,
+};
+pub(crate) use v0_10_5::keep_for_going_back;
+pub use v0_10_5::{
+    copy_secrets_of_v0_10_5, has_state_of_v0_10_5, is_key_withheld, is_taken_over,
+    restore_state_of_v0_10_5, save_while_key_is_given, take_secrets_of_v0_10_5,
 };
 
 use aes_gcm::aead::{Aead, Generate, KeyInit, Payload};
@@ -42,7 +55,7 @@ use std::collections::BTreeMap;
 use uuid::Uuid;
 
 use crate::identity::AgentIdentity;
-use crate::state::{CliAuthTokens, StatePaths};
+use crate::state::{CliAuthTokens, SAVED_STATE, SavedStateLock, StatePaths};
 
 const PAYLOAD_VERSION: u32 = 2;
 
@@ -192,8 +205,8 @@ enum SealHeader {
     },
     /// The DEK lives in the Keychain.
     Keychain {
-        /// Per-state-directory account name. Absent in envelopes written before
-        /// per-directory accounts were introduced (which used `"state-dek"`).
+        /// The account name of the key, which belongs to this file alone.
+        /// Absent in envelopes that used the shared `"state-dek"`.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         account: Option<String>,
     },
@@ -301,26 +314,48 @@ fn read_existing_header(paths: &StatePaths) -> Option<SealHeader> {
     parse_envelope(&blob).ok().map(|env| env.header)
 }
 
-fn delete_keychain_if_owned(header: &SealHeader) {
-    if let SealHeader::Keychain { account } = header {
-        let acct = account
-            .as_deref()
-            .unwrap_or(platform::LEGACY_KEYCHAIN_ACCOUNT);
-        let _ = platform::delete_dek_keychain(acct);
+/// Deletes the Keychain key that `header` names, unless `state.enc` needs it:
+/// a write can also fail after it has replaced the file. Leaves alone the key
+/// of another state directory, which this one may be a copy of, and the one
+/// that all of them shared.
+///
+/// `own_account` is the [`platform::keychain_account`] of this directory, from
+/// before anything changed: it is another one once the directory is gone.
+fn delete_unused_key(paths: &StatePaths, own_account: &str, header: &SealHeader) {
+    let SealHeader::Keychain {
+        account: Some(unused),
+    } = header
+    else {
+        return;
+    };
+    if !unused.starts_with(own_account) {
+        return;
+    }
+    let needed = match read_existing_header(paths) {
+        Some(SealHeader::Keychain { account }) => account.is_none_or(|account| account == *unused),
+        Some(_) => false,
+        None => !matches!(paths.secrets_file().try_exists(), Ok(false)),
+    };
+    if !needed {
+        let _ = platform::delete_dek_keychain(unused);
     }
 }
 
 /// Save secrets, preserving the existing seal tier unless plaintext is
 /// explicitly requested.
-pub fn save_secrets(
+fn save_secrets(
+    _lock: &SavedStateLock,
     paths: &StatePaths,
     secrets: &AgentSecrets,
     policy: SealPolicy,
 ) -> anyhow::Result<SealTier> {
     paths.ensure()?;
+    v0_10_5::keep_for_going_back(paths)?;
     let tier = if !policy.allow_encrypt {
         SealTier::Plaintext
     } else if let Some(existing) = read_existing_header(paths).map(|h| h.tier()) {
+        existing
+    } else if let Some(existing) = v0_10_5::tier_to_keep(paths) {
         existing
     } else {
         policy.pick_tier()
@@ -358,6 +393,7 @@ fn seal_secrets(
     secrets: &AgentSecrets,
     tier: SealTier,
 ) -> anyhow::Result<SealTier> {
+    let own_account = platform::keychain_account(paths.root());
     let previous = read_existing_header(paths);
     let identity_seed_hex = Zeroizing::new(hex::encode(secrets.identity_seed));
     let payload = SensitivePayloadRef {
@@ -371,7 +407,7 @@ fn seal_secrets(
         Zeroizing::new(serde_json::to_vec(&payload).context("serialize sensitive payload")?);
 
     let dek: Zeroizing<[u8; 32]> = Zeroizing::new(rand::random());
-    let header = seal_header(paths, tier, dek.as_slice())?;
+    let header = seal_header(&own_account, tier, dek.as_slice())?;
     let mut blob = envelope_prefix(&header)?;
     let cipher =
         Aes256Gcm::new_from_slice(dek.as_slice()).map_err(|_| anyhow::anyhow!("invalid DEK"))?;
@@ -389,24 +425,51 @@ fn seal_secrets(
     blob.extend_from_slice(&nonce);
     blob.extend_from_slice(&ciphertext);
 
-    tunnet_common::persistence::atomic_write_private(paths.secrets_file(), &blob)
-        .with_context(|| format!("write {}", paths.secrets_file().display()))?;
-
-    if tier != SealTier::Keychain
-        && let Some(prev) = previous.as_ref()
-    {
-        delete_keychain_if_owned(prev);
+    step()?;
+    if let Err(error) = tunnet_common::persistence::atomic_write(paths.secrets_file(), &blob) {
+        delete_unused_key(paths, &own_account, &header);
+        return Err(error).with_context(|| format!("write {}", paths.secrets_file().display()));
+    }
+    // Until then a power cut may bring the previous file back.
+    if tunnet_common::persistence::sync_directory(paths.root()).is_ok() {
+        if let Some(previous) = &previous {
+            delete_unused_key(paths, &own_account, previous);
+        }
+        if let Err(error) = v0_10_5::clean_up(paths) {
+            // What was saved opens, and the next save tries again.
+            tracing::warn!("{error:#}");
+        }
     }
 
     tracing::info!(tier = %tier.as_str(), "agent secrets sealed");
     Ok(tier)
 }
 
+/// Comes before every change to the files that lasts, so that tests can stop
+/// there.
+pub(crate) fn step() -> anyhow::Result<()> {
+    #[cfg(test)]
+    v0_10_5_tests::STEPS_LEFT.with(|left| match left.get() {
+        Some(0) => Err(anyhow::anyhow!("stopped by the test")),
+        steps => {
+            left.set(steps.map(|steps| steps - 1));
+            Ok(())
+        }
+    })?;
+    Ok(())
+}
+
 /// Load and decrypt secrets from `state.enc`.
 pub fn load_secrets(paths: &StatePaths) -> anyhow::Result<(AgentSecrets, SealTier)> {
     let blob = std::fs::read(paths.secrets_file())
         .with_context(|| format!("read {}", paths.secrets_file().display()))?;
-    let envelope = parse_envelope(&blob)?;
+    if v0_10_5::wrote(&blob) {
+        return v0_10_5::open(paths, &blob, |envelope| open(paths, envelope));
+    }
+    open(paths, parse_envelope(&blob)?)
+}
+
+fn open(paths: &StatePaths, envelope: Envelope<'_>) -> anyhow::Result<(AgentSecrets, SealTier)> {
     let tier = envelope.header.tier();
     refuse_mobile_derived(tier)?;
     let dek = resolve_dek(paths, &envelope.header)?;
@@ -447,7 +510,7 @@ pub fn load_secrets(paths: &StatePaths) -> anyhow::Result<(AgentSecrets, SealTie
     Ok((secrets, tier))
 }
 
-fn seal_header(paths: &StatePaths, tier: SealTier, dek: &[u8]) -> anyhow::Result<SealHeader> {
+fn seal_header(own_account: &str, tier: SealTier, dek: &[u8]) -> anyhow::Result<SealHeader> {
     Ok(match tier {
         SealTier::Plaintext => SealHeader::Plaintext {
             dek_hex: hex::encode(dek),
@@ -466,7 +529,7 @@ fn seal_header(paths: &StatePaths, tier: SealTier, dek: &[u8]) -> anyhow::Result
             ),
         },
         SealTier::Keychain => {
-            let account = platform::keychain_account(paths.root());
+            let account = platform::new_keychain_account(own_account);
             platform::store_dek_keychain(&account, dek)?;
             SealHeader::Keychain {
                 account: Some(account),
@@ -495,6 +558,12 @@ fn mobile_refuses_derived_tier(tier: SealTier) -> Result<(), SealError> {
     Ok(())
 }
 
+/// The machine did not say its id, or did not give a key that it holds. Nothing is
+/// wrong with the files.
+#[derive(Debug, thiserror::Error)]
+#[error("the key of state.enc cannot be read")]
+struct KeyNotRead;
+
 fn resolve_dek(paths: &StatePaths, header: &SealHeader) -> anyhow::Result<Zeroizing<[u8; 32]>> {
     match header {
         SealHeader::Plaintext { dek_hex } => decode_dek32(dek_hex),
@@ -504,7 +573,8 @@ fn resolve_dek(paths: &StatePaths, header: &SealHeader) -> anyhow::Result<Zeroiz
         } => {
             let salt = hex::decode(salt_hex).context("salt hex")?;
             let wrapped = hex::decode(wrapped_dek_hex).context("wrapped dek hex")?;
-            let wrap_key = Zeroizing::new(derived::derive_wrap_key(&salt)?);
+            let wrap_key = derived::derive_wrap_key(&salt).context(KeyNotRead)?;
+            let wrap_key = Zeroizing::new(wrap_key);
             unwrap_dek(&wrap_key, &wrapped)
         }
         SealHeader::Keystore { wrapped_dek_hex } => {
@@ -514,17 +584,22 @@ fn resolve_dek(paths: &StatePaths, header: &SealHeader) -> anyhow::Result<Zeroiz
             dek_from_slice(&plain)
         }
         SealHeader::Keychain { account } => match account.as_deref() {
-            Some(acct) => Ok(Zeroizing::new(platform::load_dek_keychain(acct)?)),
+            Some(acct) => {
+                let dek = platform::load_dek_keychain(acct).context(KeyNotRead)?;
+                Ok(Zeroizing::new(dek))
+            }
             None => {
                 let scoped = platform::keychain_account(paths.root());
                 let dek = platform::load_dek_keychain(&scoped)
-                    .or_else(|_| platform::load_dek_keychain(platform::LEGACY_KEYCHAIN_ACCOUNT))?;
+                    .or_else(|_| platform::load_dek_keychain(platform::LEGACY_KEYCHAIN_ACCOUNT))
+                    .context(KeyNotRead)?;
                 Ok(Zeroizing::new(dek))
             }
         },
         SealHeader::Tpm { wrapped_dek_hex } => {
             let wrapped = hex::decode(wrapped_dek_hex).context("wrapped dek hex")?;
-            Ok(Zeroizing::new(platform::unwrap_dek_tpm(&wrapped)?))
+            let dek = platform::unwrap_dek_tpm(&wrapped).context(KeyNotRead)?;
+            Ok(Zeroizing::new(dek))
         }
     }
 }
@@ -580,20 +655,31 @@ fn nonce_from_bytes(bytes: &[u8]) -> anyhow::Result<Nonce<aes_gcm::aead::consts:
     Ok(Nonce::from(arr))
 }
 
-/// Delete the sealed secrets file and any platform-held DEK it owns.
+/// Delete the sealed secrets file, and its key if that is in the Keychain and
+/// belongs to this directory. Call it before wiping the directory.
 pub fn clear_secrets(paths: &StatePaths) -> anyhow::Result<()> {
+    let _saved_state = SAVED_STATE.lock();
+    let own_account = platform::keychain_account(paths.root());
     let previous = read_existing_header(paths);
     let path = paths.secrets_file();
     if path.exists() {
         std::fs::remove_file(&path).with_context(|| format!("remove {}", path.display()))?;
     }
-    if let Some(header) = previous.as_ref() {
-        delete_keychain_if_owned(header);
+    if let Some(previous) = &previous {
+        delete_unused_key(paths, &own_account, previous);
     }
-    Ok(())
+    v0_10_5::clean_up(paths)
 }
 
 pub fn load_or_create_secrets(
+    paths: &StatePaths,
+    policy: SealPolicy,
+) -> anyhow::Result<(AgentSecrets, SealTier)> {
+    load_or_create_locked(&SAVED_STATE.lock(), paths, policy)
+}
+
+fn load_or_create_locked(
+    lock: &SavedStateLock,
     paths: &StatePaths,
     policy: SealPolicy,
 ) -> anyhow::Result<(AgentSecrets, SealTier)> {
@@ -602,21 +688,27 @@ pub fn load_or_create_secrets(
     }
     let identity = AgentIdentity::generate();
     let secrets = AgentSecrets::from_identity(&identity);
-    let tier = save_secrets(paths, &secrets, policy)?;
+    let tier = save_secrets(lock, paths, &secrets, policy)?;
     Ok((secrets, tier))
+}
+
+/// Changes the secrets as they are at this moment, and creates them if there
+/// are none.
+fn change_secrets(
+    paths: &StatePaths,
+    change: impl FnOnce(&mut AgentSecrets),
+) -> anyhow::Result<()> {
+    let lock = SAVED_STATE.lock();
+    let policy = SealPolicy::from_env_and_flag(false);
+    let (mut secrets, _) = load_or_create_locked(&lock, paths, policy)?;
+    change(&mut secrets);
+    save_secrets(&lock, paths, &secrets, policy)?;
+    Ok(())
 }
 
 /// Store management OAuth tokens in `state.enc`.
 pub fn store_auth(paths: &StatePaths, auth: CliAuthTokens) -> anyhow::Result<()> {
-    let policy = SealPolicy::from_env_and_flag(false);
-    let (mut secrets, _) = if secrets_exist(paths) {
-        load_secrets(paths)?
-    } else {
-        load_or_create_secrets(paths, policy)?
-    };
-    secrets.auth = Some(auth);
-    save_secrets(paths, &secrets, policy)?;
-    Ok(())
+    change_secrets(paths, |secrets| secrets.auth = Some(auth))
 }
 
 pub fn load_auth(paths: &StatePaths) -> anyhow::Result<Option<CliAuthTokens>> {
@@ -631,11 +723,7 @@ pub fn clear_auth(paths: &StatePaths) -> anyhow::Result<()> {
     if !secrets_exist(paths) {
         return Ok(());
     }
-    let policy = SealPolicy::from_env_and_flag(false);
-    let (mut secrets, _) = load_secrets(paths)?;
-    secrets.auth = None;
-    save_secrets(paths, &secrets, policy)?;
-    Ok(())
+    change_secrets(paths, |secrets| secrets.auth = None)
 }
 
 pub fn load_relay_auth(paths: &StatePaths) -> anyhow::Result<BTreeMap<String, String>> {
@@ -648,36 +736,27 @@ pub fn load_relay_auth(paths: &StatePaths) -> anyhow::Result<BTreeMap<String, St
 
 /// Persist a Direct custom-relay auth token in `state.enc`, keyed by URL.
 pub fn store_relay_auth(paths: &StatePaths, url: &str, token: &str) -> anyhow::Result<()> {
-    let policy = SealPolicy::from_env_and_flag(false);
-    let (mut secrets, _) = if secrets_exist(paths) {
-        load_secrets(paths)?
-    } else {
-        load_or_create_secrets(paths, policy)?
-    };
-    if token.is_empty() {
-        secrets.relay_auth.remove(url);
-    } else {
-        secrets
-            .relay_auth
-            .insert(url.to_string(), token.to_string());
-    }
-    save_secrets(paths, &secrets, policy)?;
-    Ok(())
+    change_secrets(paths, |secrets| {
+        if token.is_empty() {
+            secrets.relay_auth.remove(url);
+        } else {
+            secrets
+                .relay_auth
+                .insert(url.to_string(), token.to_string());
+        }
+    })
 }
 
 pub fn clear_relay_auth(paths: &StatePaths) -> anyhow::Result<()> {
     if !secrets_exist(paths) {
         return Ok(());
     }
-    let policy = SealPolicy::from_env_and_flag(false);
-    let (mut secrets, _) = load_secrets(paths)?;
-    secrets.relay_auth.clear();
-    save_secrets(paths, &secrets, policy)?;
-    Ok(())
+    change_secrets(paths, |secrets| secrets.relay_auth.clear())
 }
 
 #[cfg(test)]
 mod tests {
+    use super::platform::stand_in_keychain;
     use super::*;
     use tempfile::TempDir;
 
@@ -789,7 +868,7 @@ mod tests {
             allow_encrypt: false,
         };
         assert_eq!(
-            save_secrets(&paths, &secrets, policy).unwrap(),
+            save_secrets(&SAVED_STATE.lock(), &paths, &secrets, policy).unwrap(),
             SealTier::Plaintext
         );
         assert_single_sealed_file(&paths);
@@ -968,7 +1047,7 @@ mod tests {
         assert_eq!(*unwrapped, dek);
     }
 
-    static SEALER_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    pub(super) static SEALER_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
     struct MemorySealer {
         key: [u8; 32],
@@ -1159,7 +1238,7 @@ mod tests {
             allow_encrypt: false,
         };
         assert_eq!(
-            save_secrets(&paths, &secrets, plaintext).unwrap(),
+            save_secrets(&SAVED_STATE.lock(), &paths, &secrets, plaintext).unwrap(),
             SealTier::Plaintext
         );
 
@@ -1168,7 +1247,7 @@ mod tests {
             allow_encrypt: true,
         };
         assert_eq!(
-            save_secrets(&paths, &secrets, default).unwrap(),
+            save_secrets(&SAVED_STATE.lock(), &paths, &secrets, default).unwrap(),
             SealTier::Plaintext
         );
         let (_, tier) = load_secrets(&paths).unwrap();
@@ -1203,7 +1282,7 @@ mod tests {
             allow_encrypt: true,
         };
         assert_eq!(
-            save_secrets(&paths, &secrets, default).unwrap(),
+            save_secrets(&SAVED_STATE.lock(), &paths, &secrets, default).unwrap(),
             SealTier::Derived
         );
         assert_eq!(load_secrets(&paths).unwrap().1, SealTier::Derived);
@@ -1218,7 +1297,7 @@ mod tests {
                 SealTier::Keystore
             );
             assert_eq!(
-                save_secrets(&paths2, &secrets, default).unwrap(),
+                save_secrets(&SAVED_STATE.lock(), &paths2, &secrets, default).unwrap(),
                 SealTier::Keystore
             );
             assert_eq!(load_secrets(&paths2).unwrap().1, SealTier::Keystore);
@@ -1239,7 +1318,7 @@ mod tests {
             allow_encrypt: false,
         };
         assert_eq!(
-            save_secrets(&paths, &secrets, plaintext).unwrap(),
+            save_secrets(&SAVED_STATE.lock(), &paths, &secrets, plaintext).unwrap(),
             SealTier::Plaintext
         );
         assert_eq!(load_secrets(&paths).unwrap().1, SealTier::Plaintext);
@@ -1261,5 +1340,284 @@ mod tests {
             }
             _ => panic!("expected keychain header"),
         }
+    }
+
+    /// State that is sealed with a key in the Keychain, in a directory that
+    /// can be moved away.
+    fn sealed_with_keychain() -> (TempDir, StatePaths, AgentSecrets) {
+        let dir = TempDir::new().unwrap();
+        let paths = StatePaths::from_dir(dir.path().join("state"));
+        paths.ensure().unwrap();
+        let secrets = full_secrets();
+        seal_secrets(&paths, &secrets, SealTier::Keychain).unwrap();
+        (dir, paths, secrets)
+    }
+
+    fn keys_in_keychain(paths: &StatePaths) -> usize {
+        let prefix = platform::keychain_account(paths.root());
+        stand_in_keychain::accounts(&prefix).len()
+    }
+
+    #[test]
+    fn what_was_saved_still_opens_when_a_later_save_fails() {
+        let (dir, paths, secrets) = sealed_with_keychain();
+        let (state, aside) = (paths.root().to_path_buf(), dir.path().join("aside"));
+        let (from, to) = (state.clone(), aside.clone());
+        stand_in_keychain::once_stored(move || std::fs::rename(from, to).unwrap());
+
+        seal_secrets(&paths, &sample_secrets(), SealTier::Keychain).unwrap_err();
+
+        std::fs::rename(aside, state).unwrap();
+        let (loaded, _) = load_secrets(&paths).unwrap();
+        assert_same_secrets(&loaded, &secrets);
+        assert_eq!(keys_in_keychain(&paths), 1);
+    }
+
+    /// As on macOS, where the temporary directory is behind a link.
+    #[cfg(unix)]
+    #[test]
+    fn a_save_that_fails_behind_a_link_leaves_no_key() {
+        let (dir, state, secrets) = sealed_with_keychain();
+        let link = dir.path().join("link");
+        std::os::unix::fs::symlink(state.root(), &link).unwrap();
+        let paths = StatePaths::from_dir(link);
+        let (state, aside) = (state.root().to_path_buf(), dir.path().join("aside"));
+        let (from, to) = (state.clone(), aside.clone());
+        stand_in_keychain::once_stored(move || std::fs::rename(from, to).unwrap());
+
+        seal_secrets(&paths, &sample_secrets(), SealTier::Keychain).unwrap_err();
+
+        std::fs::rename(aside, state).unwrap();
+        assert_same_secrets(&load_secrets(&paths).unwrap().0, &secrets);
+        assert_eq!(keys_in_keychain(&paths), 1);
+    }
+
+    #[test]
+    fn what_was_saved_still_opens_when_a_later_save_is_cut_short() {
+        let (_dir, paths, secrets) = sealed_with_keychain();
+        stand_in_keychain::once_stored(|| panic!("the process ends here"));
+
+        let cut_short = std::panic::AssertUnwindSafe(|| {
+            seal_secrets(&paths, &sample_secrets(), SealTier::Keychain)
+        });
+        assert!(std::panic::catch_unwind(cut_short).is_err());
+
+        let (loaded, _) = load_secrets(&paths).unwrap();
+        assert_same_secrets(&loaded, &secrets);
+    }
+
+    /// Two processes do not share a lock.
+    #[test]
+    fn two_overlapping_saves_leave_one_that_opens() {
+        let (_dir, paths, secrets) = sealed_with_keychain();
+        let other = paths.clone();
+        stand_in_keychain::once_stored(move || {
+            seal_secrets(&other, &sample_secrets(), SealTier::Keychain).unwrap();
+        });
+
+        seal_secrets(&paths, &secrets, SealTier::Keychain).unwrap();
+
+        let (loaded, _) = load_secrets(&paths).unwrap();
+        assert_same_secrets(&loaded, &secrets);
+    }
+
+    /// Seals with the one key that a state directory used to have, or with the
+    /// one that all of them shared if `account` is `None`.
+    fn seal_with_shared_key(paths: &StatePaths, secrets: &AgentSecrets, account: Option<String>) {
+        let dek: [u8; 32] = rand::random();
+        let stored_as = account.as_deref();
+        let stored_as = stored_as.unwrap_or(platform::LEGACY_KEYCHAIN_ACCOUNT);
+        platform::store_dek_keychain(stored_as, &dek).unwrap();
+        let mut blob = envelope_prefix(&SealHeader::Keychain { account }).unwrap();
+        let payload = serde_json::to_vec(&SensitivePayloadRef {
+            version: PAYLOAD_VERSION,
+            identity_seed_hex: &hex::encode(secrets.identity_seed),
+            networks: &secrets.networks,
+            auth: secrets.auth.as_ref(),
+            relay_auth: &secrets.relay_auth,
+        })
+        .unwrap();
+        let payload = Payload {
+            msg: &payload,
+            aad: &blob,
+        };
+        let nonce = Nonce::generate();
+        let cipher = Aes256Gcm::new_from_slice(&dek).unwrap();
+        let ciphertext = cipher.encrypt(&nonce, payload).unwrap();
+        blob.extend_from_slice(&nonce);
+        blob.extend_from_slice(&ciphertext);
+        std::fs::write(paths.secrets_file(), blob).unwrap();
+    }
+
+    #[test]
+    fn state_sealed_with_a_shared_key_opens_and_is_saved_again() {
+        for names_account in [true, false] {
+            let (_tmp, paths) = test_paths();
+            paths.ensure().unwrap();
+            let secrets = full_secrets();
+            let account = names_account.then(|| platform::keychain_account(paths.root()));
+            seal_with_shared_key(&paths, &secrets, account);
+
+            for _ in 0..2 {
+                let (loaded, tier) = load_secrets(&paths).unwrap();
+                assert_eq!(tier, SealTier::Keychain);
+                assert_same_secrets(&loaded, &secrets);
+                seal_secrets(&paths, &loaded, tier).unwrap();
+            }
+            assert_eq!(keys_in_keychain(&paths), 1);
+        }
+        // Another state directory may still need it.
+        platform::load_dek_keychain(platform::LEGACY_KEYCHAIN_ACCOUNT).unwrap();
+    }
+
+    #[test]
+    fn a_key_that_nothing_needs_any_more_leaves_the_keychain() {
+        let (_dir, paths, secrets) = sealed_with_keychain();
+        seal_secrets(&paths, &secrets, SealTier::Plaintext).unwrap();
+        assert_eq!(keys_in_keychain(&paths), 0);
+
+        seal_secrets(&paths, &secrets, SealTier::Keychain).unwrap();
+        clear_secrets(&paths).unwrap();
+        assert_eq!(keys_in_keychain(&paths), 0);
+    }
+
+    type Writer = Box<dyn FnOnce(&StatePaths) + Send>;
+
+    /// Has another writer save while the first one does, unless that one keeps
+    /// others out.
+    struct Interrupted {
+        sealer: MemorySealer,
+        paths: StatePaths,
+        other: parking_lot::Mutex<Option<Writer>>,
+    }
+
+    impl Interrupted {
+        fn run_other(&self) {
+            let other = self.other.lock().take();
+            if let Some(other) = other {
+                other(&self.paths);
+            }
+        }
+    }
+
+    impl PlatformSealer for Interrupted {
+        fn wrap(&self, plaintext: &[u8]) -> Result<Vec<u8>, SealError> {
+            if !SAVED_STATE.is_locked() {
+                self.run_other();
+            }
+            self.sealer.wrap(plaintext)
+        }
+
+        fn unwrap(&self, wrapped: &[u8]) -> Result<Vec<u8>, SealError> {
+            self.sealer.unwrap(wrapped)
+        }
+    }
+
+    /// What is saved once both are done, in whichever order they had to go.
+    fn save_during(
+        writer: impl FnOnce(&StatePaths),
+        other: impl FnOnce(&StatePaths) + Send + 'static,
+    ) -> AgentSecrets {
+        let (_tmp, paths) = test_paths();
+        paths.ensure().unwrap();
+        let interrupted = std::sync::Arc::new(Interrupted {
+            sealer: MemorySealer { key: [6u8; 32] },
+            paths: paths.clone(),
+            other: parking_lot::Mutex::new(None),
+        });
+        with_sealer(interrupted.clone(), || {
+            seal_secrets(&paths, &full_secrets(), SealTier::Keystore).unwrap();
+            *interrupted.other.lock() = Some(Box::new(other));
+            writer(&paths);
+            interrupted.run_other();
+            load_secrets(&paths).unwrap().0
+        })
+    }
+
+    fn login(access_token: &str) -> CliAuthTokens {
+        let mut tokens = full_secrets().auth.take().unwrap();
+        tokens.access_token = access_token.into();
+        tokens
+    }
+
+    #[test]
+    fn a_login_and_a_relay_token_do_not_undo_each_other() {
+        const OTHER: &str = "https://other.example.com";
+        let store_token = |paths: &StatePaths| store_relay_auth(paths, OTHER, "other").unwrap();
+
+        let logged_in = save_during(
+            |paths| store_auth(paths, login("new")).unwrap(),
+            store_token,
+        );
+        let access_token = &logged_in.auth.as_ref().unwrap().access_token;
+        assert_eq!(access_token, "new");
+        assert_eq!(logged_in.relay_auth.len(), 2);
+
+        let logged_out = save_during(|paths| clear_auth(paths).unwrap(), store_token);
+        assert!(logged_out.auth.is_none());
+        assert_eq!(logged_out.relay_auth.len(), 2);
+
+        let third = "https://third.example.com";
+        let both = save_during(
+            |paths| store_relay_auth(paths, third, "third").unwrap(),
+            store_token,
+        );
+        assert_eq!(both.relay_auth.len(), 3);
+
+        let cleared = save_during(
+            |paths| clear_relay_auth(paths).unwrap(),
+            |paths| store_auth(paths, login("new")).unwrap(),
+        );
+        assert!(cleared.relay_auth.is_empty());
+        assert_eq!(cleared.auth.as_ref().unwrap().access_token, "new");
+
+        let new_network = |paths: &StatePaths| {
+            let identity = AgentIdentity::generate();
+            let networks = Vec::new();
+            let state = crate::state::PersistedState::Direct { networks };
+            let policy = SealPolicy::from_env_and_flag(false);
+            persist_agent(paths, &identity, state, policy).unwrap();
+        };
+        assert_eq!(save_during(new_network, store_token).relay_auth.len(), 2);
+    }
+
+    /// Another state directory with the same `state.enc`, as a backup has it.
+    fn copy_of(paths: &StatePaths) -> (TempDir, StatePaths) {
+        let (dir, copy) = test_paths();
+        std::fs::copy(paths.secrets_file(), copy.secrets_file()).unwrap();
+        (dir, copy)
+    }
+
+    #[test]
+    fn a_save_in_a_copied_state_directory_leaves_the_original_readable() {
+        let (_dir, original, secrets) = sealed_with_keychain();
+        let (_tmp, copy) = copy_of(&original);
+
+        for _ in 0..2 {
+            let (loaded, tier) = load_secrets(&copy).unwrap();
+            assert_same_secrets(&loaded, &secrets);
+            seal_secrets(&copy, &loaded, tier).unwrap();
+        }
+
+        let (loaded, _) = load_secrets(&original).unwrap();
+        assert_same_secrets(&loaded, &secrets);
+        assert_eq!(keys_in_keychain(&original), 1);
+        assert_eq!(keys_in_keychain(&copy), 1);
+    }
+
+    #[test]
+    fn a_reset_deletes_only_the_key_of_its_own_directory() {
+        let (_dir, original, _) = sealed_with_keychain();
+        let (_tmp, copy) = copy_of(&original);
+        clear_secrets(&copy).unwrap();
+        load_secrets(&original).unwrap();
+
+        clear_secrets(&original).unwrap();
+        assert_eq!(keys_in_keychain(&original), 0);
+
+        let (_tmp, paths) = test_paths();
+        seal_with_shared_key(&paths, &full_secrets(), None);
+        clear_secrets(&paths).unwrap();
+        platform::load_dek_keychain(platform::LEGACY_KEYCHAIN_ACCOUNT).unwrap();
     }
 }

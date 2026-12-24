@@ -25,11 +25,12 @@ use tunnet_common::ws::ClientMsg;
 use tunnet_common::{SEND_ALPN, TUNNEL_ALPN};
 use tunnet_core::Docs;
 use tunnet_core::direct::{
-    AUTH_ALPN, AuthCache, CONNECT_ALPN, DOCS_ALPN, DirectAuthority, DocsMembership, FirewallEngine,
-    GOSSIP_ALPN, JOIN_ALPN, SharedAuthServerContext, SpoofTracker, run_auth_server,
+    AUTH_ALPN, AuthCache, CLOSE_GRANT_REFUSED, CONNECT_ALPN, DOCS_ALPN, DirectAuthority,
+    DocsMembership, FirewallEngine, GOSSIP_ALPN, JOIN_ALPN, SharedAuthServerContext, SpoofTracker,
+    run_auth_server,
 };
 use tunnet_core::stream::{StreamHandler, StreamProtocolHandler, TUNNEL_STREAM_ALPN};
-use tunnet_core::{AclEngine, ConnPool, RoutingTable, SendManager, StatePaths};
+use tunnet_core::{AclEngine, ConnPool, RoutingTable, SendManager, StatePaths, TransportAuth};
 use uuid::Uuid;
 
 use crate::actors::dataplane::PublishedPlane;
@@ -46,6 +47,7 @@ pub struct AcceptDeps {
     pub metrics: AgentMetrics,
     pub tun: PublishedPlane,
     pub stream_handler: StreamHandler,
+    pub members: TransportAuth,
     #[cfg(feature = "ssh")]
     pub cp_tx: Option<tokio::sync::mpsc::Sender<ClientMsg>>,
     #[cfg(feature = "ssh")]
@@ -86,7 +88,7 @@ pub fn spawn(deps: AcceptDeps) -> Router {
         #[cfg(feature = "ssh")]
         ssh_intercept: deps.ssh_intercept,
     };
-    let stream = StreamProtocolHandler::new(deps.stream_handler);
+    let stream = StreamProtocolHandler::new(deps.stream_handler, deps.members);
     let auth_server_ctx = deps.auth_server_ctx.clone();
     let auth = AuthHandler {
         direct_auth: deps.direct_auth.clone(),
@@ -254,7 +256,7 @@ impl ProtocolHandler for AuthHandler {
             Ok(Ok(_)) => {}
             Ok(Err(e)) => {
                 tracing::debug!(?e, "direct auth handshake failed");
-                conn.close(401u32.into(), b"auth_failed");
+                conn.close(CLOSE_GRANT_REFUSED.into(), b"auth_failed");
             }
             Err(_) => {
                 tracing::debug!(peer = %conn.remote_id(), "direct auth handshake timed out");
@@ -555,8 +557,8 @@ impl ProtocolHandler for RecordingHandler {
 }
 
 #[derive(Clone)]
-struct SendOfferHandler {
-    send: SendManager,
+pub(crate) struct SendOfferHandler {
+    pub(crate) send: SendManager,
 }
 
 impl fmt::Debug for SendOfferHandler {

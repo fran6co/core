@@ -10,6 +10,22 @@ name = "tunnetd"
 path = "src/main.rs"
 required-features = ["daemon-base"]
 
+[[test]]
+name = "sftp_session"
+required-features = ["daemon-base"]
+
+[[test]]
+name = "update_worker"
+required-features = ["daemon-base"]
+
+[[test]]
+name = "windows_service"
+required-features = ["daemon-base"]
+
+[[test]]
+name = "windows_state_dir"
+required-features = ["daemon-base"]
+
 [dependencies]
 tunnet-common.workspace = true
 whoami.workspace = true
@@ -138,6 +154,11 @@ prost-build.workspace = true
 protox = "0.9"
 
 [dev-dependencies]
+tunnet-core = { path = "../tunnet-core", default-features = false, features = ["test-util"] }
+iroh-relay = { workspace = true, features = ["server"] }
 rstest.workspace = true
 tempfile = "3"
 osdns = { workspace = true, features = ["test-util"] }
+
+[target.'cfg(windows)'.dev-dependencies]
+tunnet-common = { workspace = true, features = ["test-util"] }

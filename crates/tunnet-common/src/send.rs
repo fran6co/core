@@ -8,8 +8,11 @@ use serde::{Deserialize, Serialize};
 /// ALPN for Tunnet transfer offer streams.
 pub const SEND_ALPN: &[u8] = b"tunnet/send/1";
 
-/// Consent mode for inbound file offers.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+/// The default inbox of a privileged daemon, inside its state directory.
+pub const INBOX_DIR_NAME: &str = "inbox";
+
+/// Consent mode for inbound file offers. Each accepts less than the one before.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum SendConsentMode {
     /// Accept from every mesh peer.

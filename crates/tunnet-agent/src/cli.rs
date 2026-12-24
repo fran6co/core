@@ -13,9 +13,9 @@ pub async fn run_reset(args: ResetArgs, state_dir: Option<&str>) -> anyhow::Resu
     tunnet_service::ensure_admin()?;
 
     let targets: Vec<std::path::PathBuf> = if let Some(dir) = state_dir {
-        vec![std::path::PathBuf::from(dir)]
+        vec![tunnet_service::resolve_state_dir(Some(dir))]
     } else if let Ok(env_dir) = std::env::var("TUNNET_STATE_DIR") {
-        let env_dir = std::path::PathBuf::from(env_dir);
+        let env_dir = tunnet_service::resolve_state_dir(Some(&env_dir));
         let system = tunnet_core::StatePaths::system_dir();
         if env_dir == system {
             vec![system]
@@ -30,6 +30,12 @@ pub async fn run_reset(args: ResetArgs, state_dir: Option<&str>) -> anyhow::Resu
         eprintln!("Re-run with --yes to wipe:");
         for dir in &targets {
             eprintln!("  {}", dir.display());
+        }
+        if cfg!(target_os = "macos") {
+            eprintln!(
+                "This also deletes their keys from the Keychain. A copy of such a directory \
+                 that no program has saved in yet can then no longer be opened."
+            );
         }
         return Ok(());
     }
@@ -52,6 +58,9 @@ pub async fn run_reset(args: ResetArgs, state_dir: Option<&str>) -> anyhow::Resu
         if !dir.exists() {
             continue;
         }
+        // For its key in the Keychain. The wipe reports a file that cannot be deleted.
+        let state = tunnet_core::StatePaths::from_dir(dir.clone());
+        let _ = tunnet_core::secret_store::clear_secrets(&state);
         tunnet_service::wipe_state_dir(dir).with_context(|| format!("wipe {}", dir.display()))?;
         println!("Wiped {}", dir.display());
         wiped_any = true;

@@ -62,7 +62,7 @@ hyper-util = { version = "0.1", features = [
   "server-graceful",
   "service",
 ] }
-http-body-util = "0.1"
+http-body-util = { version = "0.1.3", features = ["channel"] }
 tokio-stream = { version = "0.1", features = ["sync"] }
 tower = { version = "0.5", features = ["util"] }
 
@@ -119,6 +119,7 @@ rustls-pemfile = "2"
 
 # Networking
 iroh = { version = "1.6.0" }
+iroh-relay = { version = "1.6.0" }
 iroh-gossip = "0.101"
 iroh-blobs = "0.103"
 iroh-docs = "0.101"

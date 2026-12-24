@@ -35,8 +35,14 @@ tunnet-update = { version = "0.10.5", path = "../tunnet-update" }
 semver.workspace = true
 rpassword.workspace = true
 
+[dev-dependencies]
+tempfile = "3"
+
 [target."cfg(windows)".dependencies]
 windows-sys = { version = "0.61", features = [
   "Win32_Foundation",
   "Win32_System_Console",
 ] }
+
+[target.'cfg(windows)'.dev-dependencies]
+tunnet-common = { workspace = true, features = ["test-util"] }

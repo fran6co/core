@@ -9,6 +9,9 @@ use iroh::EndpointId;
 use iroh::endpoint::{Connection, RecvStream, SendStream};
 use iroh::protocol::{AcceptError, ProtocolHandler};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::task::JoinSet;
+
+use crate::transport_auth::{CLOSE_NOT_MEMBER, CLOSE_NOT_MEMBER_REASON, TransportAuth};
 
 pub const TUNNEL_STREAM_ALPN: &[u8] = b"tunnet/stream/1";
 
@@ -87,11 +90,17 @@ pub struct AcceptedStream {
 }
 
 /// Handle an already-accepted connection negotiated with [`TUNNEL_STREAM_ALPN`].
+/// Its streams end with it.
 pub async fn serve_stream_connection(conn: Connection, handler: StreamHandler) {
     let peer = conn.remote_id();
     let peer_hex = format!("{peer}");
+    let mut streams = JoinSet::new();
     loop {
-        let (send, mut recv) = match conn.accept_bi().await {
+        let accepted = tokio::select! {
+            accepted = conn.accept_bi() => accepted,
+            Some(_) = streams.join_next() => continue,
+        };
+        let (send, mut recv) = match accepted {
             Ok(pair) => pair,
             Err(e) => {
                 tracing::debug!(%peer_hex, ?e, "accept_bi closed");
@@ -113,19 +122,21 @@ pub async fn serve_stream_connection(conn: Connection, handler: StreamHandler) {
             recv,
         };
         let h = handler.clone();
-        tokio::spawn(async move { h(accepted).await });
+        streams.spawn(async move { h(accepted).await });
     }
 }
 
-/// [`ProtocolHandler`] for [`TUNNEL_STREAM_ALPN`].
+/// [`ProtocolHandler`] for [`TUNNEL_STREAM_ALPN`]. Closes the connection of
+/// whoever is not a member any more.
 #[derive(Clone)]
 pub struct StreamProtocolHandler {
     handler: StreamHandler,
+    members: TransportAuth,
 }
 
 impl StreamProtocolHandler {
-    pub fn new(handler: StreamHandler) -> Self {
-        Self { handler }
+    pub fn new(handler: StreamHandler, members: TransportAuth) -> Self {
+        Self { handler, members }
     }
 }
 
@@ -138,7 +149,13 @@ impl fmt::Debug for StreamProtocolHandler {
 
 impl ProtocolHandler for StreamProtocolHandler {
     async fn accept(&self, connection: Connection) -> Result<(), AcceptError> {
-        serve_stream_connection(connection, self.handler.clone()).await;
+        let peer_hex = connection.remote_id().to_string();
+        tokio::select! {
+            () = self.members.removal_of(&peer_hex) => {
+                connection.close(CLOSE_NOT_MEMBER.into(), CLOSE_NOT_MEMBER_REASON);
+            }
+            () = serve_stream_connection(connection.clone(), self.handler.clone()) => {}
+        }
         Ok(())
     }
 }
@@ -183,4 +200,58 @@ where
     a?;
     b?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use iroh::Endpoint;
+    use iroh::endpoint::presets;
+    use iroh::protocol::Router;
+    use tokio::sync::mpsc;
+
+    use super::*;
+    use crate::direct::AuthCache;
+    use crate::routing::RoutingTable;
+
+    /// As one that waits for a machine on the LAN, which says nothing.
+    #[tokio::test]
+    async fn a_stream_does_not_outlive_the_router() {
+        let (started, mut streams) = mpsc::channel(1);
+        let (held, mut released) = mpsc::channel::<()>(1);
+        let handler: StreamHandler = Arc::new(move |_stream| {
+            let (started, held) = (started.clone(), held.clone());
+            Box::pin(async move {
+                let _held = held;
+                started.send(()).await.unwrap();
+                std::future::pending().await
+            })
+        });
+        let node = Endpoint::bind(presets::Minimal).await.unwrap();
+        let address = node.addr();
+        let client = Endpoint::bind(presets::Minimal).await.unwrap();
+        let auth = AuthCache::new();
+        auth.insert(client.id().to_string(), uuid::Uuid::nil());
+        let members = TransportAuth::direct(&auth, &RoutingTable::new());
+        let handler = StreamProtocolHandler::new(handler, members);
+        let router = Router::builder(node)
+            .accept(TUNNEL_STREAM_ALPN, handler)
+            .spawn();
+        let connection = client.connect(address, TUNNEL_STREAM_ALPN).await.unwrap();
+        let (mut send, _recv) = connection.open_bi().await.unwrap();
+        let header = StreamHeader {
+            dst_port: 80,
+            host: "machine".into(),
+        };
+        header.write_to(&mut send).await.unwrap();
+        streams.recv().await.unwrap();
+
+        router.shutdown().await.unwrap();
+        drop(router);
+
+        let released = tokio::time::timeout(Duration::from_secs(10), released.recv()).await;
+        assert_eq!(released.expect("the stream is still served"), None);
+        client.close().await;
+    }
 }

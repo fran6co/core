@@ -1,14 +1,16 @@
 //! `SshRegistryActor`: owns active SSH session lifecycle.
 //!
-//! Byte I/O (russh handlers, PTY pumps, SFTP, recording) stays direct async
-//! code. This actor owns low-volume registry state: session IDs, kill
-//! handles, metadata, control-plane kill commands, and cleanup.
+//! Byte I/O (russh handlers, PTY pumps, SFTP, recording) and the shells
+//! themselves stay with a task for each session. This actor owns low-volume
+//! registry state: session IDs, metadata, and control-plane kill commands. It
+//! waits for no session.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 
 use kameo::actor::{Actor, ActorRef};
 use kameo::error::Infallible;
 use kameo::message::{Context, Message};
+use tokio_util::sync::DropGuard;
 use uuid::Uuid;
 
 #[derive(Debug, Clone, kameo::Reply)]
@@ -19,16 +21,15 @@ pub struct SessionMeta {
     pub target_user: String,
 }
 
-pub trait SessionKill: Send + Sync {
-    fn kill(&mut self);
+struct Session {
+    meta: SessionMeta,
+    /// Ends the session when dropped, and so at the latest with this actor.
+    _kill: DropGuard,
 }
 
+#[derive(Default)]
 pub struct SshRegistryActor {
-    // Killers are not Clone, so restarts begin empty (sessions do not survive
-    // actor restart; new connections re-register). Metadata mirrors killers.
-    killers: HashMap<Uuid, Box<dyn SessionKill>>,
-    meta: HashMap<Uuid, SessionMeta>,
-    killed: HashSet<Uuid>,
+    sessions: HashMap<Uuid, Session>,
 }
 
 impl Actor for SshRegistryActor {
@@ -36,25 +37,13 @@ impl Actor for SshRegistryActor {
     type Error = Infallible;
 
     async fn on_start(_args: Self::Args, _actor_ref: ActorRef<Self>) -> Result<Self, Self::Error> {
-        Ok(Self {
-            killers: HashMap::new(),
-            meta: HashMap::new(),
-            killed: HashSet::new(),
-        })
+        Ok(Self::default())
     }
 }
 
-impl SshRegistryActor {}
-
 pub struct RegisterSession {
-    pub id: Uuid,
-    pub peer_hex: String,
-    pub target_user: String,
-    pub killer: Box<dyn SessionKill>,
-}
-
-pub struct UnregisterSession {
-    pub id: Uuid,
+    pub meta: SessionMeta,
+    pub kill: DropGuard,
 }
 
 pub struct KillSession {
@@ -64,8 +53,7 @@ pub struct KillSession {
 pub struct ListSessions;
 pub struct ShutdownSshRegistry;
 
-/// Unregister a finished session; returns true if it had been killed via
-/// `KillSession` (caller should skip duplicate kill logging).
+/// Forgets a session that has ended.
 pub struct SessionEnded {
     pub id: Uuid,
 }
@@ -73,23 +61,11 @@ pub struct SessionEnded {
 impl Message<RegisterSession> for SshRegistryActor {
     type Reply = ();
     async fn handle(&mut self, msg: RegisterSession, _ctx: &mut Context<Self, Self::Reply>) {
-        self.meta.insert(
-            msg.id,
-            SessionMeta {
-                id: msg.id,
-                peer_hex: msg.peer_hex,
-                target_user: msg.target_user,
-            },
-        );
-        self.killers.insert(msg.id, msg.killer);
-    }
-}
-
-impl Message<UnregisterSession> for SshRegistryActor {
-    type Reply = ();
-    async fn handle(&mut self, msg: UnregisterSession, _ctx: &mut Context<Self, Self::Reply>) {
-        self.killers.remove(&msg.id);
-        self.meta.remove(&msg.id);
+        let session = Session {
+            meta: msg.meta,
+            _kill: msg.kill,
+        };
+        self.sessions.insert(session.meta.id, session);
     }
 }
 
@@ -104,11 +80,8 @@ impl Message<KillSession> for SshRegistryActor {
             tracing::warn!(session_id = %msg.session_id, "KillSshSession: invalid session id");
             return false;
         };
-        if let Some(mut killer) = self.killers.remove(&id) {
-            self.meta.remove(&id);
-            self.killed.insert(id);
-            killer.kill();
-            tracing::info!(%id, "killed SSH session by CP request");
+        if self.sessions.remove(&id).is_some() {
+            tracing::info!(%id, "killed SSH session");
             true
         } else {
             tracing::debug!(%id, "KillSshSession: session not found locally");
@@ -124,20 +97,14 @@ impl Message<ListSessions> for SshRegistryActor {
         _msg: ListSessions,
         _ctx: &mut Context<Self, Self::Reply>,
     ) -> Self::Reply {
-        self.meta.values().cloned().collect()
+        self.sessions.values().map(|s| s.meta.clone()).collect()
     }
 }
 
 impl Message<SessionEnded> for SshRegistryActor {
-    type Reply = bool;
-    async fn handle(
-        &mut self,
-        msg: SessionEnded,
-        _ctx: &mut Context<Self, Self::Reply>,
-    ) -> Self::Reply {
-        self.killers.remove(&msg.id);
-        self.meta.remove(&msg.id);
-        self.killed.remove(&msg.id)
+    type Reply = ();
+    async fn handle(&mut self, msg: SessionEnded, _ctx: &mut Context<Self, Self::Reply>) {
+        self.sessions.remove(&msg.id);
     }
 }
 

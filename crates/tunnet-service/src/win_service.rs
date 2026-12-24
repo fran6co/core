@@ -3,16 +3,26 @@
 #![cfg(windows)]
 
 use std::ffi::OsString;
-use std::path::PathBuf;
+use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use anyhow::Context;
+use tunnet_common::installation::Service;
+use tunnet_common::windows_security::system_program;
 use windows_service::service::{
-    ServiceAccess, ServiceErrorControl, ServiceInfo, ServiceStartType, ServiceState, ServiceType,
+    ServiceAccess, ServiceAction, ServiceActionType, ServiceErrorControl, ServiceFailureActions,
+    ServiceFailureResetPeriod, ServiceInfo, ServiceStartType, ServiceState, ServiceType,
 };
 use windows_service::service_manager::{ServiceManager, ServiceManagerAccess};
+use windows_sys::Win32::Foundation::{
+    ERROR_PROCESS_ABORTED, ERROR_SERVICE_DOES_NOT_EXIST, WAIT_OBJECT_0,
+};
+use windows_sys::Win32::System::Threading::{
+    OpenProcess, PROCESS_SYNCHRONIZE, WaitForSingleObject,
+};
 
-use crate::paths::{resolve_state_dir, system_state_dir};
+use crate::paths::system_state_dir;
 use crate::{ServiceProbe, ServiceProbe as Probe};
 
 pub const SERVICE_NAME: &str = "tunnet";
@@ -23,58 +33,165 @@ pub fn service_log_path() -> PathBuf {
     system_state_dir().join("service.log")
 }
 
-pub fn install(exe: &str, state_dir: Option<&str>) -> anyhow::Result<()> {
-    let manager =
-        open_scm_admin(ServiceManagerAccess::CONNECT | ServiceManagerAccess::CREATE_SERVICE)?;
+/// The service of this machine.
+pub struct InstalledService {
+    state_dir: PathBuf,
+    /// A process that has to end too when it stops.
+    daemon: Option<u32>,
+}
 
-    let dir = resolve_state_dir(state_dir).display().to_string();
-    unsafe { std::env::set_var("TUNNET_STATE_DIR", &dir) };
-    let _ = std::process::Command::new("setx")
-        .args(["TUNNET_STATE_DIR", &dir, "/M"])
+impl InstalledService {
+    pub fn new(state_dir: &Path) -> Self {
+        Self {
+            state_dir: state_dir.into(),
+            daemon: None,
+        }
+    }
+
+    pub fn with_daemon(self, daemon: u32) -> Self {
+        Self {
+            daemon: Some(daemon),
+            ..self
+        }
+    }
+}
+
+impl Service for InstalledService {
+    fn program(&self) -> anyhow::Result<Option<PathBuf>> {
+        let config = match open_service(ServiceAccess::QUERY_CONFIG).and_then(|s| s.query_config())
+        {
+            Err(windows_service::Error::Winapi(error))
+                if error.raw_os_error() == Some(ERROR_SERVICE_DOES_NOT_EXIST as i32) =>
+            {
+                return Ok(None);
+            }
+            config => config.context("ask for the program of the tunnet service")?,
+        };
+        let command = config.executable_path.to_string_lossy();
+        let program = tunnet_common::state_dir::program_of_service(&command);
+        Ok(program.map(PathBuf::from))
+    }
+
+    fn stop(&self) -> anyhow::Result<bool> {
+        let status = open_service(ServiceAccess::QUERY_STATUS).and_then(|s| s.query_status());
+        let status = status.ok();
+        let running = status.as_ref().and_then(|status| status.process_id);
+        let process = self.daemon.or(running).map(RunningProcess::open);
+        stop_and_wait()?;
+        if let Some(process) = process {
+            process.wait_until_it_ends()?;
+        }
+        Ok(status.is_some_and(|status| status.current_state != ServiceState::Stopped))
+    }
+
+    fn use_program(&self, program: &Path) -> anyhow::Result<()> {
+        install(program, &self.state_dir)
+    }
+
+    /// Returns once it answers.
+    fn start(&self) -> anyhow::Result<()> {
+        start_and_wait()?;
+        crate::wait_for_local_api(Duration::from_secs(60)).map(|_| ())
+    }
+}
+
+/// `None` in it if the process has already ended.
+struct RunningProcess(Option<OwnedHandle>);
+
+impl RunningProcess {
+    fn open(id: u32) -> Self {
+        // SAFETY: a handle that is not null is new, and `OwnedHandle` closes it.
+        unsafe {
+            let handle = OpenProcess(PROCESS_SYNCHRONIZE, 0, id);
+            Self((!handle.is_null()).then(|| OwnedHandle::from_raw_handle(handle)))
+        }
+    }
+
+    fn wait_until_it_ends(self) -> anyhow::Result<()> {
+        let Some(process) = self.0 else {
+            return Ok(());
+        };
+        // SAFETY: the handle is open.
+        let waited = unsafe { WaitForSingleObject(process.as_raw_handle(), 30_000) };
+        anyhow::ensure!(waited == WAIT_OBJECT_0, "tunnetd does not end");
+        Ok(())
+    }
+}
+
+/// Sets or removes the variable that tells clients which state directory was
+/// chosen.
+fn set_state_dir_variable(state_dir: &Path) {
+    const ENVIRONMENT: &str = r"HKLM\SYSTEM\CurrentControlSet\Control\Session Manager\Environment";
+
+    let is_chosen = state_dir != system_state_dir();
+    let mut command;
+    // SAFETY: no other thread of this process reads the environment yet.
+    unsafe {
+        if is_chosen {
+            std::env::set_var("TUNNET_STATE_DIR", state_dir);
+            command = std::process::Command::new(system_program("setx.exe"));
+            command.arg("TUNNET_STATE_DIR").arg(state_dir).arg("/M");
+        } else {
+            std::env::remove_var("TUNNET_STATE_DIR");
+            command = std::process::Command::new(system_program("reg.exe"));
+            command.args(["delete", ENVIRONMENT, "/v", "TUNNET_STATE_DIR", "/f"]);
+        }
+    }
+    let _ = command
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
         .status();
+}
 
+fn install(exe: &Path, state_dir: &Path) -> anyhow::Result<()> {
+    ensure_elevated()?;
+    set_state_dir_variable(state_dir);
+    register(SERVICE_NAME, exe)
+}
+
+/// Registers the service `name`, or changes what it runs.
+fn register(name: &str, exe: &Path) -> anyhow::Result<()> {
+    let manager =
+        open_scm_admin(ServiceManagerAccess::CONNECT | ServiceManagerAccess::CREATE_SERVICE)?;
     let service_info = ServiceInfo {
-        name: OsString::from(SERVICE_NAME),
+        name: OsString::from(name),
         display_name: OsString::from(SERVICE_DISPLAY_NAME),
         service_type: SERVICE_TYPE,
         start_type: ServiceStartType::AutoStart,
         error_control: ServiceErrorControl::Normal,
-        executable_path: PathBuf::from(exe),
+        executable_path: exe.into(),
         launch_arguments: vec![OsString::from("--service")],
         dependencies: vec![],
         account_name: None,
         account_password: None,
     };
 
-    match manager.open_service(
-        SERVICE_NAME,
-        ServiceAccess::CHANGE_CONFIG | ServiceAccess::START,
-    ) {
+    // Windows wants the right to start a service from whoever has it restarted.
+    let access = ServiceAccess::CHANGE_CONFIG | ServiceAccess::START;
+    let service = match manager.open_service(name, access) {
         Ok(service) => {
             service
                 .change_config(&service_info)
                 .context("update existing tunnet service config")?;
-            let _ = service.set_description("Tunnet mesh agent");
+            service
         }
-        Err(_) => {
-            let service = manager
-                .create_service(
-                    &service_info,
-                    ServiceAccess::CHANGE_CONFIG | ServiceAccess::START,
-                )
-                .context("create tunnet service")?;
-            let _ = service.set_description("Tunnet mesh agent");
-        }
-    }
-
-    let _ = std::process::Command::new("sc")
-        .args(["failure", SERVICE_NAME, "reset= 0", "actions= restart/2000"])
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .status();
-
+        Err(_) => manager
+            .create_service(&service_info, access)
+            .context("create tunnet service")?,
+    };
+    let _ = service.set_description("Tunnet mesh agent");
+    // For a daemon that crashes. Nothing else depends on it, so what registers the
+    // service goes on without it.
+    let restart = ServiceAction {
+        action_type: ServiceActionType::Restart,
+        delay: Duration::from_secs(2),
+    };
+    let _ = service.update_failure_actions(ServiceFailureActions {
+        reset_period: ServiceFailureResetPeriod::After(Duration::ZERO),
+        reboot_msg: None,
+        command: None,
+        actions: Some(vec![restart]),
+    });
     Ok(())
 }
 
@@ -158,8 +275,15 @@ fn wait_for_running(
                     ServiceExitCode::ServiceSpecific(c) => c,
                 };
                 let log = service_log_path();
+                let why = match win32 {
+                    ERROR_PROCESS_ABORTED => {
+                        " Its process ended without a word, which Windows notes in the \
+                         Application log of the Event Viewer."
+                    }
+                    _ => "",
+                };
                 anyhow::bail!(
-                    "tunnet service exited during startup (win32={win32}).\n\
+                    "tunnet service exited during startup (win32={win32}).{why}\n\
                      Check {} or run interactively:\n\
                        tunnetd\n",
                     log.display()
@@ -219,37 +343,11 @@ pub fn ensure_elevated() -> anyhow::Result<()> {
 /// Relaunch via UAC when this process is not elevated.
 /// Used for Local API lifecycle commands (reset / enroll / create).
 pub fn ensure_process_elevated() -> anyhow::Result<()> {
-    if process_token_elevated() {
+    if crate::is_admin() {
         return Ok(());
     }
     relaunch_elevated()?;
     unreachable!("relaunch_elevated exits on success")
-}
-
-pub(crate) fn process_token_elevated() -> bool {
-    use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
-    use windows_sys::Win32::Security::{
-        GetTokenInformation, TOKEN_ELEVATION, TOKEN_QUERY, TokenElevation,
-    };
-    use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
-
-    unsafe {
-        let mut token: HANDLE = std::ptr::null_mut();
-        if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) == 0 {
-            return false;
-        }
-        let mut elevation = TOKEN_ELEVATION { TokenIsElevated: 0 };
-        let mut size = 0u32;
-        let ok = GetTokenInformation(
-            token,
-            TokenElevation,
-            &raw mut elevation as *mut _,
-            std::mem::size_of::<TOKEN_ELEVATION>() as u32,
-            &mut size,
-        );
-        CloseHandle(token);
-        ok != 0 && elevation.TokenIsElevated != 0
-    }
 }
 
 fn open_service(
@@ -525,4 +623,30 @@ fn take_elevation_output_path(args: &mut Vec<String>) -> Option<String> {
         i += 1;
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn windows_starts_the_service_again_if_it_ends() {
+        if !crate::is_admin() {
+            assert!(std::env::var_os("CI").is_none(), "run this elevated");
+            return;
+        }
+        let name = format!("tunnet-test-{}", std::process::id());
+        // Changes it the second time.
+        let registered = [(); 2].map(|()| register(&name, &system_program("hostname.exe")));
+        let manager = ServiceManager::local_computer(None::<&str>, ServiceManagerAccess::CONNECT);
+        let access = ServiceAccess::QUERY_CONFIG | ServiceAccess::DELETE;
+        let service = manager.unwrap().open_service(&name, access).unwrap();
+        let actions = service.get_failure_actions();
+        service.delete().unwrap();
+
+        assert!(registered.iter().all(Result::is_ok), "{registered:?}");
+        let actions = actions.unwrap().actions.unwrap_or_default();
+        let kinds: Vec<_> = actions.iter().map(|action| action.action_type).collect();
+        assert_eq!(kinds, [ServiceActionType::Restart]);
+    }
 }

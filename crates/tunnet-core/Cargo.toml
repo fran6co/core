@@ -29,6 +29,8 @@ local_api = [
   "dep:http-body-util",
   "dep:tokio-stream",
 ]
+# Helpers for the tests of other crates.
+test-util = []
 
 [dependencies]
 tunnet-common.workspace = true
@@ -96,13 +98,24 @@ required-features = ["direct"]
 name = "direct_kick_iroh"
 required-features = ["direct"]
 
+[[test]]
+name = "upload_memory"
+required-features = ["send"]
+
 [dev-dependencies]
+rcgen = "0.14"
 tempfile = "3"
+tunnet-client = { path = "../tunnet-client", default-features = false }
+tracing-subscriber.workspace = true
 rstest.workspace = true
 iroh = { workspace = true, features = ["test-utils"] }
 
+[target.'cfg(windows)'.dev-dependencies]
+tunnet-common = { workspace = true, features = ["test-util"] }
+
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
+rustix = { version = "1.1", features = ["fs", "process"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 security-framework = "3"
@@ -113,6 +126,7 @@ windows = { version = "0.62.2", features = [
   "Win32_Security",
   "Win32_Security_Authorization",
   "Win32_Security_Cryptography",
+  "Win32_Storage_FileSystem",
   "Win32_System_Pipes",
   "Win32_System_Threading",
 ] }

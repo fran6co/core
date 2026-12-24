@@ -13,31 +13,32 @@ pub struct ResetArgs {
     pub yes: bool,
 }
 
+const RESET_OVER_SSH: &str = "\
+Do not run this over Tunnet's own SSH: the shell ends with the service, which then stays \
+stopped, and nothing is wiped. Run it on the machine itself or over another connection.";
+
 pub async fn run_reset(args: ResetArgs, state_dir: Option<&str>) -> anyhow::Result<()> {
     tunnet_service::ensure_admin()?;
 
-    let targets: Vec<std::path::PathBuf> = if let Some(dir) = state_dir {
-        vec![std::path::PathBuf::from(dir)]
-    } else if let Ok(env_dir) = std::env::var("TUNNET_STATE_DIR") {
-        let env_dir = std::path::PathBuf::from(env_dir);
-        let system = crate::state::StatePaths::system_dir();
-        if env_dir == system {
-            vec![system]
-        } else {
-            vec![system, env_dir]
-        }
-    } else {
-        vec![crate::state::StatePaths::system_dir()]
-    };
+    let targets = tunnet_service::state_dirs_to_reset(state_dir);
 
     if !args.yes {
         eprintln!("Re-run with --yes to wipe:");
         for dir in &targets {
             eprintln!("  {}", dir.display());
         }
+        if cfg!(target_os = "macos") {
+            eprintln!(
+                "This also deletes their keys from the Keychain. A copy of such a directory \
+                 that no program has saved in yet can then no longer be opened."
+            );
+        }
+        eprintln!("{RESET_OVER_SSH}");
         return Ok(());
     }
 
+    // It has to be on the screen before the shell can end.
+    eprintln!("{RESET_OVER_SSH}");
     // Daemon holds open files under the state dir; stop it before wiping.
     match tunnet_service::stop_for_reset() {
         Ok(()) => {
@@ -57,7 +58,9 @@ pub async fn run_reset(args: ResetArgs, state_dir: Option<&str>) -> anyhow::Resu
         if !dir.exists() {
             continue;
         }
-        // Preserve `bin/` (staged service binaries under %ProgramData%\tunnet\bin).
+        // For its key in the Keychain. The wipe reports a file that cannot be deleted.
+        let state = tunnet_core::StatePaths::from_dir(dir.clone());
+        let _ = tunnet_core::secret_store::clear_secrets(&state);
         tunnet_service::wipe_state_dir(dir).with_context(|| format!("wipe {}", dir.display()))?;
         println!("Wiped {}", dir.display());
         wiped_any = true;
@@ -98,7 +101,7 @@ pub async fn run_update(
 }
 
 async fn check_core_update(state_dir: Option<&str>) -> anyhow::Result<String> {
-    if tunnet_client::endpoint_reachable(TunnetClient::connect().path()).await {
+    if TunnetClient::connect().is_daemon_running().await? {
         let client = ipc_or_err(state_dir).await?;
         return Ok(format_update_status(&client.update_check().await?));
     }

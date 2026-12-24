@@ -60,10 +60,9 @@ impl PresenceActor {
                     match res {
                         Ok(handle) => {
                             if let Ok(mut t) = tables.lock() {
-                                t.insert(network_id, handle.table);
+                                t.insert(network_id, handle.table.clone());
                             }
-                            // Presence handle runs until cancelled via tables drop;
-                            // wait for shutdown here.
+                            // Presence runs for as long as the handle is held.
                             wait_cancel.cancelled().await;
                         }
                         Err(e) => {

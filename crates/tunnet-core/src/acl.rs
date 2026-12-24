@@ -100,6 +100,8 @@ pub struct AclEngine {
     deny_log: Arc<Mutex<VecDeque<AclDenyRecord>>>,
     conntrack: Arc<DashMap<FlowKey, FlowState>>,
     fragments: Arc<Mutex<FragmentTable>>,
+    /// See [`Self::change_together`].
+    together: Arc<Mutex<()>>,
 }
 
 impl AclEngine {
@@ -127,6 +129,7 @@ impl AclEngine {
             deny_log: Arc::new(Mutex::new(VecDeque::with_capacity(DENY_LOG_CAP))),
             conntrack: Arc::new(DashMap::new()),
             fragments: Arc::new(Mutex::new(FragmentTable::default())),
+            together: Arc::default(),
         };
         engine.spawn_gc();
         engine
@@ -145,6 +148,20 @@ impl AclEngine {
                 conntrack.retain(|_, st| !is_expired(st, now));
             }
         });
+    }
+
+    /// Changes the routes, the policy and this node's own tags as one, for
+    /// [`Self::read_together`]. The routes have to be among them, because only
+    /// they announce that something has changed.
+    pub fn change_together<T>(&self, change: impl FnOnce() -> T) -> T {
+        let _together = self.together.lock();
+        change()
+    }
+
+    /// Runs `read` when no [`Self::change_together`] is half done.
+    pub fn read_together<T>(&self, read: impl FnOnce() -> T) -> T {
+        let _together = self.together.lock();
+        read()
     }
 
     pub fn set_src_posture_ok(&self, ok: bool) {
