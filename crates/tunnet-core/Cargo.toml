@@ -103,6 +103,7 @@ name = "upload_memory"
 required-features = ["send"]
 
 [dev-dependencies]
+rcgen = "0.14"
 tempfile = "3"
 tunnet-client = { path = "../tunnet-client", default-features = false }
 tracing-subscriber.workspace = true

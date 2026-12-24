@@ -7970,6 +7970,7 @@ dependencies = [
  "parking_lot",
  "prefix-trie 0.10.1",
  "rand 0.10.3",
+ "rcgen",
  "reqwest",
  "rstest",
  "rustls",

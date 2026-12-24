@@ -877,6 +877,57 @@ mod tests {
         assert!(is_ended(client).await, "the connection is still served");
     }
 
+    #[rstest]
+    #[case::tcp("tcp")]
+    #[case::before_a_tls_handshake("https")]
+    #[tokio::test]
+    async fn a_removal_ends_the_served_connections_of_that_member(#[case] protocol: &str) {
+        let app = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let mesh = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let port = mesh.local_addr().unwrap().port();
+        drop(mesh);
+        let member = peer_entry(&"aa".repeat(32), "127.0.0.1");
+        let routes = routes_with(std::slice::from_ref(&member));
+        let manager = ServeManager::new(Ipv4Addr::LOCALHOST, TransportAuth::managed(&routes));
+        let (reporter, mut reports) = mpsc::channel(8);
+        manager.set_client_tx(reporter);
+        let acl = ServeAcl {
+            access_mode: "all_peers".into(),
+            ..Default::default()
+        };
+        let target = Some(app.local_addr().unwrap());
+        // Fails if another test was faster.
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let tls = rcgen::generate_simple_self_signed(["host".to_string()]).unwrap();
+        manager
+            .start(
+                "app".into(),
+                port,
+                protocol,
+                "host",
+                Some(&tls.cert.pem()),
+                Some(&tls.signing_key.serialize_pem()),
+                acl,
+                target,
+                false,
+            )
+            .await
+            .unwrap();
+        let client = tokio::net::TcpStream::connect((Ipv4Addr::LOCALHOST, port))
+            .await
+            .unwrap();
+        let joined = reports.recv().await.unwrap();
+        assert!(matches!(joined, ClientMsg::ServePeerJoined { .. }));
+
+        let (id, added) = (Uuid::nil(), []);
+        routes.apply_peer_delta(id, &added, &[member.endpoint_id], 2, "self", "net");
+
+        assert!(is_ended(client).await, "the connection is still served");
+        let left = reports.recv().await.unwrap();
+        assert!(matches!(left, ClientMsg::ServePeerLeft { .. }));
+        manager.shutdown().await;
+    }
+
     /// The next node on this address could not have the port.
     #[rstest]
     #[case::asked_before_the_stop(true)]

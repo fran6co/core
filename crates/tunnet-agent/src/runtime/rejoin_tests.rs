@@ -11,6 +11,7 @@ use std::time::Duration;
 
 use futures_util::{poll, stream};
 use iroh::EndpointId;
+use iroh::endpoint::ConnectionError;
 #[cfg(unix)]
 use iroh_relay::server::{Access, AccessControl, ClientRequest};
 use jiff::{SignedDuration, Span, Timestamp};
@@ -29,6 +30,8 @@ use tunnet_core::direct::{
     sign_relay_config, signing_key_from_hex, stamp_coordinator_addr,
 };
 use tunnet_core::local_api::bootstrap::BootstrapOps;
+use tunnet_core::stream::TUNNEL_STREAM_ALPN;
+use tunnet_core::transport_auth::CLOSE_NOT_MEMBER;
 use tunnet_core::{
     AgentIdentity, DirectState, PersistedState, ProcessRights, SealPolicy, SendConfigChange,
     StatePaths, TunnetConfig, leave_direct_network, load_agent, persist_agent,
@@ -972,6 +975,34 @@ async fn nothing_holds_the_routes_and_the_policy_of_the_mesh_before() {
     let gone = async { while routes.changed().await.is_ok() {} };
     let gone = tokio::time::timeout(PATIENCE, gone).await;
     gone.expect("something still has the old routes");
+    member.stop().await;
+    coordinator.stop().await;
+}
+
+/// Its streams lead to machines behind the other node.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_removal_closes_the_stream_connection_of_that_member() {
+    let (coordinator, member) = network_of_two().await;
+    let coordinator_id: EndpointId = coordinator.dir.id().parse().unwrap();
+    let handle = member.runtime.handle();
+    eventually("the coordinator answers a ping", || async {
+        handle.ping_peer(&coordinator_id.to_string()).await.is_ok()
+    })
+    .await;
+    let pool = member.mesh(|mesh| mesh.node.pool.clone()).await;
+    let connection = pool.get_alpn(coordinator_id, TUNNEL_STREAM_ALPN).await;
+    let connection = connection.unwrap();
+
+    let docs = coordinator.docs("home").await;
+    docs.kick_peer(&member.dir.id()).await.unwrap();
+
+    let closed = tokio::time::timeout(PATIENCE, connection.closed()).await;
+    let closed = closed.expect("the coordinator keeps the connection");
+    assert!(
+        matches!(&closed, ConnectionError::ApplicationClosed(close)
+            if close.error_code == CLOSE_NOT_MEMBER.into()),
+        "{closed:?}"
+    );
     member.stop().await;
     coordinator.stop().await;
 }
