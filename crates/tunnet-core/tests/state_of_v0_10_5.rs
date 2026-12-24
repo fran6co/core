@@ -8,8 +8,8 @@ use tunnet_core::secret_store::load_secrets;
 /// and stop the daemon. Then run this as the account of the daemon, with
 /// `TUNNET_TEST_STATE_OF_V0_10_5` set to its state directory. Nothing is written.
 ///
-/// On macOS this shows whether the Keychain gives a key to another program than
-/// the one that stored it.
+/// On macOS this fails: the Keychain gives the key only to the program that stored
+/// it, so the new daemon has that program fetch it.
 #[test]
 #[ignore = "needs state that v0.10.5 wrote on this machine"]
 fn state_that_v0_10_5_wrote_on_this_machine_opens() {

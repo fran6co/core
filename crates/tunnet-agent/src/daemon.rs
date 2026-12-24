@@ -203,6 +203,11 @@ async fn run_daemon(
             PendingCheck::NothingPending
         }
     };
+    #[cfg(unix)]
+    if !matches!(check, PendingCheck::RolledBack) {
+        let policy = tunnet_core::SealPolicy::from_env_and_flag(config.no_encrypt_state);
+        crate::key_of_v0_10_5::take(&host, policy).await;
+    }
     #[cfg(windows)]
     let installation = host.installation;
     let paths = host.paths;

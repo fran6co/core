@@ -12,10 +12,10 @@ use serde::Deserialize;
 use tunnet_common::persistence::{atomic_copy, atomic_write_private, sync_directory};
 
 use super::{
-    ENVELOPE_MAGIC, Envelope, KeyNotRead, NONCE_LEN, SealError, SealHeader, SealTier, TAG_LEN,
-    platform, step,
+    ENVELOPE_MAGIC, Envelope, KeyNotRead, NONCE_LEN, SealError, SealHeader, SealPolicy, SealTier,
+    TAG_LEN, load_secrets, platform, save_secrets, step,
 };
-use crate::state::StatePaths;
+use crate::state::{DirectState, PersistedState, SAVED_STATE, StatePaths};
 
 const SECRETS: &str = "state.enc";
 const META: &str = "state.enc.meta";
@@ -28,8 +28,9 @@ const WHAT_TO_DO: &str = "state.enc is not a recognized sealed state file. If v0
     `tunnet reset`";
 
 const KEY_NOT_GIVEN: &str = "the state of v0.10.5 cannot be opened. Its key is in the Keychain, \
-    which may give it only to the program that stored it. Nothing was changed, and v0.10.5 may \
-    still open it";
+    which gives it only to the program that stored it. The daemon has that program fetch it when \
+    it starts. Nothing was changed. If the daemon does not start either, install v0.10.5 again, \
+    which can still open it, and then this version with install.sh, which keeps that program";
 
 /// The content of `state.enc.meta`.
 #[derive(Deserialize)]
@@ -127,6 +128,53 @@ pub(super) fn open<T>(
 pub(super) fn tier_to_keep(paths: &StatePaths) -> Option<SealTier> {
     let meta = is_in_use(paths).then(|| Meta::read(paths).ok())??;
     (meta.tier != SealTier::Keychain).then_some(meta.tier)
+}
+
+/// Whether the Keychain gives the key only to the `tunnetd` that stored it.
+pub fn is_key_withheld(paths: &StatePaths) -> bool {
+    let is_in_keychain = || Meta::read(paths).is_ok_and(|meta| meta.tier == SealTier::Keychain);
+    let is_not_given = || load_secrets(paths).is_err_and(|error| error.is::<KeyNotRead>());
+    is_in_use(paths) && is_in_keychain() && is_not_given()
+}
+
+/// Copies the secrets, still sealed, and nothing else.
+pub fn copy_secrets_of_v0_10_5(paths: &StatePaths, to: &StatePaths) -> anyhow::Result<()> {
+    for name in [SECRETS, META] {
+        atomic_write_private(
+            to.root().join(name),
+            std::fs::read(paths.root().join(name))?,
+        )?;
+    }
+    Ok(())
+}
+
+/// Saves the secrets that v0.10.5 has saved again in `copy`, in the present format.
+pub fn take_secrets_of_v0_10_5(
+    paths: &StatePaths,
+    copy: &StatePaths,
+    policy: SealPolicy,
+) -> anyhow::Result<()> {
+    let lock = SAVED_STATE.lock();
+    let (secrets, _) = load_secrets(copy)?;
+    let state = PersistedState::try_load(paths)?;
+    let networks = state
+        .as_ref()
+        .map_or(&[][..], |state| state.direct_networks());
+    let id = secrets.identity().endpoint_id_hex();
+    let knows_node = |network: &DirectState| network.self_record.endpoint_id == id;
+    anyhow::ensure!(
+        networks.is_empty() || networks.iter().any(knows_node),
+        "the secrets are those of another node"
+    );
+    for network in networks {
+        anyhow::ensure!(
+            secrets.networks.contains_key(&network.network_id),
+            "the secrets of '{}' are missing",
+            network.network_name
+        );
+    }
+    save_secrets(&lock, paths, &secrets, policy)?;
+    Ok(())
 }
 
 /// Deletes what the present format does not need. Its key in the Keychain stays:

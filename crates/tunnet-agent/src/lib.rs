@@ -74,6 +74,8 @@ mod policy_api;
 
 #[cfg(feature = "daemon-base")]
 pub mod daemon;
+#[cfg(all(feature = "daemon-base", unix))]
+mod key_of_v0_10_5;
 #[cfg(all(feature = "daemon-base", unix, not(vpn_host)))]
 mod sd_notify;
 #[cfg(feature = "daemon-base")]

@@ -39,7 +39,10 @@ pub use sealer::{
     PlatformSealer, SealError, SealErrorKind, clear_platform_sealer, set_platform_sealer,
 };
 pub(crate) use v0_10_5::keep_for_going_back;
-pub use v0_10_5::{has_state_of_v0_10_5, restore_state_of_v0_10_5};
+pub use v0_10_5::{
+    copy_secrets_of_v0_10_5, has_state_of_v0_10_5, is_key_withheld, restore_state_of_v0_10_5,
+    take_secrets_of_v0_10_5,
+};
 
 use aes_gcm::aead::{Aead, Generate, KeyInit, Payload};
 use aes_gcm::{Aes256Gcm, Nonce};

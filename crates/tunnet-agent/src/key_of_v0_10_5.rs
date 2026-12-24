@@ -1,0 +1,210 @@
+//! Takes over the state of v0.10.5 on macOS, where the Keychain gives its key
+//! only to the `tunnetd` that stored it, by the hash of its code.
+//!
+//! That program runs once more, on a copy that has only the secrets. So it
+//! starts without a network, and answers its Local API on a socket of its own.
+//! `tunnet logout` makes it save the secrets again, here without the Keychain.
+//! The login is lost, because no other request saves without starting more.
+//!
+//! To drop the state of v0.10.5, delete this module too.
+
+use std::os::unix::fs::DirBuilderExt;
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use std::time::Duration;
+
+use anyhow::{Context, Result, ensure};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::UnixStream;
+use tunnet_core::secret_store::{
+    copy_secrets_of_v0_10_5, is_key_withheld, take_secrets_of_v0_10_5,
+};
+use tunnet_core::{SealPolicy, StatePaths};
+
+use crate::update_host::UpdateHost;
+
+/// `install.sh` keeps it under this name.
+const KEPT: &str = "tunnetd.v0.10.5";
+
+/// It needs less than a second. An update that hangs has to end on its own, in
+/// the time that a new version has to start.
+const LIMIT: Duration = Duration::from_secs(10);
+
+/// If this fails, the daemon cannot load its state, and says what to do.
+pub(crate) async fn take(host: &UpdateHost, policy: SealPolicy) {
+    take_within(LIMIT, host, policy).await;
+}
+
+async fn take_within(limit: Duration, host: &UpdateHost, policy: SealPolicy) {
+    let private = Private(host.paths.root().join("v0.10.5-key"));
+    // A process that was killed can have left it.
+    private.delete();
+    if !is_key_withheld(&host.paths) {
+        return;
+    }
+    let kept = host.install_dir.join(KEPT);
+    let saved = host.paths.update_previous_dir().join("tunnetd");
+    for program in [&kept, &saved].into_iter().filter(|path| path.is_file()) {
+        let taken = take_with(program, &private, limit, &host.paths, policy).await;
+        private.delete();
+        match taken {
+            Ok(()) => {
+                tracing::warn!(
+                    "took over the state of v0.10.5, whose key was in the Keychain, except for \
+                     the login: run `tunnet login` again if you need it"
+                );
+                let _ = std::fs::remove_file(&kept);
+                return;
+            }
+            Err(error) => {
+                let program = program.display();
+                tracing::error!(?error, "{program} did not give the key of the state");
+            }
+        }
+    }
+}
+
+/// A directory that nobody else can enter. For a moment it holds the secrets in
+/// plain form.
+struct Private(PathBuf);
+
+impl Private {
+    fn delete(&self) {
+        if self.0.exists()
+            && let Err(error) = std::fs::remove_dir_all(&self.0)
+        {
+            let dir = self.0.display();
+            tracing::error!(?error, "delete {dir} yourself: it can hold secrets");
+        }
+    }
+}
+
+impl Drop for Private {
+    fn drop(&mut self) {
+        self.delete();
+    }
+}
+
+async fn take_with(
+    program: &Path,
+    private: &Private,
+    limit: Duration,
+    paths: &StatePaths,
+    policy: SealPolicy,
+) -> Result<()> {
+    std::fs::DirBuilder::new().mode(0o700).create(&private.0)?;
+    let copy = StatePaths::from_dir(private.0.join("state"));
+    copy.ensure()?;
+    copy_secrets_of_v0_10_5(paths, &copy)?;
+    // It lets everyone into the directory of its socket.
+    std::fs::create_dir(private.0.join("ipc"))?;
+    let socket = private.0.join("ipc").join("s");
+    let log = private.0.join("log");
+    let output = std::fs::File::create(&log)?;
+    let mut daemon = tokio::process::Command::new(program)
+        .env_clear()
+        // Says which Keychain is meant.
+        .envs(std::env::var_os("HOME").map(|home| ("HOME", home)))
+        .env("TUNNET_STATE_DIR", copy.root())
+        .env("TUNNET_API_PATH", &socket)
+        .env("TUNNET_NO_ENCRYPT_STATE", "true")
+        .current_dir(copy.root())
+        .stdin(Stdio::null())
+        .stdout(output.try_clone()?)
+        .stderr(output)
+        .kill_on_drop(true)
+        .spawn()?;
+    let saved = tokio::select! {
+        saved = tokio::time::timeout(limit, save_again(&socket)) => {
+            saved.context("it did not answer in time").flatten()
+        }
+        ended = daemon.wait() => ended
+            .map_err(Into::into)
+            .and_then(|status| anyhow::bail!("it ended: {status}")),
+    };
+    let _ = daemon.kill().await;
+    saved.with_context(|| {
+        let log = std::fs::read_to_string(&log).unwrap_or_default();
+        format!("it wrote: {}", log.trim())
+    })?;
+    take_secrets_of_v0_10_5(paths, &copy, policy)
+}
+
+/// `tunnet logout`, once there is something that answers.
+async fn save_again(socket: &Path) -> Result<()> {
+    let mut stream = loop {
+        match UnixStream::connect(socket).await {
+            Ok(stream) => break stream,
+            Err(_) => tokio::time::sleep(Duration::from_millis(50)).await,
+        }
+    };
+    let request = b"POST /v1/auth/logout HTTP/1.1\r\nhost: tunnet\r\nconnection: close\r\n\r\n";
+    stream.write_all(request).await?;
+    let mut answer = [0; 1024];
+    let length = stream.read(&mut answer).await?;
+    let answer = String::from_utf8_lossy(&answer[..length]);
+    ensure!(answer.starts_with("HTTP/1.1 200 "), "it answered: {answer}");
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use tunnet_service::ServiceManager;
+
+    use super::*;
+    use crate::state_of_v0_10_5::{
+        copies_of_secrets, files, install_stand_in, seal_with_keychain, unpack,
+    };
+    use crate::update_host::test_support::{TestInstall, write_program};
+
+    const PLAINTEXT: SealPolicy = SealPolicy {
+        allow_encrypt: false,
+    };
+
+    fn installed_by_hand(state_of: &str) -> TestInstall {
+        let install = TestInstall::new(ServiceManager::Launchd, "new");
+        unpack(state_of, install.paths().root());
+        seal_with_keychain(&install.paths());
+        install
+    }
+
+    async fn assert_not_taken(install: &TestInstall, limit: Duration) {
+        let before = files(&install.paths());
+
+        take_within(limit, &install.host(), PLAINTEXT).await;
+
+        assert_eq!(files(&install.paths()), before);
+        let copies = copies_of_secrets(install.paths().root());
+        assert_eq!(copies, ["state.enc", "state.enc.meta"]);
+        assert!(install.install_dir().join(KEPT).exists());
+    }
+
+    /// As with a dialog of the Keychain that nobody sees.
+    #[tokio::test]
+    async fn a_program_that_hangs_or_ends_changes_nothing() {
+        for script in ["kill -STOP $$", "exit 1"] {
+            let install = installed_by_hand("coordinator");
+            write_program(&install.install_dir(), KEPT, script);
+            assert_not_taken(&install, Duration::from_millis(500)).await;
+        }
+    }
+
+    /// The secrets are those of the coordinator.
+    #[tokio::test]
+    async fn secrets_of_another_node_are_not_taken() {
+        let install = installed_by_hand("member");
+        install_stand_in(&install.install_dir().join(KEPT));
+        assert_not_taken(&install, LIMIT).await;
+    }
+
+    #[tokio::test]
+    async fn secrets_in_plain_form_that_a_crash_left_are_deleted() {
+        let install = TestInstall::new(ServiceManager::Launchd, "new");
+        let paths = install.paths();
+        unpack("coordinator", &paths.root().join("v0.10.5-key/state"));
+
+        take(&install.host(), PLAINTEXT).await;
+
+        assert_eq!(copies_of_secrets(paths.root()), [""; 0]);
+    }
+}

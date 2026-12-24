@@ -221,19 +221,31 @@ mod windows_dpapi {
 #[cfg(all(target_os = "macos", not(test)))]
 mod macos_keychain {
     use anyhow::Context;
+    use security_framework::os::macos::keychain::{KeychainUserInteractionLock, SecKeychain};
     use security_framework::passwords::{
         delete_generic_password, get_generic_password, set_generic_password,
     };
 
     const SERVICE: &str = "com.tunnet.agent";
 
+    /// Makes the Keychain refuse instead of asking a person, as long as this is
+    /// held. Nobody sees what it asks root, so with `sudo` that waits for ever.
+    fn ask_nobody_as_root() -> anyhow::Result<Option<KeychainUserInteractionLock>> {
+        // SAFETY: geteuid has no preconditions.
+        let is_root = unsafe { libc::geteuid() } == 0;
+        let lock = is_root.then(SecKeychain::disable_user_interaction);
+        lock.transpose().context("Keychain without interaction")
+    }
+
     pub fn store(account: &str, dek: &[u8]) -> anyhow::Result<()> {
+        let _nobody = ask_nobody_as_root()?;
         let _ = delete_generic_password(SERVICE, account);
         set_generic_password(SERVICE, account, dek).context("Keychain set_generic_password")?;
         Ok(())
     }
 
     pub fn load(account: &str) -> anyhow::Result<[u8; 32]> {
+        let _nobody = ask_nobody_as_root()?;
         let data = zeroize::Zeroizing::new(
             get_generic_password(SERVICE, account).context("Keychain get_generic_password")?,
         );
@@ -246,6 +258,7 @@ mod macos_keychain {
     }
 
     pub fn delete(account: &str) -> anyhow::Result<()> {
+        let _nobody = ask_nobody_as_root()?;
         let _ = delete_generic_password(SERVICE, account);
         Ok(())
     }

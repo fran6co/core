@@ -263,6 +263,18 @@ cd "$TMP"
 tar xzf "$ARCHIVE"
 [ -d "$EXTRACTED" ] || die "unexpected archive layout (missing ${EXTRACTED}/)"
 
+# Up to v0.10.5 the key of the state is in the Keychain, which gives it only to
+# the tunnetd that stored it. The new one runs that once, and then deletes it.
+keep_daemon_of_v0_10_5() {
+  meta="${TUNNET_STATE_DIR:-/var/lib/tunnet}/state.enc.meta"
+  $SUDO grep -q '"keychain"' "$meta" 2>/dev/null || return 0
+  case "$("${INSTALL_DIR}/tunnetd" --version 2>/dev/null || true)" in
+    *" 0.10."[0-5])
+      $SUDO cp -p "${INSTALL_DIR}/tunnetd" "${INSTALL_DIR}/tunnetd.v0.10.5"
+      ;;
+  esac
+}
+
 $SUDO mkdir -p "$INSTALL_DIR"
 
 INSTALLED_COUNT=0
@@ -271,6 +283,9 @@ for bin in $BINS; do
   if [ ! -f "$src" ]; then
     warn "skipping missing binary: ${bin}"
     continue
+  fi
+  if [ "$OS" = "darwin" ] && [ "$bin" = "tunnetd" ]; then
+    keep_daemon_of_v0_10_5
   fi
   $SUDO install -m 755 "$src" "${INSTALL_DIR}/${bin}"
   info "Installed ${bin} -> ${INSTALL_DIR}/${bin}"
