@@ -32,15 +32,22 @@ const AFTER_PINS: &str = "pin.";
 /// version that starts too slowly is taken back.
 const START_LIMIT: Duration = Duration::from_secs(5);
 
-/// Whoever adds content waits for one run, so a run does not take long.
+/// Whoever adds content waits for one run, so a run should not take longer. The
+/// time depends on the disk and the size of the files, so the first is small.
+const SHORT_RUN: Duration = Duration::from_millis(500);
+const FIRST_BATCH: usize = 16;
 const MOST_DELETED_AT_ONCE: usize = 5000;
 /// How often to check that the store still works while it deletes.
 const CHECK_INTERVAL: Duration = Duration::from_secs(5);
 
 /// How many files the next run may delete, after one of `batch` that `took` so
 /// long.
-fn next_batch(_batch: usize, _took: Duration) -> usize {
-    MOST_DELETED_AT_ONCE
+fn next_batch(batch: usize, took: Duration) -> usize {
+    if took < SHORT_RUN {
+        (batch * 2).min(MOST_DELETED_AT_ONCE)
+    } else {
+        (batch / 2).max(1)
+    }
 }
 
 /// Deletes everything but `needed` and what has a tag.
@@ -83,7 +90,7 @@ impl CollectedStore {
             store,
             runs,
             ended,
-            batch: AtomicUsize::new(MOST_DELETED_AT_ONCE),
+            batch: AtomicUsize::new(FIRST_BATCH),
         })
     }
 

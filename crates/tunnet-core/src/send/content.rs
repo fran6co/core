@@ -16,7 +16,7 @@ use iroh_blobs::store::fs::FsStore;
 use iroh_blobs::store::fs::options::InlineOptions;
 use iroh_blobs::{BlobFormat, Hash, HashAndFormat};
 use parking_lot::Mutex;
-use tokio::sync::{Notify, RwLock};
+use tokio::sync::{Notify, RwLock, RwLockWriteGuard};
 
 use crate::blob_store::{CollectedStore, PIN_PREFIX};
 
@@ -28,6 +28,8 @@ const SETTLE_TIME: Duration = Duration::from_secs(60);
 const EXPIRY_CHECK_INTERVAL: Duration = Duration::from_secs(60);
 /// How often to look whether all imports have paused.
 const PAUSE_CHECK_INTERVAL: Duration = Duration::from_secs(1);
+/// How long imports that overlap can put off a deletion, besides the last one.
+const LONGEST_WAIT: Duration = Duration::from_secs(60);
 
 const PARTIAL_PREFIX: &str = "partial-";
 
@@ -184,16 +186,23 @@ impl TransferContent {
         Ok(())
     }
 
+    async fn wait_for_pause(&self) -> RwLockWriteGuard<'_, ()> {
+        let patient_until = tokio::time::Instant::now() + LONGEST_WAIT;
+        while tokio::time::Instant::now() < patient_until {
+            if let Ok(nobody_takes) = self.taking.try_write() {
+                return nobody_takes;
+            }
+            tokio::time::sleep(PAUSE_CHECK_INTERVAL).await;
+        }
+        // This holds up every new transfer until the running imports have ended.
+        self.taking.write().await
+    }
+
     /// Deletes what nobody uses, whenever no content is being taken into use.
     pub(super) async fn delete_unused(&self) -> anyhow::Result<()> {
         self.drop_expired().await?;
         loop {
-            // Waiting for the lock would hold up every new transfer until the
-            // longest import has ended.
-            let Ok(_nobody_takes) = self.taking.try_write() else {
-                tokio::time::sleep(PAUSE_CHECK_INTERVAL).await;
-                continue;
-            };
+            let _nobody_takes = self.wait_for_pause().await;
             if self.store.delete_unneeded(Default::default()).await? {
                 return Ok(());
             }
