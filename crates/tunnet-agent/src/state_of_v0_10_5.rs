@@ -65,3 +65,72 @@ pub(crate) fn copies_of_secrets(dir: &Path) -> Vec<String> {
     found.sort();
     found
 }
+
+/// The same secrets, sealed with a key that the Keychain gives only to v0.10.5.
+#[cfg(not(windows))]
+pub(crate) fn seal_with_keychain(paths: &StatePaths) {
+    write_secrets(
+        paths.root(),
+        include_bytes!("../../tunnet-core/tests/fixtures/state-v0.10.5/sealed/keychain/state.enc"),
+        include_bytes!(
+            "../../tunnet-core/tests/fixtures/state-v0.10.5/sealed/keychain/state.enc.meta"
+        ),
+    );
+}
+
+#[cfg(not(windows))]
+fn write_secrets(dir: &Path, state_enc: &[u8], meta: &[u8]) {
+    std::fs::write(dir.join("state.enc"), state_enc).unwrap();
+    std::fs::write(dir.join("state.enc.meta"), meta).unwrap();
+}
+
+/// Puts a program at `path` that stands in for `tunnetd` of v0.10.5. Its last
+/// word is what [`crate::update_host::test_support`] takes for its version.
+#[cfg(not(windows))]
+pub(crate) fn install_stand_in(path: &Path) {
+    let tests = std::env::current_exe().unwrap();
+    let dir = path.parent().unwrap();
+    let name = path.file_name().unwrap().to_str().unwrap();
+    let run = format!(
+        "exec '{}' --exact state_of_v0_10_5::stand_in_for_tunnetd --ignored\n# old",
+        tests.display()
+    );
+    crate::update_host::test_support::write_program(dir, name, &run);
+}
+
+/// Does what `tunnetd` of v0.10.5 does with only secrets in its state directory:
+/// it starts without a network, and `tunnet logout` makes it save them again.
+#[cfg(not(windows))]
+#[test]
+#[ignore = "a program that other tests start"]
+fn stand_in_for_tunnetd() {
+    use std::io::{Read, Write};
+
+    let variable = |name| std::env::var(name).ok();
+    let Some(socket) = variable("TUNNET_API_PATH") else {
+        return;
+    };
+    let dir = variable("TUNNET_STATE_DIR").unwrap();
+    let dir = Path::new(&dir);
+    // It takes no other word for this, and would start a network with the other.
+    assert_eq!(variable("TUNNET_NO_ENCRYPT_STATE").as_deref(), Some("true"));
+    assert!(!dir.join("state.json").exists());
+
+    let listener = std::os::unix::net::UnixListener::bind(socket).unwrap();
+    let (mut client, _) = listener.accept().unwrap();
+    let mut request = [0; 1024];
+    let length = client.read(&mut request).unwrap();
+    assert!(request[..length].starts_with(b"POST /v1/auth/logout HTTP/1.1\r\n"));
+    write_secrets(
+        dir,
+        include_bytes!("../../tunnet-core/tests/fixtures/state-v0.10.5/sealed/plaintext/state.enc"),
+        include_bytes!(
+            "../../tunnet-core/tests/fixtures/state-v0.10.5/sealed/plaintext/state.enc.meta"
+        ),
+    );
+    client
+        .write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 0\r\n\r\n")
+        .unwrap();
+    // Until it is stopped.
+    std::thread::sleep(std::time::Duration::from_secs(60));
+}

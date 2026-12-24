@@ -1,0 +1,107 @@
+//! `scripts/install.sh` in temporary directories, on a Mac that is made up. The
+//! download, the service and `sudo` are replaced.
+#![cfg(unix)]
+
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+struct Mac(tempfile::TempDir);
+
+impl Mac {
+    /// With v0.10.5, whose state is sealed in this way.
+    fn new(tier: &str) -> Self {
+        let mac = Self(tempfile::tempdir().unwrap());
+        for name in ["tunnet", "tunnetd"] {
+            program(&mac.bin().join(name), &format!("echo {name} 0.10.5"));
+        }
+        let commands = mac.path("commands");
+        program(
+            &commands.join("uname"),
+            "[ \"$1\" = -s ] && echo Darwin || echo arm64",
+        );
+        program(&commands.join("sudo"), "exec \"$@\"");
+        // Called with `-fsSL -o <file> <url>`.
+        program(&commands.join("curl"), "cp \"$TEST_ARCHIVE\" \"$3\"");
+        std::fs::create_dir(mac.path("state")).unwrap();
+        let meta = format!("{{\n  \"version\": 2,\n  \"tier\": \"{tier}\"\n}}");
+        std::fs::write(mac.path("state/state.enc.meta"), meta).unwrap();
+        mac
+    }
+
+    fn path(&self, name: &str) -> PathBuf {
+        self.0.path().join(name)
+    }
+
+    fn bin(&self) -> PathBuf {
+        self.path("bin")
+    }
+
+    fn kept(&self) -> PathBuf {
+        self.bin().join("tunnetd.v0.10.5")
+    }
+
+    fn install(&self, version: &str) {
+        let name = format!("tunnet-headless-{version}-aarch64-apple-darwin");
+        for program_name in ["tunnet", "tunnetd"] {
+            let path = self.path(&name).join(program_name);
+            program(&path, &format!("echo {program_name} {version}"));
+        }
+        let archive = self.path("archive.tar.gz");
+        let packed = Command::new("tar")
+            .arg("czf")
+            .arg(&archive)
+            .arg("-C")
+            .arg(self.0.path())
+            .arg(&name)
+            .status();
+        assert!(packed.unwrap().success());
+        let path = std::env::var("PATH").unwrap();
+        let output = Command::new("sh")
+            .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../scripts/install.sh"))
+            .args(["--version", version, "--no-verify"])
+            .env(
+                "PATH",
+                format!("{}:{path}", self.path("commands").display()),
+            )
+            .env("TEST_ARCHIVE", &archive)
+            .env("TUNNET_INSTALL_DIR", self.bin())
+            .env("TUNNET_STATE_DIR", self.path("state"))
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:#?}");
+        assert!(read(&self.bin().join("tunnetd")).contains(version));
+    }
+}
+
+fn program(path: &Path, script: &str) {
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(path, format!("#!/bin/sh\n{script}\n")).unwrap();
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+}
+
+fn read(path: &Path) -> String {
+    std::fs::read_to_string(path).unwrap_or_else(|error| format!("{}: {error}", path.display()))
+}
+
+/// The Keychain gives its key to no other program.
+#[test]
+fn the_daemon_of_v0_10_5_is_kept_if_its_key_is_in_the_keychain() {
+    let mac = Mac::new("keychain");
+
+    mac.install("99.0.0");
+    assert_eq!(read(&mac.kept()), "#!/bin/sh\necho tunnetd 0.10.5\n");
+
+    // The new version has not started yet.
+    mac.install("99.1.0");
+    assert_eq!(read(&mac.kept()), "#!/bin/sh\necho tunnetd 0.10.5\n");
+}
+
+#[test]
+fn nothing_is_kept_if_the_new_version_does_not_need_it() {
+    let mac = Mac::new("plaintext");
+
+    mac.install("99.0.0");
+
+    assert!(!mac.kept().exists());
+}

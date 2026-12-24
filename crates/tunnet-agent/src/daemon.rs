@@ -650,6 +650,80 @@ mod update_tests {
         assert!(!paths.update_previous_dir().exists());
     }
 
+    /// Fails unless `daemon` starts with the network of v0.10.5.
+    async fn assert_starts_with_its_network(daemon: &mut Daemon, paths: &StatePaths) {
+        if (&mut daemon.ready).await.is_err() {
+            let ended = (&mut daemon.task).await.unwrap();
+            panic!("the new version does not start: {:#}", ended.unwrap_err());
+        }
+        let policy = tunnet_core::SealPolicy::from_env_and_flag(false);
+        let (_, state, _) = tunnet_core::load_agent(paths, policy).unwrap();
+        let network = &state.direct_networks()[0];
+        assert!(network.coordinator_signing_key.is_some());
+        let copies = state_of_v0_10_5::copies_of_secrets(paths.root());
+        let left: Vec<_> = copies
+            .iter()
+            .filter(|copy| !copy.starts_with("update/previous/"))
+            .collect();
+        assert_eq!(left, ["state.enc"], "a copy in plain form can be left");
+    }
+
+    /// Only the program that stored it gets the key from the Keychain of macOS.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_update_has_the_program_of_v0_10_5_take_the_key_from_the_keychain() {
+        let (install, _guard) = updated_from_v0_10_5(Duration::from_secs(3600)).await;
+        let paths = install.paths();
+        state_of_v0_10_5::seal_with_keychain(&paths);
+        state_of_v0_10_5::install_stand_in(&paths.update_previous_dir().join("tunnetd"));
+        let before = state_of_v0_10_5::files(&paths);
+
+        let mut first = Daemon::start(&install);
+        assert_starts_with_its_network(&mut first, &paths).await;
+        first.stop().await;
+
+        // And v0.10.5 can still go on with that key.
+        Daemon::start(&install).ended_by_itself().await;
+        assert_rolled_back(&install);
+        assert_eq!(state_of_v0_10_5::files(&paths), before);
+    }
+
+    /// `install.sh` keeps that program next to the one that it installs.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_version_installed_by_hand_takes_the_key_with_the_program_kept_for_it() {
+        let _guard = ONE_DAEMON.lock().await;
+        let install = TestInstall::new(ServiceManager::Launchd, "new");
+        tunnet_core::local_api::transport::set_api_path_override(
+            install.runtime_dir().join("tunnetd.sock"),
+        );
+        let paths = install.paths();
+        state_of_v0_10_5::unpack("coordinator", paths.root());
+        state_of_v0_10_5::seal_with_keychain(&paths);
+        let kept = install.install_dir().join("tunnetd.v0.10.5");
+        state_of_v0_10_5::install_stand_in(&kept);
+
+        let mut daemon = Daemon::start(&install);
+        assert_starts_with_its_network(&mut daemon, &paths).await;
+
+        assert!(!kept.exists(), "it is not needed any more");
+        daemon.stop().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_version_that_gets_no_key_says_what_to_do_and_changes_nothing() {
+        let (install, _guard) = updated_from_v0_10_5(Duration::from_secs(3600)).await;
+        let paths = install.paths();
+        state_of_v0_10_5::seal_with_keychain(&paths);
+        let before = state_of_v0_10_5::files(&paths);
+
+        let ended = Daemon::start(&install).ended_by_itself().await;
+
+        let error = format!("{:#}", ended.expect("it ends").unwrap_err());
+        assert!(error.contains("install v0.10.5 again"), "{error}");
+        assert_eq!(state_of_v0_10_5::files(&paths), before);
+        let copies = state_of_v0_10_5::copies_of_secrets(paths.root());
+        assert_eq!(copies, ["state.enc", "state.enc.meta"]);
+    }
+
     async fn create_another_network(paths: &StatePaths) {
         let args = crate::cmds_direct::CreateArgs {
             hostname: Some("updated".into()),
