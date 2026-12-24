@@ -360,8 +360,15 @@ impl Node {
         found
     }
 
+    /// Hold this while adding to the store directly, as an import does. The node
+    /// deletes what nothing needs as it starts.
+    async fn taking(&self) -> tokio::sync::RwLockReadGuard<'_, ()> {
+        self.mgr.inner.content.taking.read().await
+    }
+
     /// Offers this node a directory whose names a hostile sender chose freely.
     async fn directory_offer(&self, entries: &[(&str, &str)]) -> (TransferOffer, Hash) {
+        let _taking = self.taking().await;
         let store = &self.mgr.inner.store;
         let mut collection = Collection::default();
         for (name, text) in entries {
@@ -392,6 +399,7 @@ impl Node {
             Some(key) => crate::direct::grants::encrypt_content(&key, text.as_bytes()).unwrap(),
             None => text.as_bytes().to_vec(),
         };
+        let _taking = self.taking().await;
         let tag = self.mgr.inner.store.add_bytes(content).await.unwrap();
         let offer = TransferOffer {
             transfer_id: Uuid::new_v4().to_string(),

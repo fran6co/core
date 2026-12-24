@@ -284,6 +284,7 @@ async fn small_files_leave_no_file_behind(#[case] is_directory: bool) {
 #[tokio::test]
 async fn a_directory_of_small_files_goes_on_with_what_is_there() {
     let (sender, receiver) = Node::spawn_pair().await;
+    let _taking = (sender.taking().await, receiver.taking().await);
     let stores = [&sender, &receiver].map(|node| &node.mgr.inner.store);
     let mut lists = Vec::new();
     for (store, here) in stores.into_iter().zip(["2.txt", "1.txt"]) {

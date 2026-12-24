@@ -56,13 +56,10 @@ async fn a_directory_whose_files_are_larger_than_offered_is_not_saved() {
 async fn content_that_is_already_here_counts_as_well(#[case] listed_often: bool) {
     let (sender, receiver) = Node::spawn_pair().await;
     let text = "x".repeat(2 * MIB);
-    receiver
-        .mgr
-        .inner
-        .store
-        .add_bytes(text.clone())
-        .await
-        .unwrap();
+    let taking = receiver.taking().await;
+    let store = &receiver.mgr.inner.store;
+    store.add_bytes(text.clone()).await.unwrap();
+    drop(taking);
     let (mut offer, _) = if listed_often {
         let files = [("a", text.as_str()), ("b", &text), ("c", &text)];
         sender.directory_offer(&files).await
@@ -145,6 +142,7 @@ async fn a_transfer_must_leave_the_spare_disk_space_free(
     for (size, refusal) in [(fits, None), (fits + 1, Some(NO_ROOM))] {
         let answer = offer_to_a_full_disk(size, async |receiver, text| {
             if is_here {
+                let _taking = receiver.taking().await;
                 let store = &receiver.mgr.inner.store;
                 store.add_bytes(text.to_owned()).await.unwrap();
             }
