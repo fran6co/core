@@ -557,6 +557,12 @@ fn mobile_refuses_derived_tier(tier: SealTier) -> Result<(), SealError> {
     Ok(())
 }
 
+/// The machine did not say its id, or did not give a key that it holds. Nothing is
+/// wrong with the files.
+#[derive(Debug, thiserror::Error)]
+#[error("the key of state.enc cannot be read")]
+struct KeyNotRead;
+
 fn resolve_dek(paths: &StatePaths, header: &SealHeader) -> anyhow::Result<Zeroizing<[u8; 32]>> {
     match header {
         SealHeader::Plaintext { dek_hex } => decode_dek32(dek_hex),
@@ -566,7 +572,8 @@ fn resolve_dek(paths: &StatePaths, header: &SealHeader) -> anyhow::Result<Zeroiz
         } => {
             let salt = hex::decode(salt_hex).context("salt hex")?;
             let wrapped = hex::decode(wrapped_dek_hex).context("wrapped dek hex")?;
-            let wrap_key = Zeroizing::new(derived::derive_wrap_key(&salt)?);
+            let wrap_key = derived::derive_wrap_key(&salt).context(KeyNotRead)?;
+            let wrap_key = Zeroizing::new(wrap_key);
             unwrap_dek(&wrap_key, &wrapped)
         }
         SealHeader::Keystore { wrapped_dek_hex } => {
@@ -576,17 +583,22 @@ fn resolve_dek(paths: &StatePaths, header: &SealHeader) -> anyhow::Result<Zeroiz
             dek_from_slice(&plain)
         }
         SealHeader::Keychain { account } => match account.as_deref() {
-            Some(acct) => Ok(Zeroizing::new(platform::load_dek_keychain(acct)?)),
+            Some(acct) => {
+                let dek = platform::load_dek_keychain(acct).context(KeyNotRead)?;
+                Ok(Zeroizing::new(dek))
+            }
             None => {
                 let scoped = platform::keychain_account(paths.root());
                 let dek = platform::load_dek_keychain(&scoped)
-                    .or_else(|_| platform::load_dek_keychain(platform::LEGACY_KEYCHAIN_ACCOUNT))?;
+                    .or_else(|_| platform::load_dek_keychain(platform::LEGACY_KEYCHAIN_ACCOUNT))
+                    .context(KeyNotRead)?;
                 Ok(Zeroizing::new(dek))
             }
         },
         SealHeader::Tpm { wrapped_dek_hex } => {
             let wrapped = hex::decode(wrapped_dek_hex).context("wrapped dek hex")?;
-            Ok(Zeroizing::new(platform::unwrap_dek_tpm(&wrapped)?))
+            let dek = platform::unwrap_dek_tpm(&wrapped).context(KeyNotRead)?;
+            Ok(Zeroizing::new(dek))
         }
     }
 }

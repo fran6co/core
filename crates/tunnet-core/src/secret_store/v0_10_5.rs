@@ -4,6 +4,7 @@
 //! v0.10.0 to v0.10.4 wrote the same. To drop it, delete this module and what
 //! calls it.
 
+use std::io::ErrorKind;
 use std::path::Path;
 
 use anyhow::{Context, bail};
@@ -11,7 +12,8 @@ use serde::Deserialize;
 use tunnet_common::persistence::{atomic_copy, atomic_write_private, sync_directory};
 
 use super::{
-    ENVELOPE_MAGIC, Envelope, NONCE_LEN, SealError, SealHeader, SealTier, TAG_LEN, platform, step,
+    ENVELOPE_MAGIC, Envelope, KeyNotRead, NONCE_LEN, SealError, SealHeader, SealTier, TAG_LEN,
+    platform, step,
 };
 use crate::state::StatePaths;
 
@@ -26,7 +28,7 @@ const WHAT_TO_DO: &str = "state.enc is not a recognized sealed state file. If v0
     `tunnet reset`";
 
 const KEY_NOT_GIVEN: &str = "the state of v0.10.5 cannot be opened. Its key is in the Keychain, \
-    which may give it only to the program that stored it. Nothing was changed, and v0.10.5 can \
+    which may give it only to the program that stored it. Nothing was changed, and v0.10.5 may \
     still open it";
 
 /// The content of `state.enc.meta`.
@@ -85,7 +87,13 @@ pub(super) fn open<T>(
     state_enc: &[u8],
     open: impl FnOnce(Envelope<'_>) -> anyhow::Result<T>,
 ) -> anyhow::Result<T> {
-    let meta = Meta::read(paths).context(WHAT_TO_DO)?;
+    let meta = Meta::read(paths).map_err(|error| {
+        let cause = error.downcast_ref::<std::io::Error>();
+        match cause.is_none_or(|error| error.kind() == ErrorKind::NotFound) {
+            true => error.context(WHAT_TO_DO),
+            false => error,
+        }
+    })?;
     if meta.version != META_VERSION {
         bail!("state.enc is not a recognized sealed state file; reset or re-enroll");
     }
@@ -104,15 +112,13 @@ pub(super) fn open<T>(
         })
     });
     opened.map_err(|error| {
-        if error.is::<SealError>() {
-            // The Keystore says itself what is wrong, and may work later.
-            return error;
+        // The files may be fine, so nobody should start over because of these.
+        let is_about_the_key = error.is::<KeyNotRead>() || error.is::<SealError>();
+        match is_about_the_key {
+            true if is_in_keychain => error.context(KEY_NOT_GIVEN),
+            true => error,
+            false => error.context(WHAT_TO_DO),
         }
-        error.context(if is_in_keychain {
-            KEY_NOT_GIVEN
-        } else {
-            WHAT_TO_DO
-        })
     })
 }
 
