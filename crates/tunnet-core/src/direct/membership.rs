@@ -417,8 +417,8 @@ struct AppliedMembership {
     answers: HashMap<String, Answer>,
     /// The signature of the grant that each peer accepted last, and when.
     accepted: HashMap<String, (String, SystemTime)>,
-    /// When the first of them had answered.
-    answered_at: Option<tokio::time::Instant>,
+    /// Whose answer is [`Answer::Complete`], and since when.
+    answered: HashMap<String, tokio::time::Instant>,
     /// The entries by this node's own author that it knows of. See
     /// [`DocsMembership::look_for_lost_entries`].
     own_entries: HashSet<(Bytes, Hash)>,
@@ -997,6 +997,10 @@ impl DocsMembership {
             .map(|(_, at)| *at);
         let earlier = applied.answers.get(&peer).copied();
         if let Some(answer) = Answer::after(earlier, sync, accepted_at) {
+            if answer == Answer::Complete {
+                let now = tokio::time::Instant::now();
+                applied.answered.entry(peer.clone()).or_insert(now);
+            }
             applied.answers.insert(peer, answer);
         }
     }
@@ -1045,21 +1049,22 @@ impl DocsMembership {
             CatchUp::Done => return,
         };
         let members = self.peers();
-        let (answered, answered_at) = {
-            let applied = &mut *self.inner.applied.lock();
-            let answered = |id: &&String| applied.answers.get(*id) == Some(&Answer::Complete);
-            let answered = members.iter().filter(answered).count();
-            if answered > 0 && applied.answered_at.is_none() {
-                applied.answered_at = Some(tokio::time::Instant::now());
-            }
-            (answered, applied.answered_at)
+        let answered: Vec<_> = {
+            let answered = &self.inner.applied.lock().answered;
+            members
+                .iter()
+                .filter_map(|id| answered.get(id))
+                .copied()
+                .collect()
         };
-        let heard_enough = limit_passed || (answered == members.len() && !document_lost);
+        let heard_enough = limit_passed || (answered.len() == members.len() && !document_lost);
         // Nobody can withhold content for longer.
-        let is_overdue = answered_at.is_some_and(|at| at.elapsed() >= self.inner.content_limit);
+        let is_overdue = answered
+            .iter()
+            .any(|at| at.elapsed() >= self.inner.content_limit);
         let has_content =
             async || matches!(self.missing_content().await, Ok(missing) if missing.is_empty());
-        if answered > 0 && heard_enough && (is_overdue || has_content().await) {
+        if !answered.is_empty() && heard_enough && (is_overdue || has_content().await) {
             // Holds a rebuild, a repair and a removal, too much for the stack of
             // whoever starts a node.
             Box::pin(self.finish_catching_up()).await;
