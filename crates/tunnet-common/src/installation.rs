@@ -186,6 +186,7 @@ impl Installation {
             };
             std::fs::create_dir_all(self.programs())?;
             put_programs()?;
+            self.reserve_old_dir()?;
             service.use_program(&self.daemon())?;
             Ok(not_used)
         };
@@ -373,6 +374,7 @@ impl Installation {
                 return Ok(None);
             }
             platform::replace_in_machine_path(&self.old_dir.join("bin"), &self.programs())?;
+            self.reserve_old_dir()?;
         }
         let left_behind = self.state_dir().join(LEFT_BEHIND);
         if self.can_go_back() {
@@ -393,6 +395,12 @@ impl Installation {
         step()?;
         std::fs::remove_file(left_behind)?;
         Ok(self.earlier_inbox())
+    }
+
+    /// Makes the old directory if it is missing. Another account that makes it owns
+    /// it, and could replace a program that an old desktop app copies there.
+    fn reserve_old_dir(&self) -> io::Result<()> {
+        platform::create_closed(&self.old_dir).map(drop)
     }
 
     fn moved_from_file(&self) -> PathBuf {
