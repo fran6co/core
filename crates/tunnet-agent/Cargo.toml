@@ -150,6 +150,7 @@ prost-build.workspace = true
 protox = "0.9"
 
 [dev-dependencies]
+tunnet-core = { path = "../tunnet-core", default-features = false, features = ["test-util"] }
 iroh-relay = { workspace = true, features = ["server"] }
 rstest.workspace = true
 tempfile = "3"

@@ -8,6 +8,7 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::oneshot;
 
 use super::types::LocalService;
+use crate::accept::next_connection;
 use crate::task_group::TaskGroup;
 
 struct ActiveProxy {
@@ -89,20 +90,12 @@ impl ServiceProxy {
                         tracing::debug!(%bind, "service proxy stopped");
                         break;
                     }
-                    acc = listener.accept() => {
-                        match acc {
-                            Ok((inbound, peer)) => {
-                                connections.spawn(async move {
-                                    if let Err(e) = proxy_one(inbound, lan_ip, port).await {
-                                        tracing::debug!(%peer, ?e, "service proxy session ended");
-                                    }
-                                });
+                    (inbound, peer) = next_connection("service proxy", || listener.accept()) => {
+                        connections.spawn(async move {
+                            if let Err(e) = proxy_one(inbound, lan_ip, port).await {
+                                tracing::debug!(%peer, ?e, "service proxy session ended");
                             }
-                            Err(e) => {
-                                tracing::warn!(%bind, ?e, "service proxy accept error");
-                                break;
-                            }
-                        }
+                        });
                     }
                 }
             }

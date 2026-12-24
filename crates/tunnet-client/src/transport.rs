@@ -1,65 +1,14 @@
 //! Client-side Local Management API transport: Unix sockets / Windows named pipes.
 
 use std::io;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
-/// Resolve the fixed Local Management API endpoint: a socket or a pipe.
-pub fn default_api_path() -> PathBuf {
-    if let Ok(override_path) = std::env::var("TUNNET_API_PATH") {
-        return PathBuf::from(override_path);
-    }
-    #[cfg(unix)]
-    {
-        unix_api_candidates()
-            .into_iter()
-            .next()
-            .unwrap_or_else(|| PathBuf::from("/tmp/tunnetd.sock"))
-    }
-    #[cfg(windows)]
-    {
-        PathBuf::from(tunnet_common::local_api::PIPE)
-    }
-    #[cfg(not(any(unix, windows)))]
-    {
-        PathBuf::from("tunnetd.api")
-    }
-}
-
-#[cfg(unix)]
-fn unix_api_candidates() -> Vec<PathBuf> {
-    let mut paths = Vec::new();
-    let mut push = |p: PathBuf| {
-        if !paths.iter().any(|x| x == &p) {
-            paths.push(p);
-        }
-    };
-    if let Ok(override_path) = std::env::var("TUNNET_API_PATH") {
-        push(PathBuf::from(override_path));
-    }
-    if let Ok(dir) = std::env::var("TUNNET_RUNTIME_DIR") {
-        push(PathBuf::from(dir).join("tunnetd.sock"));
-    }
-    push(PathBuf::from("/run/tunnet/tunnetd.sock"));
-    push(PathBuf::from("/tmp/tunnetd.sock"));
-    paths
-}
-
-/// Client-side connect to a running Local API endpoint.
+/// Connects to a socket or a pipe.
 pub async fn connect(path: &Path) -> io::Result<ClientStream> {
     #[cfg(unix)]
     {
-        let mut last = None;
-        let mut tried = std::collections::HashSet::new();
-        for candidate in std::iter::once(path.to_path_buf()).chain(unix_api_candidates()) {
-            if !tried.insert(candidate.clone()) {
-                continue;
-            }
-            match tokio::net::UnixStream::connect(&candidate).await {
-                Ok(stream) => return Ok(ClientStream::Unix(stream)),
-                Err(e) => last = Some(e),
-            }
-        }
-        Err(last.unwrap_or_else(|| io::Error::other("unix socket connect failed")))
+        let stream = tokio::net::UnixStream::connect(path).await?;
+        Ok(ClientStream::Unix(stream))
     }
     #[cfg(windows)]
     {
@@ -68,7 +17,7 @@ pub async fn connect(path: &Path) -> io::Result<ClientStream> {
 
         let mut last = None;
         for _ in 0..40 {
-            match ClientOptions::new().open(tunnet_common::local_api::pipe_of(path)) {
+            match ClientOptions::new().open(path) {
                 Ok(pipe) => return Ok(ClientStream::Windows(pipe)),
                 Err(e) => last = Some(e),
             }
@@ -86,9 +35,13 @@ pub async fn connect(path: &Path) -> io::Result<ClientStream> {
     }
 }
 
-/// Returns true when a live Local API endpoint is reachable.
-pub async fn endpoint_reachable(path: &Path) -> bool {
-    connect(path).await.is_ok()
+/// Whether someone listens there but takes no other client now.
+pub fn is_busy(error: &io::Error) -> bool {
+    #[cfg(windows)]
+    let busy = Some(windows::Win32::Foundation::ERROR_PIPE_BUSY.0 as i32);
+    #[cfg(not(windows))]
+    let busy = None;
+    busy.is_some() && error.raw_os_error() == busy
 }
 
 pub enum ClientStream {

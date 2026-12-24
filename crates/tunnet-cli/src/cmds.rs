@@ -181,7 +181,7 @@ pub struct NetcheckArgs {
 /// Connect to the Local API, or return a clear "daemon not running" error.
 pub async fn ipc_or_err(_state_dir: Option<&str>) -> anyhow::Result<TunnetClient> {
     let client = TunnetClient::connect();
-    if !tunnet_client::endpoint_reachable(client.path()).await {
+    if !client.is_daemon_running().await? {
         anyhow::bail!("{}", format_api_error(&ApiErrorCode::DaemonNotRunning, ""));
     }
     Ok(client)
@@ -217,7 +217,7 @@ pub async fn ensure_daemon_running(
     purpose: &str,
 ) -> anyhow::Result<TunnetClient> {
     let client = TunnetClient::connect();
-    if tunnet_client::endpoint_reachable(client.path()).await {
+    if client.is_daemon_running().await? {
         return Ok(client);
     }
 
@@ -234,7 +234,7 @@ pub async fn ensure_daemon_running(
         tunnet_service::ensure_admin()?;
     }
 
-    if !tunnet_client::endpoint_reachable(client.path()).await {
+    if !client.is_daemon_running().await? {
         tunnet_service::start(state_dir)?;
         wait_until_daemon(state_dir, 60).await?;
     }
@@ -251,7 +251,7 @@ pub async fn run_status(args: StatusArgs) -> anyhow::Result<()> {
     let paths = StatePaths::resolve(args.state_dir.as_deref());
     let service = tunnet_service::probe();
     let client = TunnetClient::connect();
-    let daemon_up = tunnet_client::endpoint_reachable(client.path()).await;
+    let daemon_up = client.is_daemon_running().await?;
 
     let state = LocalState::read(&paths)?;
     if matches!(state, LocalState::Missing) {

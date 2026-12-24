@@ -30,7 +30,8 @@ use tunnet_common::local_api::{
 
 use tunnet_common::upload::{UPLOAD_API_VERSION, UPLOAD_CONTENT_TYPE};
 
-use crate::transport::{self, default_api_path};
+use crate::daemon::{ConnectError, Daemon};
+use crate::transport::ClientStream;
 use crate::upload::{Interrupted, Upload};
 
 const UPLOAD_CHUNKS_IN_FLIGHT: usize = 4;
@@ -41,22 +42,36 @@ pub(crate) struct EmptyBody {}
 /// HTTP client for the Local Management API (Unix socket / named pipe).
 #[derive(Clone, Debug)]
 pub struct TunnetClient {
-    path: std::path::PathBuf,
+    daemon: Daemon,
 }
 
 impl TunnetClient {
+    /// A client of the daemon at `TUNNET_API_PATH`, or where one usually listens.
+    ///
+    /// The client only talks to a daemon that root, SYSTEM, an administrator or
+    /// its own account runs. On Unix, that variable allows any other.
     pub fn connect() -> Self {
-        Self {
-            path: default_api_path(),
-        }
+        Self::of(Daemon::usual())
     }
 
+    /// A client of the daemon at `path`: on Unix a socket, whoever listens there;
+    /// on Windows a pipe, which is checked as in [`Self::connect`].
     pub fn with_path(path: impl Into<std::path::PathBuf>) -> Self {
-        Self { path: path.into() }
+        Self::of(Daemon::at(path.into()))
     }
 
-    pub fn path(&self) -> &Path {
-        &self.path
+    pub(crate) fn of(daemon: Daemon) -> Self {
+        Self { daemon }
+    }
+
+    /// Whether a daemon listens. Fails if it is busy, or if another account listens
+    /// in its place.
+    pub async fn is_daemon_running(&self) -> anyhow::Result<bool> {
+        match self.daemon.connect().await {
+            Ok(_) => Ok(true),
+            Err(ConnectError::NotRunning) => Ok(false),
+            Err(ConnectError::Unusable(reason)) => bail!(reason),
+        }
     }
 
     // -----------------------------------------------------------------------
@@ -769,15 +784,19 @@ impl TunnetClient {
         B: Body<Data = Bytes> + Send + 'static,
         B::Error: Into<Box<dyn std::error::Error + Send + Sync>>,
     {
-        let stream = transport::connect(&self.path)
-            .await
-            .map_err(|_| anyhow::anyhow!(format_api_error(&ApiErrorCode::DaemonNotRunning, "")))?;
+        let stream = match self.daemon.connect().await {
+            Ok(stream) => stream,
+            Err(ConnectError::NotRunning) => {
+                bail!(format_api_error(&ApiErrorCode::DaemonNotRunning, ""))
+            }
+            Err(ConnectError::Unusable(reason)) => bail!(reason),
+        };
 
         let io = match stream {
             #[cfg(unix)]
-            transport::ClientStream::Unix(s) => TokioIo::new(s),
+            ClientStream::Unix(s) => TokioIo::new(s),
             #[cfg(windows)]
-            transport::ClientStream::Windows(s) => TokioIo::new(s),
+            ClientStream::Windows(s) => TokioIo::new(s),
         };
 
         let (mut sender, conn) = hyper::client::conn::http1::handshake(io)

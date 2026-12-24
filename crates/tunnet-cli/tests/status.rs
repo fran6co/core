@@ -202,12 +202,10 @@ mod windows {
             .user
             .act(|| std::fs::read(state_dir.join("state.json")));
         assert!(hidden.is_err(), "the state is readable");
-        let name = machine.home.join("name-of-the-pipe");
-        std::fs::write(&name, &machine.pipe).unwrap();
 
         let output = machine.status(&[
             ("TUNNET_STATE_DIR", state_dir.as_os_str()),
-            ("TUNNET_API_PATH", name.as_os_str()),
+            ("TUNNET_API_PATH", machine.pipe.as_ref()),
         ]);
 
         assert_connected(&output);
@@ -217,6 +215,10 @@ mod windows {
     /// kept that of the daemon.
     #[test]
     fn a_planted_name_does_not_lead_to_another_pipe() {
+        // The client asks at the usual pipe, where a developer may have a daemon.
+        if std::env::var_os("CI").is_none() {
+            return;
+        }
         let Some(machine) = Machine::new() else {
             return;
         };
@@ -241,7 +243,6 @@ mod windows {
     /// Nobody knows whose it is, so it is not taken over, but the person is told.
     #[test]
     fn state_of_an_earlier_version_that_was_not_taken_over_is_reported() {
-        let _turn = one_daemon_at_a_time();
         let dir = tempfile::tempdir().unwrap();
         let old_dir = dir.path().join("ProgramData").join("tunnet");
         std::fs::create_dir_all(&old_dir).unwrap();
@@ -253,7 +254,8 @@ mod windows {
             .env("PROGRAMFILES", dir.path().join("Program Files"))
             .env("ProgramW6432", dir.path().join("Program Files"))
             .env_remove("TUNNET_STATE_DIR")
-            .env_remove("TUNNET_API_PATH")
+            // No daemon listens there.
+            .env("TUNNET_API_PATH", r"\\.\pipe\tunnet-test-nobody")
             .output()
             .unwrap();
 

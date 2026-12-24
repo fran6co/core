@@ -16,7 +16,11 @@ async fn main() -> anyhow::Result<()> {
 }
 ```
 
-Endpoint path defaults to `$TUNNET_RUNTIME_DIR/tunnetd.sock` on Unix, or the system pipe marker on Windows. Override with `TUNNET_API_PATH` / `TUNNET_IPC_PATH`.
+## Which daemon
+
+On Unix, `TunnetClient::connect` looks for a socket in `$TUNNET_RUNTIME_DIR`, `/run/tunnet` and then `/tmp`. On Windows it opens the pipe of the daemon. Before it sends anything, it checks who listens on that connection: root, SYSTEM, an administrator or your own account. Anyone else is refused, and the error says why. Root only accepts root.
+
+To choose the daemon yourself, set `TUNNET_API_PATH` or use `TunnetClient::with_path`. The client then looks nowhere else. On Unix, it talks to whoever listens there. On Windows, the path is that of a pipe on this machine, such as `\\.\pipe\tunnetd`, and the client checks who listens there too. You need this for a daemon outside your container if the container has its own user namespace, because Linux does not say there which account the daemon runs as.
 
 ## Sending files
 

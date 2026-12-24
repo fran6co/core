@@ -1,13 +1,15 @@
 //! Joining a network this node already has, through the commands of the
 //! running daemon. Every node is a whole runtime without a data plane.
 
+use std::convert::Infallible;
 use std::future::Future;
 use std::net::Ipv4Addr;
+use std::pin::pin;
 use std::sync::Arc;
 use std::sync::atomic::Ordering::SeqCst;
 use std::time::Duration;
 
-use futures_util::poll;
+use futures_util::{poll, stream};
 use iroh::EndpointId;
 #[cfg(unix)]
 use iroh_relay::server::{Access, AccessControl, ClientRequest};
@@ -18,6 +20,8 @@ use tokio::task::{JoinHandle, JoinSet};
 use tokio_util::task::AbortOnDropHandle;
 use tunnet_common::ConnectivityRelayConfig;
 use tunnet_common::local_api::{ApiError, NetworkJoinRequest};
+use tunnet_common::send::SendConsentMode;
+use tunnet_common::upload::{SendContent, SendFileRequest, UploadEntry, encode_upload_header};
 use tunnet_core::direct::{
     DirectAuthority, DocsMembership, EffectiveRelayPolicy, Genesis, InviteAdmission, InviteCode,
     JOIN_ALPN, NetworkGrant, SignedMemberRecord, SignedRelayConfig, contact_id_from_endpoint,
@@ -26,8 +30,8 @@ use tunnet_core::direct::{
 };
 use tunnet_core::local_api::bootstrap::BootstrapOps;
 use tunnet_core::{
-    AgentIdentity, DirectState, PersistedState, SealPolicy, StatePaths, TunnetConfig,
-    leave_direct_network, load_agent, persist_agent,
+    AgentIdentity, DirectState, PersistedState, ProcessRights, SealPolicy, SendConfigChange,
+    StatePaths, TunnetConfig, leave_direct_network, load_agent, persist_agent,
 };
 
 use super::handle::Phase;
@@ -168,6 +172,8 @@ impl StateDir {
             metrics_bind: "127.0.0.1:0".into(),
             no_mdns: true,
             no_encrypt_state: true,
+            // On Windows, an elevated daemon takes no inbox but the default one.
+            rights: ProcessRights::Ordinary,
             send: tunnet_core::SendConfig {
                 inbox: Some(self.0.path().join("inbox")),
                 ..Default::default()
@@ -1275,6 +1281,91 @@ async fn a_node_started_without_relays_is_told_how_to_join() {
     assert!(error.contains("join again"), "{error}");
     let member = member.stop().await.start_with(on_the_relay).await;
     member.join_command(&invite).await.unwrap();
+    member.stop().await;
+    coordinator.stop().await;
+}
+
+/// The settings are only in memory: an administrator or the control plane chose
+/// them after the start.
+#[rstest]
+#[case::on_the_new_state(0)]
+#[case::back_on_the_old_state(1)]
+#[case::down_until_the_next_join(2)]
+#[tokio::test(flavor = "multi_thread")]
+async fn the_send_settings_stay_when_a_member_joins_again(#[case] failed_starts: usize) {
+    let (coordinator, member) = network_of_two().await;
+    let change = SendConfigChange {
+        consent: Some(SendConsentMode::Deny),
+        inbox: Some(member.dir.0.path().join("elsewhere")),
+        pin_blobs: Some(true),
+    };
+    let send = member.mesh(|mesh| mesh.node.send.clone()).await;
+    send.change_config(change).unwrap();
+    let invite = coordinator.invite("home", Invite::OneTime).await;
+    member.damage_next_starts(failed_starts);
+
+    let joined = member.join_command(&invite).await;
+
+    assert_eq!(joined.is_ok(), failed_starts == 0, "{joined:?}");
+    if failed_starts == 2 {
+        member.join_command(&invite).await.unwrap();
+    }
+    let settings = member.mesh(|mesh| mesh.node.send.config()).await;
+    assert_eq!(settings, send.config());
+    assert_eq!(settings.consent, SendConsentMode::Deny);
+    member.stop().await;
+    coordinator.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_upload_that_the_switch_ends_is_told_to_try_again() {
+    let (coordinator, member) = network_of_two().await;
+    let api = member.mesh(|mesh| mesh.api_state.clone()).await;
+    let target = coordinator.dir.id();
+    eventually("the member knows the coordinator", || async {
+        api.send.resolve_targets(&target).is_ok()
+    })
+    .await;
+    let request = SendFileRequest {
+        target,
+        message: None,
+        name: "photo.jpg".into(),
+        content: SendContent::File { size: 6 },
+    };
+    let (client, chunks) = tokio::sync::mpsc::unbounded_channel();
+    client
+        .send(encode_upload_header(&request).unwrap())
+        .unwrap();
+    client.send("pix".into()).unwrap();
+    let upload = tokio::spawn(async move {
+        let chunks = stream::unfold(chunks, async |mut chunks| {
+            Some((Ok::<_, Infallible>(chunks.recv().await?), chunks))
+        });
+        let mut chunks = pin!(chunks);
+        api.uploads.receive(&api.send, &mut chunks).await
+    });
+    let uploads = member.dir.paths().uploads_dir();
+    eventually("the daemon has the first half", || async {
+        let mut begun = std::fs::read_dir(&uploads).into_iter().flatten();
+        begun.any(|dir| {
+            std::fs::read(dir.unwrap().path().join("0")).is_ok_and(|half| half == b"pix")
+        })
+    })
+    .await;
+    let invite = coordinator.invite("home", Invite::OneTime).await;
+
+    member.join_command(&invite).await.unwrap();
+
+    client.send("els".into()).ok();
+    client
+        .send(encode_upload_header(&UploadEntry::End).unwrap())
+        .ok();
+    drop(client);
+    let refusal = upload.await.unwrap().unwrap_err();
+    assert_eq!(
+        refusal.to_string(),
+        "this node was stopped or restarted meanwhile; try again"
+    );
     member.stop().await;
     coordinator.stop().await;
 }

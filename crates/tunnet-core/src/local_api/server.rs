@@ -19,6 +19,7 @@ use super::bootstrap_router::{self, BootstrapApiState};
 use super::router;
 use super::state::LocalApiState;
 use super::transport::{ApiListener, ApiStream};
+use crate::accept::next_connection;
 
 /// Spawn the Local Management API listener (full mesh runtime).
 ///
@@ -149,26 +150,17 @@ where
     let task = tokio::spawn(async move {
         let mut connections = tokio::task::JoinSet::new();
         loop {
-            let accepted = tokio::select! {
+            let stream = tokio::select! {
                 _ = run_cancel.cancelled() => break,
-                accepted = listener.accept() => accepted,
+                stream = next_connection("Local API", || listener.accept()) => stream,
             };
-            match accepted {
-                Ok(stream) => {
-                    let make_app = make_app.clone();
-                    let admin_users = admin_users.clone();
-                    connections.spawn(async move {
-                        if let Err(e) =
-                            serve_connection(stream, &admin_users, make_app.as_ref()).await
-                        {
-                            tracing::debug!(?e, "Local API client session ended");
-                        }
-                    });
+            let make_app = make_app.clone();
+            let admin_users = admin_users.clone();
+            connections.spawn(async move {
+                if let Err(e) = serve_connection(stream, &admin_users, make_app.as_ref()).await {
+                    tracing::debug!(?e, "Local API client session ended");
                 }
-                Err(e) => {
-                    tracing::warn!(?e, "Local API accept failed");
-                }
-            }
+            });
         }
         if tokio::time::timeout(Duration::from_secs(5), async {
             while connections.join_next().await.is_some() {}
@@ -264,15 +256,52 @@ mod tests {
     #[tokio::test]
     async fn shutdown_releases_listener_before_returning() {
         let temp = tempfile::tempdir().unwrap();
-        let marker = temp.path().join("api.pipe");
         let pipe = format!(r"\\.\pipe\tunnet-test-{}", uuid::Uuid::new_v4());
-        let (listener, path) = ApiListener::bind_test(marker.clone(), &pipe).unwrap();
+        let pipe = std::path::PathBuf::from(pipe);
+        let (listener, path) = ApiListener::bind_test(pipe.clone()).unwrap();
         let admins = AdminUsers::from_config_file(temp.path().join("tunnet.toml"));
         let first = spawn_bound_listener(listener, path, admins.clone(), |_| Router::new());
         first.shutdown().await;
-        let (listener, path) = ApiListener::bind_test(marker, &pipe).unwrap();
+        let (listener, path) = ApiListener::bind_test(pipe).unwrap();
         let second = spawn_bound_listener(listener, path, admins, |_| Router::new());
         second.shutdown().await;
+    }
+}
+
+#[cfg(all(test, unix))]
+mod shortage_tests {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    use super::*;
+    use crate::handle_shortage::{Shortage, run_alone};
+
+    #[test]
+    fn the_local_api_waits_when_file_handles_run_out() {
+        let test =
+            "local_api::server::shortage_tests::the_local_api_waits_when_file_handles_run_out";
+        run_alone(test, async {
+            let dir = tempfile::tempdir().unwrap();
+            let socket = dir.path().join("api.sock");
+            let (listener, path) = ApiListener::bind_test(socket.clone()).unwrap();
+            let waiting = std::os::unix::net::UnixStream::connect(&socket).unwrap();
+            let shortage = Shortage::begin();
+            let admins = AdminUsers::from_config_file(dir.path().join("tunnet.toml"));
+            let server = spawn_bound_listener(listener, path, admins, |_| Router::new());
+
+            shortage.expect_patience().await;
+
+            drop(shortage);
+            // macOS drops a connection that it has no handle for.
+            drop(waiting);
+            let mut client = tokio::net::UnixStream::connect(socket).await.unwrap();
+            let request = b"GET / HTTP/1.1\r\nHost: tunnet\r\nConnection: close\r\n\r\n";
+            client.write_all(request).await.unwrap();
+            let mut answer = String::new();
+            client.read_to_string(&mut answer).await.unwrap();
+            assert!(answer.starts_with("HTTP/1.1 404"), "{answer}");
+            drop(client);
+            server.shutdown().await;
+        });
     }
 }
 

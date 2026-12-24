@@ -682,8 +682,8 @@ impl ControlPlaneActor {
                     inbox: inbox_path.map(Into::into),
                     pin_blobs: Some(pin_blobs),
                 };
-                if let Err(error) = node.send.change_config(change) {
-                    tracing::warn!(%error, "SetSendConsent refused: cannot use the inbox");
+                if let Err(error) = node.send.follow_control_plane(change) {
+                    tracing::warn!(%error, "cannot use the inbox of SetSendConsent; a looser consent sent with it is ignored too");
                 }
             }
             ServerMsg::PostureRecheck =>
@@ -1032,13 +1032,19 @@ mod tests {
     }
 
     #[cfg(unix)]
+    #[rstest::rstest]
+    #[case::and_accept_more("auto_accept", None)]
+    #[case::and_accept_less("deny", Some(tunnet_common::send::SendConsentMode::Deny))]
     #[tokio::test]
-    async fn the_control_plane_cannot_give_a_privileged_daemon_an_unsafe_inbox() {
+    async fn the_control_plane_cannot_give_a_privileged_daemon_an_unsafe_inbox(
+        #[case] mode: &str,
+        #[case] applied: Option<tunnet_common::send::SendConsentMode>,
+    ) {
         use std::os::unix::fs::PermissionsExt;
 
         let (node, tmp) = test_node_with_rights(ProcessRights::Privileged).await;
         let send = node.send.clone();
-        let before = (send.config(), send.inbox_path());
+        let mut expected = (send.config(), send.inbox_path());
         let inbox = tmp.path().join("open to all");
         std::fs::create_dir(&inbox).unwrap();
         std::fs::set_permissions(&inbox, std::fs::Permissions::from_mode(0o777)).unwrap();
@@ -1049,7 +1055,7 @@ mod tests {
         control.wait_for_startup().await;
 
         let unsafe_settings = ServerMsg::SetSendConsent {
-            mode: "auto_accept".into(),
+            mode: mode.into(),
             inbox_path: Some(inbox.to_str().unwrap().into()),
             pin_blobs: true,
         };
@@ -1058,7 +1064,11 @@ mod tests {
             .await
             .expect("the command is handled");
 
-        assert_eq!((send.config(), send.inbox_path()), before);
+        if let Some(consent) = applied {
+            expected.0.consent = consent;
+            expected.0.pin_blobs = true;
+        }
+        assert_eq!((send.config(), send.inbox_path()), expected);
         control.stop_gracefully().await.unwrap();
         control.wait_for_shutdown().await;
     }

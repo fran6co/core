@@ -6,7 +6,7 @@ use tunnet_client::{ApiErrorCode, TunnetClient, format_api_error};
 /// Connect to the Local API, or return a clear "daemon not running" error.
 pub async fn ipc_or_err(_state_dir: Option<&str>) -> anyhow::Result<()> {
     let client = TunnetClient::connect();
-    if !tunnet_client::endpoint_reachable(client.path()).await {
+    if !client.is_daemon_running().await? {
         anyhow::bail!("{}", format_api_error(&ApiErrorCode::DaemonNotRunning, ""));
     }
     Ok(())

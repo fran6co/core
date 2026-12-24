@@ -11,8 +11,9 @@ use futures_util::StreamExt;
 use iroh::EndpointId;
 use iroh::endpoint::{Connection, RecvStream, SendStream};
 use iroh::protocol::ProtocolHandler;
-use iroh_blobs::api::blobs::EncodedItem;
+use iroh_blobs::api::blobs::{BlobStatus, EncodedItem};
 use iroh_blobs::format::collection::Collection;
+use iroh_blobs::hashseq::HashSeq;
 use iroh_blobs::protocol::ChunkRanges;
 use iroh_blobs::store::fs::FsStore;
 use iroh_blobs::{BlobFormat, BlobsProtocol, Hash, HashAndFormat};
@@ -37,15 +38,18 @@ mod disk;
 #[cfg(unix)]
 mod half_imported;
 mod inbox;
+mod incoming;
 mod partial;
 mod received_name;
 mod reports;
 mod tasks;
 mod upload;
 
+use disk::{DiskLedger, LookAtDisk, disk_space};
 #[cfg(unix)]
 pub(crate) use half_imported::remove_half_imported_files;
 pub use inbox::{InboxError, InboxPolicy, ProcessRights};
+use incoming::{IncomingSpace, most_content, most_download};
 use partial::Partial;
 pub use received_name::UnsafeName;
 use received_name::{NameRules, check_received_name, shortened};
@@ -74,6 +78,10 @@ enum ReceiveError {
     InvalidHash,
     #[error("could not download the transfer")]
     Download(#[source] anyhow::Error),
+    #[error("the sender sent more than it offered")]
+    MoreThanOffered,
+    #[error("not enough free disk space for the transfer")]
+    DiskFull,
     #[error("the download stalled: no new data arrived for too long")]
     Stalled,
     #[error("unsafe file name {name:?}: {reason}")]
@@ -154,6 +162,13 @@ pub struct SendConfig {
     pub pin_blobs: bool,
 }
 
+impl SendConfig {
+    fn set(&mut self, consent: Option<SendConsentMode>, pin_blobs: Option<bool>) {
+        self.consent = consent.unwrap_or(self.consent);
+        self.pin_blobs = pin_blobs.unwrap_or(self.pin_blobs);
+    }
+}
+
 /// New values for some of the send settings. `None` keeps the current one.
 #[derive(Debug, Clone, Default)]
 pub struct SendConfigChange {
@@ -181,6 +196,12 @@ struct SendInner {
     inbox_policy: InboxPolicy,
     /// [`DOWNLOAD_STALL_LIMIT`], except in tests.
     download_stall_limit: Mutex<Duration>,
+    blobs_dir: PathBuf,
+    /// The disk of `blobs_dir`, which uploads are kept on as well.
+    disk: Arc<DiskLedger>,
+    /// The disk of the inbox, if it is another one.
+    inbox_disk: Arc<DiskLedger>,
+    disk_space: Mutex<LookAtDisk>,
     transfers: Mutex<HashMap<String, TransferRecord>>,
     /// Outbound sender tags kept until TTL after completion.
     retained_tags: Mutex<Vec<(String, Instant)>>,
@@ -250,6 +271,7 @@ impl SendManager {
         remove_half_imported_files(&store, &blobs_dir, &inbox_policy);
         Self::from_store(
             store,
+            blobs_dir,
             pool,
             routes,
             acl,
@@ -260,8 +282,11 @@ impl SendManager {
         .await
     }
 
+    /// `store` keeps its files in `blobs_dir`.
+    #[allow(clippy::too_many_arguments)]
     pub async fn from_store(
         store: FsStore,
+        blobs_dir: PathBuf,
         pool: ConnPool,
         routes: RoutingTable,
         acl: AclEngine,
@@ -291,6 +316,10 @@ impl SendManager {
                 config: Mutex::new(config),
                 inbox_policy,
                 download_stall_limit: Mutex::new(DOWNLOAD_STALL_LIMIT),
+                blobs_dir,
+                disk: Arc::default(),
+                inbox_disk: Arc::default(),
+                disk_space: Mutex::new(disk_space),
                 transfers: Mutex::new(HashMap::new()),
                 retained_tags: Mutex::new(Vec::new()),
                 pending: Mutex::new(HashMap::new()),
@@ -345,16 +374,28 @@ impl SendManager {
             .map(|inbox| self.inner.inbox_policy.choose(inbox))
             .transpose()?;
         let mut config = self.inner.config.lock();
-        if let Some(consent) = change.consent {
-            config.consent = consent;
-        }
+        config.set(change.consent, change.pin_blobs);
         if let Some(inbox) = inbox {
             config.inbox = inbox;
         }
-        if let Some(pin_blobs) = change.pin_blobs {
-            config.pin_blobs = pin_blobs;
-        }
         Ok(())
+    }
+
+    /// Applies a change from the control plane, which never learns of a refusal.
+    ///
+    /// If only the inbox cannot be used, the rest applies all the same. The
+    /// exception is a consent that accepts more: whoever sent it meant those
+    /// files for that inbox, and not for the one in force.
+    pub fn follow_control_plane(&self, change: SendConfigChange) -> Result<(), InboxError> {
+        let SendConfigChange {
+            consent, pin_blobs, ..
+        } = change;
+        self.change_config(change).inspect_err(|_| {
+            let mut config = self.inner.config.lock();
+            if consent.is_none_or(|consent| consent >= config.consent) {
+                config.set(consent, pin_blobs);
+            }
+        })
     }
 
     pub fn set_content_key(&self, key: Option<String>) {
@@ -1018,8 +1059,10 @@ impl SendManager {
             SendBlobFormat::Blob => BlobFormat::Raw,
             SendBlobFormat::HashSeq => BlobFormat::HashSeq,
         };
-        self.download_from_peer(peer, hash, format, offer.size, transfer_id)
+        let mut space = self
+            .download_from_peer(peer, hash, format, offer.size, transfer_id)
             .await?;
+        space.all_arrived(self.content_size(offer, hash).await?)?;
 
         let pin = self.inner.config.lock().pin_blobs;
         if pin {
@@ -1039,6 +1082,7 @@ impl SendManager {
         }
     }
 
+    /// Returns the space that the transfer still needs to be saved.
     async fn download_from_peer(
         &self,
         peer: EndpointId,
@@ -1046,7 +1090,7 @@ impl SendManager {
         format: BlobFormat,
         total: u64,
         transfer_id: &str,
-    ) -> Result<(), ReceiveError> {
+    ) -> Result<IncomingSpace, ReceiveError> {
         // A disk that is slow to tell what has arrived before is not the sender's
         // fault, so only what follows is timed.
         let remote = self.inner.store.remote();
@@ -1054,9 +1098,12 @@ impl SendManager {
             .local(HashAndFormat { hash, format })
             .await
             .map_err(|e| ReceiveError::Download(anyhow::anyhow!("read the blob store: {e}")))?;
+        let mut space = IncomingSpace::new(&self.inner, &self.inbox_path(), total);
         if local.is_complete() {
-            return Ok(());
+            return Ok(space);
         }
+        space.expect(total.saturating_sub(local.local_bytes()))?;
+        let most = most_download(format, total);
 
         let stall_limit = *self.inner.download_stall_limit.lock();
         // On its own task: a dial dropped half-way blocks the pool's later dials to this peer.
@@ -1080,6 +1127,9 @@ impl SendManager {
         {
             match item {
                 iroh_blobs::api::remote::GetProgressItem::Progress(bytes) => {
+                    if bytes > most {
+                        return Err(ReceiveError::MoreThanOffered);
+                    }
                     let reported = self.update_progress(transfer_id, bytes, total);
                     let pct = if total > 0 {
                         (bytes as f32 / total as f32) * 100.0
@@ -1103,11 +1153,12 @@ impl SendManager {
                         }
                     }
                     if bytes > received {
+                        space.spend(bytes - received)?;
                         received = bytes;
                         deadline = tokio::time::Instant::now() + stall_limit;
                     }
                 }
-                iroh_blobs::api::remote::GetProgressItem::Done(_) => return Ok(()),
+                iroh_blobs::api::remote::GetProgressItem::Done(_) => return Ok(space),
                 iroh_blobs::api::remote::GetProgressItem::Error(e) => {
                     return Err(ReceiveError::Download(anyhow::anyhow!("{e}")));
                 }
@@ -1125,7 +1176,7 @@ impl SendManager {
     ) -> Result<PathBuf, ReceiveError> {
         let safe_name = sanitize_file_name(&offer.file_name);
         ensure_safe_name(&safe_name)?;
-        if offer.is_directory || offer.format == SendBlobFormat::HashSeq {
+        if is_collection(offer) {
             let collection = Collection::load(hash, self.inner.store.as_ref())
                 .await
                 .map_err(|e| ReceiveError::Save(anyhow::anyhow!("load collection: {e}")))?;
@@ -1142,6 +1193,40 @@ impl SendManager {
                 .await
                 .map_err(ReceiveError::Save)
         }
+    }
+
+    /// The size of all files of a transfer, if it is what `offer` said. The
+    /// download does not tell: files may have been here before, or be listed more
+    /// than once.
+    async fn content_size(&self, offer: &TransferOffer, hash: Hash) -> Result<u64, ReceiveError> {
+        let store = &self.inner.store;
+        let files = if is_collection(offer) {
+            let listing = store.get_bytes(hash).await.map_err(anyhow::Error::from);
+            let listing = listing.and_then(|hashes| Ok(HashSeq::try_from(hashes)?));
+            // The first is that of the names.
+            listing
+                .map_err(ReceiveError::Save)?
+                .into_iter()
+                .skip(1)
+                .collect()
+        } else {
+            vec![hash]
+        };
+        let mut size = 0_u64;
+        for file in &files {
+            let status = store.blobs().status(*file).await;
+            match status.map_err(|e| ReceiveError::Save(e.into()))? {
+                BlobStatus::Complete { size: file } => size = size.saturating_add(file),
+                BlobStatus::Partial { .. } | BlobStatus::NotFound => {
+                    let error = anyhow::anyhow!("the store does not have the whole transfer");
+                    return Err(ReceiveError::Save(error));
+                }
+            }
+        }
+        if size > most_content(offer.size, files.len() as u64) {
+            return Err(ReceiveError::MoreThanOffered);
+        }
+        Ok(size)
     }
 
     /// Checks the inbox again: it may have changed since it was set.
@@ -1397,6 +1482,11 @@ impl SendManager {
             tracing::debug!(?e, "blobs accept ended");
         }
     }
+}
+
+/// Whether a transfer is saved as a directory.
+fn is_collection(offer: &TransferOffer) -> bool {
+    offer.is_directory || offer.format == SendBlobFormat::HashSeq
 }
 
 struct ImportedBlob {

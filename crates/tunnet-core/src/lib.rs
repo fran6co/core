@@ -1,3 +1,4 @@
+pub mod accept;
 pub mod acl;
 pub mod agent_config;
 pub mod cloud_relay_meter;
@@ -8,6 +9,8 @@ pub mod direct;
 #[cfg(feature = "dns")]
 pub mod dns;
 pub mod effective_config;
+#[cfg(all(unix, any(test, feature = "test-util")))]
+pub mod handle_shortage;
 pub mod identity;
 #[cfg(feature = "tunnel")]
 pub mod inspect;

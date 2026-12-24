@@ -106,7 +106,7 @@ pub async fn run_update(
 }
 
 async fn check_core_update(state_dir: Option<&str>) -> anyhow::Result<String> {
-    if tunnet_client::endpoint_reachable(TunnetClient::connect().path()).await {
+    if TunnetClient::connect().is_daemon_running().await? {
         let client = ipc_or_err(state_dir).await?;
         return Ok(format_update_status(&client.update_check().await?));
     }

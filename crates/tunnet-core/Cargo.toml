@@ -29,6 +29,8 @@ local_api = [
   "dep:http-body-util",
   "dep:tokio-stream",
 ]
+# Helpers for the tests of other crates.
+test-util = []
 
 [dependencies]
 tunnet-common.workspace = true

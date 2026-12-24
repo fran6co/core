@@ -163,9 +163,8 @@ async fn serve_metrics(metrics: AgentMetrics, bind: String, tasks: tunnet_core::
     };
     tracing::info!(%bind, "metrics endpoint listening");
     loop {
-        let Ok((mut sock, _)) = listener.accept().await else {
-            continue;
-        };
+        let accept = || listener.accept();
+        let (mut sock, _) = tunnet_core::accept::next_connection("metrics", accept).await;
         let m = metrics.clone();
         tasks.spawn(async move {
             let mut buf = [0u8; 1024];

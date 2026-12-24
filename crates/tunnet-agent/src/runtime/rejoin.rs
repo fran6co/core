@@ -70,7 +70,9 @@ impl AgentHandle {
         #[cfg(feature = "local-api")]
         self.inner.api_watch.send_replace(None);
         if let Phase::Mesh(mesh) = std::mem::replace(&mut *phase, Phase::Activating) {
+            let send = mesh.node.send.clone();
             mesh.drain().await;
+            *self.inner.send.lock() = send.config();
         }
         let NotSwitched {
             network_id,

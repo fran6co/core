@@ -773,10 +773,10 @@ pub fn spawn_managed_driver(
                                     inbox: inbox_path.map(Into::into),
                                     pin_blobs: Some(pin_blobs),
                                 };
-                                match mgr.change_config(change) {
+                                match mgr.follow_control_plane(change) {
                                     Ok(()) => tracing::info!(%mode, "SetSendConsent applied"),
                                     Err(error) => {
-                                        tracing::warn!(%error, "SetSendConsent refused: cannot use the inbox");
+                                        tracing::warn!(%error, "cannot use the inbox of SetSendConsent; a looser consent sent with it is ignored too");
                                     }
                                 }
                             }
@@ -1123,15 +1123,21 @@ mod tests {
     }
 
     #[cfg(all(unix, feature = "direct", feature = "local_api"))]
+    #[rstest::rstest]
+    #[case::and_accept_more("auto_accept", None)]
+    #[case::and_accept_less("deny", Some(tunnet_common::send::SendConsentMode::Deny))]
     #[tokio::test]
-    async fn the_control_plane_cannot_give_a_privileged_node_an_unsafe_inbox() {
+    async fn the_control_plane_cannot_give_a_privileged_node_an_unsafe_inbox(
+        #[case] mode: &str,
+        #[case] applied: Option<tunnet_common::send::SendConsentMode>,
+    ) {
         use crate::local_api::test_support::ApiFixture;
         use crate::send::ProcessRights;
         use std::os::unix::fs::PermissionsExt;
 
         let api = ApiFixture::with_rights(ProcessRights::Privileged).await;
         let node = &api.state.node;
-        let before = (node.send.config(), node.send.inbox_path());
+        let mut expected = (node.send.config(), node.send.inbox_path());
         let inbox = node.paths.root().with_file_name("open to all");
         std::fs::create_dir(&inbox).unwrap();
         std::fs::set_permissions(&inbox, std::fs::Permissions::from_mode(0o777)).unwrap();
@@ -1146,7 +1152,7 @@ mod tests {
         let driver = spawn_managed_driver(pending, ctx);
 
         let unsafe_settings = ServerMsg::SetSendConsent {
-            mode: "auto_accept".into(),
+            mode: mode.into(),
             inbox_path: Some(inbox.to_str().unwrap().into()),
             pin_blobs: true,
         };
@@ -1161,7 +1167,11 @@ mod tests {
         .await
         .expect("the driver takes both commands");
 
-        assert_eq!((node.send.config(), node.send.inbox_path()), before);
+        if let Some(consent) = applied {
+            expected.0.consent = consent;
+            expected.0.pin_blobs = true;
+        }
+        assert_eq!((node.send.config(), node.send.inbox_path()), expected);
         driver.abort();
     }
 }

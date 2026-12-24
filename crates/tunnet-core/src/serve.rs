@@ -19,6 +19,7 @@ use tokio::sync::{mpsc, oneshot};
 use tokio_rustls::TlsAcceptor;
 use tunnet_common::ws::ClientMsg;
 
+use crate::accept::next_connection;
 use crate::routing::RoutingTable;
 use crate::task_group::TaskGroup;
 use tunnet_common::local_api::ServeInfo;
@@ -468,8 +469,7 @@ async fn run_tcp_proxy(
                 tracing::info!(%bind, "serve TCP stopped");
                 break;
             }
-            accepted = listener.accept() => {
-                let (mut inbound, peer) = accepted?;
+            (mut inbound, peer) = next_connection("serve TCP", || listener.accept()) => {
                 if !allow_peer(&routes, &acl.load(), peer) {
                     tracing::debug!(%peer, "serve ACL denied");
                     let _ = inbound.shutdown().await;
@@ -536,8 +536,7 @@ async fn run_tls_proxy(
                 tracing::info!(%bind, "serve HTTPS stopped");
                 break;
             }
-            accepted = listener.accept() => {
-                let (mut inbound, peer) = accepted?;
+            (mut inbound, peer) = next_connection("serve HTTPS", || listener.accept()) => {
                 if !allow_peer(&routes, &acl.load(), peer) {
                     tracing::debug!(%peer, "serve ACL denied");
                     let _ = inbound.shutdown().await;
@@ -899,5 +898,67 @@ mod tests {
         assert!(started.is_err(), "{started:?}");
         assert!(manager.list().is_empty());
         TcpListener::bind(address).await.unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_serve_goes_on_after_file_handles_ran_out() {
+        use crate::handle_shortage::{Shortage, run_alone};
+        use tokio::io::AsyncReadExt;
+
+        let test = "serve::tests::a_serve_goes_on_after_file_handles_ran_out";
+        run_alone(test, async {
+            let app = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+            let mesh = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+            let address = mesh.local_addr().unwrap();
+            drop(mesh);
+            let routes = routes_with(&[peer_entry(&"aa".repeat(32), "127.0.0.1")]);
+            let manager = ServeManager::new(Ipv4Addr::LOCALHOST, routes);
+            let acl = ServeAcl {
+                access_mode: "all_peers".into(),
+                ..Default::default()
+            };
+            let target = Some(app.local_addr().unwrap());
+            let port = address.port();
+            manager
+                .start(
+                    "app".into(),
+                    port,
+                    "tcp",
+                    "host",
+                    None,
+                    None,
+                    acl,
+                    target,
+                    false,
+                )
+                .await
+                .unwrap();
+            let waiting = tokio::net::TcpSocket::new_v4().unwrap();
+            let shortage = Shortage::begin();
+            let waiting = waiting.connect(address).await.unwrap();
+
+            // One thread runs everything, so the serve has had its turn after a
+            // few of these, and could not accept the client.
+            for _ in 0..10 {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+
+            drop(shortage);
+            // macOS drops a connection that it has no handle for.
+            drop(waiting);
+            tokio::spawn(async move {
+                loop {
+                    let (mut served, _) = app.accept().await.unwrap();
+                    served.write_all(b"hello").await.ok();
+                }
+            });
+            let client = tokio::net::TcpStream::connect(address).await;
+            let mut client = client.expect("the serve goes on");
+            let mut greeting = [0; 5];
+            client.read_exact(&mut greeting).await.unwrap();
+            assert_eq!(&greeting, b"hello");
+            manager.shutdown().await;
+        });
     }
 }

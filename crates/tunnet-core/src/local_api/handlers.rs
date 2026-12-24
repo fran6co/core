@@ -43,7 +43,9 @@ pub(crate) fn upload_error(e: UploadError) -> ApiError {
         | UploadError::UnsafeName { .. }
         | UploadError::ConflictingName(_)
         | UploadError::TooManyNames => ApiErrorCode::InvalidRequest,
-        UploadError::Busy | UploadError::DiskFull | UploadError::Area(_) => ApiErrorCode::Internal,
+        UploadError::Busy | UploadError::DiskFull | UploadError::Area(_) | UploadError::Stopped => {
+            ApiErrorCode::Internal
+        }
         UploadError::Daemon(cause) => {
             tracing::warn!(?cause, "could not take in an upload");
             ApiErrorCode::Internal

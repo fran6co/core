@@ -6,6 +6,13 @@ use std::sync::Arc;
 
 use parking_lot::Mutex;
 
+/// The node leaves this much of a disk free, or a twentieth of a small one.
+const SPARE_DISK_BYTES: u64 = 1024 * 1024 * 1024;
+const SPARE_DISK_FRACTION: u64 = 20;
+
+/// [`disk_space`], except in tests.
+pub(super) type LookAtDisk = fn(&Path) -> io::Result<DiskSpace>;
+
 #[derive(Debug, Clone, Copy)]
 pub(super) struct DiskSpace {
     /// What ordinary accounts can still use.
@@ -13,11 +20,20 @@ pub(super) struct DiskSpace {
     pub(super) total: u64,
 }
 
-/// The bytes that running uploads have claimed and not written yet.
+impl DiskSpace {
+    /// The free space without the part to leave free.
+    pub(super) fn usable(self) -> u64 {
+        let spare = SPARE_DISK_BYTES.min(self.total / SPARE_DISK_FRACTION);
+        self.available.saturating_sub(spare)
+    }
+}
+
+/// The bytes that uploads and the copies of downloads have claimed on one disk
+/// and not written yet.
 #[derive(Debug, Default)]
 pub(super) struct DiskLedger(Mutex<u64>);
 
-/// One upload's part of a [`DiskLedger`]. Dropping it gives the claim up.
+/// The part of one of them in a [`DiskLedger`]. Dropping it gives the claim up.
 #[derive(Debug)]
 pub(super) struct DiskClaim {
     ledger: Arc<DiskLedger>,
@@ -27,6 +43,13 @@ pub(super) struct DiskClaim {
 /// The disk has no room for a claim.
 #[derive(Debug, PartialEq, Eq)]
 pub(super) struct NoRoom;
+
+impl DiskLedger {
+    /// Whether `bytes` fit in `usable` with all claims.
+    pub(super) fn has_room(&self, bytes: u64, usable: u64) -> bool {
+        self.0.lock().saturating_add(bytes) <= usable
+    }
+}
 
 impl DiskClaim {
     pub(super) fn new(ledger: Arc<DiskLedger>) -> Self {
@@ -105,6 +128,24 @@ pub(super) fn disk_space(dir: &Path) -> io::Result<DiskSpace> {
         )?;
     }
     Ok(DiskSpace { available, total })
+}
+
+/// Whether two directories share their free space, as far as it shows.
+#[cfg(unix)]
+pub(super) fn is_one_disk(a: &Path, b: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+
+    let disk = |dir: &Path| dir.metadata().map(|dir| dir.dev()).ok();
+    disk(a) == disk(b)
+}
+
+#[cfg(windows)]
+pub(super) fn is_one_disk(a: &Path, b: &Path) -> bool {
+    let drive = |dir: &Path| {
+        let dir = dir.canonicalize().ok()?;
+        Some(dir.components().next()?.as_os_str().to_ascii_lowercase())
+    };
+    drive(a) == drive(b)
 }
 
 #[cfg(test)]
