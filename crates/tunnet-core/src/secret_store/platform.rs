@@ -1,7 +1,6 @@
 //! Platform-specific DEK wrapping: Windows DPAPI, Linux TPM 2.0 (`/dev/tpmrm0`), macOS Keychain.
 
 use super::SealTier;
-use anyhow::bail;
 
 /// Prefer the strongest available local seal.
 pub fn best_tier() -> SealTier {
@@ -58,14 +57,14 @@ pub fn wrap_dek_tpm(dek: &[u8]) -> anyhow::Result<Vec<u8>> {
 
 #[cfg(not(any(windows, target_os = "linux")))]
 pub fn wrap_dek_tpm(_dek: &[u8]) -> anyhow::Result<Vec<u8>> {
-    bail!("TPM/DPAPI seal not available on this platform")
+    anyhow::bail!("TPM/DPAPI seal not available on this platform")
 }
 
 #[cfg(windows)]
 pub fn unwrap_dek_tpm(wrapped: &[u8]) -> anyhow::Result<[u8; 32]> {
     let plain = zeroize::Zeroizing::new(windows_dpapi::unprotect(wrapped)?);
     if plain.len() != 32 {
-        bail!("DPAPI unwrapped DEK wrong length");
+        anyhow::bail!("DPAPI unwrapped DEK wrong length");
     }
     let mut out = [0u8; 32];
     out.copy_from_slice(&plain);
@@ -79,7 +78,7 @@ pub fn unwrap_dek_tpm(wrapped: &[u8]) -> anyhow::Result<[u8; 32]> {
 
 #[cfg(not(any(windows, target_os = "linux")))]
 pub fn unwrap_dek_tpm(_wrapped: &[u8]) -> anyhow::Result<[u8; 32]> {
-    bail!("TPM/DPAPI seal not available on this platform")
+    anyhow::bail!("TPM/DPAPI seal not available on this platform")
 }
 
 pub const LEGACY_KEYCHAIN_ACCOUNT: &str = "state-dek";
@@ -97,32 +96,35 @@ pub fn keychain_account(state_dir: &std::path::Path) -> String {
     format!("state-dek-{}", hex::encode(&digest[..16]))
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(test)]
+pub use stand_in_keychain::{delete_dek_keychain, load_dek_keychain, store_dek_keychain};
+
+#[cfg(all(target_os = "macos", not(test)))]
 pub fn store_dek_keychain(account: &str, dek: &[u8]) -> anyhow::Result<()> {
     macos_keychain::store(account, dek)
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(any(target_os = "macos", test)))]
 pub fn store_dek_keychain(_account: &str, _dek: &[u8]) -> anyhow::Result<()> {
-    bail!("Keychain not available on this platform")
+    anyhow::bail!("Keychain not available on this platform")
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(all(target_os = "macos", not(test)))]
 pub fn load_dek_keychain(account: &str) -> anyhow::Result<[u8; 32]> {
     macos_keychain::load(account)
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(any(target_os = "macos", test)))]
 pub fn load_dek_keychain(_account: &str) -> anyhow::Result<[u8; 32]> {
-    bail!("Keychain not available on this platform")
+    anyhow::bail!("Keychain not available on this platform")
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(all(target_os = "macos", not(test)))]
 pub fn delete_dek_keychain(account: &str) -> anyhow::Result<()> {
     macos_keychain::delete(account)
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(any(target_os = "macos", test)))]
 pub fn delete_dek_keychain(_account: &str) -> anyhow::Result<()> {
     Ok(())
 }
@@ -199,9 +201,8 @@ mod windows_dpapi {
     }
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(all(target_os = "macos", not(test)))]
 mod macos_keychain {
-    use super::*;
     use anyhow::Context;
     use security_framework::passwords::{
         delete_generic_password, get_generic_password, set_generic_password,
@@ -220,7 +221,7 @@ mod macos_keychain {
             get_generic_password(SERVICE, account).context("Keychain get_generic_password")?,
         );
         if data.len() != 32 {
-            bail!("Keychain DEK wrong length");
+            anyhow::bail!("Keychain DEK wrong length");
         }
         let mut out = [0u8; 32];
         out.copy_from_slice(&data);
@@ -229,6 +230,51 @@ mod macos_keychain {
 
     pub fn delete(account: &str) -> anyhow::Result<()> {
         let _ = delete_generic_password(SERVICE, account);
+        Ok(())
+    }
+}
+
+/// Stands in for the Keychain on every platform. No test reaches the real one.
+#[cfg(test)]
+pub(super) mod stand_in_keychain {
+    use std::cell::RefCell;
+    use std::collections::BTreeMap;
+
+    use anyhow::Context;
+    use parking_lot::Mutex;
+
+    static KEYS: Mutex<BTreeMap<String, [u8; 32]>> = Mutex::new(BTreeMap::new());
+
+    thread_local! {
+        static ON_STORED: RefCell<Option<Box<dyn FnOnce()>>> = const { RefCell::new(None) };
+    }
+
+    /// Runs `event` as soon as this thread has stored its next key.
+    pub fn once_stored(event: impl FnOnce() + 'static) {
+        ON_STORED.set(Some(Box::new(event)));
+    }
+
+    /// The accounts whose name starts with `prefix`.
+    pub fn accounts(prefix: &str) -> Vec<String> {
+        let keys = KEYS.lock();
+        let accounts = keys.keys().filter(|account| account.starts_with(prefix));
+        accounts.cloned().collect()
+    }
+
+    pub fn store_dek_keychain(account: &str, dek: &[u8]) -> anyhow::Result<()> {
+        KEYS.lock().insert(account.into(), dek.try_into()?);
+        if let Some(event) = ON_STORED.take() {
+            event();
+        }
+        Ok(())
+    }
+
+    pub fn load_dek_keychain(account: &str) -> anyhow::Result<[u8; 32]> {
+        KEYS.lock().get(account).copied().context("no such key")
+    }
+
+    pub fn delete_dek_keychain(account: &str) -> anyhow::Result<()> {
+        KEYS.lock().remove(account);
         Ok(())
     }
 }

@@ -680,6 +680,7 @@ pub fn clear_relay_auth(paths: &StatePaths) -> anyhow::Result<()> {
 
 #[cfg(test)]
 mod tests {
+    use super::platform::stand_in_keychain;
     use super::*;
     use tempfile::TempDir;
 
@@ -1263,5 +1264,125 @@ mod tests {
             }
             _ => panic!("expected keychain header"),
         }
+    }
+
+    /// State that is sealed with a key in the Keychain, in a directory that
+    /// can be moved away.
+    fn sealed_with_keychain() -> (TempDir, StatePaths, AgentSecrets) {
+        let dir = TempDir::new().unwrap();
+        let paths = StatePaths::from_dir(dir.path().join("state"));
+        paths.ensure().unwrap();
+        let secrets = full_secrets();
+        seal_secrets(&paths, &secrets, SealTier::Keychain).unwrap();
+        (dir, paths, secrets)
+    }
+
+    fn keys_in_keychain(paths: &StatePaths) -> usize {
+        let prefix = platform::keychain_account(paths.root());
+        stand_in_keychain::accounts(&prefix).len()
+    }
+
+    #[test]
+    fn what_was_saved_still_opens_when_a_later_save_fails() {
+        let (dir, paths, secrets) = sealed_with_keychain();
+        let (state, aside) = (paths.root().to_path_buf(), dir.path().join("aside"));
+        let (from, to) = (state.clone(), aside.clone());
+        stand_in_keychain::once_stored(move || std::fs::rename(from, to).unwrap());
+
+        seal_secrets(&paths, &sample_secrets(), SealTier::Keychain).unwrap_err();
+
+        std::fs::rename(aside, state).unwrap();
+        let (loaded, _) = load_secrets(&paths).unwrap();
+        assert_same_secrets(&loaded, &secrets);
+        assert_eq!(keys_in_keychain(&paths), 1);
+    }
+
+    #[test]
+    fn what_was_saved_still_opens_when_a_later_save_is_cut_short() {
+        let (_dir, paths, secrets) = sealed_with_keychain();
+        stand_in_keychain::once_stored(|| panic!("the process ends here"));
+
+        let cut_short = std::panic::AssertUnwindSafe(|| {
+            seal_secrets(&paths, &sample_secrets(), SealTier::Keychain)
+        });
+        assert!(std::panic::catch_unwind(cut_short).is_err());
+
+        let (loaded, _) = load_secrets(&paths).unwrap();
+        assert_same_secrets(&loaded, &secrets);
+    }
+
+    /// Two processes do not share a lock.
+    #[test]
+    fn two_overlapping_saves_leave_one_that_opens() {
+        let (_dir, paths, secrets) = sealed_with_keychain();
+        let other = paths.clone();
+        stand_in_keychain::once_stored(move || {
+            seal_secrets(&other, &sample_secrets(), SealTier::Keychain).unwrap();
+        });
+
+        seal_secrets(&paths, &secrets, SealTier::Keychain).unwrap();
+
+        let (loaded, _) = load_secrets(&paths).unwrap();
+        assert_same_secrets(&loaded, &secrets);
+    }
+
+    /// Seals with the one key that a state directory used to have, or with the
+    /// one that all of them shared if `account` is `None`.
+    fn seal_with_shared_key(paths: &StatePaths, secrets: &AgentSecrets, account: Option<String>) {
+        let dek: [u8; 32] = rand::random();
+        let stored_as = account.as_deref();
+        let stored_as = stored_as.unwrap_or(platform::LEGACY_KEYCHAIN_ACCOUNT);
+        platform::store_dek_keychain(stored_as, &dek).unwrap();
+        let mut blob = envelope_prefix(&SealHeader::Keychain { account }).unwrap();
+        let payload = serde_json::to_vec(&SensitivePayloadRef {
+            version: PAYLOAD_VERSION,
+            identity_seed_hex: &hex::encode(secrets.identity_seed),
+            networks: &secrets.networks,
+            auth: secrets.auth.as_ref(),
+            relay_auth: &secrets.relay_auth,
+        })
+        .unwrap();
+        let payload = Payload {
+            msg: &payload,
+            aad: &blob,
+        };
+        let nonce = Nonce::generate();
+        let cipher = Aes256Gcm::new_from_slice(&dek).unwrap();
+        let ciphertext = cipher.encrypt(&nonce, payload).unwrap();
+        blob.extend_from_slice(&nonce);
+        blob.extend_from_slice(&ciphertext);
+        std::fs::write(paths.secrets_file(), blob).unwrap();
+    }
+
+    #[test]
+    fn state_sealed_with_a_shared_key_opens_and_is_saved_again() {
+        for names_account in [true, false] {
+            let (_tmp, paths) = test_paths();
+            paths.ensure().unwrap();
+            let secrets = full_secrets();
+            let account = names_account.then(|| platform::keychain_account(paths.root()));
+            seal_with_shared_key(&paths, &secrets, account);
+
+            for _ in 0..2 {
+                let (loaded, tier) = load_secrets(&paths).unwrap();
+                assert_eq!(tier, SealTier::Keychain);
+                assert_same_secrets(&loaded, &secrets);
+                seal_secrets(&paths, &loaded, tier).unwrap();
+            }
+            assert_eq!(keys_in_keychain(&paths), 1);
+        }
+        // Another state directory may still need it.
+        platform::load_dek_keychain(platform::LEGACY_KEYCHAIN_ACCOUNT).unwrap();
+    }
+
+    #[test]
+    fn a_key_that_nothing_needs_any_more_leaves_the_keychain() {
+        let (_dir, paths, secrets) = sealed_with_keychain();
+        seal_secrets(&paths, &secrets, SealTier::Plaintext).unwrap();
+        assert_eq!(keys_in_keychain(&paths), 0);
+
+        seal_secrets(&paths, &secrets, SealTier::Keychain).unwrap();
+        clear_secrets(&paths).unwrap();
+        assert_eq!(keys_in_keychain(&paths), 0);
     }
 }
