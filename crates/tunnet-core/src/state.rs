@@ -326,6 +326,7 @@ impl PersistedState {
     ) -> anyhow::Result<()> {
         paths.ensure()?;
         let json = serde_json::to_vec_pretty(self)?;
+        crate::secret_store::keep_for_going_back(paths)?;
         crate::secret_store::step()?;
         tunnet_common::persistence::atomic_write(paths.state_file(), json)?;
         Ok(())

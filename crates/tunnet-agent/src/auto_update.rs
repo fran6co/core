@@ -56,6 +56,8 @@ pub(crate) enum PendingCheck {
 pub(crate) fn check_pending(host: &UpdateHost) -> Result<PendingCheck> {
     let record = host.paths.update_pending_file();
     if !record.exists() {
+        // Left by a process that ended just after it had deleted the record.
+        unit_swap::drop_previous(&host.paths);
         return Ok(PendingCheck::NothingPending);
     }
     let mut pending = match read_pending(&record) {
@@ -207,7 +209,11 @@ fn rollback(host: &UpdateHost) -> Result<PendingCheck> {
         return abandon(host);
     }
     #[cfg(windows)]
-    crate::core_update::schedule_saved_rollback(&host.paths)?;
+    {
+        // The saved program does the rest, and v0.10.5 knows nothing of this.
+        tunnet_core::secret_store::restore_state_of_v0_10_5(&host.paths)?;
+        crate::core_update::schedule_saved_rollback(&host.paths)?;
+    }
     #[cfg(not(windows))]
     revert_to_previous(host)?;
     Ok(PendingCheck::RolledBack)

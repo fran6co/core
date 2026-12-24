@@ -28,6 +28,7 @@ mod linux_tpm;
 mod persist;
 mod platform;
 mod sealer;
+mod v0_10_5;
 #[cfg(test)]
 mod v0_10_5_tests;
 
@@ -37,6 +38,8 @@ pub(crate) use persist::{persist_joined_again, write_agent};
 pub use sealer::{
     PlatformSealer, SealError, SealErrorKind, clear_platform_sealer, set_platform_sealer,
 };
+pub(crate) use v0_10_5::keep_for_going_back;
+pub use v0_10_5::restore_state_of_v0_10_5;
 
 use aes_gcm::aead::{Aead, Generate, KeyInit, Payload};
 use aes_gcm::{Aes256Gcm, Nonce};
@@ -344,9 +347,12 @@ fn save_secrets(
     policy: SealPolicy,
 ) -> anyhow::Result<SealTier> {
     paths.ensure()?;
+    v0_10_5::keep_for_going_back(paths)?;
     let tier = if !policy.allow_encrypt {
         SealTier::Plaintext
     } else if let Some(existing) = read_existing_header(paths).map(|h| h.tier()) {
+        existing
+    } else if let Some(existing) = v0_10_5::tier_to_keep(paths) {
         existing
     } else {
         policy.pick_tier()
@@ -424,10 +430,14 @@ fn seal_secrets(
         return Err(error).with_context(|| format!("write {}", paths.secrets_file().display()));
     }
     // Until then a power cut may bring the previous file back.
-    if let Some(previous) = &previous
-        && tunnet_common::persistence::sync_directory(paths.root()).is_ok()
-    {
-        delete_unused_key(paths, &own_account, previous);
+    if tunnet_common::persistence::sync_directory(paths.root()).is_ok() {
+        if let Some(previous) = &previous {
+            delete_unused_key(paths, &own_account, previous);
+        }
+        if let Err(error) = v0_10_5::clean_up(paths) {
+            // What was saved opens, and the next save tries again.
+            tracing::warn!("{error:#}");
+        }
     }
 
     tracing::info!(tier = %tier.as_str(), "agent secrets sealed");
@@ -452,7 +462,13 @@ pub(crate) fn step() -> anyhow::Result<()> {
 pub fn load_secrets(paths: &StatePaths) -> anyhow::Result<(AgentSecrets, SealTier)> {
     let blob = std::fs::read(paths.secrets_file())
         .with_context(|| format!("read {}", paths.secrets_file().display()))?;
-    let envelope = parse_envelope(&blob)?;
+    if v0_10_5::wrote(&blob) {
+        return v0_10_5::open(paths, &blob, |envelope| open(paths, envelope));
+    }
+    open(paths, parse_envelope(&blob)?)
+}
+
+fn open(paths: &StatePaths, envelope: Envelope<'_>) -> anyhow::Result<(AgentSecrets, SealTier)> {
     let tier = envelope.header.tier();
     refuse_mobile_derived(tier)?;
     let dek = resolve_dek(paths, &envelope.header)?;
@@ -639,7 +655,7 @@ pub fn clear_secrets(paths: &StatePaths) -> anyhow::Result<()> {
     if let Some(previous) = &previous {
         delete_unused_key(paths, &own_account, previous);
     }
-    Ok(())
+    v0_10_5::clean_up(paths)
 }
 
 pub fn load_or_create_secrets(

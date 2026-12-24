@@ -12,6 +12,7 @@ use std::path::{Path, PathBuf};
 use anyhow::Result;
 use tunnet_common::persistence::{atomic_copy, sync_directory};
 use tunnet_core::StatePaths;
+use tunnet_core::secret_store::restore_state_of_v0_10_5;
 
 use crate::auto_update::{PendingUpdate, write_pending};
 use crate::update_host::UpdateHost;
@@ -33,6 +34,8 @@ pub(crate) enum Step {
         program: &'static str,
         from: PathBuf,
     },
+    /// Comes before its programs: v0.10.5 cannot do it.
+    RestoreState,
     Restore(&'static str),
     ForgetPending,
     DropPrevious,
@@ -60,6 +63,7 @@ impl Step {
             Self::Install { program, from } => {
                 replace_program(from, &host.install_dir.join(program))?;
             }
+            Self::RestoreState => restore_state_of_v0_10_5(&host.paths)?,
             Self::Restore(program) => {
                 if !is_restored(host, program)? {
                     let saved = previous.join(program);
@@ -87,7 +91,8 @@ pub(crate) fn activation(payload: &Path, pending: PendingUpdate) -> Vec<Step> {
 
 /// Steps that put the saved programs back.
 pub(crate) fn restoration() -> Vec<Step> {
-    let mut steps = Vec::from(PROGRAMS.map(Step::Restore));
+    let mut steps = vec![Step::RestoreState];
+    steps.extend(PROGRAMS.map(Step::Restore));
     steps.extend([Step::ForgetPending, Step::DropPrevious]);
     steps
 }

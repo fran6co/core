@@ -139,6 +139,11 @@ impl TunnetNode {
         let paths = StatePaths::resolve(cfg.state_dir.as_deref());
         let policy = tunnet_core::SealPolicy::from_env_and_flag(false);
 
+        if tunnet_core::secret_store::secrets_exist(&paths) {
+            // Enrolling would replace an identity that may only need its backup.
+            tunnet_core::secret_store::load_secrets(&paths)
+                .map_err(|error| Error::Internal(format!("{error:#}")))?;
+        }
         let identity = match tunnet_core::load_agent(&paths, policy) {
             Ok((id, _, _)) => id,
             Err(_) => {
