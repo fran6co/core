@@ -98,6 +98,9 @@ jobs:
           - host: [ubuntu-latest]
             target: aarch64-unknown-linux-musl
             cross: true
+          - host: [ubuntu-latest]
+            target: armv7-unknown-linux-musleabihf
+            cross: true
           - host: macos-latest
             target: aarch64-apple-darwin
           - host: windows-latest

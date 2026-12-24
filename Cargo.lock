@@ -5868,8 +5868,7 @@ dependencies = [
 [[package]]
 name = "route_manager"
 version = "0.2.18"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c827d70e9d1546bbdc7fda189a1727f277d1a6ffdc05954a8350002d0d9bc15a"
+source = "git+https://github.com/fran6co/route_manager?rev=0532377d7b0d519d87de6a4a8a397cbe36cfe4ad#0532377d7b0d519d87de6a4a8a397cbe36cfe4ad"
 dependencies = [
  "flume",
  "libc",
@@ -5877,7 +5876,7 @@ dependencies = [
  "netlink-packet-route 0.34.0",
  "netlink-sys 0.9.0",
  "tokio",
- "windows-sys 0.61.2",
+ "windows-sys 0.101.0",
 ]
 
 [[package]]
@@ -7791,7 +7790,7 @@ dependencies = [
 
 [[package]]
 name = "tunnet-agent"
-version = "0.10.5"
+version = "0.10.102"
 dependencies = [
  "anyhow",
  "arc-swap",
@@ -7859,7 +7858,7 @@ dependencies = [
 
 [[package]]
 name = "tunnet-cli"
-version = "0.10.5"
+version = "0.10.102"
 dependencies = [
  "anyhow",
  "clap",
@@ -7884,7 +7883,7 @@ dependencies = [
 
 [[package]]
 name = "tunnet-client"
-version = "0.10.5"
+version = "0.10.102"
 dependencies = [
  "anyhow",
  "bytes",
@@ -7901,7 +7900,7 @@ dependencies = [
 
 [[package]]
 name = "tunnet-common"
-version = "0.10.5"
+version = "0.10.102"
 dependencies = [
  "anyhow",
  "atomic-write-file",
@@ -7925,7 +7924,7 @@ dependencies = [
 
 [[package]]
 name = "tunnet-core"
-version = "0.10.5"
+version = "0.10.102"
 dependencies = [
  "aes-gcm",
  "anyhow",
@@ -7987,7 +7986,7 @@ dependencies = [
 
 [[package]]
 name = "tunnet-mobile"
-version = "0.10.5"
+version = "0.10.102"
 dependencies = [
  "anyhow",
  "jni 0.22.4",
@@ -8003,7 +8002,7 @@ dependencies = [
 
 [[package]]
 name = "tunnet-node-napi"
-version = "0.10.5"
+version = "0.10.102"
 dependencies = [
  "napi",
  "napi-build",
@@ -8016,7 +8015,7 @@ dependencies = [
 
 [[package]]
 name = "tunnet-policy-engine"
-version = "0.10.5"
+version = "0.10.102"
 dependencies = [
  "anyhow",
  "blake3",
@@ -8033,7 +8032,7 @@ dependencies = [
 
 [[package]]
 name = "tunnet-policy-napi"
-version = "0.10.5"
+version = "0.10.102"
 dependencies = [
  "napi",
  "napi-build",
@@ -8045,7 +8044,7 @@ dependencies = [
 
 [[package]]
 name = "tunnet-posture"
-version = "0.10.5"
+version = "0.10.102"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -8078,7 +8077,7 @@ dependencies = [
 
 [[package]]
 name = "tunnet-service"
-version = "0.10.5"
+version = "0.10.102"
 dependencies = [
  "anyhow",
  "libc",
@@ -8089,7 +8088,7 @@ dependencies = [
 
 [[package]]
 name = "tunnet-update"
-version = "0.10.5"
+version = "0.10.102"
 dependencies = [
  "anyhow",
  "hex",
@@ -8601,6 +8600,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9b39de7c7fe78858b0144c50c3fc000bab3be17d5e9b85b1053871693c7f7415"
 
 [[package]]
+name = "windows-link"
+version = "0.101.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f4e57b2aae53a240c62b65069a63eaf8d5fa747f5d0d8e670c5210a98847bce4"
+
+[[package]]
 name = "windows-numerics"
 version = "0.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -8741,6 +8746,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ae137229bcbd6cdf0f7b80a31df61766145077ddf49416a728b02cb3921ff3fc"
 dependencies = [
  "windows-link 0.2.1",
+]
+
+[[package]]
+name = "windows-sys"
+version = "0.101.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "eed2df9f5f458664c87437f6758f0d93085b06433bf66b2b84c23c19f3d2012c"
+dependencies = [
+ "windows-link 0.101.0",
 ]
 
 [[package]]

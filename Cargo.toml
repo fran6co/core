@@ -17,7 +17,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.10.5"
+version = "0.10.102"
 edition = "2024"
 rust-version = "1.97"
 license = "MPL-2.0"
@@ -153,12 +153,12 @@ napi-derive = "3"
 napi-build = "2"
 
 # Local
-tunnet-common = { version = "0.10.5", path = "crates/tunnet-common", default-features = false }
-tunnet-client = { version = "0.10.5", path = "crates/tunnet-client", default-features = false }
-tunnet-service = { version = "0.10.5", path = "crates/tunnet-service" }
-tunnet-update = { version = "0.10.5", path = "crates/tunnet-update" }
-tunnet-posture = { version = "0.10.5", path = "crates/tunnet-posture" }
-tunnet-policy-engine = { version = "0.10.5", path = "crates/tunnet-policy-engine" }
+tunnet-common = { version = "0.10.102", path = "crates/tunnet-common", default-features = false }
+tunnet-client = { version = "0.10.102", path = "crates/tunnet-client", default-features = false }
+tunnet-service = { version = "0.10.102", path = "crates/tunnet-service" }
+tunnet-update = { version = "0.10.102", path = "crates/tunnet-update" }
+tunnet-posture = { version = "0.10.102", path = "crates/tunnet-posture" }
+tunnet-policy-engine = { version = "0.10.102", path = "crates/tunnet-policy-engine" }
 yaml_serde = "0.10.7"
 hcl-rs = "0.19"
 
@@ -177,3 +177,6 @@ iroh = { git = "https://github.com/tunnetio/iroh", rev = "a5dc62f121121abbce86c0
 iroh-base = { git = "https://github.com/tunnetio/iroh", rev = "a5dc62f121121abbce86c0c87de7dc5f766a023a" }
 iroh-dns = { git = "https://github.com/tunnetio/iroh", rev = "a5dc62f121121abbce86c0c87de7dc5f766a023a" }
 iroh-relay = { git = "https://github.com/tunnetio/iroh", rev = "a5dc62f121121abbce86c0c87de7dc5f766a023a" }
+# tun-rs/route_manager#65: other processes' failed route requests no longer stop
+# the route listener. Drop once released upstream.
+route_manager = { git = "https://github.com/fran6co/route_manager", rev = "0532377d7b0d519d87de6a4a8a397cbe36cfe4ad" }

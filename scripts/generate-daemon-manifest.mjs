@@ -5,6 +5,7 @@ const TARGETS = {
   "aarch64-unknown-linux-gnu": ["linux", "aarch64", "gnu", "tar.gz"],
   "x86_64-unknown-linux-musl": ["linux", "x86_64", "musl", "tar.gz"],
   "aarch64-unknown-linux-musl": ["linux", "aarch64", "musl", "tar.gz"],
+  "armv7-unknown-linux-musleabihf": ["linux", "arm", "musl", "tar.gz"],
   "aarch64-apple-darwin": ["macos", "aarch64", "", "tar.gz"],
   "x86_64-pc-windows-msvc": ["windows", "x86_64", "msvc", "zip"],
   "aarch64-pc-windows-msvc": ["windows", "aarch64", "msvc", "zip"],
