@@ -381,6 +381,34 @@ mod tests {
         assert_eq!(left, [false, true, true]);
     }
 
+    /// The library looks at each hash once, and does not follow the list if it
+    /// comes across the file first. That is up to chance, so this tries often.
+    #[tokio::test]
+    async fn a_directory_whose_list_is_in_use_as_a_file_too_is_kept() {
+        let dir = tempfile::tempdir().unwrap();
+        let collected = open(dir.path()).await;
+        let store = collected.store().clone();
+        for round in 0..30 {
+            drop(store.add_bytes("unneeded").temp_tag().await.unwrap());
+            let content = format!("file {round}");
+            let file = Hash::new(&content);
+            let list = bytes::Bytes::from([file].into_iter().collect::<HashSeq>());
+            let hash = Hash::new(&list);
+            let as_directory = iroh_blobs::HashAndFormat::hash_seq(hash);
+            let _downloading = store.tags().temp_tag(as_directory).await.unwrap();
+            let _the_same = store.tags().temp_tag(hash).await.unwrap();
+
+            let plan = collected.plan(HashSet::new(), None).await.unwrap().unwrap();
+            for content in [list, content.into()] {
+                drop(store.add_bytes(content).temp_tag().await.unwrap());
+            }
+            collected.run(plan).await.unwrap();
+
+            assert!(store.has(file).await.unwrap(), "round {round}");
+        }
+        assert!(!store.has(Hash::new("unneeded")).await.unwrap());
+    }
+
     /// The library keeps the files in the part of a list that has arrived, so a
     /// run may delete nothing.
     #[tokio::test]
