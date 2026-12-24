@@ -27,12 +27,17 @@ impl SendManager {
             anyhow::bail!("no node of this network asks like that");
         };
         // Until the peer has it all, even if the transfer ends here before.
-        let _offers = self.inner.content.offers_of(request.hash);
-        let store = self.store_with(request.hash).await?;
+        let offers = self.inner.content.offers_of(request.hash);
+        // A document may have the list of a directory, but never its files.
+        let store = match offers.is_empty() {
+            true => self.store_with(request.hash).await?,
+            false => self.inner.content.store().as_ref().clone(),
+        };
         handle_get(stream, store, request).await?;
         Ok(())
     }
 
+    /// For content that no transfer offers.
     async fn store_with(&self, hash: iroh_blobs::Hash) -> anyhow::Result<Store> {
         let documents = self.inner.documents.lock().clone();
         if let Some(documents) = documents
