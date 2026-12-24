@@ -72,7 +72,7 @@ fn run_unix() -> anyhow::Result<()> {
         }
     }
     if sftp {
-        return run_sftp(user, home);
+        return run_sftp(user);
     }
     exec_shell(login, command.as_deref(), &shell)
 }
@@ -110,7 +110,7 @@ fn run_windows() -> anyhow::Result<()> {
 }
 
 #[cfg(unix)]
-fn run_sftp(user: String, home: std::path::PathBuf) -> anyhow::Result<()> {
+fn run_sftp(user: String) -> anyhow::Result<()> {
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?;
@@ -121,7 +121,7 @@ fn run_sftp(user: String, home: std::path::PathBuf) -> anyhow::Result<()> {
             writer: tokio::io::stdout(),
             _end: ended.clone().drop_guard(),
         };
-        let handler = super::sftp::SftpSession::for_account(user, home)?;
+        let handler = super::sftp::SftpSession::new(user);
         // Only starts a task, which drops the stream at the end of its input.
         russh_sftp::server::run(stream, handler).await;
         ended.cancelled().await;
