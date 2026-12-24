@@ -28,6 +28,8 @@ mod linux_tpm;
 mod persist;
 mod platform;
 mod sealer;
+#[cfg(test)]
+mod v0_10_5_tests;
 
 pub use persist::{SavedAgent, change_agent, load_agent, persist_agent, persist_new_agent};
 #[cfg(feature = "direct")]
@@ -414,6 +416,7 @@ fn seal_secrets(
     blob.extend_from_slice(&nonce);
     blob.extend_from_slice(&ciphertext);
 
+    step()?;
     if let Err(error) =
         tunnet_common::persistence::atomic_write_private(paths.secrets_file(), &blob)
     {
@@ -429,6 +432,20 @@ fn seal_secrets(
 
     tracing::info!(tier = %tier.as_str(), "agent secrets sealed");
     Ok(tier)
+}
+
+/// Comes before every change to the files that lasts, so that tests can stop
+/// there.
+pub(crate) fn step() -> anyhow::Result<()> {
+    #[cfg(test)]
+    v0_10_5_tests::STEPS_LEFT.with(|left| match left.get() {
+        Some(0) => Err(anyhow::anyhow!("stopped by the test")),
+        steps => {
+            left.set(steps.map(|steps| steps - 1));
+            Ok(())
+        }
+    })?;
+    Ok(())
 }
 
 /// Load and decrypt secrets from `state.enc`.
@@ -1001,7 +1018,7 @@ mod tests {
         assert_eq!(*unwrapped, dek);
     }
 
-    static SEALER_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    pub(super) static SEALER_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
     struct MemorySealer {
         key: [u8; 32],

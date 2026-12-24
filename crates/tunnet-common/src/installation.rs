@@ -772,9 +772,10 @@ mod tests {
     const OLD_PROGRAM: &str = "bin/tunnetd.exe";
 
     /// What v0.10.5 leaves. The second ones are not needed any more.
-    pub(super) const STATE: [&str; 9] = [
+    pub(super) const STATE: [&str; 10] = [
         "state.json",
         "state.enc",
+        "state.enc.meta",
         "tunnet.toml",
         "known_hosts",
         "service.log",

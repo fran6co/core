@@ -48,6 +48,8 @@ mod ssh;
 mod auto_update;
 #[cfg(feature = "updater")]
 mod core_update;
+#[cfg(all(test, feature = "updater"))]
+mod state_of_v0_10_5;
 #[cfg(feature = "updater")]
 mod unit_swap;
 #[cfg(feature = "updater")]

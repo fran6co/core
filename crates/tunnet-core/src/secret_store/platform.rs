@@ -50,12 +50,12 @@ pub fn wrap_dek_tpm(dek: &[u8]) -> anyhow::Result<Vec<u8>> {
     windows_dpapi::protect(dek)
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", not(test)))]
 pub fn wrap_dek_tpm(dek: &[u8]) -> anyhow::Result<Vec<u8>> {
     super::linux_tpm::wrap_dek(dek)
 }
 
-#[cfg(not(any(windows, target_os = "linux")))]
+#[cfg(not(any(windows, target_os = "linux", test)))]
 pub fn wrap_dek_tpm(_dek: &[u8]) -> anyhow::Result<Vec<u8>> {
     anyhow::bail!("TPM/DPAPI seal not available on this platform")
 }
@@ -71,14 +71,25 @@ pub fn unwrap_dek_tpm(wrapped: &[u8]) -> anyhow::Result<[u8; 32]> {
     Ok(out)
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", not(test)))]
 pub fn unwrap_dek_tpm(wrapped: &[u8]) -> anyhow::Result<[u8; 32]> {
     super::linux_tpm::unwrap_dek(wrapped)
 }
 
-#[cfg(not(any(windows, target_os = "linux")))]
+#[cfg(not(any(windows, target_os = "linux", test)))]
 pub fn unwrap_dek_tpm(_wrapped: &[u8]) -> anyhow::Result<[u8; 32]> {
     anyhow::bail!("TPM/DPAPI seal not available on this platform")
+}
+
+/// Stands in for the TPM. Tests on Windows use DPAPI, which every machine has.
+#[cfg(all(test, not(windows)))]
+pub fn wrap_dek_tpm(dek: &[u8]) -> anyhow::Result<Vec<u8>> {
+    Ok(dek.iter().map(|byte| byte ^ 0xa5).collect())
+}
+
+#[cfg(all(test, not(windows)))]
+pub fn unwrap_dek_tpm(wrapped: &[u8]) -> anyhow::Result<[u8; 32]> {
+    Ok(wrap_dek_tpm(wrapped)?.as_slice().try_into()?)
 }
 
 pub const LEGACY_KEYCHAIN_ACCOUNT: &str = "state-dek";

@@ -1,0 +1,54 @@
+{
+  "mode": "direct",
+  "networks": [
+    {
+      "network_name": "home",
+      "topic_hash": "ef3a21c663a782c9b8c2b2e69471560966f682d4236a96af02de9470101b97c4",
+      "network_id": "58c2c340-ee59-29c5-2905-1d2391708c45",
+      "coordinator": true,
+      "open": false,
+      "hostname": "coordinator",
+      "coordinator_endpoint_id": "0f6520d6faf5c30035c6dd67bbe1a68c5b00c7205b661e5966ebbeb1ba8b0702",
+      "coordinator_verifying_key": "4ca34f82e7daad80fb3306e6659d3605380bc7f35fcabfe15570fac0a5e0ac4d",
+      "network_epoch": 0,
+      "genesis": {
+        "schema_version": 2,
+        "network_id": "58c2c340-ee59-29c5-2905-1d2391708c45",
+        "network_name": "home",
+        "coordinator_endpoint_id": "0f6520d6faf5c30035c6dd67bbe1a68c5b00c7205b661e5966ebbeb1ba8b0702",
+        "coordinator_verifying_key": "4ca34f82e7daad80fb3306e6659d3605380bc7f35fcabfe15570fac0a5e0ac4d",
+        "address_plan": {
+          "peer_cidr": "10.184.115.0/24"
+        },
+        "created_at": "2026-12-24T07:54:19.437718531Z",
+        "sig": "41aa206e123302d6967d6ffe1f5f911b1e7e483b50dfd9d388b3c138bd9891fdfa7c9952eb88519efe32a738ede2bf79cb5c057add4e51b71427892c93405d0f"
+      },
+      "self_record": {
+        "schema_version": 3,
+        "network_id": "58c2c340-ee59-29c5-2905-1d2391708c45",
+        "endpoint_id": "0f6520d6faf5c30035c6dd67bbe1a68c5b00c7205b661e5966ebbeb1ba8b0702",
+        "hostname": "coordinator",
+        "ipv4": "10.184.115.132",
+        "tags": [],
+        "status": "active",
+        "sequence": 1,
+        "joined_at": "2026-12-24T07:54:19.437718531Z",
+        "grant": {
+          "network_id": "58c2c340-ee59-29c5-2905-1d2391708c45",
+          "endpoint_id": "0f6520d6faf5c30035c6dd67bbe1a68c5b00c7205b661e5966ebbeb1ba8b0702",
+          "role": "coordinator",
+          "network_epoch": 0,
+          "issued_at": "2026-12-24T07:54:19.437896085Z",
+          "expires_at": "2036-12-21T07:54:19.437896085Z",
+          "content_key": "01d53cf7a9a4cca1668f66c93270acf61c69bf8c4f9ac87b38b7374513622667",
+          "sig": "be3f545acabe01d260a71b379896fc18a02e41b584835e362e2257f70f75207783e11d5f8b7ec7a375b93a54720c5673b4841cd1ed20aa159bf882d8002a5303"
+        },
+        "endpoint_sig": "51a9aa667dcbd94d22344c32685fde692c337f570aabb368366722a1de20056c94600be335fbac973c3fd744c504079ecabdd48ccf675f2d246289722a3d1c09",
+        "coordinator": true
+      },
+      "namespace_id": "87fb5802061310b66ebb7799d9f91d5ff3222e4da52a582fe034f0a3aa080f40",
+      "auto_accept_firewall": false,
+      "created_at": "2026-12-24T07:54:19.437718531Z"
+    }
+  ]
+}

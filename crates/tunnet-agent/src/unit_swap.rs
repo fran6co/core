@@ -258,6 +258,7 @@ mod crash_tests {
 
     use super::*;
     use crate::auto_update::{PendingCheck, check_pending};
+    use crate::state_of_v0_10_5;
     use crate::update_host::test_support::{ReadOnly, TestInstall, write_unit};
 
     const NEW: &str = "99.0.0";
@@ -321,6 +322,41 @@ mod crash_tests {
                 "a rollback is recorded that cannot be done, after {done} steps"
             );
             assert_settles_on_the_old_version(&install, &format!("after {done} steps"));
+        }
+    }
+
+    /// The new version has saved in its own format before it is taken back.
+    #[test]
+    fn a_rollback_stopped_after_any_step_ends_with_the_state_of_v0_10_5() {
+        let stops = 0..=restoration().len();
+        for (done, has_networks) in stops.flat_map(|done| [(done, true), (done, false)]) {
+            let (install, steps) = staged_install();
+            let paths = install.paths();
+            state_of_v0_10_5::unpack("coordinator", paths.root());
+            if !has_networks {
+                // It has only a login.
+                std::fs::remove_file(paths.state_file()).unwrap();
+            }
+            let before = state_of_v0_10_5::files(&paths);
+            run(&install, &steps);
+            tunnet_core::store_relay_auth(&paths, "https://new.example.com", "new").unwrap();
+            std::fs::write(paths.state_file(), "networks of the new version").unwrap();
+            assert_ne!(state_of_v0_10_5::files(&paths), before);
+
+            run(&install, &restoration()[..done]);
+            assert_settles_on_the_old_version(&install, &format!("after {done} steps"));
+
+            assert_eq!(
+                state_of_v0_10_5::files(&paths),
+                before,
+                "after {done} steps"
+            );
+            let copies = state_of_v0_10_5::copies_of_secrets(paths.root());
+            assert_eq!(
+                copies,
+                ["state.enc", "state.enc.meta"],
+                "after {done} steps"
+            );
         }
     }
 

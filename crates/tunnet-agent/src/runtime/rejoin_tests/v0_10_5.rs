@@ -1,0 +1,114 @@
+//! Nodes that v0.10.5 set up, started by this version.
+
+use tunnet_core::direct::connect::list_pending;
+use tunnet_core::state::CliAuthTokens;
+
+use super::*;
+use crate::state_of_v0_10_5::unpack;
+
+impl StateDir {
+    fn from_v0_10_5(node: &str) -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        unpack(node, dir.path());
+        Self(dir)
+    }
+
+    fn login(&self) -> String {
+        CliAuthTokens::load(&self.paths())
+            .unwrap()
+            .access_token
+            .clone()
+    }
+}
+
+/// A coordinator that could no longer sign would lose its network.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_coordinator_keeps_its_network_and_what_waits_for_it() {
+    let dir = StateDir::from_v0_10_5("coordinator");
+    let before = dir.network("home");
+    let id = dir.id();
+    let kicks = dir.paths().pending_kick_file(before.network_id);
+    let removed: Vec<String> = serde_json::from_slice(&std::fs::read(&kicks).unwrap()).unwrap();
+    assert_eq!(dir.login(), "access token of the coordinator");
+
+    let coordinator = dir.start().await;
+
+    let docs = coordinator.docs("home").await;
+    let member = docs.snapshot_members();
+    let member = member.iter().find(|m| m.hostname == "member").unwrap();
+    assert!(member.ssh_host_key.is_some());
+    assert!(docs.read_suggested_policy().await.unwrap().is_some());
+    eventually("a removal from before the update is done", || async {
+        docs.revoked_snapshot().contains(&removed[0]) && !kicks.exists()
+    })
+    .await;
+    let asks_to_connect = coordinator
+        .mesh(|mesh| list_pending(&mesh.api_state).unwrap())
+        .await;
+    assert_eq!(asks_to_connect[0].hostname, "asks-to-connect");
+    let authority = coordinator.authority("home").await;
+    let waiting = authority.pending().await;
+    assert_eq!(waiting[0].hostname, "waiting");
+    authority.approve(&waiting[0].endpoint_id).await.unwrap();
+
+    let newcomer = StateDir::new();
+    let invite = coordinator.invite("home", Invite::OneTime).await;
+    newcomer.join(Some("newcomer"), &invite).await.unwrap();
+
+    let coordinator = coordinator.stop().await.start().await;
+    let members = coordinator.docs("home").await.snapshot_members();
+    let mut names: Vec<_> = members.iter().map(|m| m.hostname.as_str()).collect();
+    names.sort_unstable();
+    assert_eq!(names, ["coordinator", "member", "newcomer"]);
+    let dir = coordinator.stop().await;
+    assert_eq!(dir.id(), id);
+    let now = dir.network("home");
+    assert_eq!(now.self_record.ipv4, before.self_record.ipv4);
+    assert_eq!(now.coordinator_signing_key, before.coordinator_signing_key);
+    assert_eq!(now.content_key, before.content_key);
+}
+
+/// The address of the coordinator in the member's ticket is an old one, so the
+/// member asks it again.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_member_keeps_its_place_in_the_network() {
+    let coordinator = StateDir::from_v0_10_5("coordinator").start().await;
+    let dir = StateDir::from_v0_10_5("member");
+    let (id, before) = (dir.id(), dir.network("home").self_record);
+    assert_eq!(dir.login(), "access token of the member");
+    let suggested = dir.paths().firewall_pending_file(before.network_id);
+
+    let member = dir.start().await;
+
+    assert_eq!(member.docs("home").await.snapshot_members().len(), 2);
+    assert!(suggested.exists());
+    let invite = coordinator.invite("home", Invite::OneTime).await;
+    member.join_command(&invite).await.unwrap();
+    assert_eq!(coordinator.address_of("home", &id).await, Some(before.ipv4));
+    let handle = member.runtime.handle();
+    let coordinator_id = coordinator.dir.id();
+    eventually("the coordinator answers a ping", || async {
+        handle.ping_peer(&coordinator_id).await.is_ok()
+    })
+    .await;
+
+    let dir = member.stop().await;
+    assert_eq!(dir.id(), id);
+    assert_eq!(dir.network("home").self_record.ipv4, before.ipv4);
+    coordinator.stop().await;
+}
+
+#[cfg(feature = "managed")]
+#[test]
+fn a_managed_node_keeps_its_enrollment() {
+    let dir = StateDir::from_v0_10_5("managed");
+
+    let (_, state) = dir.load();
+
+    let managed = state.require_managed().unwrap();
+    assert_eq!(managed.control_url, "https://control.example.com");
+    let snapshot = tunnet_core::state::load_snapshot_cache(&dir.paths()).unwrap();
+    assert_eq!(snapshot.memberships[0].network_id, managed.network_id);
+    assert_eq!(dir.login(), "access token of the managed node");
+    TunnetConfig::load(&dir.paths()).unwrap();
+}

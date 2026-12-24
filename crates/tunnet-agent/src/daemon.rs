@@ -478,6 +478,7 @@ mod update_tests {
 
     use super::*;
     use crate::runtime::DataPlaneMode;
+    use crate::state_of_v0_10_5;
     use crate::update_host::test_support::{ReadOnly, TestInstall, write_unit};
 
     /// Longer than any start below should take to end by itself.
@@ -614,6 +615,77 @@ mod update_tests {
 
         Daemon::start(&install).ended_by_itself().await;
         assert_rolled_back(&install);
+    }
+
+    /// A daemon of v0.10.5 that belongs to a network, updated to this version.
+    async fn updated_from_v0_10_5(window: Duration) -> (TestInstall, MutexGuard<'static, ()>) {
+        let (install, guard) = updated_install(window).await;
+        state_of_v0_10_5::unpack("coordinator", install.paths().root());
+        (install, guard)
+    }
+
+    /// Something that changes the saved secrets.
+    fn save_a_relay_token(paths: &StatePaths) {
+        tunnet_core::store_relay_auth(paths, "https://new.example.com", "new").unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn v0_10_5_finds_its_networks_after_an_update_that_goes_back() {
+        let (install, _guard) = updated_from_v0_10_5(Duration::from_secs(3600)).await;
+        let paths = install.paths();
+        let before = state_of_v0_10_5::files(&paths);
+        assert_eq!(before.len(), 3);
+
+        let mut first = Daemon::start(&install);
+        (&mut first.ready).await.expect("the new version starts");
+        save_a_relay_token(&paths);
+        assert_ne!(state_of_v0_10_5::files(&paths), before);
+        create_another_network(&paths).await;
+        first.stop().await;
+        assert_undecided(&install);
+        Daemon::start(&install).ended_by_itself().await;
+
+        assert_rolled_back(&install);
+        assert_eq!(state_of_v0_10_5::files(&paths), before);
+        assert!(!paths.update_previous_dir().exists());
+    }
+
+    async fn create_another_network(paths: &StatePaths) {
+        let args = crate::cmds_direct::CreateArgs {
+            hostname: Some("updated".into()),
+            open: false,
+            network_name: Some("made-by-the-new-version".into()),
+            secret: None,
+            cidr: None,
+            no_encrypt_state: true,
+        };
+        crate::cmds_direct::persist_direct_create(args, paths.root().to_str())
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn nothing_of_v0_10_5_is_left_once_an_update_is_kept() {
+        let window = Duration::from_secs(5);
+        let (install, _guard) = updated_from_v0_10_5(window).await;
+        let paths = install.paths();
+
+        // During the trial, when the old state is still needed.
+        let mut first = Daemon::start(&install);
+        (&mut first.ready).await.expect("the new version starts");
+        save_a_relay_token(&paths);
+        let decided = wait_until(window + PATIENCE, || !paths.update_previous_dir().exists());
+        assert!(decided.await, "the update was never marked healthy");
+
+        assert_kept(&install);
+        assert!(!paths.update_pending_file().exists());
+        assert_eq!(
+            state_of_v0_10_5::copies_of_secrets(paths.root()),
+            ["state.enc"]
+        );
+        let tokens = tunnet_core::load_relay_auth(&paths).unwrap();
+        assert_eq!(tokens.len(), 2);
+        first.stop().await;
     }
 
     /// Makes loading block for as long as nothing writes to `tunnet.toml`.
