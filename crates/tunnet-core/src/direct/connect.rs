@@ -380,6 +380,8 @@ pub async fn handle_inbound_connect(
 
 #[cfg(all(test, feature = "local_api"))]
 mod tests {
+    use std::net::Ipv4Addr;
+
     use axum::http::{Method, StatusCode};
     use axum::response::Response;
     use iroh::Endpoint;
@@ -762,5 +764,119 @@ mod tests {
         let network = &saved.direct_networks()[0];
         assert_eq!(network.self_record.sequence, record.sequence);
         assert!(network.coordinator_signing_key.is_some());
+    }
+
+    struct Inbox {
+        _dir: tempfile::TempDir,
+        paths: StatePaths,
+    }
+
+    impl Inbox {
+        fn new() -> Self {
+            let dir = tempfile::tempdir().unwrap();
+            let paths = StatePaths::from_dir(dir.path().to_path_buf());
+            Self { _dir: dir, paths }
+        }
+
+        /// Asks as the member `id`, who claims to be `claimed`. Returns the answer.
+        async fn ask(&self, id: EndpointId, claimed: EndpointId, hostname: &str) -> String {
+            let request = json!({
+                "type": "connect_request",
+                "contact_id": contact_id_from_endpoint(&claimed),
+                "endpoint_id": claimed.to_string(),
+                "hostname": hostname,
+            });
+            let (_, answer) = handle_inbound_connect(
+                &self.paths,
+                &id.to_string(),
+                request.to_string().as_bytes(),
+                &HashSet::new(),
+                "me",
+                Ipv4Addr::LOCALHOST,
+            )
+            .await
+            .unwrap();
+            let answer: Value = serde_json::from_slice(&answer).unwrap();
+            answer["status"].as_str().unwrap().into()
+        }
+
+        /// The endpoints that wait, each under its own contact id.
+        fn waiting(&self) -> Vec<EndpointId> {
+            let list = load_pending(&self.paths).unwrap();
+            list.iter()
+                .map(|request| {
+                    let id = request.endpoint_id.parse().unwrap();
+                    assert_eq!(request.contact_id, contact_id_from_endpoint(&id));
+                    id
+                })
+                .collect()
+        }
+    }
+
+    fn someone() -> EndpointId {
+        iroh::SecretKey::generate().public()
+    }
+
+    #[tokio::test]
+    async fn a_member_has_one_request_whoever_it_claims_to_be() {
+        let inbox = Inbox::new();
+        let (alice, mallory) = (someone(), someone());
+        assert_eq!(inbox.ask(alice, alice, "alice").await, "pending");
+
+        for _ in 0..5 {
+            assert_eq!(inbox.ask(mallory, someone(), "m").await, "pending");
+        }
+        assert_eq!(inbox.ask(mallory, alice, "alice").await, "pending");
+
+        assert_eq!(inbox.waiting(), [alice, mallory]);
+    }
+
+    #[tokio::test]
+    async fn waiting_requests_are_limited_and_the_first_ones_stay() {
+        let inbox = Inbox::new();
+        let mut waiting = Vec::new();
+        for _ in 0..150 {
+            let id = someone();
+            if inbox.ask(id, id, "peer").await == "pending" {
+                waiting.push(id);
+            }
+        }
+
+        assert!((64..150).contains(&waiting.len()), "{}", waiting.len());
+        assert_eq!(inbox.waiting(), waiting);
+        // Someone who waits can ask again.
+        assert_eq!(inbox.ask(waiting[0], waiting[0], "a").await, "pending");
+        waiting.rotate_left(1);
+        assert_eq!(inbox.waiting(), waiting);
+    }
+
+    #[tokio::test]
+    async fn a_waiting_request_takes_little_space() {
+        let inbox = Inbox::new();
+        let id = someone();
+
+        inbox.ask(id, id, &"é".repeat(20_000)).await;
+
+        let size = std::fs::metadata(inbox.paths.connect_pending_file()).unwrap();
+        assert!(size.len() < 1024, "{} bytes", size.len());
+        assert!(
+            load_pending(&inbox.paths).unwrap()[0]
+                .hostname
+                .starts_with("éé")
+        );
+    }
+
+    #[test]
+    fn requests_that_arrive_together_all_wait() {
+        let inbox = Inbox::new();
+        let members: HashSet<_> = std::iter::repeat_with(someone).take(16).collect();
+        std::thread::scope(|scope| {
+            for &id in &members {
+                let ask = inbox.ask(id, id, "peer");
+                scope.spawn(move || futures_util::FutureExt::now_or_never(ask).unwrap());
+            }
+        });
+
+        assert_eq!(inbox.waiting().into_iter().collect::<HashSet<_>>(), members);
     }
 }
