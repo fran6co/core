@@ -1,6 +1,9 @@
 //! Transfers whose size is not the one offered, or that the disk cannot hold.
 
+use std::cell::Cell;
+
 use super::super::disk::{DiskClaim, DiskSpace};
+use super::removals::Trickle;
 use super::*;
 
 const MIB: usize = 1024 * 1024;
@@ -173,4 +176,54 @@ async fn a_transfer_leaves_the_disk_space_that_uploads_have_claimed() {
         });
         assert_eq!(answer.await.error.as_deref(), refusal, "{size} bytes");
     }
+}
+
+/// A disk on which the node may use three MiB, until others have filled it.
+fn disk_that_fills_up(_: &Path) -> std::io::Result<DiskSpace> {
+    let is_full = IS_FULL.get();
+    Ok(DiskSpace {
+        available: if is_full { 0 } else { 4 * MIB as u64 },
+        total: 20 * MIB as u64,
+    })
+}
+
+thread_local! {
+    /// A test and its nodes run on one thread.
+    static IS_FULL: Cell<bool> = const { Cell::new(false) };
+}
+
+/// A sender that is accepted without a question may offer as much as fits, and
+/// then send next to nothing for as long as it likes.
+#[rstest]
+#[case::it_arrives_after_all(false, None)]
+#[case::others_fill_the_disk(true, Some(NO_ROOM))]
+#[tokio::test]
+async fn a_slow_transfer_holds_no_disk_space_that_others_need(
+    #[case] fill: bool,
+    #[case] error: Option<&str>,
+) {
+    let transfer = Trickle::offer_after(async |_, receiver| {
+        *receiver.mgr.inner.disk_space.lock() = disk_that_fills_up;
+    })
+    .await;
+    let mgr = &transfer.receiver.mgr;
+    let receiving = mgr.accept(&transfer.id).unwrap();
+    transfer
+        .start(async {
+            tokio::spawn(receiving);
+        })
+        .await;
+
+    // It needs one MiB in the store and one in the inbox.
+    let mut upload = DiskClaim::new(mgr.inner.disk.clone());
+    let claimed = upload.change_to(3 * MIB as u64, || {
+        Ok(disk_that_fills_up(Path::new(""))?.usable())
+    });
+
+    assert_eq!(claimed.unwrap(), Ok(()), "the upload is refused");
+    drop(upload);
+    IS_FULL.set(fill);
+    transfer.serve_the_rest();
+    let received = transfer.receiver.finished_transfer().await;
+    assert_eq!(received.error.as_deref(), error);
 }
