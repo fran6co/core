@@ -11,9 +11,8 @@ use crate::transport::{ClientStream, connect};
 /// Where a client finds the daemon.
 #[derive(Clone, Debug)]
 pub(crate) struct Daemon {
-    /// The path that the user of this client named. Whoever listens there is
-    /// the daemon, and nobody else is. On Windows, others may take the usual pipe
-    /// also if it is named, and a daemon listens on no other.
+    /// The path that the user of this client named. Nobody listens anywhere else.
+    /// On Unix, whoever listens there is the daemon.
     pub(crate) named: Option<PathBuf>,
     /// Where a daemon usually listens. Other accounts may listen there too.
     pub(crate) places: Vec<PathBuf>,
@@ -46,11 +45,12 @@ impl Daemon {
     /// Checks who listens on the very connection that it returns.
     pub(crate) async fn connect(&self) -> Result<ClientStream, ConnectError> {
         if let Some(path) = &self.named {
-            let place = place_of(path).ok_or(ConnectError::NotRunning)?;
+            let place = place_of(path)?;
             let stream = connect(&place).await;
             let stream = stream.map_err(|_| ConnectError::NotRunning)?;
-            let is_usual = |usual: &PathBuf| is_same_pipe(usual, &place);
-            if cfg!(windows) && self.places.iter().any(is_usual) {
+            // A daemon on Windows listens on the same pipe whatever its user names,
+            // and others may take it.
+            if cfg!(windows) {
                 return self.trusted(&place, stream).map_err(ConnectError::Refused);
             }
             return Ok(stream);
@@ -85,25 +85,40 @@ impl Daemon {
     }
 }
 
-/// The one place that a named path leads to, if any.
-#[cfg(windows)]
-fn place_of(path: &Path) -> Option<PathBuf> {
-    tunnet_common::local_api::pipe_of(path)
-}
-
+/// The one place that a named path leads to.
 #[cfg(not(windows))]
-fn place_of(path: &Path) -> Option<PathBuf> {
-    Some(path.into())
+fn place_of(path: &Path) -> Result<PathBuf, ConnectError> {
+    Ok(path.into())
 }
 
-/// Windows ignores the case of a pipe's name, and there are several ways to write
-/// what comes before it.
-pub(crate) fn is_same_pipe(a: &Path, b: &Path) -> bool {
-    let name = |path: &Path| {
-        let path = path.to_string_lossy().to_lowercase();
-        path.rsplit(['\\', '/']).next().map(str::to_owned)
+/// The one pipe that a named path leads to: itself, or the one named in that file.
+#[cfg(windows)]
+fn place_of(path: &Path) -> Result<PathBuf, ConnectError> {
+    let shown = path.to_string_lossy();
+    let is_slash = |c| matches!(c, '\\' | '/');
+    // Reading a pipe as a file would let its owner act as this account.
+    let name = if shown.chars().take(2).all(is_slash) {
+        shown.into_owned()
+    } else {
+        let written = std::fs::read_to_string(path).unwrap_or_default();
+        written.trim().to_owned()
     };
-    name(a) == name(b)
+    if name.is_empty() {
+        return Err(ConnectError::NotRunning);
+    }
+    if !is_local_pipe(&name) {
+        let reason = format!(r"{name} is not a pipe of this machine, such as \\.\pipe\tunnetd");
+        return Err(ConnectError::Refused(reason));
+    }
+    Ok(name.into())
+}
+
+/// Whether Windows can only look on this machine for a pipe of that name. The
+/// owner of one elsewhere proves nothing: SYSTEM has the same SID everywhere.
+#[cfg(any(windows, test))]
+pub(crate) fn is_local_pipe(name: &str) -> bool {
+    let name = name.strip_prefix(r"\\.\pipe\");
+    name.is_some_and(|name| !name.is_empty() && !name.contains(['\\', '/']))
 }
 
 #[cfg(unix)]

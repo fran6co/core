@@ -10,8 +10,6 @@ use std::collections::BTreeMap;
 use std::collections::HashMap;
 use std::ffi::OsString;
 use std::net::Ipv4Addr;
-#[cfg(windows)]
-use std::path::Path;
 use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
@@ -105,19 +103,6 @@ fn path_in(variable: Option<OsString>) -> Option<PathBuf> {
 /// account could answer with another one where an earlier version kept it.
 #[cfg(windows)]
 pub const PIPE: &str = r"\\.\pipe\tunnetd";
-
-/// The pipe that a chosen API path names. `None` if it is a file without a name,
-/// or no file at all.
-#[cfg(windows)]
-pub fn pipe_of(path: &Path) -> Option<PathBuf> {
-    let shown = path.to_string_lossy().replace('/', r"\").to_lowercase();
-    if shown.starts_with(r"\\.\pipe\") {
-        return Some(path.into());
-    }
-    let name = std::fs::read_to_string(path).ok()?;
-    let name = name.trim();
-    (!name.is_empty()).then(|| name.into())
-}
 
 // ---------------------------------------------------------------------------
 // Local UI policy (managed-mode desktop / tray restrictions)
@@ -1385,18 +1370,6 @@ fn default_enroll_wait_secs() -> u64 {
 
 #[cfg(test)]
 mod tests {
-    #[cfg(windows)]
-    #[test]
-    fn a_pipe_may_be_named_in_capitals_or_with_slashes() {
-        for name in [
-            r"\\.\pipe\tunnet-test",
-            r"\\.\PIPE\tunnet-test",
-            "//./pipe/tunnet-test",
-        ] {
-            assert_eq!(super::pipe_of(name.as_ref()), Some(name.into()));
-        }
-    }
-
     #[test]
     fn an_empty_variable_names_no_path() {
         assert_eq!(super::path_in(None), None);

@@ -48,13 +48,15 @@ pub struct TunnetClient {
 impl TunnetClient {
     /// A client of the daemon at `TUNNET_API_PATH`, or where one usually listens.
     ///
-    /// Without that variable, the client only talks to a daemon that root,
-    /// SYSTEM, an administrator or its own account runs.
+    /// The client only talks to a daemon that root, SYSTEM, an administrator or
+    /// its own account runs. On Unix, that variable allows any other.
     pub fn connect() -> Self {
         Self::of(Daemon::usual())
     }
 
-    /// A client of the daemon at `path`, whoever runs it.
+    /// A client of the daemon at `path`: on Unix a socket, whoever listens there;
+    /// on Windows a pipe or a file with the name of one, which is checked as in
+    /// [`Self::connect`].
     pub fn with_path(path: impl Into<std::path::PathBuf>) -> Self {
         Self::of(Daemon::at(path.into()))
     }
