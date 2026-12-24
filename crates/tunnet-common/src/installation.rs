@@ -1201,6 +1201,23 @@ mod tests {
         assert!(stops > STATE.len(), "only {stops} steps were tried");
     }
 
+    /// `tunnet login` writes only this file.
+    #[test]
+    fn a_login_without_a_network_does_not_hide_old_networks() {
+        let Some(machine) = Machine::new() else {
+            return;
+        };
+        machine.program.replace(None);
+        machine.update().unwrap();
+        put(&machine.installation.state_dir(), "state.enc", "a login");
+
+        let message = machine.installation.state_not_taken_over(&machine);
+        assert!(message.is_some());
+        take_over(&machine).unwrap();
+
+        machine.assert_state("state.json");
+    }
+
     #[test]
     fn taking_over_does_not_replace_networks() {
         let Some(machine) = Machine::new() else {

@@ -1268,6 +1268,8 @@ mod worker_tests {
             return;
         };
         let host = &machine.host;
+        let old_log = machine.earlier.join("service.log");
+        std::fs::write(&old_log, "by the old version\n").unwrap();
 
         machine.activate(true).await.unwrap();
 
@@ -1285,7 +1287,9 @@ mod worker_tests {
         assert_eq!(machine.read(host.paths.state_file()), "networks");
         assert!(host.paths.update_pending_file().exists());
 
-        std::fs::write(host.paths.root().join("service.log"), "FATAL: why\n").unwrap();
+        let new_log = host.paths.root().join("service.log");
+        let content = machine.read(&new_log) + "FATAL: why\n";
+        std::fs::write(&new_log, content).unwrap();
         let staged = host.paths.update_staging_dir();
         let unused = async |_: &Path, _: &_, _: &_| anyhow::bail!("nothing to verify");
         run_worker(host, WorkerTask::RollBack, &staged, unused)
@@ -1303,8 +1307,9 @@ mod worker_tests {
         );
         assert_eq!(machine.calls().last(), Some(&Call::Start));
         assert!(!host.paths.root().exists());
-        let log = machine.read(machine.earlier.join("service.log"));
+        let log = machine.read(old_log);
         assert!(log.contains("FATAL: why"), "{log}");
+        assert_eq!(log.matches("by the old version").count(), 1, "{log}");
         assert_eq!(machine.read(machine.earlier.join("state.json")), "networks");
     }
 
@@ -1341,6 +1346,49 @@ mod worker_tests {
         let _ = run_worker(&machine.host, WorkerTask::RollBack, &staged, unused).await;
 
         assert_eq!(machine.calls(), before);
+    }
+
+    /// A service whose new daemon has gone back before anyone could ask it.
+    struct GoesBack {
+        program: Mutex<PathBuf>,
+        earlier: PathBuf,
+    }
+
+    impl Service for GoesBack {
+        fn program(&self) -> anyhow::Result<Option<PathBuf>> {
+            Ok(Some(self.program.lock().clone()))
+        }
+
+        fn stop(&self) -> anyhow::Result<bool> {
+            Ok(true)
+        }
+
+        fn use_program(&self, program: &Path) -> anyhow::Result<()> {
+            *self.program.lock() = program.into();
+            Ok(())
+        }
+
+        fn start(&self) -> anyhow::Result<()> {
+            *self.program.lock() = self.earlier.clone();
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn an_update_that_took_itself_back_is_not_a_success() {
+        let Some(mut machine) = Machine::new(true) else {
+            return;
+        };
+        let earlier = machine.host.service.program().unwrap().unwrap();
+        machine.host.service = Box::new(GoesBack {
+            program: Mutex::new(earlier.clone()),
+            earlier: earlier.clone(),
+        });
+
+        let updated = machine.activate(true).await;
+
+        assert!(updated.is_err());
+        assert_eq!(machine.host.service.program().unwrap(), Some(earlier));
     }
 
     #[tokio::test]
