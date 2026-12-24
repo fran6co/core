@@ -68,6 +68,9 @@ pub(crate) enum Phase {
 
 pub(crate) struct HandleInner {
     pub(crate) config: AgentConfig,
+    /// The settings for the next mesh: those of the last one, which may have
+    /// changed while it ran.
+    pub(crate) send: parking_lot::Mutex<tunnet_core::SendConfig>,
     pub(crate) paths: StatePaths,
     pub(crate) shutdown: tokio_util::sync::CancellationToken,
     pub(crate) started_at: Instant,
@@ -583,6 +586,7 @@ impl AgentHandle {
         let old = std::mem::replace(&mut *phase, Phase::Failed(err.clone()));
         self.publish(with_error(self.base_snapshot(AgentLifecycle::Failed), &err));
         if let Phase::Mesh(mesh) = old {
+            *self.inner.send.lock() = mesh.node.send.config();
             tokio::spawn(async move {
                 mesh.drain().await;
             });
@@ -600,6 +604,7 @@ pub(crate) fn new_inner(
     let initial = Arc::new(empty_snapshot(hostname, 0, AgentLifecycle::Idle));
     let (watch, _) = tokio::sync::watch::channel(initial.clone());
     HandleInner {
+        send: parking_lot::Mutex::new(config.send.clone()),
         config,
         paths,
         shutdown,
@@ -649,11 +654,15 @@ pub(super) async fn start_on_saved_state(handle: &AgentHandle) -> Result<MeshSes
         .map_err(|e| AgentError::new(AgentErrorKind::ActivateFailed, format!("{e:#}")))?;
     #[cfg(test)]
     let persisted = damaged_if_due(inner, persisted);
+    let config = AgentConfig {
+        send: inner.send.lock().clone(),
+        ..inner.config.clone()
+    };
     start_mesh(
         identity,
         persisted,
         inner.paths.clone(),
-        &inner.config,
+        &config,
         handle.clone(),
     )
     .await
