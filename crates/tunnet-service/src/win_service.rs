@@ -11,7 +11,8 @@ use anyhow::Context;
 use tunnet_common::installation::Service;
 use tunnet_common::windows_security::system_program;
 use windows_service::service::{
-    ServiceAccess, ServiceErrorControl, ServiceInfo, ServiceStartType, ServiceState, ServiceType,
+    ServiceAccess, ServiceAction, ServiceActionType, ServiceErrorControl, ServiceFailureActions,
+    ServiceFailureResetPeriod, ServiceInfo, ServiceStartType, ServiceState, ServiceType,
 };
 use windows_service::service_manager::{ServiceManager, ServiceManagerAccess};
 use windows_sys::Win32::Foundation::{ERROR_SERVICE_DOES_NOT_EXIST, WAIT_OBJECT_0};
@@ -163,31 +164,34 @@ fn register(name: &str, exe: &Path) -> anyhow::Result<()> {
         account_password: None,
     };
 
-    match manager.open_service(name, ServiceAccess::CHANGE_CONFIG | ServiceAccess::START) {
+    // Windows wants the right to start a service from whoever has it restarted.
+    let access = ServiceAccess::CHANGE_CONFIG | ServiceAccess::START;
+    let service = match manager.open_service(name, access) {
         Ok(service) => {
             service
                 .change_config(&service_info)
                 .context("update existing tunnet service config")?;
-            let _ = service.set_description("Tunnet mesh agent");
+            service
         }
-        Err(_) => {
-            let service = manager
-                .create_service(
-                    &service_info,
-                    ServiceAccess::CHANGE_CONFIG | ServiceAccess::START,
-                )
-                .context("create tunnet service")?;
-            let _ = service.set_description("Tunnet mesh agent");
-        }
-    }
-
-    let _ = std::process::Command::new(system_program("sc.exe"))
-        .args(["failure", name, "reset= 0", "actions= restart/2000"])
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .status();
-
-    Ok(())
+        Err(_) => manager
+            .create_service(&service_info, access)
+            .context("create tunnet service")?,
+    };
+    let _ = service.set_description("Tunnet mesh agent");
+    // This is done whenever the process ends without saying that it has stopped,
+    // and always the same way.
+    let restart = ServiceAction {
+        action_type: ServiceActionType::Restart,
+        delay: Duration::from_secs(2),
+    };
+    service
+        .update_failure_actions(ServiceFailureActions {
+            reset_period: ServiceFailureResetPeriod::After(Duration::ZERO),
+            reboot_msg: None,
+            command: None,
+            actions: Some(vec![restart]),
+        })
+        .context("have Windows start the tunnet service again if it ends")
 }
 
 pub fn uninstall() -> anyhow::Result<()> {
@@ -615,8 +619,6 @@ fn take_elevation_output_path(args: &mut Vec<String>) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
-    use windows_service::service::ServiceActionType;
-
     use super::*;
 
     #[test]
