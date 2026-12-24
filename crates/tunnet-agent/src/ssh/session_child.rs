@@ -4,6 +4,9 @@
 //! process becomes the destination user and execs the shell or SFTP handler.
 
 #[cfg(unix)]
+use std::pin::pin;
+
+#[cfg(unix)]
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 pub fn maybe_run() -> bool {
@@ -115,7 +118,10 @@ fn run_sftp(user: String) -> anyhow::Result<()> {
         .enable_all()
         .build()?;
     let handler = super::sftp::SftpSession::new(user);
-    rt.block_on(serve_sftp(handler, tokio::io::stdin(), tokio::io::stdout()))
+    let served = rt.block_on(serve_sftp(handler, tokio::io::stdin(), tokio::io::stdout()));
+    // Otherwise it waits for more input.
+    rt.shutdown_background();
+    served
 }
 
 #[cfg(unix)]
@@ -128,10 +134,15 @@ async fn serve_sftp(
     // Only starts a task, which drops the stream at the end of its input.
     russh_sftp::server::run(process, handler).await;
     let (mut answers, requests) = tokio::io::split(client);
-    tokio::try_join!(
-        pass_on_requests(input, requests),
-        tokio::io::copy(&mut answers, &mut output),
-    )?;
+    let mut answering = pin!(tokio::io::copy(&mut answers, &mut output));
+    tokio::select! {
+        passed = pass_on_requests(input, requests) => passed?,
+        answered = &mut answering => {
+            answered?;
+            anyhow::bail!("the SFTP server ended before its input");
+        }
+    }
+    answering.await?;
     Ok(())
 }
 
