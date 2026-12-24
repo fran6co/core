@@ -3559,6 +3559,36 @@ async fn an_invite_used_since_the_backup_needs_approval() {
     restored.shutdown().await;
 }
 
+async fn a_stop_before_it_is_noted_does_not_hide_that_a_coordinator_was_restored() {
+    let mut invite = String::new();
+    let network = BackedUp::new(async |net: &SharedDocument| {
+        invite = one_time_invite(&net.coord).await;
+    })
+    .await;
+    network.remove(&network.net.bob.endpoint_id).await;
+    let mut restored = network.restore().await;
+    let network_id = restored.coord.docs.current_grant().unwrap().network_id;
+    let authority = restored.coord.paths.authority_file(network_id);
+    let before_syncing = std::fs::read(&authority).unwrap();
+    restored.reach_dave();
+    let bob = restored.bob.endpoint_id.clone();
+    wait_until("bob's removal", || {
+        restored.coord.docs.revoked_snapshot().contains(&bob)
+    })
+    .await;
+
+    // What a stop right after the entries arrived leaves.
+    let stopped = restored.coord.stop().await;
+    std::fs::write(&authority, before_syncing).unwrap();
+    let coord_sk = Some(restored.coord_sk.clone());
+    restored.coord = stopped
+        .start_on(&restored.disco, Transport::Authenticated, coord_sk, |_| {})
+        .await;
+
+    assert!(needs_approval(&Joiner::new().await, &restored.coord, &invite).await);
+    restored.shutdown().await;
+}
+
 async fn an_invite_from_before_the_document_was_lost_needs_approval() {
     let net = SharedDocument::new().await;
     let invite = one_time_invite(&net.coord).await;
@@ -3720,6 +3750,7 @@ on_both_runtimes! {
     a_join_right_after_an_ordinary_start_waits_only_for_the_members,
     a_removal_waits_for_a_member_to_sign_the_others_also_after_the_limit,
     an_invite_used_since_the_backup_needs_approval,
+    a_stop_before_it_is_noted_does_not_hide_that_a_coordinator_was_restored,
     an_invite_from_before_the_document_was_lost_needs_approval,
     a_removal_on_a_restored_coordinator_signs_nobody_from_old_records,
     a_start_that_ends_during_the_first_sync_leads_to_no_repair,
