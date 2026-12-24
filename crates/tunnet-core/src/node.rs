@@ -1103,6 +1103,7 @@ async fn bootstrap_one_direct_network(
         dns: crate::load_dns(args.paths),
         relay_config: args.relay_config,
         relay_runtime: Some(args.relay_runtime.clone()),
+        catch_up_limit: crate::direct::CATCH_UP_LIMIT,
     })
     .await
     .with_context(|| {

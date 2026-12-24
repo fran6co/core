@@ -143,6 +143,8 @@ pub struct JoinSnapshot {
     /// Everyone the coordinator removed, even if it cannot read by which
     /// revocation.
     pub revoked: HashSet<String>,
+    /// The rest may be out of date, so nobody is let in on it.
+    pub catching_up: bool,
 }
 
 impl JoinSnapshot {
@@ -196,7 +198,10 @@ pub enum JoinDecision {
     Denied {
         reason: &'static str,
     },
+    /// A person has to decide.
     Pending,
+    /// See [`JoinSnapshot::catching_up`].
+    CatchingUp,
     Admit {
         entry: MembershipEntry,
         /// Membership record already exists; republish artifacts only.
@@ -474,12 +479,18 @@ fn decide_locked(
             .get_mut(&hash)
             .ok_or("invalid_or_used_invite")?;
         if !reusable {
+            let is_new = rec.bound_endpoint.as_deref() != Some(endpoint_id);
+            // Someone removed may have taken it before the coordinator knew.
             if let Some(bound) = rec.bound_endpoint.as_deref()
-                && bound != endpoint_id
+                && is_new
+                && (rec.claimed || !snapshot.revoked.contains(bound))
             {
                 return Err("invite_claimed");
             }
             rec.bound_endpoint = Some(endpoint_id.to_string());
+            if is_new && snapshot.catching_up {
+                persist(inner).map_err(|_| "persist_failed")?;
+            }
         }
     }
 
@@ -488,6 +499,9 @@ fn decide_locked(
         .iter()
         .find(|m| m.endpoint_id == endpoint_id && m.status != "kicked")
     {
+        if snapshot.catching_up {
+            return Ok(JoinDecision::CatchingUp);
+        }
         if let Some(rec) = inner.disk.invites.get_mut(&hash) {
             rec.claimed = true;
         }
@@ -522,6 +536,9 @@ fn decide_locked(
     let redeemed = !reusable && inner.disk.invites.get(&hash).is_some_and(|rec| rec.claimed);
     if admission == InviteAdmission::ApprovalRequired && !approved && !redeemed {
         return wait_for_approval(inner, endpoint_id, hostname, hash, doubt);
+    }
+    if snapshot.catching_up {
+        return Ok(JoinDecision::CatchingUp);
     }
 
     let ipv4 = inner

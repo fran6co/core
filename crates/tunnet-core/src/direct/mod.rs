@@ -94,14 +94,16 @@ pub use invite::{
 pub use ip::network_id_from_topic;
 #[cfg(feature = "direct")]
 pub use join::{
-    JOIN_ALPN, JoinAdmission, JoinPublisher, JoinRequest, JoinResponse, JoinStatus,
+    JOIN_ALPN, JoinAdmission, JoinPublisher, JoinRequest, JoinResponse, JoinStatus, JoinWait,
     preflight_invite, run_join_client, run_join_client_notified, run_join_server,
     run_join_server_dispatch, run_join_server_dispatch_with_pending, verify_admission,
 };
 #[cfg(feature = "direct")]
 pub use mdns::apply_mdns;
 #[cfg(feature = "direct")]
-pub use membership::{DocsBootstrap, DocsMembership, MembershipEntry, WeakDocsMembership};
+pub use membership::{
+    CATCH_UP_LIMIT, DocsBootstrap, DocsMembership, MembershipEntry, Removal, WeakDocsMembership,
+};
 #[cfg(feature = "direct")]
 pub use policy_docs::{
     POLICY_BUNDLE_KEY, PendingSuggestion, PolicyBundleDoc, SuggestedPolicy, effective_suggested,

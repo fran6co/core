@@ -537,7 +537,7 @@ async fn auth_pending_once(h: &Harness, peer: &Endpoint, secret: &str) -> () {
     let conn = peer.connect(h.coord.id(), JOIN_ALPN).await.expect("dial");
     let pending = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let flag = pending.clone();
-    let join = run_join_client_notified(&conn, secret, "wait", move || {
+    let join = run_join_client_notified(&conn, secret, "wait", move |_| {
         flag.store(true, std::sync::atomic::Ordering::SeqCst);
     });
     tokio::select! {
