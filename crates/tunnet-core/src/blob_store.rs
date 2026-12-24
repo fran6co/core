@@ -42,24 +42,26 @@ const MOST_DELETED_AT_ONCE: usize = 5000;
 const CHECK_INTERVAL: Duration = Duration::from_secs(5);
 
 /// How many files the next run may delete, after one of `batch` that `took` so
-/// long. To list the store takes `listing`, which every run does as well.
+/// long. To list the store takes `listing`, and every run does so twice.
 fn next_batch(batch: usize, took: Duration, listing: Duration) -> usize {
-    if took.saturating_sub(listing) < SHORT_RUN {
+    if took.saturating_sub(2 * listing) < SHORT_RUN {
         (batch * 2).min(MOST_DELETED_AT_ONCE)
     } else {
         (batch / 2).max(FIRST_BATCH)
     }
 }
 
-/// Deletes everything but `needed` and what has a tag.
+/// Deletes what is planned, unless it has a tag by now.
 struct Run {
-    needed: HashSet<Hash>,
+    store: FsStore,
+    plan: Plan,
     done: oneshot::Sender<()>,
 }
 
 struct Plan {
-    /// What the run keeps, besides what has a tag.
-    needed: HashSet<Hash>,
+    unneeded: HashSet<Hash>,
+    /// See [`Tagged::arriving`].
+    arriving: HashSet<Hash>,
     listing: Duration,
     /// Where another run goes on, if anything is left for it.
     next: Option<Hash>,
@@ -124,8 +126,6 @@ impl CollectedStore {
     ) -> anyhow::Result<Option<Plan>> {
         let Tagged { content, arriving } = tagged_content(&self.store).await?;
         needed.extend(content);
-        // The loop skips the files of a list that it is told to keep.
-        needed.retain(|hash| !arriving.contains(hash));
         let started = Instant::now();
         let mut unneeded = self.store.list().hashes().await?;
         let listing = started.elapsed();
@@ -136,27 +136,28 @@ impl CollectedStore {
         if unneeded.is_empty() {
             return Ok(None);
         }
-        let later = unneeded.split_off(unneeded.len().min(self.batch.load(Ordering::Relaxed)));
-        let next = unneeded.last().copied().filter(|_| !later.is_empty());
-        needed.extend(later);
+        let batch = self.batch.load(Ordering::Relaxed);
+        let is_all = unneeded.len() <= batch;
+        unneeded.truncate(batch);
+        let next = unneeded.last().copied().filter(|_| !is_all);
         Ok(Some(Plan {
-            needed,
+            unneeded: unneeded.into_iter().collect(),
+            arriving,
             listing,
             next,
         }))
     }
 
     async fn run(&self, plan: Plan) -> anyhow::Result<()> {
-        let Plan {
-            needed, listing, ..
-        } = plan;
+        let listing = plan.listing;
         let started = Instant::now();
         let (done, mut is_done) = oneshot::channel();
-        self.runs.send(Run { needed, done }).await?;
+        let store = self.store.clone();
+        self.runs.send(Run { store, plan, done }).await?;
         loop {
             tokio::select! {
                 done = &mut is_done => {
-                    done.context("the blob store was closed")?;
+                    done.context("the blob store failed or was closed")?;
                     let batch = self.batch.load(Ordering::Relaxed);
                     let batch = next_batch(batch, started.elapsed(), listing);
                     self.batch.store(batch, Ordering::Relaxed);
@@ -230,9 +231,19 @@ fn wait_for_runs(runs: mpsc::Receiver<Run>, ended: CancellationToken) -> Protect
             tokio::select! {
                 biased;
                 () = ended.cancelled() => end_loop().await,
-                Some(run) = state.runs.recv() => {
-                    *needed = run.needed;
-                    state.running = Some(run.done);
+                Some(Run { store, plan, done }) = state.runs.recv() => {
+                    // Also what has arrived since the plan was made. On a task,
+                    // because the library wants a future that is `Sync`.
+                    let listing = tokio::spawn(async move { store.list().hashes().await });
+                    let Ok(Ok(stored)) = listing.await else {
+                        return ProtectOutcome::Abort;
+                    };
+                    let stays = |hash: &Hash| {
+                        // The loop skips the files of a list that it is told to keep.
+                        !plan.unneeded.contains(hash) && !plan.arriving.contains(hash)
+                    };
+                    needed.extend(stored.into_iter().filter(stays));
+                    state.running = Some(done);
                     ProtectOutcome::Continue
                 }
             }
