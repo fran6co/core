@@ -109,6 +109,9 @@ tracing-subscriber.workspace = true
 rstest.workspace = true
 iroh = { workspace = true, features = ["test-utils"] }
 
+[target.'cfg(windows)'.dev-dependencies]
+tunnet-common = { workspace = true, features = ["test-util"] }
+
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
 

@@ -972,6 +972,77 @@ mod join_identity {
     }
 }
 
+#[cfg(all(test, windows))]
+mod upgrade {
+    use std::path::{Path, PathBuf};
+
+    use tunnet_common::installation::{Installation, Service};
+    use tunnet_common::windows_test::{OrdinaryAccount, program_data, program_files};
+
+    use super::*;
+
+    /// Runs the program of an earlier version, and does nothing else.
+    struct EarlierService(PathBuf);
+
+    impl Service for EarlierService {
+        fn program(&self) -> anyhow::Result<Option<PathBuf>> {
+            Ok(Some(self.0.clone()))
+        }
+        fn stop(&self) -> anyhow::Result<bool> {
+            Ok(true)
+        }
+        fn use_program(&self, _: &Path) -> anyhow::Result<()> {
+            Ok(())
+        }
+        fn start(&self) -> anyhow::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn an_existing_installation_keeps_its_identity_and_networks() {
+        let Some(_user) = OrdinaryAccount::create() else {
+            return;
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let installation = Installation {
+            dir: program_files(dir.path()).join("Tunnet"),
+            old_dir: program_data(dir.path()).join("tunnet"),
+        };
+        let create = CreateArgs {
+            hostname: Some("coord".into()),
+            open: false,
+            network_name: Some("home".into()),
+            secret: None,
+            cidr: None,
+            no_encrypt_state: true,
+        };
+        persist_direct_create(create, installation.old_dir.to_str())
+            .await
+            .unwrap();
+        let load = |dir: &Path| {
+            let paths = StatePaths::from_dir(dir.into());
+            let (identity, state, _) =
+                load_agent(&paths, SealPolicy::from_env_and_flag(true)).unwrap();
+            let networks = state.direct_networks().to_vec();
+            let secrets: Vec<_> = networks
+                .iter()
+                .map(|network| (network.network_id, network.join_secret.clone()))
+                .collect();
+            (identity.endpoint_id_hex(), secrets)
+        };
+        let before = load(&installation.old_dir);
+        assert_eq!(before.1.len(), 1);
+
+        let service = EarlierService(installation.old_dir.join("bin").join("tunnetd.exe"));
+        let state_dir = installation.state_dir();
+        let not_used = installation.change_over(&service, &state_dir, || Ok(()));
+
+        assert_eq!(not_used.unwrap(), []);
+        assert_eq!(load(&state_dir), before);
+    }
+}
+
 #[cfg(test)]
 mod network_relay_config {
     use super::*;

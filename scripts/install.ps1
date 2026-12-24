@@ -81,7 +81,12 @@ if (-not $InstallDir) {
         $InstallDir = $env:TUNNET_INSTALL_DIR
     }
     else {
-        $InstallDir = Join-Path $env:ProgramData "tunnet\bin"
+        # A 32-bit PowerShell has another directory in ProgramFiles.
+        $programFiles = if ($env:ProgramW6432) { $env:ProgramW6432 } else { $env:ProgramFiles }
+        $InstallDir = Join-Path $programFiles "Tunnet\bin"
+        if (-not (Test-IsAdmin)) {
+            Die "only an administrator can install into $InstallDir; run this in an elevated PowerShell"
+        }
     }
 }
 
@@ -102,25 +107,40 @@ else {
     $versionBare = $Version.TrimStart('v')
 }
 
-$existingBin = Join-Path $InstallDir "tunnet.exe"
-if (Test-Path $existingBin) {
-    try {
-        $installedOutput = & $existingBin --version 2>&1
-        if ($installedOutput -match '(\d+\.\d+\.\d+)') {
-            $installed = $Matches[1]
-            if ($installed -eq $versionBare) {
-                Write-Info "Tunnet v${versionBare} is already installed"
-                foreach ($op in $Operator) {
-                    Write-Info "To add operator ${op}: tunnet service install --operator `"$op`""
-                }
-                exit 0
-            }
-            Write-Info "Upgrading Tunnet v${installed} -> v${versionBare}"
+$SERVICE_NAME = "tunnet"
+# Whether the service runs this daemon. After an installation that failed, it can
+# be stopped, or still be an earlier version.
+function Test-ServiceRuns([string]$Daemon) {
+    $service = Get-ItemProperty -LiteralPath "HKLM:\SYSTEM\CurrentControlSet\Services\$SERVICE_NAME" -Name ImagePath -ErrorAction SilentlyContinue
+    if (-not $service -or -not $service.ImagePath.ToLowerInvariant().Contains($Daemon.ToLowerInvariant())) {
+        return $false
+    }
+    return (Get-Service -Name $SERVICE_NAME -ErrorAction SilentlyContinue).Status -eq 'Running'
+}
+
+# Whether every program that would be installed is there with this version.
+function Test-AllInstalled {
+    foreach ($bin in $Bins) {
+        $name = if ($bin.EndsWith(".exe")) { $bin } else { "$bin.exe" }
+        $program = Join-Path $InstallDir $name
+        if (-not (Test-Path $program)) { return $false }
+        try {
+            $output = & $program --version 2>&1
         }
+        catch {
+            return $false
+        }
+        if (-not ("$output" -match '(\d+\.\d+\.\d+)') -or $Matches[1] -ne $versionBare) { return $false }
     }
-    catch {
-        # Existing binary broken - continue with install
+    return $true
+}
+
+if (($NoService -or (Test-ServiceRuns (Join-Path $InstallDir "tunnetd.exe"))) -and (Test-AllInstalled)) {
+    Write-Info "Tunnet v${versionBare} is already installed"
+    foreach ($op in $Operator) {
+        Write-Info "To add operator ${op}: tunnet service install --operator `"$op`""
     }
+    exit 0
 }
 
 $archiveCandidates = @(
@@ -141,6 +161,7 @@ Write-Info "  dest:    $InstallDir"
 
 $tmp = Join-Path ([System.IO.Path]::GetTempPath()) ("tunnet-install-" + [guid]::NewGuid().ToString("n"))
 New-Item -ItemType Directory -Path $tmp | Out-Null
+$wasRunning = $false
 try {
     $archivePath = $null
     foreach ($i in 0..($archiveCandidates.Count - 1)) {
@@ -207,8 +228,8 @@ try {
         New-Item -ItemType Directory -Path $InstallDir -Force | Out-Null
     }
 
-    $SERVICE_NAME = "tunnet"
-    if (Get-Service -Name $SERVICE_NAME -ErrorAction SilentlyContinue | Where-Object { $_.Status -eq 'Running' }) {
+    $wasRunning = [bool](Get-Service -Name $SERVICE_NAME -ErrorAction SilentlyContinue | Where-Object { $_.Status -eq 'Running' })
+    if ($wasRunning) {
         Write-Info "Stopping running service before update…"
         Stop-Service -Name $SERVICE_NAME -Force -ErrorAction SilentlyContinue
     }
@@ -248,8 +269,7 @@ try {
     $tunnet = Join-Path $InstallDir "tunnet.exe"
     if (-not $NoService -and (Test-Path $tunnet)) {
         if (Test-IsAdmin) {
-            # Always re-run service install so binaries are staged into
-            # %ProgramData%\tunnet\bin and SCM PathName stays current.
+            # Also takes over the networks of a version in %ProgramData%\tunnet.
             Write-Info "Installing / updating Windows service…"
             $serviceArgs = @("service", "install")
             foreach ($op in $Operator) {
@@ -257,15 +277,13 @@ try {
             }
             & $tunnet @serviceArgs
             if ($LASTEXITCODE -ne 0) {
-                Write-Warn "service install returned exit code $LASTEXITCODE"
+                Die "the service was not installed (exit code $LASTEXITCODE)"
             }
-            else {
-                Write-Info "Windows service installed (binaries in $InstallDir)"
-            }
+            Write-Info "Windows service installed (binaries in $InstallDir)"
             Write-Info "Starting service…"
             & $tunnet service start
             if ($LASTEXITCODE -ne 0) {
-                Write-Warn "service start returned exit code $LASTEXITCODE"
+                Die "the service does not start (exit code $LASTEXITCODE)"
             }
         }
         else {
@@ -283,4 +301,8 @@ try {
 }
 finally {
     Remove-Item -Recurse -Force $tmp -ErrorAction SilentlyContinue
+    if ($wasRunning -and (Get-Service -Name $SERVICE_NAME).Status -ne 'Running') {
+        Write-Warn "starting the service again"
+        Start-Service -Name $SERVICE_NAME
+    }
 }

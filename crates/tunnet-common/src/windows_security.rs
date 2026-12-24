@@ -1,0 +1,497 @@
+//! Owners and access lists of files and directories.
+
+use std::ffi::{OsStr, OsString};
+use std::fs::{File, OpenOptions};
+use std::io::{self, Write};
+use std::os::windows::ffi::{OsStrExt, OsStringExt};
+use std::os::windows::fs::OpenOptionsExt;
+use std::os::windows::io::{AsRawHandle, FromRawHandle};
+use std::path::{Path, PathBuf};
+
+use windows::Win32::Foundation::{ERROR_ALREADY_EXISTS, HANDLE, HLOCAL};
+use windows::Win32::NetworkManagement::NetManagement::{
+    LOCALGROUP_MEMBERS_INFO_0, MAX_PREFERRED_LENGTH, NetApiBufferFree, NetLocalGroupGetMembers,
+};
+use windows::Win32::Security::Authorization::{
+    ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW,
+    ConvertStringSidToSidW, GetSecurityInfo, SDDL_REVISION_1, SE_FILE_OBJECT,
+};
+use windows::Win32::Security::{
+    ACCESS_ALLOWED_ACE, ACE_HEADER, ACL, DACL_SECURITY_INFORMATION, GetAce, GetTokenInformation,
+    LookupAccountSidW, OBJECT_SECURITY_INFORMATION, OWNER_SECURITY_INFORMATION,
+    PROTECTED_DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID, SECURITY_ATTRIBUTES,
+    SID_NAME_USE, SetKernelObjectSecurity, TOKEN_ELEVATION, TOKEN_QUERY, TOKEN_USER,
+    TokenElevation, TokenUser,
+};
+use windows::Win32::Storage::FileSystem::{
+    BY_HANDLE_FILE_INFORMATION, CreateDirectoryW, FILE_ACCESS_RIGHTS, FILE_APPEND_DATA,
+    FILE_DISPOSITION_FLAG_DELETE, FILE_DISPOSITION_FLAG_IGNORE_READONLY_ATTRIBUTE,
+    FILE_DISPOSITION_FLAG_POSIX_SEMANTICS, FILE_DISPOSITION_INFO_EX,
+    FILE_DISPOSITION_INFO_EX_FLAGS, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
+    FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
+    FileDispositionInfoEx, GetFileInformationByHandle, GetFinalPathNameByHandleW, READ_CONTROL,
+    ReOpenFile, SetFileInformationByHandle, VOLUME_NAME_NT, WRITE_DAC, WRITE_OWNER,
+};
+use windows::Win32::System::LibraryLoader::{
+    LOAD_LIBRARY_SEARCH_SYSTEM32, SetDefaultDllDirectories,
+};
+use windows::Win32::System::SystemInformation::GetSystemDirectoryW;
+use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+use windows::core::{Owned, PCWSTR, PWSTR};
+
+use crate::state_dir::{
+    ADMINISTRATORS, Administrators, Entry, Grant, Kind, Readers, access, is_system_or_group,
+    read_grant, sddl,
+};
+
+/// Whether this process runs as SYSTEM or an elevated administrator.
+pub fn process_is_elevated() -> io::Result<bool> {
+    let mut elevation = TOKEN_ELEVATION::default();
+    let mut returned = 0;
+    // SAFETY: `token` receives a handle that `Owned` closes, and the buffer is a
+    // TOKEN_ELEVATION of the given size.
+    unsafe {
+        let mut token = Owned::new(HANDLE::default());
+        OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut *token)?;
+        GetTokenInformation(
+            *token,
+            TokenElevation,
+            Some((&raw mut elevation).cast()),
+            size_of::<TOKEN_ELEVATION>() as u32,
+            &mut returned,
+        )?;
+    }
+    Ok(elevation.TokenIsElevated != 0)
+}
+
+/// Lets this process find libraries that it loads by name only in System32, and
+/// not next to its program. Programs call this first. For the libraries that
+/// they are linked with it is too late, so their build scripts say the same to
+/// the linker.
+pub fn load_system_libraries_only() -> io::Result<()> {
+    // SAFETY: no preconditions.
+    unsafe { SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_SYSTEM32) }?;
+    Ok(())
+}
+
+/// The path of a program that comes with Windows, relative to System32. By its
+/// name alone, one that lies next to the running program would come first.
+pub fn system_program(relative: &str) -> PathBuf {
+    let mut path = [0; 260];
+    // SAFETY: the buffer has the length that the call is told.
+    let length = unsafe { GetSystemDirectoryW(Some(&mut path)) } as usize;
+    assert!((1..path.len()).contains(&length), "Windows has no System32");
+    PathBuf::from(OsString::from_wide(&path[..length])).join(relative)
+}
+
+/// The path of Windows PowerShell.
+pub fn powershell() -> PathBuf {
+    system_program(r"WindowsPowerShell\v1.0\powershell.exe")
+}
+
+/// Makes a directory that only administrators can use. Fails if something has
+/// that name, because anyone may have made it.
+pub fn create_private_dir(dir: &Path) -> io::Result<()> {
+    let wanted = access(Readers::Administrators, Kind::Directory);
+    if SecurityDescriptor::parse(&sddl(&wanted))?.create_dir(dir)? {
+        Ok(())
+    } else {
+        Err(io::ErrorKind::AlreadyExists.into())
+    }
+}
+
+/// Opens whatever has that name, a link included, to look at it and to use its
+/// security descriptor. This works while others use it.
+pub fn open_itself(path: &Path, access: FILE_ACCESS_RIGHTS) -> io::Result<File> {
+    OpenOptions::new()
+        .access_mode((FILE_READ_ATTRIBUTES | READ_CONTROL | access).0)
+        .custom_flags((FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT).0)
+        .open(path)
+}
+
+/// Who owns an open file or directory and who may use it.
+pub fn look_at(file: &File) -> io::Result<Entry> {
+    let meta = file.metadata()?;
+    let kind = if meta.is_symlink() {
+        Kind::Link
+    } else if meta.is_dir() {
+        Kind::Directory
+    } else {
+        Kind::File {
+            names: information(file)?.nNumberOfLinks,
+        }
+    };
+    let mut owner = PSID::default();
+    let mut access_list: *mut ACL = std::ptr::null_mut();
+    let mut descriptor = PSECURITY_DESCRIPTOR::default();
+    // SAFETY: `owner` and `access_list` point into the descriptor, which
+    // `_descriptor` frees after their last use.
+    unsafe {
+        GetSecurityInfo(
+            HANDLE(file.as_raw_handle()),
+            SE_FILE_OBJECT,
+            OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
+            Some(&mut owner),
+            None,
+            Some(&mut access_list),
+            None,
+            Some(&mut descriptor),
+        )
+        .ok()?;
+        let _descriptor = Owned::new(HLOCAL(descriptor.0));
+        Ok(Entry {
+            kind,
+            owner: sid_to_string(owner)?,
+            grants: grants(access_list)?,
+        })
+    }
+}
+
+/// What an access list allows. Denials are left out, so that this never claims
+/// less than what is allowed.
+///
+/// # Safety
+///
+/// `access_list` must be null or point to a valid access list.
+unsafe fn grants(access_list: *const ACL) -> io::Result<Option<Vec<Grant>>> {
+    if access_list.is_null() {
+        return Ok(None);
+    }
+    let mut grants = Vec::new();
+    // SAFETY: the index is below the number of entries. All types of entries
+    // start with a header, and `read_grant` asks for the rights and the SID only
+    // of those that go on with them.
+    unsafe {
+        for index in 0..u32::from((*access_list).AceCount) {
+            let mut entry = std::ptr::null_mut();
+            GetAce(access_list, index, &mut entry)?;
+            let header = *entry.cast::<ACE_HEADER>();
+            let allowed = entry.cast::<ACCESS_ALLOWED_ACE>();
+            grants.extend(read_grant(header.AceType, header.AceFlags, || {
+                let sid = PSID((&raw mut (*allowed).SidStart).cast());
+                Ok(((*allowed).Mask, sid_to_string(sid)?))
+            })?);
+        }
+    }
+    Ok(Some(grants))
+}
+
+/// Where an open file or directory really is, whatever path led to it.
+pub fn real_path(file: &File) -> io::Result<PathBuf> {
+    let mut path = vec![0; 1024];
+    loop {
+        // SAFETY: the handle is open.
+        let length = unsafe {
+            GetFinalPathNameByHandleW(HANDLE(file.as_raw_handle()), &mut path, VOLUME_NAME_NT)
+        } as usize;
+        if length == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        if length < path.len() {
+            return Ok(OsString::from_wide(&path[..length]).into());
+        }
+        path.resize(length + 1, 0);
+    }
+}
+
+fn information(file: &File) -> io::Result<BY_HANDLE_FILE_INFORMATION> {
+    let mut info = BY_HANDLE_FILE_INFORMATION::default();
+    // SAFETY: the handle is open.
+    unsafe { GetFileInformationByHandle(HANDLE(file.as_raw_handle()), &mut info) }?;
+    Ok(info)
+}
+
+/// Deletes an open file, whatever path led to it and also if others have it open.
+/// Needs `DELETE`.
+pub fn delete_open(file: &File) -> io::Result<()> {
+    let flags = [
+        FILE_DISPOSITION_FLAG_DELETE,
+        FILE_DISPOSITION_FLAG_POSIX_SEMANTICS,
+        FILE_DISPOSITION_FLAG_IGNORE_READONLY_ATTRIBUTE,
+    ];
+    let disposition = FILE_DISPOSITION_INFO_EX {
+        Flags: FILE_DISPOSITION_INFO_EX_FLAGS(flags.iter().fold(0, |all, flag| all | flag.0)),
+    };
+    // SAFETY: the handle is open and the structure has the given size.
+    unsafe {
+        SetFileInformationByHandle(
+            HANDLE(file.as_raw_handle()),
+            FileDispositionInfoEx,
+            (&raw const disposition).cast(),
+            size_of_val(&disposition) as u32,
+        )?;
+    }
+    Ok(())
+}
+
+/// Opens an open file again with other rights, whatever its path leads to now.
+pub fn reopen(file: &File, access: FILE_ACCESS_RIGHTS) -> io::Result<File> {
+    // SAFETY: the handle is open, and `File` owns the new one.
+    unsafe {
+        let again = ReOpenFile(
+            HANDLE(file.as_raw_handle()),
+            access.0,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            // Also opens directories, and no link that one became meanwhile.
+            FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
+        )?;
+        Ok(File::from_raw_handle(again.0))
+    }
+}
+
+/// Lets everyone read an open file, and only administrators change it.
+pub fn let_everyone_read(file: &File) -> io::Result<()> {
+    // The handle that wrote the file does not allow this.
+    let file = reopen(file, WRITE_DAC | WRITE_OWNER)?;
+    let wanted = access(Readers::Everyone, Kind::File { names: 1 });
+    SecurityDescriptor::parse(&sddl(&wanted))?.replace_all(&file)
+}
+
+/// Adds a line to a file of an administrator in `dir`, or makes the file. For a
+/// directory that others may add to: it does not follow a link, and changes no
+/// file that has another name elsewhere.
+pub fn append_line(dir: &Path, name: &str, line: &str) -> io::Result<()> {
+    let of_administrators = |file: &File| -> io::Result<Kind> {
+        let entry = look_at(file)?;
+        if is_system_or_group(&entry.owner) {
+            Ok(entry.kind)
+        } else {
+            Err(io::ErrorKind::PermissionDenied.into())
+        }
+    };
+    if of_administrators(&open_itself(dir, Default::default())?)? != Kind::Directory {
+        return Err(io::ErrorKind::NotADirectory.into());
+    }
+    let path = dir.join(name);
+    let mut file = match open_itself(&path, FILE_APPEND_DATA) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => File::create_new(&path)?,
+        file => file?,
+    };
+    if of_administrators(&file)? != (Kind::File { names: 1 }) {
+        return Err(io::ErrorKind::PermissionDenied.into());
+    }
+    writeln!(file, "{line}")
+}
+
+/// SIDs of the direct members of the Administrators group. Members of a group
+/// in it are not found.
+pub fn administrators() -> io::Result<Administrators> {
+    let group = name_of_group(ADMINISTRATORS)?;
+    let mut buffer = std::ptr::null_mut();
+    let (mut read, mut total) = (0, 0);
+    // SAFETY: the name is NUL-terminated. `buffer` receives an array of `read`
+    // elements, which is freed after the last use of the SIDs in it.
+    unsafe {
+        let status = NetLocalGroupGetMembers(
+            PCWSTR::null(),
+            PCWSTR(group.as_ptr()),
+            0,
+            &mut buffer,
+            MAX_PREFERRED_LENGTH,
+            &mut read,
+            &mut total,
+            None,
+        );
+        if status != 0 {
+            return Err(io::Error::from_raw_os_error(status as i32));
+        }
+        let entries = buffer.cast::<LOCALGROUP_MEMBERS_INFO_0>();
+        let members: io::Result<_> = (0..read as usize)
+            .map(|index| sid_to_string((*entries.add(index)).lgrmi0_sid))
+            .collect();
+        NetApiBufferFree(Some(buffer.cast_const().cast()));
+        Ok(Administrators { members: members? })
+    }
+}
+
+/// Whose programs this process may run: those of administrators, and its own if
+/// it has no special rights.
+pub fn program_owners() -> io::Result<Administrators> {
+    let mut owners = administrators()?;
+    if !process_is_elevated()? {
+        owners.members.push(own_account()?);
+    }
+    Ok(owners)
+}
+
+/// The SID of the account that this process runs as.
+pub fn own_account() -> io::Result<String> {
+    let mut token = Owned::<HANDLE>::default();
+    // SAFETY: `token` receives a handle that `Owned` closes.
+    unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut *token) }?;
+    account_of(&token)
+}
+
+/// The SID of the account that an open token is for.
+pub(crate) fn account_of(token: &Owned<HANDLE>) -> io::Result<String> {
+    let mut user = [0u64; 32];
+    let mut returned = 0;
+    // SAFETY: `user` is aligned for a TOKEN_USER, and larger than one with the
+    // longest SID.
+    unsafe {
+        GetTokenInformation(
+            **token,
+            TokenUser,
+            Some(user.as_mut_ptr().cast()),
+            size_of_val(&user) as u32,
+            &mut returned,
+        )?;
+        sid_to_string((*user.as_ptr().cast::<TOKEN_USER>()).User.Sid)
+    }
+}
+
+/// The name of a group, which depends on the language of Windows,
+/// NUL-terminated.
+fn name_of_group(sid: &str) -> io::Result<Vec<u16>> {
+    let sid = wide(OsStr::new(sid));
+    let (mut name, mut domain) = ([0; 257], [0; 257]);
+    let (mut name_len, mut domain_len) = (name.len() as u32, domain.len() as u32);
+    let mut parsed = PSID::default();
+    let mut kind = SID_NAME_USE::default();
+    // SAFETY: the string is NUL-terminated, `Owned` frees the parsed SID with
+    // LocalFree, and the buffers have the given lengths.
+    unsafe {
+        ConvertStringSidToSidW(PCWSTR(sid.as_ptr()), &mut parsed)?;
+        let _parsed = Owned::new(HLOCAL(parsed.0));
+        LookupAccountSidW(
+            PCWSTR::null(),
+            parsed,
+            Some(PWSTR(name.as_mut_ptr())),
+            &mut name_len,
+            Some(PWSTR(domain.as_mut_ptr())),
+            &mut domain_len,
+            &mut kind,
+        )?;
+    }
+    Ok(name[..=name_len as usize].to_vec())
+}
+
+fn wide(text: &OsStr) -> Vec<u16> {
+    text.encode_wide().chain([0]).collect()
+}
+
+/// # Safety
+///
+/// `sid` must point to a valid SID.
+pub(crate) unsafe fn sid_to_string(sid: PSID) -> io::Result<String> {
+    let mut text = PWSTR::null();
+    // SAFETY: `text` receives a NUL-terminated string that `Owned` frees with
+    // LocalFree after it was copied.
+    unsafe {
+        ConvertSidToStringSidW(sid, &mut text)?;
+        let _text = Owned::new(HLOCAL(text.0.cast()));
+        text.to_string().map_err(io::Error::other)
+    }
+}
+
+/// Who owns a file or directory and who may use it.
+pub struct SecurityDescriptor(Owned<HLOCAL>);
+
+impl SecurityDescriptor {
+    /// Reads the security descriptor definition language.
+    pub fn parse(sddl: &str) -> io::Result<Self> {
+        let sddl = wide(OsStr::new(sddl));
+        let mut descriptor = PSECURITY_DESCRIPTOR::default();
+        // SAFETY: the string is NUL-terminated; the descriptor is a new
+        // allocation that `Owned` frees with LocalFree.
+        unsafe {
+            ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                PCWSTR(sddl.as_ptr()),
+                SDDL_REVISION_1,
+                &mut descriptor,
+                None,
+            )?;
+            Ok(Self(Owned::new(HLOCAL(descriptor.0))))
+        }
+    }
+
+    /// The access list, which lives as long as this.
+    #[cfg(any(test, feature = "test-util"))]
+    pub(crate) fn access_list(&self) -> io::Result<*const ACL> {
+        let (mut present, mut defaulted) = Default::default();
+        let mut access_list = std::ptr::null_mut();
+        // SAFETY: the descriptor is valid.
+        unsafe {
+            windows::Win32::Security::GetSecurityDescriptorDacl(
+                PSECURITY_DESCRIPTOR(self.0.0),
+                &mut present,
+                &mut access_list,
+                &mut defaulted,
+            )?;
+        }
+        Ok(access_list)
+    }
+
+    /// For a call that creates something with this descriptor, which has to
+    /// outlive the result.
+    pub fn attributes(&self) -> SECURITY_ATTRIBUTES {
+        SECURITY_ATTRIBUTES {
+            nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
+            lpSecurityDescriptor: self.0.0,
+            bInheritHandle: false.into(),
+        }
+    }
+
+    /// Creates the directory `dir`. Returns whether it did: something else may
+    /// already have that name.
+    pub fn create_dir(&self, dir: &Path) -> io::Result<bool> {
+        let path = wide(dir.as_os_str());
+        let attributes = self.attributes();
+        // SAFETY: `path` is NUL-terminated, and it and the descriptor outlive the call.
+        match unsafe { CreateDirectoryW(PCWSTR(path.as_ptr()), Some(&attributes)) } {
+            Err(e) if e.code() == ERROR_ALREADY_EXISTS.to_hresult() => Ok(false),
+            result => Ok(result.map(|()| true)?),
+        }
+    }
+
+    /// Replaces the access list of `file`, which may be one it inherited. Needs
+    /// `WRITE_DAC`.
+    pub fn replace_access_list(&self, file: &File) -> io::Result<()> {
+        self.apply(file, OBJECT_SECURITY_INFORMATION(0))
+    }
+
+    /// Replaces the owner and the access list of `file`. Needs `WRITE_DAC` and
+    /// `WRITE_OWNER`.
+    pub fn replace_all(&self, file: &File) -> io::Result<()> {
+        self.apply(file, OWNER_SECURITY_INFORMATION)
+    }
+
+    fn apply(&self, file: &File, also: OBJECT_SECURITY_INFORMATION) -> io::Result<()> {
+        // SAFETY: the handle is open and the descriptor outlives the call.
+        unsafe {
+            SetKernelObjectSecurity(
+                HANDLE(file.as_raw_handle()),
+                DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION | also,
+                PSECURITY_DESCRIPTOR(self.0.0),
+            )?;
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use windows::Win32::System::LibraryLoader::LoadLibraryW;
+
+    use super::*;
+
+    #[test]
+    fn a_library_next_to_the_program_is_not_loaded() {
+        let program = std::env::current_exe().unwrap();
+        let name = format!("tunnet-test-{}.dll", uuid::Uuid::new_v4());
+        let library = program.with_file_name(&name);
+        let system = std::env::var_os("SystemRoot").unwrap();
+        let system = Path::new(&system).join("System32").join("version.dll");
+        std::fs::copy(system, &library).unwrap();
+        // SAFETY: the name is NUL-terminated, and the library is a harmless one.
+        let load = |name: &str| unsafe { LoadLibraryW(PCWSTR(wide(OsStr::new(name)).as_ptr())) };
+
+        load_system_libraries_only().unwrap();
+        let planted = load(&name);
+        let system = load("version.dll");
+
+        let _ = std::fs::remove_file(&library);
+        assert!(planted.is_err(), "loaded {}", library.display());
+        assert!(system.is_ok(), "{system:?}");
+    }
+}

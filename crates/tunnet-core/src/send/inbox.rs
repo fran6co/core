@@ -5,6 +5,8 @@ use std::path::{Path, PathBuf};
 #[cfg(unix)]
 use std::sync::OnceLock;
 
+pub(super) use tunnet_common::state_dir::Readers;
+
 use crate::state::StatePaths;
 
 #[cfg(unix)]
@@ -26,10 +28,12 @@ impl ProcessRights {
         // SAFETY: geteuid has no preconditions and cannot fail.
         let privileged = unsafe { libc::geteuid() } == 0;
         #[cfg(windows)]
-        let privileged = windows::process_is_elevated().unwrap_or_else(|error| {
-            tracing::warn!(%error, "cannot tell whether this process is elevated; assuming it is");
-            true
-        });
+        let privileged = tunnet_common::windows_security::process_is_elevated().unwrap_or_else(
+            |error| {
+                tracing::warn!(%error, "cannot tell whether this process is elevated; assuming it is");
+                true
+            },
+        );
         if privileged {
             Self::Privileged
         } else {
@@ -98,13 +102,6 @@ pub struct InboxPolicy {
     default: DaemonDir,
     #[cfg(unix)]
     look: unix::Look,
-}
-
-/// Who may read a directory that only administrators can change.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum Readers {
-    Everyone,
-    Administrators,
 }
 
 /// A directory that a privileged process makes for itself, and uses only while

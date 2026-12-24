@@ -1,13 +1,15 @@
 //! Rich CLI subcommands that talk to the running agent over IPC.
 
-use crate::state::{PersistedState, StatePaths};
+use crate::state::{LocalState, PersistedState, StatePaths};
 use anyhow::Context;
 use clap::Args;
 use tunnet_client::{
     ApiErrorCode, NetworkSummary, NodeSummary, PeerSummary, PingEvent, PingLost, PingProbe,
     PingSummary, TunnetClient, format_api_error,
 };
-use tunnet_common::local_api::{ServeStartRequest, TunnelStartRequest, ValidateConfigRequest};
+use tunnet_common::local_api::{
+    NodeModeApi, ServeStartRequest, TunnelStartRequest, ValidateConfigRequest,
+};
 
 use crate::output::{self, Output};
 
@@ -18,7 +20,26 @@ pub struct ServiceInstallArgs {
     /// admin_users` in tunnet.toml. Lifecycle commands still need elevation.
     #[arg(long = "operator", value_name = "USER")]
     pub operators: Vec<String>,
+    /// Keep the networks that an earlier version left in %ProgramData%\tunnet if
+    /// its service is gone. Says first what to check, and then needs --yes.
+    #[cfg(windows)]
+    #[arg(long)]
+    pub take_over: bool,
+    #[cfg(windows)]
+    #[arg(long, requires = "take_over")]
+    pub yes: bool,
 }
+
+/// What a person has to judge, because the program cannot.
+#[cfg(windows)]
+const BEFORE_TAKING_OVER: &str = "\
+No service shows that the state in %ProgramData%\\tunnet is yours. An account that \
+prepared that directory before Tunnet was installed can have put its own networks, \
+settings and scripts there, and the service would use them with full rights.\n\
+Take it over only if an earlier version of Tunnet ran on this machine and you know the \
+networks in its state.json. What belongs to ordinary accounts is not copied. Once this \
+version works, the rest is deleted there, except for the files you received.\n\
+If that is what you want, run: tunnet service install --take-over --yes";
 
 /// `tunnet service install`: install the service, then record `--operator`
 /// accounts in `tunnet.toml`. The running daemon picks the change up on the
@@ -34,6 +55,14 @@ pub fn run_service_install(
             tunnet_core::local_account::exists(user),
             "--operator {user}: no such local account"
         );
+    }
+    #[cfg(windows)]
+    if args.take_over {
+        if !args.yes {
+            println!("{BEFORE_TAKING_OVER}");
+            return Ok(());
+        }
+        tunnet_service::take_over(state_dir)?;
     }
     tunnet_service::install(state_dir)?;
     if operators.is_empty() {
@@ -217,35 +246,22 @@ pub async fn run_status(args: StatusArgs) -> anyhow::Result<()> {
     let client = TunnetClient::connect();
     let daemon_up = client.is_daemon_running().await?;
 
-    let Some(persisted) = PersistedState::try_load(&paths)? else {
-        if out.json {
-            return out.print_json(&serde_json::json!({
-                "connected": false,
-                "daemon_running": daemon_up,
-                "service": {
-                    "installed": service.installed,
-                    "active": service.active,
-                    "state": service.state,
-                },
-            }));
-        }
-        print_system_header(&out, daemon_up);
-        out.writeln(format!("  network    {}", out.dim("not connected")));
-        print_daemon_lines(&out, daemon_up, &service);
-        if daemon_up {
-            out.writeln(out.dim(IDLE_HINT));
-        } else {
-            out.writeln(out.dim(
-                "  Start the daemon with `tunnet service start` (or `tunnetd` for foreground).",
-            ));
-        }
-        return Ok(());
-    };
+    let state = LocalState::read(&paths)?;
+    if matches!(state, LocalState::Missing) {
+        return print_unconnected(&out, daemon_up, &service);
+    }
 
-    let mode = persisted.mode();
     if daemon_up {
         match client.node().await {
             Ok(node) => {
+                let mode = match (&state, &node.mode) {
+                    (LocalState::Known(persisted), _) => persisted.mode(),
+                    (_, NodeModeApi::Direct) => "Direct",
+                    (_, NodeModeApi::Managed) => "Managed",
+                    (_, NodeModeApi::Idle) => {
+                        return print_unconnected(&out, daemon_up, &service);
+                    }
+                };
                 let peers_by_network = if args.peers {
                     fetch_peers_by_network(&client, &node).await?
                 } else {
@@ -286,6 +302,10 @@ pub async fn run_status(args: StatusArgs) -> anyhow::Result<()> {
                 return Ok(());
             }
             Err(e) => {
+                let LocalState::Known(persisted) = &state else {
+                    return Err(e);
+                };
+                let mode = persisted.mode();
                 let msg = e.to_string();
                 if out.json {
                     return out.print_json(&serde_json::json!({
@@ -301,7 +321,7 @@ pub async fn run_status(args: StatusArgs) -> anyhow::Result<()> {
                         },
                     }));
                 }
-                let offline = offline_status(&paths, &persisted);
+                let offline = offline_status(&paths, persisted);
                 out.writeln(format!(
                     "{} {}  {}  {}",
                     out.online_dot(false),
@@ -322,7 +342,28 @@ pub async fn run_status(args: StatusArgs) -> anyhow::Result<()> {
         }
     }
 
-    let offline = offline_status(&paths, &persisted);
+    let LocalState::Known(persisted) = &state else {
+        if out.json {
+            return out.print_json(&serde_json::json!({
+                "connected": null,
+                "daemon_running": false,
+                "service": {
+                    "installed": service.installed,
+                    "active": service.active,
+                    "state": service.state,
+                },
+            }));
+        }
+        print_system_header(&out, false);
+        out.writeln(format!(
+            "  network    {}",
+            out.dim("only administrators can see it while the daemon is stopped")
+        ));
+        print_daemon_lines(&out, false, &service);
+        return Ok(());
+    };
+    let mode = persisted.mode();
+    let offline = offline_status(&paths, persisted);
     if out.json {
         return out.print_json(&serde_json::json!({
             "connected": true,
@@ -342,6 +383,37 @@ pub async fn run_status(args: StatusArgs) -> anyhow::Result<()> {
         }));
     }
     print_offline_status(&out, &offline, mode, &service, &paths.dir);
+    Ok(())
+}
+
+fn print_unconnected(
+    out: &Output,
+    daemon_up: bool,
+    service: &tunnet_service::ServiceProbe,
+) -> anyhow::Result<()> {
+    if out.json {
+        return out.print_json(&serde_json::json!({
+            "connected": false,
+            "daemon_running": daemon_up,
+            "service": {
+                "installed": service.installed,
+                "active": service.active,
+                "state": service.state,
+            },
+        }));
+    }
+    print_system_header(out, daemon_up);
+    out.writeln(format!("  network    {}", out.dim("not connected")));
+    print_daemon_lines(out, daemon_up, service);
+    if daemon_up {
+        out.writeln(out.dim(IDLE_HINT));
+    } else {
+        out.writeln(
+            out.dim(
+                "  Start the daemon with `tunnet service start` (or `tunnetd` for foreground).",
+            ),
+        );
+    }
     Ok(())
 }
 
@@ -382,6 +454,21 @@ fn print_daemon_lines(out: &Output, daemon_up: bool, service: &tunnet_service::S
         out.dim("not installed")
     };
     out.writeln(format!("  autostart  {autostart}"));
+    #[cfg(windows)]
+    if let Some(inbox) = tunnet_common::installation::Installation::system().earlier_inbox() {
+        let inbox = inbox.display();
+        out.writeln(format!(
+            "  received   files from before the update are in {inbox}"
+        ));
+    }
+    #[cfg(windows)]
+    if crate::cmds_ssh::config_is_outdated() {
+        out.writeln("  ssh        run `tunnet ssh config` again, or `ssh` does not find Tunnet");
+    }
+    #[cfg(windows)]
+    if let Some(message) = tunnet_service::state_not_taken_over() {
+        out.writeln(message);
+    }
 }
 
 fn print_service_lines(out: &Output, service: &tunnet_service::ServiceProbe, agent_running: bool) {

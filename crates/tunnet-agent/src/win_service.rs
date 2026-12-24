@@ -3,13 +3,14 @@
 #![cfg(windows)]
 
 use std::ffi::OsString;
-use std::path::PathBuf;
+use std::path::Path;
 use std::sync::mpsc;
 use std::time::Duration;
 
 use anyhow::Context;
 use clap::Parser;
 use tokio_util::sync::CancellationToken;
+use tunnet_core::StatePaths;
 use windows_service::define_windows_service;
 use windows_service::service::{
     ServiceControl, ServiceControlAccept, ServiceExitCode, ServiceState, ServiceStatus, ServiceType,
@@ -134,7 +135,7 @@ fn run_service() -> anyhow::Result<()> {
     });
 
     if let Err(ref e) = exit {
-        append_service_log(&format!("FATAL: {e:#}"));
+        let _ = append_service_log(&StatePaths::system_dir(), &format!("FATAL: {e:#}"));
     }
 
     let win32_exit = if exit.is_ok() { 0 } else { 1 };
@@ -162,7 +163,7 @@ async fn run_agent_service(
     // Parsing only daemon options avoids clap aborting before Local API binds.
     let cli = DaemonCli::parse_from(std::env::args().filter(|a| a != "--service"));
     // Own the log worker guard past daemon shutdown so the error below flushes.
-    let _log_guard = crate::daemon::init_logging(&cli);
+    let _log_guard = crate::daemon::prepare(&cli)?;
 
     let result = crate::daemon::run_with_shutdown(
         cli.run,
@@ -173,26 +174,12 @@ async fn run_agent_service(
     .await;
     if let Err(ref e) = result {
         tracing::error!(error = %e, "agent service exiting with error");
-        append_service_log(&format!("FATAL: {e:#}"));
+        let _ = append_service_log(&StatePaths::system_dir(), &format!("FATAL: {e:#}"));
     }
     result
 }
 
-fn service_log_path() -> PathBuf {
-    tunnet_core::StatePaths::system_dir().join("service.log")
-}
-
-fn append_service_log(line: &str) {
-    use std::io::Write;
-    let path = service_log_path();
-    if let Some(parent) = path.parent() {
-        let _ = std::fs::create_dir_all(parent);
-    }
-    if let Ok(mut f) = std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(path)
-    {
-        let _ = writeln!(f, "{line}");
-    }
+/// Writes to the log in `dir` without the logger, which may not have started.
+pub(crate) fn append_service_log(dir: &Path, line: &str) -> std::io::Result<()> {
+    tunnet_common::windows_security::append_line(dir, "service.log", line)
 }

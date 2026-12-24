@@ -110,6 +110,11 @@ use clap::Parser;
 /// `tunnetd` entry point. Parses argv, so only the binary should call it.
 #[cfg(feature = "daemon-base")]
 pub fn run_cli() {
+    #[cfg(windows)]
+    if let Err(error) = tunnet_common::windows_security::load_system_libraries_only() {
+        eprintln!("{error}");
+        exit_with(1);
+    }
     install_crypto_provider();
 
     #[cfg(all(feature = "updater", windows))]
@@ -165,6 +170,6 @@ async fn async_main() -> anyhow::Result<()> {
     let _ = dotenvy::dotenv();
     let cli = daemon::DaemonCli::parse();
 
-    daemon::init_logging(&cli);
+    daemon::prepare(&cli)?;
     daemon::run(cli.state_dir.as_deref(), cli.run).await
 }

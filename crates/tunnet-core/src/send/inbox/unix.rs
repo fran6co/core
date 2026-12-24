@@ -14,12 +14,10 @@ const FILE_MODE: u32 = 0o644;
 /// As many as Linux follows in one path.
 const MAX_LINKS: usize = 40;
 
-impl Readers {
-    fn directory_mode(self) -> u32 {
-        match self {
-            Self::Everyone => 0o755,
-            Self::Administrators => 0o700,
-        }
+fn directory_mode(readers: Readers) -> u32 {
+    match readers {
+        Readers::Everyone => 0o755,
+        Readers::Administrators => 0o700,
     }
 }
 
@@ -186,7 +184,7 @@ fn prepare_if(
         match resolved {
             Resolved::Directory(dir) => {
                 if readers == Readers::Administrators {
-                    let mode = Permissions::from_mode(readers.directory_mode());
+                    let mode = Permissions::from_mode(directory_mode(readers));
                     std::fs::set_permissions(&dir, mode).map_err(InboxError::io(&dir))?;
                 }
                 return Ok(dir);
@@ -216,7 +214,7 @@ pub(super) fn prepare_default(
 /// Neither the umask nor a default access list can give more, from the moment
 /// it exists; they may give less, which is put right.
 pub(super) fn create_dir(dir: &Path, readers: Readers) -> io::Result<()> {
-    let mode = readers.directory_mode();
+    let mode = directory_mode(readers);
     DirBuilder::new().mode(mode).create(dir)?;
     std::fs::set_permissions(dir, Permissions::from_mode(mode))
 }

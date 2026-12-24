@@ -218,9 +218,7 @@ async fn run_connect(
 ) -> anyhow::Result<()> {
     let paths = StatePaths::resolve(state_dir.as_deref());
     let known_hosts = known_hosts_path(&paths.dir);
-    if let Some(parent) = known_hosts.parent() {
-        let _ = std::fs::create_dir_all(parent);
-    }
+    let _ = crate::known_hosts::create_state_dir(&paths.dir);
 
     let (user_from_target, target) = split_user_host(&target);
     let host = args_target_for_ssh(&target);
@@ -237,7 +235,7 @@ async fn run_connect(
         "-o".into(),
         "StrictHostKeyChecking=yes".into(),
         "-o".into(),
-        format!("UserKnownHostsFile={}", known_hosts.display()),
+        format!("UserKnownHostsFile={}", known_hosts_value(&known_hosts)?),
         "-o".into(),
         format!("ProxyCommand={proxy}"),
         "-o".into(),
@@ -415,9 +413,7 @@ const SSH_CONFIG_END: &str = "# END TUNNET";
 async fn run_ssh_config(path: Option<String>, state_dir: Option<String>) -> anyhow::Result<()> {
     let paths = StatePaths::resolve(state_dir.as_deref());
     let known_hosts = known_hosts_path(&paths.dir);
-    if let Some(parent) = known_hosts.parent() {
-        let _ = std::fs::create_dir_all(parent);
-    }
+    let _ = crate::known_hosts::create_state_dir(&paths.dir);
 
     let config_path = match path {
         Some(p) => std::path::PathBuf::from(p),
@@ -444,13 +440,51 @@ async fn run_ssh_config(path: Option<String>, state_dir: Option<String>) -> anyh
 
 fn proxy_command_string(state_dir: Option<&str>) -> anyhow::Result<String> {
     let exe = std::env::current_exe().context("resolve tunnet binary path")?;
-    let exe = exe.display().to_string().replace('\\', "/");
+    let exe = path_for_ssh(&exe.display().to_string());
     let mut cmd = format!("\"{exe}\" ssh-proxy %h %p");
     if let Some(dir) = state_dir.filter(|d| !d.is_empty()) {
-        let dir = dir.replace('\\', "/");
+        let dir = path_for_ssh(dir);
         cmd.push_str(&format!(" --state-dir \"{dir}\""));
     }
     Ok(cmd)
+}
+
+/// The value of `UserKnownHostsFile` for a file.
+fn known_hosts_value(known_hosts: &std::path::Path) -> anyhow::Result<String> {
+    let path = path_for_ssh(&known_hosts.display().to_string());
+    // It would insert an environment variable, and nothing prevents that.
+    anyhow::ensure!(
+        !path.contains("${"),
+        "OpenSSH cannot use {path}, because of the `${{` in it"
+    );
+    // OpenSSH takes several files, separated by spaces.
+    Ok(format!("\"{path}\""))
+}
+
+/// A path in a setting in which OpenSSH replaces `%h` and the like.
+fn path_for_ssh(path: &str) -> String {
+    path.replace('\\', "/").replace('%', "%%")
+}
+
+/// Whether the block that `tunnet ssh config` wrote names something in `dir`.
+#[cfg(any(windows, test))]
+fn config_names(config: &str, dir: &std::path::Path) -> bool {
+    let block = config.split(SSH_CONFIG_BEGIN).nth(1).unwrap_or_default();
+    let block = block.split(SSH_CONFIG_END).next().unwrap_or_default();
+    let dir = dir.display().to_string().replace('\\', "/") + "/bin/";
+    block
+        .to_ascii_lowercase()
+        .contains(&dir.to_ascii_lowercase())
+}
+
+/// Whether OpenSSH is told to use the client of an earlier version, which goes
+/// when this one works.
+#[cfg(windows)]
+pub fn config_is_outdated() -> bool {
+    let old_dir = tunnet_common::installation::Installation::system().old_dir;
+    default_ssh_config_path()
+        .and_then(|config| Ok(std::fs::read_to_string(config)?))
+        .is_ok_and(|config| config_names(&config, &old_dir))
 }
 
 /// Prefer `name.tunnet` so OpenSSH HostKeyChecking matches known_hosts FQDNs.
@@ -469,7 +503,7 @@ fn ssh_config_block(
     state_dir: Option<&str>,
 ) -> anyhow::Result<String> {
     let proxy = proxy_command_string(state_dir)?;
-    let kh = known_hosts.display().to_string().replace('\\', "/");
+    let kh = known_hosts_value(known_hosts)?;
     Ok(format!(
         "{SSH_CONFIG_BEGIN}\n\
 Host *.tunnet\n\
@@ -666,6 +700,54 @@ mod tests {
 
         let unreachable = std::io::Error::from(std::io::ErrorKind::NetworkUnreachable);
         assert!(ssh_connect_error("10.0.0.2:22", &unreachable).contains("cannot route"));
+    }
+
+    /// OpenSSH takes several files there, separated by spaces.
+    #[test]
+    fn a_known_hosts_file_with_a_space_in_its_path_is_one_file() {
+        let known_hosts = std::path::Path::new(r"C:\Program Files\Tunnet\state\known_hosts");
+        let quoted = "\"C:/Program Files/Tunnet/state/known_hosts\"";
+
+        assert_eq!(known_hosts_value(known_hosts).unwrap(), quoted);
+        let block = ssh_config_block(known_hosts, None).unwrap();
+        assert!(
+            block.contains(&format!("\tUserKnownHostsFile {quoted}\n")),
+            "{block}"
+        );
+    }
+
+    /// OpenSSH replaces `%h` and the like.
+    #[test]
+    fn a_percent_sign_in_a_path_stands_for_itself() {
+        let block = ssh_config_block(
+            std::path::Path::new(r"D:\100%h\known_hosts"),
+            Some(r"D:\100%h"),
+        )
+        .unwrap();
+
+        assert!(block.contains("\"D:/100%%h/known_hosts\""), "{block}");
+        assert!(block.contains("--state-dir \"D:/100%%h\""), "{block}");
+        assert!(block.contains(" ssh-proxy %h %p"), "{block}");
+        known_hosts_value(std::path::Path::new("/a${HOME}/known_hosts")).unwrap_err();
+    }
+
+    #[test]
+    fn a_block_of_an_earlier_version_is_recognized() {
+        let old_dir = std::path::Path::new(r"C:\ProgramData\tunnet");
+        let config = |client: &str| {
+            format!(
+                "Host x\n{SSH_CONFIG_BEGIN}\nHost *.tunnet\n\tProxyCommand \"{client}\" ssh-proxy %h %p\n\
+                 {SSH_CONFIG_END}\n# C:/ProgramData/tunnet/bin/\n"
+            )
+        };
+
+        assert!(config_names(
+            &config("C:/ProgramData/tunnet/bin/tunnet.exe"),
+            old_dir
+        ));
+        let new = config("C:/Program Files/Tunnet/bin/tunnet.exe");
+        assert!(!config_names(&new, old_dir));
+        assert!(!config_names("Host x\n", old_dir));
     }
 
     #[test]

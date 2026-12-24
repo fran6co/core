@@ -24,7 +24,7 @@ mod windows {
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
     fn powershell(script: &str) -> std::io::Result<std::process::ExitStatus> {
-        Command::new("powershell")
+        Command::new(tunnet_common::windows_security::powershell())
             .creation_flags(CREATE_NO_WINDOW)
             .args([
                 "-NoProfile",

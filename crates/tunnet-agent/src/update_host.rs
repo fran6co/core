@@ -6,6 +6,8 @@ use std::time::Duration;
 #[cfg(not(windows))]
 use anyhow::Context;
 use anyhow::Result;
+#[cfg(windows)]
+use tunnet_common::installation::{Installation, Service};
 use tunnet_core::StatePaths;
 #[cfg(not(windows))]
 use tunnet_service::{ServiceCommand, ServiceManager};
@@ -18,7 +20,11 @@ pub(crate) struct UpdateHost {
     /// How long a new program may take to print its version.
     pub(crate) program_wait: Duration,
     #[cfg(not(windows))]
-    service: Box<dyn ServiceControl>,
+    pub(crate) service: Box<dyn ServiceControl>,
+    #[cfg(windows)]
+    pub(crate) service: Box<dyn Service + Send + Sync>,
+    #[cfg(windows)]
+    pub(crate) installation: Installation,
 }
 
 /// Access to the service manager that supervises this daemon.
@@ -50,7 +56,9 @@ impl UpdateHost {
     /// The installation the running executable belongs to.
     pub(crate) fn current(paths: StatePaths) -> Result<Self> {
         #[cfg(windows)]
-        let install_dir = tunnet_service::installed_bin_dir(None);
+        let installation = Installation::system();
+        #[cfg(windows)]
+        let install_dir = installation.programs();
         #[cfg(not(windows))]
         let install_dir = std::env::current_exe()?
             .parent()
@@ -58,18 +66,46 @@ impl UpdateHost {
             .to_path_buf();
         Ok(Self {
             version: env!("CARGO_PKG_VERSION").into(),
+            #[cfg(windows)]
+            service: Box::new(tunnet_service::InstalledService::new(paths.root())),
+            #[cfg(not(windows))]
+            service: Box::new(InstalledService),
             paths,
             install_dir,
             program_wait: Duration::from_secs(10),
-            #[cfg(not(windows))]
-            service: Box::new(InstalledService),
+            #[cfg(windows)]
+            installation,
         })
+    }
+
+    /// Where the programs are that an update replaces. An earlier version had them
+    /// in the state directory, also if that was a chosen one.
+    #[cfg(windows)]
+    pub(crate) fn programs_in_use(&self) -> Result<PathBuf> {
+        let program = self.service.program()?;
+        let is_chosen = self.paths.root() != self.installation.state_dir();
+        let earlier = program.filter(|program| {
+            is_chosen && tunnet_common::installation::runs_from(program, self.paths.root())
+        });
+        let bin = earlier.as_deref().and_then(|program| program.parent());
+        Ok(bin.unwrap_or(&self.install_dir).to_path_buf())
+    }
+
+    #[cfg(not(windows))]
+    pub(crate) fn programs_in_use(&self) -> Result<PathBuf> {
+        Ok(self.install_dir.clone())
+    }
+
+    /// Whether the version before this one is still in its old directory.
+    #[cfg(windows)]
+    pub(crate) fn can_go_back(&self) -> bool {
+        self.paths.root() == self.installation.state_dir() && self.installation.can_go_back()
     }
 
     /// Starts the service, which the update worker has stopped.
     #[cfg(windows)]
     pub(crate) fn restart_service(&self) -> Result<()> {
-        tunnet_service::start(None)
+        self.service.start()
     }
 
     #[cfg(not(windows))]

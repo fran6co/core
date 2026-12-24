@@ -17,6 +17,8 @@ default = ["managed"]
 # Wire types for the Managed-mode control plane and the Managed-only Local API
 # endpoints.
 managed = []
+# Accounts and directories for the Windows tests of other crates.
+test-util = []
 
 [dependencies]
 atomic-write-file.workspace = true
@@ -33,6 +35,20 @@ ipnet.workspace = true
 uuid.workspace = true
 etherparse.workspace = true
 bytes.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows = { version = "0.62.2", features = [
+  "Win32_Foundation",
+  "Win32_NetworkManagement_NetManagement",
+  "Win32_Security",
+  "Win32_Security_Authorization",
+  "Win32_Storage_FileSystem",
+  "Win32_System_LibraryLoader",
+  "Win32_System_Registry",
+  "Win32_System_SystemInformation",
+  "Win32_System_Threading",
+] }
+winreg = "0.56.0"
 
 [dev-dependencies]
 tempfile = "3"

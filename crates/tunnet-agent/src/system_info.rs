@@ -53,10 +53,11 @@ fn read_os_version() -> Option<String> {
 
     #[cfg(target_os = "windows")]
     {
-        let output = std::process::Command::new("cmd")
-            .args(["/C", "ver"])
-            .output()
-            .ok()?;
+        let output =
+            std::process::Command::new(tunnet_common::windows_security::system_program("cmd.exe"))
+                .args(["/C", "ver"])
+                .output()
+                .ok()?;
         let version = String::from_utf8(output.stdout).ok()?;
         let version = version.trim();
         if version.is_empty() {

@@ -3,7 +3,7 @@
 use std::io;
 use std::path::{Path, PathBuf};
 
-/// Resolve the fixed Local Management API endpoint path / pipe marker.
+/// Resolve the fixed Local Management API endpoint: a socket or a pipe.
 pub fn default_api_path() -> PathBuf {
     if let Ok(override_path) = std::env::var("TUNNET_API_PATH") {
         return PathBuf::from(override_path);
@@ -17,7 +17,7 @@ pub fn default_api_path() -> PathBuf {
     }
     #[cfg(windows)]
     {
-        system_api_marker_path()
+        PathBuf::from(tunnet_common::local_api::PIPE)
     }
     #[cfg(not(any(unix, windows)))]
     {
@@ -41,20 +41,6 @@ pub(crate) fn unix_api_candidates() -> Vec<PathBuf> {
     paths
 }
 
-#[cfg(windows)]
-fn system_api_marker_path() -> PathBuf {
-    let base = std::env::var("PROGRAMDATA").unwrap_or_else(|_| r"C:\ProgramData".into());
-    PathBuf::from(base)
-        .join("tunnet")
-        .join("ipc")
-        .join("tunnetd.pipe")
-}
-
-#[cfg(windows)]
-fn pipe_name_for() -> String {
-    r"\\.\pipe\tunnetd".to_string()
-}
-
 /// Client-side connect to a running Local API endpoint.
 pub async fn connect(path: &Path) -> io::Result<ClientStream> {
     #[cfg(unix)]
@@ -69,11 +55,9 @@ pub async fn connect(path: &Path) -> io::Result<ClientStream> {
 
         let mut last = None;
         for _ in 0..40 {
-            for pipe_name in windows_pipe_candidates(path) {
-                match ClientOptions::new().open(&pipe_name) {
-                    Ok(pipe) => return Ok(ClientStream::Windows(pipe)),
-                    Err(e) => last = Some(e),
-                }
+            match ClientOptions::new().open(tunnet_common::local_api::pipe_of(path)) {
+                Ok(pipe) => return Ok(ClientStream::Windows(pipe)),
+                Err(e) => last = Some(e),
             }
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
@@ -87,28 +71,6 @@ pub async fn connect(path: &Path) -> io::Result<ClientStream> {
             "Local API not supported on this platform",
         ))
     }
-}
-
-/// Prefer a live pipe: try marker files (system then user) then the default name.
-#[cfg(windows)]
-fn windows_pipe_candidates(preferred_marker: &Path) -> Vec<String> {
-    let mut names = Vec::new();
-    let mut push = |n: String| {
-        if !names.iter().any(|x| x == &n) {
-            names.push(n);
-        }
-    };
-
-    for candidate in [preferred_marker.to_path_buf(), system_api_marker_path()] {
-        if let Ok(s) = std::fs::read_to_string(&candidate) {
-            let trimmed = s.trim();
-            if !trimmed.is_empty() {
-                push(trimmed.to_string());
-            }
-        }
-    }
-    push(pipe_name_for());
-    names
 }
 
 pub enum ClientStream {
