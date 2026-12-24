@@ -401,7 +401,7 @@ mod tests {
     }
 
     /// Every entry in a state directory of an earlier version.
-    const ENTRIES: [(&str, Kind); 33] = [
+    const ENTRIES: [(&str, Kind); 38] = [
         ("state.json", FILE),
         ("state.enc", FILE),
         ("state.enc.meta", FILE),
@@ -435,6 +435,11 @@ mod tests {
         ("direct_authority/6b8c5cfa.json", FILE),
         ("direct_pending_kick/6b8c5cfa.json", FILE),
         ("firewall_pending/6b8c5cfa.json", FILE),
+        ("direct_approved.json", FILE),
+        ("direct_invites/6b8c5cfa.json", FILE),
+        ("direct_pending/6b8c5cfa.json", FILE),
+        ("direct_relay_config/6b8c5cfa.json", FILE),
+        ("ip_overrides.json", FILE),
     ];
 
     const BEFORE: [Before; 2] = [Before::OthersCouldAdd, Before::OthersCouldChange];

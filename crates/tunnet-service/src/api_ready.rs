@@ -10,14 +10,15 @@ use tunnet_client::TunnetClient;
 const ANSWER_LIMIT: Duration = Duration::from_secs(5);
 
 /// On a thread of its own, because callers may already be in an async runtime.
-fn meta_ready() -> anyhow::Result<()> {
+fn meta_ready() -> anyhow::Result<String> {
     let ask = || {
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()?;
         runtime.block_on(async {
-            tokio::time::timeout(ANSWER_LIMIT, TunnetClient::connect().meta()).await??;
-            Ok(())
+            let client = TunnetClient::connect();
+            let meta = tokio::time::timeout(ANSWER_LIMIT, client.meta()).await??;
+            Ok(meta.daemon_version)
         })
     };
     std::thread::spawn(ask)
@@ -25,10 +26,15 @@ fn meta_ready() -> anyhow::Result<()> {
         .unwrap_or_else(|_| anyhow::bail!("the check for the Local API panicked"))
 }
 
-/// Block until `GET /v1/meta` succeeds, or fail after `timeout`.
-pub fn wait_for_local_api(timeout: Duration) -> anyhow::Result<()> {
+/// Block until `GET /v1/meta` succeeds, or fail after `timeout`. Returns the version
+/// of the daemon.
+pub fn wait_for_local_api(timeout: Duration) -> anyhow::Result<String> {
     let deadline = Instant::now() + timeout;
-    while let Err(error) = meta_ready() {
+    loop {
+        let error = match meta_ready() {
+            Ok(version) => return Ok(version),
+            Err(error) => error,
+        };
         if Instant::now() >= deadline {
             anyhow::bail!(
                 "tunnetd Local API did not become ready within {}s (`GET /v1/meta`): {error:#}\n\
@@ -38,5 +44,4 @@ pub fn wait_for_local_api(timeout: Duration) -> anyhow::Result<()> {
         }
         std::thread::sleep(Duration::from_millis(200));
     }
-    Ok(())
 }

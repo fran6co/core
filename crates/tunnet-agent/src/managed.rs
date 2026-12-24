@@ -14,23 +14,17 @@ pub(crate) fn control_client(node: &CoreNode) -> Option<ControlClient> {
     node.signed.clone()
 }
 
-/// Ask the control plane to apply the tags `tunnet.toml` wants for this device.
-pub(crate) async fn apply_self_tags(node: &CoreNode, wanted: &[String]) {
-    let Ok(managed) = node.persisted.require_managed() else {
+/// Ask the control plane to apply the tags `tunnet.toml` wants for this device
+/// (background, best-effort).
+pub(crate) fn apply_self_tags(node: &CoreNode, wanted: Vec<String>) {
+    let Some(signed) = node.signed.clone() else {
         return;
     };
-    match tunnet_core::control::SignedClient::new(
-        managed.control_url.clone(),
-        node.endpoint_id_hex(),
-        node.identity.signing_key.clone(),
-    ) {
-        Ok(client) => {
-            if let Err(e) = client.patch_device_tags(wanted, &[]).await {
-                tracing::warn!(?e, "failed to apply tunnet.toml self tags");
-            }
+    tokio::spawn(async move {
+        if let Err(e) = signed.patch_device_tags(&wanted, &[]).await {
+            tracing::warn!(?e, "failed to apply tunnet.toml self tags");
         }
-        Err(e) => tracing::warn!(?e, "signed client for self tags"),
-    }
+    });
 }
 
 /// Register the SSH host key with the control plane (background, best-effort).

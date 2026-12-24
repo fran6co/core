@@ -191,6 +191,7 @@ if command -v tunnet >/dev/null 2>&1; then
   INSTALLED="$(tunnet --version 2>/dev/null | sed -n 's/.*[[:space:]]\([0-9][0-9]*\.[0-9][0-9]*\.[0-9][0-9]*\).*/\1/p' | head -1)"
   if [ "$INSTALLED" = "$VERSION" ]; then
     info "Tunnet v${VERSION} is already installed"
+    info "If you have not restarted the service since then: sudo tunnet service restart"
     for op in $OPERATORS; do
       info "To add operator ${op}: sudo tunnet service install --operator ${op}"
     done
@@ -266,7 +267,11 @@ tar xzf "$ARCHIVE"
 # Up to v0.10.5 the key of the state is in the Keychain, which gives it only to
 # the tunnetd that stored it. The new one runs that once, and then deletes it.
 keep_daemon_of_v0_10_5() {
-  meta="${TUNNET_STATE_DIR:-/var/lib/tunnet}/state.enc.meta"
+  # What the service was given; this shell need not know it.
+  state_dir="$(plutil -extract EnvironmentVariables.TUNNET_STATE_DIR xml1 -o - \
+    /Library/LaunchDaemons/com.tunnet.agent.plist 2>/dev/null \
+    | sed -n 's/.*<string>\(.*\)<\/string>.*/\1/p')"
+  meta="${state_dir:-${TUNNET_STATE_DIR:-/var/lib/tunnet}}/state.enc.meta"
   $SUDO grep -q '"keychain"' "$meta" 2>/dev/null || return 0
   case "$("${INSTALL_DIR}/tunnetd" --version 2>/dev/null || true)" in
     *" 0.10."[0-5])
@@ -286,6 +291,11 @@ $SUDO mkdir -p "$INSTALL_DIR"
 # Before anything is replaced: the next run stops early if it finds the new client.
 if [ "$OS" = "darwin" ]; then
   keep_daemon_of_v0_10_5
+fi
+
+UPGRADE=0
+if [ -n "${INSTALLED:-}" ] || [ -e "${INSTALL_DIR}/tunnetd" ]; then
+  UPGRADE=1
 fi
 
 INSTALLED_COUNT=0
@@ -310,15 +320,16 @@ if [ "$INSTALL_SERVICE" -eq 1 ] && [ -x "${INSTALL_DIR}/tunnet" ]; then
     set -- "$@" --operator "$op"
     OP_FLAGS="${OP_FLAGS} --operator ${op}"
   done
+  # What the client says next does not fit an upgrade. The end of this script does.
   if [ "$OS" = "linux" ] && command -v systemctl >/dev/null 2>&1 && [ -d /run/systemd/system ]; then
-    if $SUDO "${INSTALL_DIR}/tunnet" service install "$@" 2>/dev/null; then
-      info "systemd service installed"
+    if $SUDO "${INSTALL_DIR}/tunnet" service install "$@" >/dev/null 2>&1; then
+      info "systemd service installed${OPERATORS:+, operators:${OPERATORS}}"
     else
       warn "could not install systemd service (run: sudo tunnet service install${OP_FLAGS})"
     fi
   elif [ "$OS" = "darwin" ]; then
-    if $SUDO "${INSTALL_DIR}/tunnet" service install "$@" 2>/dev/null; then
-      info "launchd service installed"
+    if $SUDO "${INSTALL_DIR}/tunnet" service install "$@" >/dev/null 2>&1; then
+      info "launchd service installed${OPERATORS:+, operators:${OPERATORS}}"
     else
       warn "could not install launchd service (run: sudo tunnet service install${OP_FLAGS})"
     fi
@@ -328,10 +339,16 @@ fi
 info ""
 info "${BOLD}Tunnet ${TAG} installed successfully!${RESET}"
 info ""
-info "Next steps:"
-info "  tunnet --version                                        # verify"
-info "  sudo tunnet enroll --control-url <url> --token <token>  # enroll"
-info "  sudo tunnet service start                               # start"
+if [ "$UPGRADE" -eq 1 ]; then
+  info "If Tunnet is running, the earlier version still runs. Replace it now:"
+  info "  sudo tunnet service restart"
+  info "A shell that is connected through Tunnet ends then. Connect again in a moment."
+else
+  info "Next steps:"
+  info "  tunnet --version                                        # verify"
+  info "  sudo tunnet enroll --control-url <url> --token <token>  # enroll"
+  info "  sudo tunnet service start                               # start"
+fi
 
 }
 

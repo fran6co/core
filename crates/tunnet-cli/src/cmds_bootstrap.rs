@@ -13,22 +13,14 @@ pub struct ResetArgs {
     pub yes: bool,
 }
 
+const RESET_OVER_SSH: &str = "\
+Do not run this over Tunnet's own SSH: the shell ends with the service, which then stays \
+stopped, and nothing is wiped. Run it on the machine itself or over another connection.";
+
 pub async fn run_reset(args: ResetArgs, state_dir: Option<&str>) -> anyhow::Result<()> {
     tunnet_service::ensure_admin()?;
 
-    let targets: Vec<std::path::PathBuf> = if let Some(dir) = state_dir {
-        vec![tunnet_service::resolve_state_dir(Some(dir))]
-    } else if let Ok(env_dir) = std::env::var("TUNNET_STATE_DIR") {
-        let env_dir = tunnet_service::resolve_state_dir(Some(&env_dir));
-        let system = crate::state::StatePaths::system_dir();
-        if env_dir == system {
-            vec![system]
-        } else {
-            vec![system, env_dir]
-        }
-    } else {
-        vec![crate::state::StatePaths::system_dir()]
-    };
+    let targets = tunnet_service::state_dirs_to_reset(state_dir);
 
     if !args.yes {
         eprintln!("Re-run with --yes to wipe:");
@@ -41,9 +33,12 @@ pub async fn run_reset(args: ResetArgs, state_dir: Option<&str>) -> anyhow::Resu
                  that no program has saved in yet can then no longer be opened."
             );
         }
+        eprintln!("{RESET_OVER_SSH}");
         return Ok(());
     }
 
+    // It has to be on the screen before the shell can end.
+    eprintln!("{RESET_OVER_SSH}");
     // Daemon holds open files under the state dir; stop it before wiping.
     match tunnet_service::stop_for_reset() {
         Ok(()) => {

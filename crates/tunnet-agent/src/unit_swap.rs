@@ -28,8 +28,8 @@ pub(crate) const PROGRAMS: [&str; 2] = ["tunnet", "tunnetd"];
 const DAEMON: &str = PROGRAMS[1];
 
 /// The daemon of v0.10.5 next to the installed one, as long as only it gets the key
-/// of the state. `install.sh` uses this name too.
-pub(crate) const KEPT: &str = "tunnetd.v0.10.5";
+/// of the state.
+pub(crate) const KEPT: &str = tunnet_service::DAEMON_OF_V0_10_5;
 
 /// One change to the files of an installation.
 pub(crate) enum Step {

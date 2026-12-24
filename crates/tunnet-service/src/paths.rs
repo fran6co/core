@@ -160,19 +160,21 @@ pub(crate) fn stage_programs() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Wipe enrollment/config state under `dir`, preserving `bin/` (staged service
-/// binaries), the default inbox of a privileged daemon, and the note that an
-/// earlier version still has to be cleaned up.
+/// Wipes the state in `dir`, and what belongs to it elsewhere if it is that of the
+/// system. What stays is `bin/`, where a client may be installed, the default inbox
+/// of a privileged daemon, and the note that an earlier version still has to be
+/// cleaned up.
 pub fn wipe_state_dir(dir: &Path) -> anyhow::Result<()> {
     if !dir.exists() {
         return Ok(());
     }
     // The state of an earlier version is wiped too.
     #[cfg(windows)]
-    if dir == system_state_dir()
-        && let Err(error) = Installation::system().finish(&crate::InstalledService::new(dir))
-    {
-        eprintln!("warning: {error:#}");
+    if dir == system_state_dir() {
+        let installation = Installation::system();
+        if let Err(error) = installation.finish(&crate::InstalledService::new(dir)) {
+            eprintln!("warning: {error:#}");
+        }
     }
     for entry in
         std::fs::read_dir(dir).map_err(|e| anyhow::anyhow!("read {}: {e}", dir.display()))?
@@ -195,6 +197,24 @@ pub fn wipe_state_dir(dir: &Path) -> anyhow::Result<()> {
                 anyhow::anyhow!("wipe {} (is tunnetd still running?): {e}", path.display())
             })?;
         }
+    }
+    // Last, so that the state in use is wiped also if one of these cannot be.
+    #[cfg(windows)]
+    if dir == system_state_dir() {
+        let installation = Installation::system();
+        installation
+            .wipe_earlier_states()
+            .map_err(|e| anyhow::anyhow!("wipe {}: {e}", installation.dir.display()))?;
+    }
+    // A daemon that starts deletes it, but there may be no service. That of a service
+    // with another state directory still needs it.
+    #[cfg(target_os = "macos")]
+    if crate::state_dirs_to_reset(None)
+        .last()
+        .is_some_and(|used| used == dir)
+        && let Some(programs) = std::env::current_exe()?.parent()
+    {
+        let _ = std::fs::remove_file(programs.join(crate::DAEMON_OF_V0_10_5));
     }
     Ok(())
 }
@@ -348,7 +368,13 @@ mod tests {
             "inbox/photo.jpg",
             "inbox/album/1.jpg",
             "state.json",
+            "state.enc",
+            "tunnet.toml",
             "blobs/blobs.db",
+            "transfers/blobs.db",
+            "uploads/1/part",
+            "update/previous/state.enc",
+            "v0.10.5-key/state/state.enc",
         ] {
             let path = state.join(file);
             std::fs::create_dir_all(path.parent().unwrap()).unwrap();
@@ -360,11 +386,15 @@ mod tests {
         let kept = |file: &str| std::fs::read_to_string(state.join(file)).ok();
         let received = [kept("inbox/photo.jpg"), kept("inbox/album/1.jpg")];
         let kept_program = kept(&program);
-        let state_left = [state.join("state.json"), state.join("blobs")].map(|path| path.exists());
+        let mut left: Vec<_> = std::fs::read_dir(&state)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        left.sort();
         std::fs::remove_dir_all(&state).unwrap();
         wiped.unwrap();
         assert_eq!(kept_program.as_deref(), Some(program.as_str()));
-        assert_eq!(state_left, [false, false]);
+        assert_eq!(left, ["bin", "inbox"]);
         assert_eq!(
             received.each_ref().map(Option::as_deref),
             [Some("inbox/photo.jpg"), Some("inbox/album/1.jpg")]
