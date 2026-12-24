@@ -20,6 +20,9 @@ pub(crate) struct PendingUpdate {
     api_version: u32,
     health_window_secs: u64,
     boots: u32,
+    /// v0.10.5 writes this, and cannot read a record without it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    installed_at_unix: Option<i64>,
 }
 
 impl PendingUpdate {
@@ -30,6 +33,7 @@ impl PendingUpdate {
             api_version: target_api_version,
             health_window_secs: HEALTH_WINDOW_SECS,
             boots: 0,
+            installed_at_unix: None,
         }
     }
 }
@@ -107,7 +111,8 @@ pub(crate) fn check_pending(host: &UpdateHost) -> Result<PendingCheck> {
         paths: host.paths.clone(),
         #[cfg(windows)]
         installation: host.installation.clone(),
-        pending,
+        from_version: pending.from_version,
+        to_version: pending.to_version,
         window,
         deadline: Instant::now() + window,
     }))
@@ -128,8 +133,7 @@ fn check_without_record(host: &UpdateHost) -> Result<PendingCheck> {
 
 /// Forgets the update and keeps what is installed.
 fn abandon(host: &UpdateHost) -> Result<PendingCheck> {
-    unit_swap::forget_pending(&host.paths)?;
-    unit_swap::drop_previous(&host.paths);
+    unit_swap::keep_installed(&host.paths)?;
     Ok(PendingCheck::NothingPending)
 }
 
@@ -149,7 +153,8 @@ pub(crate) struct Trial {
     paths: StatePaths,
     #[cfg(windows)]
     installation: tunnet_common::installation::Installation,
-    pending: PendingUpdate,
+    from_version: String,
+    to_version: String,
     window: Duration,
     deadline: Instant,
 }
@@ -165,26 +170,26 @@ impl Trial {
         {
             return anyhow!(
                 "Tunnet {} did not load its network within {}s of its first start; the next start restores {}",
-                self.pending.to_version,
+                self.to_version,
                 self.window.as_secs(),
-                self.pending.from_version
+                self.from_version
             );
         }
         tokio::time::sleep_until(self.deadline).await;
-        match unit_swap::forget_pending(&self.paths) {
+        match unit_swap::keep_installed(&self.paths) {
             Ok(()) => {
-                unit_swap::drop_previous(&self.paths);
-                tracing::info!(to = %self.pending.to_version, "auto-update healthy; previous binary discarded");
+                tracing::info!(to = %self.to_version, "auto-update healthy; previous binary discarded");
                 crate::core_update::publish_complete().await;
-                #[cfg(windows)]
-                let service = tunnet_service::InstalledService::new(self.paths.root());
-                #[cfg(windows)]
-                crate::core_update::finish_move(self.installation, service, self.paths).await;
             }
             Err(error) => {
                 let error = error.context("the update is healthy, but cannot be confirmed");
                 crate::core_update::report_failure(&self.paths, &error).await;
             }
+        }
+        #[cfg(windows)]
+        {
+            let service = tunnet_service::InstalledService::new(self.paths.root());
+            crate::core_update::finish_move(self.installation, service, self.paths).await;
         }
         std::future::pending().await
     }
@@ -195,6 +200,9 @@ impl Trial {
 ///
 /// So every restart follows a change to the installed programs that leaves
 /// nothing to restore, and cannot lead to another one.
+///
+/// Going back to v0.10.5 is tried once. If it fails, this version goes on and
+/// saves in its own format, which a later attempt would undo.
 fn rollback(host: &UpdateHost) -> Result<PendingCheck> {
     #[cfg(windows)]
     if host.can_go_back() {
@@ -205,18 +213,24 @@ fn rollback(host: &UpdateHost) -> Result<PendingCheck> {
         tracing::error!("cannot roll back the update: the previous version was not saved");
         return abandon(host);
     }
-    if unit_swap::all_restored(host)? {
-        return abandon(host);
-    }
-    #[cfg(windows)]
-    {
-        // The saved program does the rest, and v0.10.5 knows nothing of this.
-        tunnet_core::secret_store::restore_state_of_v0_10_5(&host.paths)?;
+    let is_only_try = tunnet_core::secret_store::has_state_of_v0_10_5(&host.paths);
+    let go_back = || {
+        if unit_swap::all_restored(host)? {
+            return abandon(host);
+        }
+        #[cfg(windows)]
         crate::core_update::schedule_saved_rollback(&host.paths)?;
-    }
-    #[cfg(not(windows))]
-    revert_to_previous(host)?;
-    Ok(PendingCheck::RolledBack)
+        #[cfg(not(windows))]
+        revert_to_previous(host)?;
+        Ok(PendingCheck::RolledBack)
+    };
+    go_back().or_else(|error| {
+        if !is_only_try {
+            return Err(error);
+        }
+        tracing::error!(?error, "cannot roll back the update, so this version stays");
+        abandon(host)
+    })
 }
 
 pub(crate) fn revert_to_previous(host: &UpdateHost) -> Result<()> {
@@ -227,6 +241,7 @@ pub(crate) fn revert_to_previous(host: &UpdateHost) -> Result<()> {
     for step in unit_swap::restoration() {
         if let Err(error) = step.run(host) {
             if !unit_swap::all_restored(host)? {
+                unit_swap::discard_prepared(host);
                 return Err(error);
             }
             // The restored version tries again to delete the record.

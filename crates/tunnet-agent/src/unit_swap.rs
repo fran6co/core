@@ -3,7 +3,8 @@
 //! A crash or a power cut can fall between any two steps, so each is on disk
 //! before the next begins, and their order keeps this true: while a pending
 //! update is recorded, the complete previous version is saved. A daemon that
-//! starts and finds the record can then always restore it.
+//! starts and finds the record can then always restore it. Only a version that
+//! stays, but whose record cannot be deleted, leaves one without the other.
 
 use std::fs::File;
 use std::io::{BufRead, BufReader};
@@ -34,8 +35,12 @@ pub(crate) enum Step {
         program: &'static str,
         from: PathBuf,
     },
-    /// Comes before its programs: v0.10.5 cannot do it.
+    /// Copies the saved program next to the installed one.
+    Prepare(&'static str),
+    /// Comes after all that is likely to fail, and before the programs, because
+    /// v0.10.5 cannot do it.
     RestoreState,
+    /// Puts the prepared program in place.
     Restore(&'static str),
     ForgetPending,
     DropPrevious,
@@ -63,11 +68,15 @@ impl Step {
             Self::Install { program, from } => {
                 replace_program(from, &host.install_dir.join(program))?;
             }
+            Self::Prepare(program) => {
+                if !is_restored(host, program)? {
+                    prepare_program(&previous.join(program), &host.install_dir.join(program))?;
+                }
+            }
             Self::RestoreState => restore_state_of_v0_10_5(&host.paths)?,
             Self::Restore(program) => {
                 if !is_restored(host, program)? {
-                    let saved = previous.join(program);
-                    replace_program(&saved, &host.install_dir.join(program))?;
+                    put_in_place(&host.install_dir.join(program))?;
                 }
             }
             Self::ForgetPending => forget_pending(&host.paths)?,
@@ -91,7 +100,8 @@ pub(crate) fn activation(payload: &Path, pending: PendingUpdate) -> Vec<Step> {
 
 /// Steps that put the saved programs back.
 pub(crate) fn restoration() -> Vec<Step> {
-    let mut steps = vec![Step::RestoreState];
+    let mut steps = Vec::from(PROGRAMS.map(Step::Prepare));
+    steps.push(Step::RestoreState);
     steps.extend(PROGRAMS.map(Step::Restore));
     steps.extend([Step::ForgetPending, Step::DropPrevious]);
     steps
@@ -123,10 +133,13 @@ pub(crate) fn undo(host: &UpdateHost, error: anyhow::Error) -> anyhow::Error {
     };
     match undone {
         Ok(()) => error.context("Core activation failed; the previous version is still installed"),
-        Err(undo_error) => error.context(format!(
-            "Core activation failed, and so did undoing it, which the next start tries again: \
-             {undo_error:#}"
-        )),
+        Err(undo_error) => {
+            discard_prepared(host);
+            error.context(format!(
+                "Core activation failed, and so did undoing it, which the next start tries again: \
+                 {undo_error:#}"
+            ))
+        }
     }
 }
 
@@ -192,7 +205,22 @@ fn is_same_file(a: &Path, b: &Path) -> Result<bool> {
     }
 }
 
-pub(crate) fn forget_pending(paths: &StatePaths) -> Result<()> {
+/// Ends an update whose installed version stays. Nothing goes back without what
+/// was saved, so that goes even if the record cannot be deleted.
+pub(crate) fn keep_installed(paths: &StatePaths) -> Result<()> {
+    let forgotten = forget_pending(paths);
+    drop_previous(paths);
+    forgotten
+}
+
+/// Deletes what a restoration that failed has prepared.
+pub(crate) fn discard_prepared(host: &UpdateHost) {
+    for program in PROGRAMS {
+        let _ = std::fs::remove_file(prepared(&host.install_dir.join(program)));
+    }
+}
+
+fn forget_pending(paths: &StatePaths) -> Result<()> {
     let pending = paths.update_pending_file();
     if pending.exists() {
         std::fs::remove_file(&pending)?;
@@ -212,9 +240,36 @@ pub(crate) fn drop_previous(paths: &StatePaths) {
     }
 }
 
-#[cfg(not(windows))]
 fn replace_program(src: &Path, dest: &Path) -> Result<()> {
-    atomic_copy(src, dest)?;
+    prepare_program(src, dest)?;
+    put_in_place(dest)
+}
+
+fn prepared(dest: &Path) -> PathBuf {
+    dest.with_extension("replacement")
+}
+
+#[cfg(not(windows))]
+fn prepare_program(src: &Path, dest: &Path) -> Result<()> {
+    atomic_copy(src, prepared(dest))?;
+    Ok(())
+}
+
+#[cfg(not(windows))]
+fn put_in_place(dest: &Path) -> Result<()> {
+    std::fs::rename(prepared(dest), dest)?;
+    if let Some(dir) = dest.parent() {
+        sync_directory(dir)?;
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+fn prepare_program(src: &Path, dest: &Path) -> Result<()> {
+    let staged = prepared(dest);
+    let _ = std::fs::remove_file(&staged);
+    std::fs::copy(src, &staged)?;
+    File::options().write(true).open(&staged)?.sync_all()?;
     Ok(())
 }
 
@@ -222,17 +277,13 @@ fn replace_program(src: &Path, dest: &Path) -> Result<()> {
 /// the way first. A power cut between the two renames leaves nothing at `dest`.
 /// No daemon starts then, so nothing restores the previous version.
 #[cfg(windows)]
-fn replace_program(src: &Path, dest: &Path) -> Result<()> {
-    let staged = dest.with_extension("replacement");
+fn put_in_place(dest: &Path) -> Result<()> {
     let rejected = dest.with_extension("replaced");
-    let _ = std::fs::remove_file(&staged);
     let _ = std::fs::remove_file(&rejected);
-    std::fs::copy(src, &staged)?;
-    File::options().write(true).open(&staged)?.sync_all()?;
     if dest.exists() {
         std::fs::rename(dest, &rejected)?;
     }
-    std::fs::rename(staged, dest)?;
+    std::fs::rename(prepared(dest), dest)?;
     let _ = std::fs::remove_file(rejected);
     Ok(())
 }

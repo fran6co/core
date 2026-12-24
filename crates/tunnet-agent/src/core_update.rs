@@ -496,6 +496,8 @@ pub fn schedule_saved_rollback(paths: &StatePaths) -> anyhow::Result<()> {
     let previous = paths.update_previous_dir();
     let worker = paths.update_dir().join("tunnet-rollback-worker.exe");
     std::fs::copy(previous.join("tunnetd.exe"), &worker)?;
+    // The saved program does the rest, and v0.10.5 knows nothing of this.
+    tunnet_core::secret_store::restore_state_of_v0_10_5(paths)?;
     schedule_rollback(&worker, paths)
 }
 

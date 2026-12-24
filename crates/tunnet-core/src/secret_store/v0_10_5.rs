@@ -4,11 +4,11 @@
 //! v0.10.0 to v0.10.4 wrote the same. To drop it, delete this module and what
 //! calls it.
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use anyhow::{Context, bail};
 use serde::Deserialize;
-use tunnet_common::persistence::{atomic_write, atomic_write_private, sync_directory};
+use tunnet_common::persistence::{atomic_copy, atomic_write_private, sync_directory};
 
 use super::{
     ENVELOPE_MAGIC, Envelope, NONCE_LEN, SealError, SealHeader, SealTier, TAG_LEN, platform, step,
@@ -75,7 +75,8 @@ pub(super) fn wrote(state_enc: &[u8]) -> bool {
 }
 
 fn is_in_use(paths: &StatePaths) -> bool {
-    std::fs::read(paths.secrets_file()).is_ok_and(|state_enc| wrote(&state_enc))
+    paths.root().join(META).exists()
+        && std::fs::read(paths.secrets_file()).is_ok_and(|state_enc| wrote(&state_enc))
 }
 
 /// Hands the parts of `state_enc` to `open`.
@@ -143,42 +144,48 @@ pub(crate) fn keep_for_going_back(paths: &StatePaths) -> anyhow::Result<()> {
         return Ok(());
     }
     std::fs::create_dir_all(&kept)?;
-    for name in [META, NETWORKS, SECRETS] {
-        copy(paths.root(), &kept, name, atomic_write_private)?;
+    let root = paths.root();
+    step()?;
+    atomic_write_private(kept.join(META), std::fs::read(root.join(META))?)?;
+    if paths.state_file().exists() {
+        step()?;
+        atomic_copy(paths.state_file(), kept.join(NETWORKS))?;
     }
+    step()?;
+    atomic_write_private(kept.join(SECRETS), std::fs::read(paths.secrets_file())?)?;
+    sync_directory(kept)?;
     Ok(())
+}
+
+/// Whether going back needs the state of v0.10.5, kept or still in use.
+pub fn has_state_of_v0_10_5(paths: &StatePaths) -> bool {
+    is_in_use(paths) || paths.update_previous_dir().join(SECRETS).exists()
 }
 
 /// Puts back what v0.10.5 needs, before its programs. What this version has saved
-/// is lost. Can be repeated if it was cut short.
+/// is lost. This moves what was kept, so it cannot come back a second time, and
+/// a call that was cut short can be repeated.
 pub fn restore_state_of_v0_10_5(paths: &StatePaths) -> anyhow::Result<()> {
     let kept = paths.update_previous_dir();
-    if !kept.join(SECRETS).exists() {
-        return Ok(());
+    if kept.join(SECRETS).exists() {
+        if !kept.join(NETWORKS).exists() && paths.state_file().exists() {
+            step()?;
+            std::fs::remove_file(paths.state_file())?;
+        }
+        move_file(&kept, paths.root(), META)?;
+        move_file(&kept, paths.root(), SECRETS)?;
     }
-    if !kept.join(NETWORKS).exists() && paths.state_file().exists() {
-        std::fs::remove_file(paths.state_file())?;
-    }
-    copy(&kept, paths.root(), META, atomic_write_private)?;
-    copy(&kept, paths.root(), NETWORKS, atomic_write)?;
-    copy(&kept, paths.root(), SECRETS, atomic_write_private)?;
-    Ok(())
+    move_file(&kept, paths.root(), NETWORKS)
 }
 
-/// Copies a file that may be missing.
-fn copy(
-    from: &Path,
-    to: &Path,
-    name: &str,
-    write: fn(PathBuf, Vec<u8>) -> std::io::Result<()>,
-) -> anyhow::Result<()> {
-    let [from, target]: [PathBuf; 2] = [from, to].map(|dir| dir.join(name));
-    if !from.exists() {
-        return Ok(());
+fn move_file(from: &Path, to: &Path, name: &str) -> anyhow::Result<()> {
+    let source = from.join(name);
+    if source.exists() {
+        step()?;
+        std::fs::rename(&source, to.join(name))
+            .with_context(|| format!("move {}", source.display()))?;
+        sync_directory(to)?;
+        sync_directory(from)?;
     }
-    step()?;
-    let content = std::fs::read(&from)?;
-    write(target, content).with_context(|| format!("copy {}", from.display()))?;
-    sync_directory(to)?;
     Ok(())
 }
