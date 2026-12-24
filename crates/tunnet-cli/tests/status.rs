@@ -258,7 +258,7 @@ mod windows {
             .unwrap();
 
         let written = String::from_utf8_lossy(&output.stdout);
-        assert!(written.contains("robocopy"), "{written}");
+        assert!(written.contains("install --take-over"), "{written}");
         assert!(written.contains(old_dir.to_str().unwrap()), "{written}");
     }
 }
