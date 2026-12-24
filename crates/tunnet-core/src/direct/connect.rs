@@ -23,8 +23,6 @@ use tunnet_common::local_api::DirectConnectPendingInfo;
 #[cfg(feature = "local_api")]
 use crate::local_api::LocalApiState;
 #[cfg(feature = "local_api")]
-use crate::routing::PeerInfo;
-#[cfg(feature = "local_api")]
 use crate::state::DirectState;
 use crate::state::StatePaths;
 
@@ -67,6 +65,7 @@ fn save_pending(paths: &StatePaths, list: &[ConnectPending]) -> anyhow::Result<(
     Ok(())
 }
 
+/// Gives a member a route and lets it pass the transport check.
 #[cfg(feature = "local_api")]
 fn install_peer_route(
     state: &LocalApiState,
@@ -74,52 +73,38 @@ fn install_peer_route(
     hostname: &str,
     ip: std::net::Ipv4Addr,
 ) -> anyhow::Result<()> {
-    let direct = state.node.persisted.require_direct_network(None)?;
-    let network_id = direct.network_id;
-    let network_name = direct.network_name.clone();
-
-    let hex = format!("{endpoint}");
-    let _info = std::sync::Arc::new(PeerInfo {
-        endpoint,
-        endpoint_hex: hex.clone(),
-        hostname: hostname.to_string(),
-        ip,
-        tags: vec!["connect".into()],
-        network_id,
-        network_name: network_name.clone(),
-        ssh_host_key: None,
-    });
-    // Merge into routing table via replace with existing peers + this one.
-    let mut peers: Vec<tunnet_common::PeerEntry> = state
-        .node
-        .routes
-        .peers()
-        .into_iter()
-        .filter(|p| p.endpoint_hex != hex && p.network_id == network_id)
-        .map(|p| tunnet_common::PeerEntry {
-            ip: p.ip,
-            endpoint_id: p.endpoint_hex.clone(),
-            hostname: p.hostname.clone(),
-            tags: p.tags.clone(),
-            ssh_host_key: p.ssh_host_key.clone(),
-        })
-        .collect();
-    peers.push(tunnet_common::PeerEntry {
+    let node = &state.node;
+    let network = node.persisted.require_direct_network(None)?;
+    let network_id = network.network_id;
+    let hex = endpoint.to_string();
+    let change_route = |added: &[tunnet_common::PeerEntry], removed: &[String]| {
+        node.routes.apply_peer_delta(
+            network_id,
+            added,
+            removed,
+            node.routes.version() + 1,
+            &node.endpoint_id_hex(),
+            &network.network_name,
+        );
+    };
+    let route = tunnet_common::PeerEntry {
         ip,
         endpoint_id: hex.clone(),
         hostname: hostname.to_string(),
         tags: vec!["connect".into()],
         ssh_host_key: None,
-    });
-    let version = state.node.routes.version() + 1;
-    let self_id = state.node.endpoint_id_hex();
-    let dns = crate::agent_config::load_dns(&state.node.paths);
-    state
-        .node
-        .routes
-        .replace_network(network_id, &peers, &dns, &network_name, &self_id, version);
-    if let Some(auth) = &state.node.direct_auth {
-        auth.insert(hex, network_id);
+    };
+    change_route(&[route], &[]);
+    if let Some(auth) = &node.direct_auth {
+        auth.insert(hex.clone(), network_id);
+    }
+    // In this order, so that a removal in the meantime wins.
+    if let Err(removed) = require_member(state, network, &endpoint) {
+        if let Some(auth) = &node.direct_auth {
+            auth.remove_network(&hex, network_id);
+        }
+        change_route(&[], &[hex]);
+        return Err(removed);
     }
     Ok(())
 }
