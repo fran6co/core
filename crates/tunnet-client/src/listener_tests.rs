@@ -456,6 +456,7 @@ mod windows {
 
         assert!(refusal.to_string().contains("belongs to"), "{refusal}");
         // The client has left, so this ends at once, perhaps with an error.
+        pipe.connect().await.ok();
         let mut got = Vec::new();
         let read = pipe.read_to_end(&mut got);
         let read = tokio::time::timeout(Duration::from_secs(20), read).await;
