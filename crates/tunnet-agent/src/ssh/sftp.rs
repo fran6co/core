@@ -43,6 +43,8 @@ struct PosixRename {
     to: String,
 }
 
+/// The longest that the library takes.
+pub const MAX_REQUEST: u32 = 256 * 1024;
 /// Files and directories together.
 const MAX_HANDLES: usize = 200;
 /// How much one request reads. OpenSSH has the same limit, and clients take no

@@ -4,7 +4,7 @@
 //! process becomes the destination user and execs the shell or SFTP handler.
 
 #[cfg(unix)]
-use tokio_util::sync::{CancellationToken, DropGuard};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 pub fn maybe_run() -> bool {
     let mut args = std::env::args();
@@ -115,61 +115,36 @@ fn run_sftp(user: String) -> anyhow::Result<()> {
         .enable_all()
         .build()?;
     rt.block_on(async {
-        let ended = CancellationToken::new();
-        let stream = StdioDuplex {
-            reader: tokio::io::stdin(),
-            writer: tokio::io::stdout(),
-            _end: ended.clone().drop_guard(),
-        };
+        let (process, client) = tokio::io::duplex(super::sftp::MAX_REQUEST as usize);
         let handler = super::sftp::SftpSession::new(user);
         // Only starts a task, which drops the stream at the end of its input.
-        russh_sftp::server::run(stream, handler).await;
-        ended.cancelled().await;
+        russh_sftp::server::run(process, handler).await;
+        let (mut answers, requests) = tokio::io::split(client);
+        let mut output = tokio::io::stdout();
+        tokio::try_join!(
+            pass_on_requests(tokio::io::stdin(), requests),
+            tokio::io::copy(&mut answers, &mut output),
+        )?;
         Ok(())
     })
 }
 
+/// Until the end, or up to a request that is too long. The library would skip
+/// only the length of that and take its content for requests.
 #[cfg(unix)]
-struct StdioDuplex {
-    reader: tokio::io::Stdin,
-    writer: tokio::io::Stdout,
-    _end: DropGuard,
-}
-
-#[cfg(unix)]
-impl tokio::io::AsyncRead for StdioDuplex {
-    fn poll_read(
-        mut self: std::pin::Pin<&mut Self>,
-        cx: &mut std::task::Context<'_>,
-        buf: &mut tokio::io::ReadBuf<'_>,
-    ) -> std::task::Poll<std::io::Result<()>> {
-        std::pin::Pin::new(&mut self.reader).poll_read(cx, buf)
+async fn pass_on_requests(
+    mut from: impl AsyncRead + Unpin,
+    mut to: impl AsyncWrite + Unpin,
+) -> std::io::Result<()> {
+    while let Ok(length) = from.read_u32().await {
+        if length > super::sftp::MAX_REQUEST {
+            eprintln!("tunnet ssh-session: a request of {length} bytes is too long");
+            break;
+        }
+        to.write_u32(length).await?;
+        tokio::io::copy(&mut (&mut from).take(length.into()), &mut to).await?;
     }
-}
-
-#[cfg(unix)]
-impl tokio::io::AsyncWrite for StdioDuplex {
-    fn poll_write(
-        mut self: std::pin::Pin<&mut Self>,
-        cx: &mut std::task::Context<'_>,
-        buf: &[u8],
-    ) -> std::task::Poll<std::io::Result<usize>> {
-        std::pin::Pin::new(&mut self.writer).poll_write(cx, buf)
-    }
-
-    fn poll_flush(
-        mut self: std::pin::Pin<&mut Self>,
-        cx: &mut std::task::Context<'_>,
-    ) -> std::task::Poll<std::io::Result<()>> {
-        std::pin::Pin::new(&mut self.writer).poll_flush(cx)
-    }
-
-    fn poll_shutdown(
-        mut self: std::pin::Pin<&mut Self>,
-        cx: &mut std::task::Context<'_>,
-    ) -> std::task::Poll<std::io::Result<()>> {
-        std::pin::Pin::new(&mut self.writer).poll_shutdown(cx)
-    }
+    to.shutdown().await
 }
 
 #[cfg(unix)]
