@@ -153,6 +153,12 @@ pub(crate) fn daemon_is_staged(host: &UpdateHost) -> Result<bool> {
     }
 }
 
+/// Whether the installed daemon is the one in `payload`.
+#[cfg(windows)]
+pub(crate) fn daemon_is(host: &UpdateHost, payload: &Path) -> Result<bool> {
+    is_same_file(&payload.join(DAEMON), &host.install_dir.join(DAEMON))
+}
+
 /// Whether the installed program is the saved one. A program that was not
 /// installed before the update has nothing to be restored.
 fn is_restored(host: &UpdateHost, program: &str) -> Result<bool> {
