@@ -28,12 +28,20 @@ mod linux_tpm;
 mod persist;
 mod platform;
 mod sealer;
+mod v0_10_5;
+#[cfg(test)]
+mod v0_10_5_tests;
 
 pub use persist::{SavedAgent, change_agent, load_agent, persist_agent, persist_new_agent};
 #[cfg(feature = "direct")]
 pub(crate) use persist::{persist_joined_again, write_agent};
 pub use sealer::{
     PlatformSealer, SealError, SealErrorKind, clear_platform_sealer, set_platform_sealer,
+};
+pub(crate) use v0_10_5::keep_for_going_back;
+pub use v0_10_5::{
+    copy_secrets_of_v0_10_5, has_state_of_v0_10_5, is_key_withheld, is_taken_over,
+    restore_state_of_v0_10_5, save_while_key_is_given, take_secrets_of_v0_10_5,
 };
 
 use aes_gcm::aead::{Aead, Generate, KeyInit, Payload};
@@ -342,9 +350,12 @@ fn save_secrets(
     policy: SealPolicy,
 ) -> anyhow::Result<SealTier> {
     paths.ensure()?;
+    v0_10_5::keep_for_going_back(paths)?;
     let tier = if !policy.allow_encrypt {
         SealTier::Plaintext
     } else if let Some(existing) = read_existing_header(paths).map(|h| h.tier()) {
+        existing
+    } else if let Some(existing) = v0_10_5::tier_to_keep(paths) {
         existing
     } else {
         policy.pick_tier()
@@ -414,26 +425,51 @@ fn seal_secrets(
     blob.extend_from_slice(&nonce);
     blob.extend_from_slice(&ciphertext);
 
+    step()?;
     if let Err(error) = tunnet_common::persistence::atomic_write(paths.secrets_file(), &blob) {
         delete_unused_key(paths, &own_account, &header);
         return Err(error).with_context(|| format!("write {}", paths.secrets_file().display()));
     }
     // Until then a power cut may bring the previous file back.
-    if let Some(previous) = &previous
-        && tunnet_common::persistence::sync_directory(paths.root()).is_ok()
-    {
-        delete_unused_key(paths, &own_account, previous);
+    if tunnet_common::persistence::sync_directory(paths.root()).is_ok() {
+        if let Some(previous) = &previous {
+            delete_unused_key(paths, &own_account, previous);
+        }
+        if let Err(error) = v0_10_5::clean_up(paths) {
+            // What was saved opens, and the next save tries again.
+            tracing::warn!("{error:#}");
+        }
     }
 
     tracing::info!(tier = %tier.as_str(), "agent secrets sealed");
     Ok(tier)
 }
 
+/// Comes before every change to the files that lasts, so that tests can stop
+/// there.
+pub(crate) fn step() -> anyhow::Result<()> {
+    #[cfg(test)]
+    v0_10_5_tests::STEPS_LEFT.with(|left| match left.get() {
+        Some(0) => Err(anyhow::anyhow!("stopped by the test")),
+        steps => {
+            left.set(steps.map(|steps| steps - 1));
+            Ok(())
+        }
+    })?;
+    Ok(())
+}
+
 /// Load and decrypt secrets from `state.enc`.
 pub fn load_secrets(paths: &StatePaths) -> anyhow::Result<(AgentSecrets, SealTier)> {
     let blob = std::fs::read(paths.secrets_file())
         .with_context(|| format!("read {}", paths.secrets_file().display()))?;
-    let envelope = parse_envelope(&blob)?;
+    if v0_10_5::wrote(&blob) {
+        return v0_10_5::open(paths, &blob, |envelope| open(paths, envelope));
+    }
+    open(paths, parse_envelope(&blob)?)
+}
+
+fn open(paths: &StatePaths, envelope: Envelope<'_>) -> anyhow::Result<(AgentSecrets, SealTier)> {
     let tier = envelope.header.tier();
     refuse_mobile_derived(tier)?;
     let dek = resolve_dek(paths, &envelope.header)?;
@@ -522,6 +558,12 @@ fn mobile_refuses_derived_tier(tier: SealTier) -> Result<(), SealError> {
     Ok(())
 }
 
+/// The machine did not say its id, or did not give a key that it holds. Nothing is
+/// wrong with the files.
+#[derive(Debug, thiserror::Error)]
+#[error("the key of state.enc cannot be read")]
+struct KeyNotRead;
+
 fn resolve_dek(paths: &StatePaths, header: &SealHeader) -> anyhow::Result<Zeroizing<[u8; 32]>> {
     match header {
         SealHeader::Plaintext { dek_hex } => decode_dek32(dek_hex),
@@ -531,7 +573,8 @@ fn resolve_dek(paths: &StatePaths, header: &SealHeader) -> anyhow::Result<Zeroiz
         } => {
             let salt = hex::decode(salt_hex).context("salt hex")?;
             let wrapped = hex::decode(wrapped_dek_hex).context("wrapped dek hex")?;
-            let wrap_key = Zeroizing::new(derived::derive_wrap_key(&salt)?);
+            let wrap_key = derived::derive_wrap_key(&salt).context(KeyNotRead)?;
+            let wrap_key = Zeroizing::new(wrap_key);
             unwrap_dek(&wrap_key, &wrapped)
         }
         SealHeader::Keystore { wrapped_dek_hex } => {
@@ -541,17 +584,22 @@ fn resolve_dek(paths: &StatePaths, header: &SealHeader) -> anyhow::Result<Zeroiz
             dek_from_slice(&plain)
         }
         SealHeader::Keychain { account } => match account.as_deref() {
-            Some(acct) => Ok(Zeroizing::new(platform::load_dek_keychain(acct)?)),
+            Some(acct) => {
+                let dek = platform::load_dek_keychain(acct).context(KeyNotRead)?;
+                Ok(Zeroizing::new(dek))
+            }
             None => {
                 let scoped = platform::keychain_account(paths.root());
                 let dek = platform::load_dek_keychain(&scoped)
-                    .or_else(|_| platform::load_dek_keychain(platform::LEGACY_KEYCHAIN_ACCOUNT))?;
+                    .or_else(|_| platform::load_dek_keychain(platform::LEGACY_KEYCHAIN_ACCOUNT))
+                    .context(KeyNotRead)?;
                 Ok(Zeroizing::new(dek))
             }
         },
         SealHeader::Tpm { wrapped_dek_hex } => {
             let wrapped = hex::decode(wrapped_dek_hex).context("wrapped dek hex")?;
-            Ok(Zeroizing::new(platform::unwrap_dek_tpm(&wrapped)?))
+            let dek = platform::unwrap_dek_tpm(&wrapped).context(KeyNotRead)?;
+            Ok(Zeroizing::new(dek))
         }
     }
 }
@@ -620,7 +668,7 @@ pub fn clear_secrets(paths: &StatePaths) -> anyhow::Result<()> {
     if let Some(previous) = &previous {
         delete_unused_key(paths, &own_account, previous);
     }
-    Ok(())
+    v0_10_5::clean_up(paths)
 }
 
 pub fn load_or_create_secrets(
@@ -999,7 +1047,7 @@ mod tests {
         assert_eq!(*unwrapped, dek);
     }
 
-    static SEALER_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    pub(super) static SEALER_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
     struct MemorySealer {
         key: [u8; 32],

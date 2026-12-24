@@ -263,7 +263,30 @@ cd "$TMP"
 tar xzf "$ARCHIVE"
 [ -d "$EXTRACTED" ] || die "unexpected archive layout (missing ${EXTRACTED}/)"
 
+# Up to v0.10.5 the key of the state is in the Keychain, which gives it only to
+# the tunnetd that stored it. The new one runs that once, and then deletes it.
+keep_daemon_of_v0_10_5() {
+  meta="${TUNNET_STATE_DIR:-/var/lib/tunnet}/state.enc.meta"
+  $SUDO grep -q '"keychain"' "$meta" 2>/dev/null || return 0
+  case "$("${INSTALL_DIR}/tunnetd" --version 2>/dev/null || true)" in
+    *" 0.10."[0-5])
+      # macOS can refuse to run a file that was changed after it ran.
+      kept="${INSTALL_DIR}/tunnetd.v0.10.5"
+      { $SUDO cp -p "${INSTALL_DIR}/tunnetd" "${kept}.new" && $SUDO mv -f "${kept}.new" "$kept"; } \
+        || {
+          $SUDO rm -f "${kept}.new"
+          die "could not keep the installed tunnetd, which alone gets the key of your networks; nothing was changed"
+        }
+      ;;
+  esac
+}
+
 $SUDO mkdir -p "$INSTALL_DIR"
+
+# Before anything is replaced: the next run stops early if it finds the new client.
+if [ "$OS" = "darwin" ]; then
+  keep_daemon_of_v0_10_5
+fi
 
 INSTALLED_COUNT=0
 for bin in $BINS; do

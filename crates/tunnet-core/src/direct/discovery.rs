@@ -191,7 +191,7 @@ impl PeerAuthentication {
             let batch: Vec<EndpointId> = batch
                 .into_iter()
                 .flatten()
-                .filter(|(peer, answer)| self.note_answer(&docs, peer, *answer))
+                .filter(|(peer, answer)| self.note_answer(&docs, grant, peer, *answer))
                 .map(|(peer, _)| peer)
                 .collect();
             if !batch.is_empty()
@@ -217,7 +217,13 @@ impl PeerAuthentication {
     /// because it was restored from a backup, and only a sync brings the new
     /// one. It lets nobody in: `peer` is still a member here, and each side
     /// takes the connection only from those in its own [`AuthCache`].
-    fn note_answer(&mut self, docs: &DocsMembership, peer: &EndpointId, answer: Answer) -> bool {
+    fn note_answer(
+        &mut self,
+        docs: &DocsMembership,
+        grant: &NetworkGrant,
+        peer: &EndpointId,
+        answer: Answer,
+    ) -> bool {
         let id = peer.to_string();
         if answer == Answer::Accepted {
             self.auth.insert(id.clone(), self.network_id);
@@ -228,6 +234,7 @@ impl PeerAuthentication {
             return false;
         }
         if answer == Answer::Accepted {
+            docs.note_accepted(&id, grant);
             self.presented.insert(id.clone());
         }
         if !self.sync_is_due(docs, &id, Instant::now()) {

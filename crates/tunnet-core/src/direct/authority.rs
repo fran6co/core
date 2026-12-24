@@ -79,9 +79,37 @@ struct AuthorityDisk {
     /// record is published until it is removed. Asking to join reserves none.
     #[serde(default)]
     reservations: HashMap<String, Ipv4Addr>,
+    /// When the coordinator last started on a backup, as far as it knows. Nobody
+    /// can tell which older invites were used or revoked since that backup.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    restored_at: Option<Timestamp>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    catching_up: Option<CatchingUpSince>,
+}
+
+/// Where the coordinator stood before it began to catch up, across restarts
+/// until it has. Its own entries from between the two times were written before
+/// that and are not from its backup, so finding one proves a restore.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+struct CatchingUpSince {
+    /// When the newest of its own entries was written, in microseconds.
+    newest_entry: u64,
+    started: Timestamp,
+}
+
+impl CatchingUpSince {
+    fn covers(&self, written: u64) -> bool {
+        let started = u64::try_from(self.started.as_microsecond()).unwrap_or_default();
+        self.newest_entry < written && written < started
+    }
 }
 
 impl AuthorityDisk {
+    fn note_restore(&mut self, restored_at: Timestamp) {
+        self.restored_at = self.restored_at.max(Some(restored_at));
+        self.catching_up = None;
+    }
+
     /// Reserves an address that no other member holds and that is reserved for
     /// nobody else: the one `endpoint_id` already has, if it still is.
     fn reserve_address(
@@ -143,6 +171,8 @@ pub struct JoinSnapshot {
     /// Everyone the coordinator removed, even if it cannot read by which
     /// revocation.
     pub revoked: HashSet<String>,
+    /// The rest may be out of date, so nobody is let in on it.
+    pub catching_up: bool,
 }
 
 impl JoinSnapshot {
@@ -196,7 +226,10 @@ pub enum JoinDecision {
     Denied {
         reason: &'static str,
     },
+    /// A person has to decide.
     Pending,
+    /// See [`JoinSnapshot::catching_up`].
+    CatchingUp,
     Admit {
         entry: MembershipEntry,
         /// Membership record already exists; republish artifacts only.
@@ -226,6 +259,8 @@ impl DirectAuthority {
                 approved: HashSet::new(),
                 rejected: HashMap::new(),
                 reservations: HashMap::new(),
+                restored_at: None,
+                catching_up: None,
             }
         };
         Ok(Self {
@@ -314,6 +349,45 @@ impl DirectAuthority {
             .entry(endpoint_id.to_string())
             .or_insert_with(|| tokio::sync::watch::channel(0).0);
         tx.subscribe()
+    }
+
+    /// Call before the first sync, with the times at which the coordinator's own
+    /// entries were written. Returns whether they prove that it was restored.
+    ///
+    /// If that cannot be saved, it still holds until the coordinator stops, and
+    /// is saved with the next change.
+    pub(super) async fn start_catching_up(&self, written: &[u64], started: Timestamp) -> bool {
+        let mut g = self.inner.lock().await;
+        let since = *g.disk.catching_up.get_or_insert(CatchingUpSince {
+            newest_entry: written.iter().copied().max().unwrap_or_default(),
+            started,
+        });
+        let is_restored = written.is_empty() || written.iter().any(|at| since.covers(*at));
+        if is_restored {
+            g.disk.note_restore(started);
+        }
+        if let Err(error) = persist(&g) {
+            tracing::warn!(?error, network_id = %self.network_id, is_restored, "save join state");
+        }
+        is_restored
+    }
+
+    pub(super) async fn finish_catching_up(&self) -> anyhow::Result<()> {
+        let mut g = self.inner.lock().await;
+        if g.disk.catching_up.take().is_some() {
+            persist(&g)?;
+        }
+        Ok(())
+    }
+
+    /// From now on, joins with an invite issued before `restored_at` need approval.
+    pub(super) async fn distrust_invites_before(
+        &self,
+        restored_at: Timestamp,
+    ) -> anyhow::Result<()> {
+        let mut g = self.inner.lock().await;
+        g.disk.note_restore(restored_at);
+        persist(&g)
     }
 
     pub async fn revoke_invite_secret(&self, invite_secret: &str) -> anyhow::Result<()> {
@@ -434,7 +508,8 @@ fn decide_locked(
     let hash = invite_secret_hash(invite_secret);
     let now = Timestamp::now();
 
-    let (reusable, admission, expired, revoked_invite) = {
+    let restored_at = inner.disk.restored_at;
+    let (reusable, admission, expired, revoked_invite, from_before_restore) = {
         let rec = inner
             .disk
             .invites
@@ -445,6 +520,7 @@ fn decide_locked(
             rec.admission,
             rec.expires_at < now,
             rec.revoked,
+            restored_at.is_some_and(|restored_at| rec.created_at < restored_at),
         )
     };
     if revoked_invite {
@@ -474,12 +550,18 @@ fn decide_locked(
             .get_mut(&hash)
             .ok_or("invalid_or_used_invite")?;
         if !reusable {
+            let is_new = rec.bound_endpoint.as_deref() != Some(endpoint_id);
+            // Someone removed may have taken it before the coordinator knew.
             if let Some(bound) = rec.bound_endpoint.as_deref()
-                && bound != endpoint_id
+                && is_new
+                && (rec.claimed || !snapshot.revoked.contains(bound))
             {
                 return Err("invite_claimed");
             }
             rec.bound_endpoint = Some(endpoint_id.to_string());
+            if is_new && snapshot.catching_up {
+                persist(inner).map_err(|_| "persist_failed")?;
+            }
         }
     }
 
@@ -488,6 +570,9 @@ fn decide_locked(
         .iter()
         .find(|m| m.endpoint_id == endpoint_id && m.status != "kicked")
     {
+        if snapshot.catching_up {
+            return Ok(JoinDecision::CatchingUp);
+        }
         if let Some(rec) = inner.disk.invites.get_mut(&hash) {
             rec.claimed = true;
         }
@@ -501,8 +586,12 @@ fn decide_locked(
     }
 
     let approved = inner.disk.approved.contains(endpoint_id);
-    let doubt = snapshot.doubt(endpoint_id);
-    if doubt.is_some() && !approved {
+    let doubt = snapshot
+        .doubt(endpoint_id)
+        .or(from_before_restore.then_some(JoinDoubt::InviteFromBeforeRestore));
+    if let Some(reason) = doubt
+        && !approved
+    {
         if !inner
             .disk
             .pending
@@ -511,8 +600,8 @@ fn decide_locked(
         {
             tracing::warn!(
                 peer = endpoint_id,
-                "join needs approval whatever the invite: the network has a removal by part of \
-                 this endpoint id, which may have deleted this endpoint's own removal"
+                %reason,
+                "join needs approval whatever the invite"
             );
         }
         return wait_for_approval(inner, endpoint_id, hostname, hash, doubt);
@@ -522,6 +611,9 @@ fn decide_locked(
     let redeemed = !reusable && inner.disk.invites.get(&hash).is_some_and(|rec| rec.claimed);
     if admission == InviteAdmission::ApprovalRequired && !approved && !redeemed {
         return wait_for_approval(inner, endpoint_id, hostname, hash, doubt);
+    }
+    if snapshot.catching_up {
+        return Ok(JoinDecision::CatchingUp);
     }
 
     let ipv4 = inner
@@ -868,6 +960,107 @@ mod tests {
             .await;
         assert!(matches!(d, JoinDecision::Admit { recover: false, .. }));
         assert!(auth.pending().await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_join_waits_while_the_coordinator_catches_up_and_keeps_its_invite() {
+        let (dir, auth, g) = tmp_auth();
+        let catching_up = JoinSnapshot {
+            catching_up: true,
+            ..empty_snap()
+        };
+        let ask = async |auth: &DirectAuthority, id: &str, invite: &InviteCode, snap| {
+            auth.decide(id, "h".into(), &invite.invite_secret, snap)
+                .await
+        };
+        let one_time = issue_now(&auth, false, false).await;
+        let waits = ask(&auth, "endpoint-a", &one_time, &catching_up).await;
+        assert!(matches!(waits, JoinDecision::CatchingUp), "{waits:?}");
+        assert!(auth.pending().await.is_empty(), "nobody has to decide");
+        assert!(auth.inner.lock().await.disk.reservations.is_empty());
+
+        // Someone who needs a person is listed at once, and waits all the same.
+        let reusable = issue_now(&auth, true, true).await;
+        let listed = ask(&auth, "endpoint-b", &reusable, &catching_up).await;
+        assert!(matches!(listed, JoinDecision::Pending));
+        auth.approve("endpoint-b").await.unwrap();
+        let waits = ask(&auth, "endpoint-b", &reusable, &catching_up).await;
+        assert!(matches!(waits, JoinDecision::CatchingUp));
+
+        // As does a member: its new record could replace a newer one.
+        let member = MembershipEntry {
+            endpoint_id: "endpoint-c".into(),
+            ..admit(&auth, "endpoint-d", &reusable, &empty_snap()).await
+        };
+        let rejoins = JoinSnapshot {
+            catching_up: true,
+            ..members(&[&member])
+        };
+        let own_invite = issue_now(&auth, false, false).await;
+        let waits = ask(&auth, "endpoint-c", &own_invite, &rejoins).await;
+        assert!(matches!(waits, JoinDecision::CatchingUp));
+
+        let (auth, caught_up) = (load(&dir, &g), empty_snap());
+        let other = ask(&auth, "endpoint-e", &one_time, &caught_up).await;
+        let expected = "invite_claimed";
+        assert!(matches!(other, JoinDecision::Denied { reason } if reason == expected));
+        for (id, invite) in [("endpoint-a", &one_time), ("endpoint-b", &reusable)] {
+            let joined = ask(&auth, id, invite, &caught_up).await;
+            assert!(matches!(joined, JoinDecision::Admit { .. }), "{joined:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn someone_removed_does_not_use_up_an_invite_while_the_coordinator_catches_up() {
+        let (_d, auth, _) = tmp_auth();
+        let invite = issue_now(&auth, false, false).await;
+        let secret = &invite.invite_secret;
+        let catching_up = JoinSnapshot {
+            catching_up: true,
+            ..empty_snap()
+        };
+        auth.decide("endpoint-a", "a".into(), secret, &catching_up)
+            .await;
+        let caught_up = JoinSnapshot {
+            revoked: HashSet::from(["endpoint-a".into()]),
+            ..empty_snap()
+        };
+
+        let joined = auth
+            .decide("endpoint-b", "b".into(), secret, &caught_up)
+            .await;
+
+        assert!(matches!(joined, JoinDecision::Admit { .. }), "{joined:?}");
+    }
+
+    #[tokio::test]
+    async fn only_invites_from_before_a_restore_need_approval() {
+        let (dir, auth, g) = tmp_auth();
+        let before = issue_now(&auth, false, false).await;
+        auth.distrust_invites_before(Timestamp::now())
+            .await
+            .unwrap();
+        let after = issue_now(&auth, false, false).await;
+
+        let auth = load(&dir, &g);
+        let asked = auth
+            .decide(
+                "endpoint-a",
+                "a".into(),
+                &before.invite_secret,
+                &empty_snap(),
+            )
+            .await;
+        assert!(matches!(asked, JoinDecision::Pending), "{asked:?}");
+        let doubt = auth.pending().await[0].doubt;
+        assert_eq!(doubt, Some(JoinDoubt::InviteFromBeforeRestore));
+        auth.approve("endpoint-a").await.unwrap();
+        for (id, invite) in [("endpoint-a", &before), ("endpoint-b", &after)] {
+            let joined = auth
+                .decide(id, "h".into(), &invite.invite_secret, &empty_snap())
+                .await;
+            assert!(matches!(joined, JoinDecision::Admit { .. }), "{joined:?}");
+        }
     }
 
     #[tokio::test]

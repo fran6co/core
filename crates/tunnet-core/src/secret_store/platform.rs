@@ -50,12 +50,12 @@ pub fn wrap_dek_tpm(dek: &[u8]) -> anyhow::Result<Vec<u8>> {
     windows_dpapi::protect(dek)
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", not(test)))]
 pub fn wrap_dek_tpm(dek: &[u8]) -> anyhow::Result<Vec<u8>> {
     super::linux_tpm::wrap_dek(dek)
 }
 
-#[cfg(not(any(windows, target_os = "linux")))]
+#[cfg(not(any(windows, target_os = "linux", test)))]
 pub fn wrap_dek_tpm(_dek: &[u8]) -> anyhow::Result<Vec<u8>> {
     anyhow::bail!("TPM/DPAPI seal not available on this platform")
 }
@@ -71,14 +71,25 @@ pub fn unwrap_dek_tpm(wrapped: &[u8]) -> anyhow::Result<[u8; 32]> {
     Ok(out)
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", not(test)))]
 pub fn unwrap_dek_tpm(wrapped: &[u8]) -> anyhow::Result<[u8; 32]> {
     super::linux_tpm::unwrap_dek(wrapped)
 }
 
-#[cfg(not(any(windows, target_os = "linux")))]
+#[cfg(not(any(windows, target_os = "linux", test)))]
 pub fn unwrap_dek_tpm(_wrapped: &[u8]) -> anyhow::Result<[u8; 32]> {
     anyhow::bail!("TPM/DPAPI seal not available on this platform")
+}
+
+/// Stands in for the TPM. Tests on Windows use DPAPI, which every machine has.
+#[cfg(all(test, not(windows)))]
+pub fn wrap_dek_tpm(dek: &[u8]) -> anyhow::Result<Vec<u8>> {
+    Ok(dek.iter().map(|byte| byte ^ 0xa5).collect())
+}
+
+#[cfg(all(test, not(windows)))]
+pub fn unwrap_dek_tpm(wrapped: &[u8]) -> anyhow::Result<[u8; 32]> {
+    Ok(wrap_dek_tpm(wrapped)?.as_slice().try_into()?)
 }
 
 pub const LEGACY_KEYCHAIN_ACCOUNT: &str = "state-dek";
@@ -210,19 +221,31 @@ mod windows_dpapi {
 #[cfg(all(target_os = "macos", not(test)))]
 mod macos_keychain {
     use anyhow::Context;
+    use security_framework::os::macos::keychain::{KeychainUserInteractionLock, SecKeychain};
     use security_framework::passwords::{
         delete_generic_password, get_generic_password, set_generic_password,
     };
 
     const SERVICE: &str = "com.tunnet.agent";
 
+    /// Makes the Keychain refuse instead of asking a person, as long as this is
+    /// held. Nobody sees what it asks root, so with `sudo` that waits for ever.
+    fn ask_nobody_as_root() -> anyhow::Result<Option<KeychainUserInteractionLock>> {
+        // SAFETY: geteuid has no preconditions.
+        let is_root = unsafe { libc::geteuid() } == 0;
+        let lock = is_root.then(SecKeychain::disable_user_interaction);
+        lock.transpose().context("Keychain without interaction")
+    }
+
     pub fn store(account: &str, dek: &[u8]) -> anyhow::Result<()> {
+        let _nobody = ask_nobody_as_root()?;
         let _ = delete_generic_password(SERVICE, account);
         set_generic_password(SERVICE, account, dek).context("Keychain set_generic_password")?;
         Ok(())
     }
 
     pub fn load(account: &str) -> anyhow::Result<[u8; 32]> {
+        let _nobody = ask_nobody_as_root()?;
         let data = zeroize::Zeroizing::new(
             get_generic_password(SERVICE, account).context("Keychain get_generic_password")?,
         );
@@ -235,6 +258,7 @@ mod macos_keychain {
     }
 
     pub fn delete(account: &str) -> anyhow::Result<()> {
+        let _nobody = ask_nobody_as_root()?;
         let _ = delete_generic_password(SERVICE, account);
         Ok(())
     }

@@ -1,9 +1,9 @@
 //! Direct join protocol (ALPN [`JOIN_ALPN`]).
 //!
 //! The joiner sends one [`JoinRequest`]. Immediate admission replies with a
-//! single [`JoinResponse`]. Approval-required redemption writes `pending`,
-//! keeps the stream open, and writes a final admitted/denied/expired frame
-//! when the coordinator decides. AUTH is not used.
+//! single [`JoinResponse`]. Otherwise it writes `pending` with what the joiner
+//! waits for, again whenever that changes, keeps the stream open, and writes a
+//! final admitted/denied/expired frame. AUTH is not used.
 
 use std::net::Ipv4Addr;
 use std::time::Duration;
@@ -62,7 +62,27 @@ pub struct JoinResponse {
     pub network_id: Option<Uuid>,
 }
 
+const PENDING_APPROVAL: &str = "pending_approval";
+const CATCHING_UP: &str = "catching_up";
+
+/// What a pending join waits for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum JoinWait {
+    /// A person who decides.
+    Approval,
+    /// A coordinator that has just started. It decides by itself within
+    /// [`CATCH_UP_LIMIT`](super::membership::CATCH_UP_LIMIT).
+    CatchingUp,
+}
+
 impl JoinResponse {
+    fn waits_for(&self) -> Option<JoinWait> {
+        (self.status == JoinStatus::Pending).then_some(match self.reason.as_deref() {
+            Some(CATCHING_UP) => JoinWait::CatchingUp,
+            _ => JoinWait::Approval,
+        })
+    }
+
     pub fn admitted(admission: JoinAdmission) -> Self {
         Self {
             status: JoinStatus::Admitted,
@@ -72,10 +92,14 @@ impl JoinResponse {
         }
     }
 
-    pub fn pending(network_id: Uuid) -> Self {
+    pub fn pending(network_id: Uuid, wait: JoinWait) -> Self {
+        let reason = match wait {
+            JoinWait::Approval => PENDING_APPROVAL,
+            JoinWait::CatchingUp => CATCHING_UP,
+        };
         Self {
             status: JoinStatus::Pending,
-            reason: Some("pending_approval".into()),
+            reason: Some(reason.into()),
             admission: None,
             network_id: Some(network_id),
         }
@@ -149,20 +173,20 @@ pub fn preflight_invite(
 
 /// Client: send the join request and wait for a terminal response.
 ///
-/// `on_pending` runs once if the coordinator first reports pending approval.
+/// `on_pending` runs whenever the coordinator reports what the join waits for.
 pub async fn run_join_client(
     conn: &Connection,
     invite_secret: &str,
     hostname: &str,
 ) -> anyhow::Result<JoinResponse> {
-    run_join_client_notified(conn, invite_secret, hostname, || {}).await
+    run_join_client_notified(conn, invite_secret, hostname, |_| {}).await
 }
 
 pub async fn run_join_client_notified(
     conn: &Connection,
     invite_secret: &str,
     hostname: &str,
-    mut on_pending: impl FnMut(),
+    mut on_pending: impl FnMut(JoinWait),
 ) -> anyhow::Result<JoinResponse> {
     let (mut send, mut recv) = conn.open_bi().await.context("open join stream")?;
     let req = JoinRequest {
@@ -171,18 +195,12 @@ pub async fn run_join_client_notified(
     };
     write_frame(&mut send, &serde_json::to_vec(&req)?).await?;
     send.finish()?;
-    let mut pending = false;
     loop {
         let frame = read_frame(&mut recv, 256 * 1024).await?;
         let resp: JoinResponse = serde_json::from_slice(&frame).context("join response json")?;
-        match resp.status {
-            JoinStatus::Pending => {
-                if !pending {
-                    pending = true;
-                    on_pending();
-                }
-            }
-            JoinStatus::Admitted | JoinStatus::Denied | JoinStatus::Expired => return Ok(resp),
+        match resp.waits_for() {
+            Some(wait) => on_pending(wait),
+            None => return Ok(resp),
         }
     }
 }
@@ -349,62 +367,29 @@ where
         req.hostname
     };
     let mut watch = authority.subscribe_admission(remote_id).await;
-    let first = resolve_once(
-        remote_id,
-        hostname.clone(),
-        &req.invite_secret,
-        authority,
-        publisher,
-    )
-    .await;
-    match first.status {
-        JoinStatus::Pending => {
-            on_pending(authority.network_id);
-            write_frame(send, &serde_json::to_vec(&first)?).await?;
-            let resp = wait_until_terminal(
-                conn,
-                &mut watch,
-                remote_id,
-                hostname,
-                &req.invite_secret,
-                authority,
-                publisher,
-            )
-            .await?;
-            write_frame(send, &serde_json::to_vec(&resp)?).await?;
-            send.finish()?;
-            let _ = send.stopped().await;
-            Ok(resp)
-        }
-        _ => {
-            write_frame(send, &serde_json::to_vec(&first)?).await?;
-            send.finish()?;
-            let _ = send.stopped().await;
-            Ok(first)
-        }
-    }
-}
-
-async fn wait_until_terminal<P: JoinPublisher>(
-    conn: &Connection,
-    watch: &mut tokio::sync::watch::Receiver<u64>,
-    remote_id: &str,
-    hostname: String,
-    invite_secret: &str,
-    authority: &DirectAuthority,
-    publisher: &P,
-) -> anyhow::Result<JoinResponse> {
+    let mut told = None;
     loop {
-        let next = resolve_once(
+        let resp = resolve_once(
             remote_id,
             hostname.clone(),
-            invite_secret,
+            &req.invite_secret,
             authority,
             publisher,
         )
         .await;
-        if next.status != JoinStatus::Pending {
-            return Ok(next);
+        let wait = resp.waits_for();
+        if wait.is_none() {
+            write_frame(send, &serde_json::to_vec(&resp)?).await?;
+            send.finish()?;
+            let _ = send.stopped().await;
+            return Ok(resp);
+        }
+        if told != wait {
+            told = wait;
+            if wait == Some(JoinWait::Approval) {
+                on_pending(authority.network_id);
+            }
+            write_frame(send, &serde_json::to_vec(&resp)?).await?;
         }
         tokio::select! {
             _ = conn.closed() => anyhow::bail!("join connection closed"),
@@ -444,7 +429,10 @@ async fn apply_decision<P: JoinPublisher>(
 ) -> Result<JoinResponse, OutdatedDecision> {
     Ok(match decision {
         JoinDecision::Denied { reason } => response_from_denied(reason),
-        JoinDecision::Pending => JoinResponse::pending(authority.network_id),
+        JoinDecision::Pending => JoinResponse::pending(authority.network_id, JoinWait::Approval),
+        JoinDecision::CatchingUp => {
+            JoinResponse::pending(authority.network_id, JoinWait::CatchingUp)
+        }
         JoinDecision::Admit { entry, recover } => {
             let published = if recover {
                 match publisher.recover(&entry).await {

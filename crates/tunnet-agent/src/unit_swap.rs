@@ -3,15 +3,19 @@
 //! A crash or a power cut can fall between any two steps, so each is on disk
 //! before the next begins, and their order keeps this true: while a pending
 //! update is recorded, the complete previous version is saved. A daemon that
-//! starts and finds the record can then always restore it.
+//! starts and finds the record can then always restore it. Only a version that
+//! stays, but whose record cannot be deleted, leaves one without the other.
 
+#[cfg(windows)]
 use std::fs::File;
-use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 
 use anyhow::Result;
-use tunnet_common::persistence::{atomic_copy, create_private_dir_all, sync_directory};
+use tunnet_common::persistence::{
+    atomic_copy, create_private_dir_all, is_same_file, sync_directory,
+};
 use tunnet_core::StatePaths;
+use tunnet_core::secret_store::{is_key_withheld, restore_state_of_v0_10_5};
 
 use crate::auto_update::{PendingUpdate, write_pending};
 use crate::update_host::UpdateHost;
@@ -23,6 +27,10 @@ pub(crate) const PROGRAMS: [&str; 2] = ["tunnet", "tunnetd"];
 
 const DAEMON: &str = PROGRAMS[1];
 
+/// The daemon of v0.10.5 next to the installed one, as long as only it gets the key
+/// of the state. `install.sh` uses this name too.
+pub(crate) const KEPT: &str = "tunnetd.v0.10.5";
+
 /// One change to the files of an installation.
 pub(crate) enum Step {
     /// Makes room for saving the installed programs.
@@ -33,6 +41,12 @@ pub(crate) enum Step {
         program: &'static str,
         from: PathBuf,
     },
+    /// Copies the saved program next to the installed one.
+    Prepare(&'static str),
+    /// Comes after all that is likely to fail, and before the programs, because
+    /// v0.10.5 cannot do it.
+    RestoreState,
+    /// Puts the prepared program in place.
     Restore(&'static str),
     ForgetPending,
     DropPrevious,
@@ -44,6 +58,10 @@ impl Step {
         match self {
             Self::ClearPrevious => {
                 if previous.exists() {
+                    let (daemon, kept) = (previous.join(DAEMON), host.install_dir.join(KEPT));
+                    if daemon.is_file() && !kept.exists() && is_key_withheld(&host.paths) {
+                        atomic_copy(daemon, kept)?;
+                    }
                     std::fs::remove_dir_all(&previous)?;
                 }
                 create_private_dir_all(&previous)?;
@@ -60,10 +78,15 @@ impl Step {
             Self::Install { program, from } => {
                 replace_program(from, &host.install_dir.join(program))?;
             }
+            Self::Prepare(program) => {
+                if !is_restored(host, program)? {
+                    prepare_program(&previous.join(program), &host.install_dir.join(program))?;
+                }
+            }
+            Self::RestoreState => restore_state_of_v0_10_5(&host.paths)?,
             Self::Restore(program) => {
                 if !is_restored(host, program)? {
-                    let saved = previous.join(program);
-                    replace_program(&saved, &host.install_dir.join(program))?;
+                    put_in_place(&host.install_dir.join(program))?;
                 }
             }
             Self::ForgetPending => forget_pending(&host.paths)?,
@@ -87,7 +110,9 @@ pub(crate) fn activation(payload: &Path, pending: PendingUpdate) -> Vec<Step> {
 
 /// Steps that put the saved programs back.
 pub(crate) fn restoration() -> Vec<Step> {
-    let mut steps = Vec::from(PROGRAMS.map(Step::Restore));
+    let mut steps = Vec::from(PROGRAMS.map(Step::Prepare));
+    steps.push(Step::RestoreState);
+    steps.extend(PROGRAMS.map(Step::Restore));
     steps.extend([Step::ForgetPending, Step::DropPrevious]);
     steps
 }
@@ -118,10 +143,13 @@ pub(crate) fn undo(host: &UpdateHost, error: anyhow::Error) -> anyhow::Error {
     };
     match undone {
         Ok(()) => error.context("Core activation failed; the previous version is still installed"),
-        Err(undo_error) => error.context(format!(
-            "Core activation failed, and so did undoing it, which the next start tries again: \
-             {undo_error:#}"
-        )),
+        Err(undo_error) => {
+            discard_prepared(host);
+            error.context(format!(
+                "Core activation failed, and so did undoing it, which the next start tries again: \
+                 {undo_error:#}"
+            ))
+        }
     }
 }
 
@@ -142,13 +170,16 @@ pub(crate) fn all_restored(host: &UpdateHost) -> Result<bool> {
 /// Whether the installed daemon is the one an update replaced.
 pub(crate) fn daemon_is_saved(host: &UpdateHost) -> Result<bool> {
     let saved = host.paths.update_previous_dir().join(DAEMON);
-    is_same_file(&saved, &host.install_dir.join(DAEMON))
+    Ok(is_same_file(&saved, &host.install_dir.join(DAEMON))?)
 }
 
 /// Whether the installed daemon is the one last staged by an update.
 pub(crate) fn daemon_is_staged(host: &UpdateHost) -> Result<bool> {
     match crate::core_update::staged_payload(&host.paths) {
-        Ok(payload) => is_same_file(&payload.join(DAEMON), &host.install_dir.join(DAEMON)),
+        Ok(payload) => Ok(is_same_file(
+            &payload.join(DAEMON),
+            &host.install_dir.join(DAEMON),
+        )?),
         Err(_) => Ok(false),
     }
 }
@@ -156,7 +187,10 @@ pub(crate) fn daemon_is_staged(host: &UpdateHost) -> Result<bool> {
 /// Whether the installed daemon is the one in `payload`.
 #[cfg(windows)]
 pub(crate) fn daemon_is(host: &UpdateHost, payload: &Path) -> Result<bool> {
-    is_same_file(&payload.join(DAEMON), &host.install_dir.join(DAEMON))
+    Ok(is_same_file(
+        &payload.join(DAEMON),
+        &host.install_dir.join(DAEMON),
+    )?)
 }
 
 /// Whether the installed program is the saved one. A program that was not
@@ -166,24 +200,18 @@ fn is_restored(host: &UpdateHost, program: &str) -> Result<bool> {
     Ok(!saved.is_file() || is_same_file(&saved, &host.install_dir.join(program))?)
 }
 
-/// Compares contents. A missing file is not the same as any other.
-fn is_same_file(a: &Path, b: &Path) -> Result<bool> {
-    if !a.is_file() || !b.is_file() || a.metadata()?.len() != b.metadata()?.len() {
-        return Ok(false);
-    }
-    let mut a = BufReader::new(File::open(a)?);
-    let mut b = BufReader::new(File::open(b)?);
-    loop {
-        let (left, right) = (a.fill_buf()?, b.fill_buf()?);
-        let n = left.len().min(right.len());
-        if left[..n] != right[..n] {
-            return Ok(false);
-        }
-        if n == 0 {
-            return Ok(left.len() == right.len());
-        }
-        a.consume(n);
-        b.consume(n);
+/// Ends an update whose installed version stays. Nothing goes back without what
+/// was saved, so that goes even if the record cannot be deleted.
+pub(crate) fn keep_installed(paths: &StatePaths) -> Result<()> {
+    let forgotten = forget_pending(paths);
+    drop_previous(paths);
+    forgotten
+}
+
+/// Deletes what a restoration that failed has prepared.
+pub(crate) fn discard_prepared(host: &UpdateHost) {
+    for program in PROGRAMS {
+        let _ = std::fs::remove_file(prepared(&host.install_dir.join(program)));
     }
 }
 
@@ -198,7 +226,12 @@ pub(crate) fn forget_pending(paths: &StatePaths) -> Result<()> {
     Ok(())
 }
 
+/// Keeps it as long as only the saved daemon gets the key of the state. This
+/// version has then saved nothing that going back would lose.
 pub(crate) fn drop_previous(paths: &StatePaths) {
+    if is_key_withheld(paths) {
+        return;
+    }
     let previous = paths.update_previous_dir();
     if previous.exists()
         && let Err(error) = std::fs::remove_dir_all(&previous)
@@ -207,9 +240,36 @@ pub(crate) fn drop_previous(paths: &StatePaths) {
     }
 }
 
-#[cfg(not(windows))]
 fn replace_program(src: &Path, dest: &Path) -> Result<()> {
-    atomic_copy(src, dest)?;
+    prepare_program(src, dest)?;
+    put_in_place(dest)
+}
+
+fn prepared(dest: &Path) -> PathBuf {
+    dest.with_extension("replacement")
+}
+
+#[cfg(not(windows))]
+fn prepare_program(src: &Path, dest: &Path) -> Result<()> {
+    atomic_copy(src, prepared(dest))?;
+    Ok(())
+}
+
+#[cfg(not(windows))]
+fn put_in_place(dest: &Path) -> Result<()> {
+    std::fs::rename(prepared(dest), dest)?;
+    if let Some(dir) = dest.parent() {
+        sync_directory(dir)?;
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+fn prepare_program(src: &Path, dest: &Path) -> Result<()> {
+    let staged = prepared(dest);
+    let _ = std::fs::remove_file(&staged);
+    std::fs::copy(src, &staged)?;
+    File::options().write(true).open(&staged)?.sync_all()?;
     Ok(())
 }
 
@@ -217,17 +277,13 @@ fn replace_program(src: &Path, dest: &Path) -> Result<()> {
 /// the way first. A power cut between the two renames leaves nothing at `dest`.
 /// No daemon starts then, so nothing restores the previous version.
 #[cfg(windows)]
-fn replace_program(src: &Path, dest: &Path) -> Result<()> {
-    let staged = dest.with_extension("replacement");
+fn put_in_place(dest: &Path) -> Result<()> {
     let rejected = dest.with_extension("replaced");
-    let _ = std::fs::remove_file(&staged);
     let _ = std::fs::remove_file(&rejected);
-    std::fs::copy(src, &staged)?;
-    File::options().write(true).open(&staged)?.sync_all()?;
     if dest.exists() {
         std::fs::rename(dest, &rejected)?;
     }
-    std::fs::rename(staged, dest)?;
+    std::fs::rename(prepared(dest), dest)?;
     let _ = std::fs::remove_file(rejected);
     Ok(())
 }
@@ -258,6 +314,7 @@ mod crash_tests {
 
     use super::*;
     use crate::auto_update::{PendingCheck, check_pending};
+    use crate::state_of_v0_10_5;
     use crate::update_host::test_support::{ReadOnly, TestInstall, write_unit};
 
     const NEW: &str = "99.0.0";
@@ -322,6 +379,77 @@ mod crash_tests {
             );
             assert_settles_on_the_old_version(&install, &format!("after {done} steps"));
         }
+    }
+
+    /// Starts what is installed until one keeps running. v0.10.5 always does, and
+    /// leaves the record and all that is saved next to it alone: it may not read
+    /// the record, and looks at it only if it has a network.
+    fn start_until_v0_10_5_runs(install: &TestInstall) {
+        while install.installed()[1] == NEW {
+            match check_pending(&install.host_running(NEW)).unwrap() {
+                PendingCheck::NothingPending => return,
+                PendingCheck::OnTrial(_) | PendingCheck::RolledBack => {}
+            }
+        }
+    }
+
+    /// The new version has saved in its own format before it is taken back. Later
+    /// a person installs it again by hand.
+    #[test]
+    fn a_rollback_stopped_after_any_step_ends_with_the_state_of_v0_10_5() {
+        let stops = 0..=restoration().len();
+        for (done, has_networks) in stops.flat_map(|done| [(done, true), (done, false)]) {
+            let (install, steps) = staged_install();
+            let paths = install.paths();
+            state_of_v0_10_5::unpack("coordinator", paths.root());
+            if !has_networks {
+                // It has only a login.
+                std::fs::remove_file(paths.state_file()).unwrap();
+            }
+            let before = state_of_v0_10_5::files(&paths);
+            run(&install, &steps);
+            tunnet_core::store_relay_auth(&paths, "https://new.example.com", "new").unwrap();
+            std::fs::write(paths.state_file(), "networks of the new version").unwrap();
+            assert_ne!(state_of_v0_10_5::files(&paths), before);
+
+            run(&install, &restoration()[..done]);
+            start_until_v0_10_5_runs(&install);
+
+            assert_eq!(install.installed(), ["old", "old"], "after {done} steps");
+            assert_eq!(
+                state_of_v0_10_5::files(&paths),
+                before,
+                "after {done} steps"
+            );
+            let copies = state_of_v0_10_5::copies_of_secrets(paths.root());
+            assert_eq!(
+                copies,
+                ["state.enc", "state.enc.meta"],
+                "after {done} steps"
+            );
+
+            std::fs::write(paths.state_file(), "networks from later").unwrap();
+            let later = state_of_v0_10_5::files(&paths);
+            write_unit(&install.install_dir(), NEW);
+            start_until_v0_10_5_runs(&install);
+            assert_eq!(state_of_v0_10_5::files(&paths), later, "after {done} steps");
+        }
+    }
+
+    /// A node that has only a login runs without its key, and updates itself.
+    #[test]
+    fn another_update_keeps_the_only_program_that_gets_the_key() {
+        let (install, steps) = staged_install();
+        let paths = install.paths();
+        state_of_v0_10_5::unpack("coordinator", paths.root());
+        state_of_v0_10_5::seal_with_keychain(&paths);
+        write_unit(&paths.update_previous_dir(), "0.10.5");
+
+        run(&install, &steps);
+        run(&install, &steps);
+
+        let kept = std::fs::read_to_string(install.install_dir().join("tunnetd.v0.10.5"));
+        assert!(kept.is_ok_and(|kept| kept.contains("tunnetd 0.10.5")));
     }
 
     #[test]

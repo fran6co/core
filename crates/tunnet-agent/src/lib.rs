@@ -48,6 +48,8 @@ mod ssh;
 mod auto_update;
 #[cfg(feature = "updater")]
 mod core_update;
+#[cfg(all(test, feature = "updater"))]
+mod state_of_v0_10_5;
 #[cfg(feature = "updater")]
 mod unit_swap;
 #[cfg(feature = "updater")]
@@ -72,6 +74,8 @@ mod policy_api;
 
 #[cfg(feature = "daemon-base")]
 pub mod daemon;
+#[cfg(all(feature = "daemon-base", unix))]
+mod key_of_v0_10_5;
 #[cfg(all(feature = "daemon-base", unix, not(vpn_host)))]
 mod sd_notify;
 #[cfg(feature = "daemon-base")]

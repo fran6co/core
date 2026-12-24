@@ -1451,6 +1451,58 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn whoever_approves_or_removes_is_told_that_the_coordinator_catches_up() {
+        let member = iroh::SecretKey::generate().public();
+        let api = ApiFixture::catching_up(member).await;
+        let network = api.state.node.direct.values().next().unwrap();
+        let authority = network.authority.as_ref().unwrap();
+        let expires = jiff::Span::new().hours(1);
+        let invite = authority.issue_invite("c", true, true, expires).await;
+        let secret = invite.unwrap().invite_secret;
+        let joiner = iroh::SecretKey::generate().public().to_string();
+        authority
+            .decide(&joiner, "h".into(), &secret, &network.docs.snapshot())
+            .await;
+        let ask = async |path: String| {
+            let request = json_request(Method::POST, &path, json!({}));
+            let response = api.call(ApiRouter::Mesh, PeerIdentity::Owner, request);
+            let answer: serde_json::Value =
+                serde_json::from_str(&body_text(response.await).await).unwrap();
+            answer["message"].as_str().unwrap().to_string()
+        };
+
+        let approved = ask(format!("/v1/direct/requests/{joiner}/accept")).await;
+        assert!(approved.contains("once it has caught up"), "{approved}");
+        let removed = ask(format!("/v1/direct/peers/{member}/kick")).await;
+        assert!(removed.contains("they are out"), "{removed}");
+        assert!(removed.contains("new records once"), "{removed}");
+        let revoked = network.docs.revoked_snapshot();
+        assert!(revoked.contains(&member.to_string()));
+        let auth = api.state.node.direct_auth.as_ref().unwrap();
+        assert!(!auth.contains(&member.to_string()));
+    }
+
+    #[tokio::test]
+    async fn whoever_removes_is_told_if_the_rest_of_it_cannot_be_saved() {
+        let member = iroh::SecretKey::generate().public();
+        let api = ApiFixture::catching_up(member).await;
+        let network = api.state.node.direct.values().next().unwrap();
+        let network_id = network.docs.current_grant().unwrap().network_id;
+        let queue = api.state.node.paths.pending_kick_file(network_id);
+        std::fs::create_dir_all(queue.join("in the way")).unwrap();
+
+        let path = format!("/v1/direct/peers/{member}/kick");
+        let request = json_request(Method::POST, &path, json!({}));
+        let response = api.call(ApiRouter::Mesh, PeerIdentity::Owner, request);
+        let removed = body_text(response.await).await;
+
+        let revoked = network.docs.revoked_snapshot();
+        assert!(revoked.contains(&member.to_string()));
+        assert!(removed.contains("they are out"), "{removed}");
+        assert!(removed.contains("could not be saved"), "{removed}");
+    }
+
     /// An upload of one empty file.
     fn upload_request(name: &str) -> Request<Body> {
         let request = SendFileRequest {

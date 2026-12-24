@@ -1,5 +1,5 @@
 use std::fs;
-use std::io::{self, Write};
+use std::io::{self, BufRead, BufReader, Write};
 use std::path::Path;
 
 use atomic_write_file::{AtomicWriteFile, OpenOptions};
@@ -81,6 +81,27 @@ pub fn atomic_copy(source: impl AsRef<Path>, destination: impl AsRef<Path>) -> i
     output.sync_all()?;
     output.commit()?;
     Ok(copied)
+}
+
+/// Whether two files have the same contents. A missing file is not the same as any other.
+pub fn is_same_file(a: &Path, b: &Path) -> io::Result<bool> {
+    if !a.is_file() || !b.is_file() || a.metadata()?.len() != b.metadata()?.len() {
+        return Ok(false);
+    }
+    let mut a = BufReader::new(fs::File::open(a)?);
+    let mut b = BufReader::new(fs::File::open(b)?);
+    loop {
+        let (left, right) = (a.fill_buf()?, b.fill_buf()?);
+        let n = left.len().min(right.len());
+        if left[..n] != right[..n] {
+            return Ok(false);
+        }
+        if n == 0 {
+            return Ok(left.len() == right.len());
+        }
+        a.consume(n);
+        b.consume(n);
+    }
 }
 
 /// Makes files created, renamed or removed in `directory` stay so after a power

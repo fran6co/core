@@ -3,15 +3,15 @@ use std::collections::HashSet;
 use anyhow::Context;
 use parking_lot::RwLock;
 use tunnet_core::direct::{
-    AddressPlan, ConnectivityOptions, DirectRelayInput, DirectRelayRuntime, DiscoveryOptions,
-    EffectiveRelayPolicy, GENESIS_SCHEMA_VERSION, Genesis, InviteCode, JOIN_ALPN, JoinAdmission,
-    JoinStatus, KnownRelayConfig, MEMBER_SCHEMA_VERSION, MemberRole, NetworkGrant, RelayConfigCell,
-    SignedRelayConfig, allocate_peer_ip, apply_connectivity, combined_network_policy,
-    decode_invite, describe_relay_policy, endpoint_builder, generate_coordinator_keypair,
-    grant_expiry, load_relay_config_cells, network_id_from_topic, persist_relay_config,
-    preflight_invite, relay_auth_denied_detail, resolve_startup_relay, run_join_client_notified,
-    sign_genesis, sign_grant, sign_member_record, topic_from_name_secret, validate_peer_cidr,
-    verify_admission, verifying_key_from_hex,
+    AddressPlan, CATCH_UP_LIMIT, ConnectivityOptions, DirectRelayInput, DirectRelayRuntime,
+    DiscoveryOptions, EffectiveRelayPolicy, GENESIS_SCHEMA_VERSION, Genesis, InviteCode, JOIN_ALPN,
+    JoinAdmission, JoinStatus, JoinWait, KnownRelayConfig, MEMBER_SCHEMA_VERSION, MemberRole,
+    NetworkGrant, RelayConfigCell, SignedRelayConfig, allocate_peer_ip, apply_connectivity,
+    combined_network_policy, decode_invite, describe_relay_policy, endpoint_builder,
+    generate_coordinator_keypair, grant_expiry, load_relay_config_cells, network_id_from_topic,
+    persist_relay_config, preflight_invite, relay_auth_denied_detail, resolve_startup_relay,
+    run_join_client_notified, sign_genesis, sign_grant, sign_member_record, topic_from_name_secret,
+    validate_peer_cidr, verify_admission, verifying_key_from_hex,
 };
 use tunnet_core::rejoin::{
     ReplaceError, ReplacedNetwork, check_replaceable, replace_direct_network,
@@ -544,10 +544,19 @@ impl PreparedJoin {
                     &conn,
                     &self.invite.invite_secret,
                     &self.hostname,
-                    move || {
+                    move |wait| {
                         pending_flag.store(true, std::sync::atomic::Ordering::SeqCst);
-                        if let Some(cb) = &on_pending_hook {
-                            cb();
+                        match wait {
+                            JoinWait::Approval => {
+                                if let Some(cb) = &on_pending_hook {
+                                    cb();
+                                }
+                            }
+                            JoinWait::CatchingUp => tracing::info!(
+                                "the coordinator has just started; it decides on this join \
+                                 within {} seconds",
+                                CATCH_UP_LIMIT.as_secs()
+                            ),
                         }
                     },
                 )

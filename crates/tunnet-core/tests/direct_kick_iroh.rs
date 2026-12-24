@@ -32,11 +32,13 @@ use tunnet_core::direct::grants::{
     sign_member_record, sign_revocation, verify_grant,
 };
 use tunnet_core::direct::{
-    AUTH_ALPN, AuthCache, DOCS_ALPN, DirectAuthHook, DocsBootstrap, DocsMembership,
-    EffectiveRelayPolicy, EpochRecord, GOSSIP_ALPN, Genesis, JoinAdmission, KnownRelayConfig,
-    MEMBER_SCHEMA_VERSION, MemberRole, MembershipEntry, NetworkGrant, Revocation,
+    AUTH_ALPN, AuthCache, CATCH_UP_LIMIT, CatchUpLimits, DOCS_ALPN, DirectAuthHook,
+    DirectAuthority, DocsBootstrap, DocsMembership, EffectiveRelayPolicy, EpochRecord, GOSSIP_ALPN,
+    Genesis, JOIN_ALPN, JoinAdmission, JoinResponse, JoinStatus, JoinWait, KnownRelayConfig,
+    MEMBER_SCHEMA_VERSION, MemberRole, MembershipEntry, NetworkGrant, Removal, Revocation,
     SharedAuthServerContext, SignedMemberRecord, build_auth_server_context, grant_expiry,
-    queue_kick, run_auth_client, run_auth_server, sign_relay_config, spawn_seed_auth,
+    queue_kick, run_auth_client, run_auth_server, run_join_client_notified, run_join_server,
+    sign_relay_config, spawn_seed_auth,
 };
 use tunnet_core::identity::AgentIdentity;
 use tunnet_core::routing::RoutingTable;
@@ -63,6 +65,27 @@ impl ProtocolHandler for AuthHandler {
             Ok(_) => {}
             Err(_) => conn.close(401u32.into(), b"auth_failed"),
         }
+        Ok(())
+    }
+}
+
+#[derive(Clone)]
+struct JoinHandler {
+    authority: DirectAuthority,
+    docs: DocsMembership,
+}
+
+impl std::fmt::Debug for JoinHandler {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("JoinHandler").finish()
+    }
+}
+
+impl ProtocolHandler for JoinHandler {
+    async fn accept(&self, conn: Connection) -> Result<(), AcceptError> {
+        run_join_server(&conn, &self.authority, &self.docs)
+            .await
+            .ok();
         Ok(())
     }
 }
@@ -101,10 +124,17 @@ impl ProtocolHandler for NoContent {
     }
 }
 
+/// A limit to how long a coordinator waits for its members that never passes.
+const NEVER: Duration = Duration::from_secs(24 * 60 * 60);
+/// One that has passed as it starts.
+const AT_ONCE: Duration = Duration::ZERO;
+
 /// A node that was stopped, with everything it saved.
 struct StoppedNode {
     state_dir: tempfile::TempDir,
     namespace_id: String,
+    /// For its next start.
+    limits: CatchUpLimits,
 }
 
 impl StoppedNode {
@@ -117,8 +147,9 @@ impl StoppedNode {
                 let to = to.join(entry.file_name());
                 if entry.file_type().unwrap().is_dir() {
                     copy_dir(&entry.path(), &to);
-                } else {
-                    std::fs::copy(entry.path(), to).unwrap();
+                } else if let Err(error) = std::fs::copy(entry.path(), to) {
+                    // The node may still be replacing its members cache.
+                    assert_eq!(error.kind(), std::io::ErrorKind::NotFound, "{error}");
                 }
             }
         }
@@ -127,6 +158,7 @@ impl StoppedNode {
         Self {
             state_dir,
             namespace_id: self.namespace_id.clone(),
+            limits: self.limits,
         }
     }
 
@@ -149,7 +181,17 @@ impl StoppedNode {
         let mut direct = persisted.direct_networks().first().unwrap().clone();
         direct.namespace_id = Some(self.namespace_id);
         change(&mut direct);
-        start_node(self.state_dir, identity, disco, direct, coord_sk, transport).await
+        let limits = self.limits;
+        start_node(
+            self.state_dir,
+            identity,
+            disco,
+            direct,
+            coord_sk,
+            transport,
+            limits,
+        )
+        .await
     }
 }
 
@@ -159,6 +201,8 @@ struct NodeFixture {
     endpoint: Endpoint,
     blobs: FsStore,
     docs: DocsMembership,
+    /// The coordinator's.
+    authority: Option<DirectAuthority>,
     router: Router,
     self_id: String,
 }
@@ -200,6 +244,10 @@ impl NodeFixture {
         StoppedNode {
             state_dir: self._tmp,
             namespace_id,
+            limits: CatchUpLimits {
+                answers: AT_ONCE,
+                content: NEVER,
+            },
         }
     }
 }
@@ -292,7 +340,11 @@ async fn spawn_node(
         },
     )
     .unwrap();
-    start_node(tmp, identity, disco, direct, coord_sk, transport).await
+    let limits = CatchUpLimits {
+        answers: NEVER,
+        content: NEVER,
+    };
+    start_node(tmp, identity, disco, direct, coord_sk, transport, limits).await
 }
 
 /// Starts a node on a state directory that may already hold its stores.
@@ -303,6 +355,7 @@ async fn start_node(
     direct: DirectState,
     coord_sk: Option<SigningKey>,
     transport: Transport,
+    catch_up_limits: CatchUpLimits,
 ) -> NodeFixture {
     let paths = StatePaths::from_dir(tmp.path().to_path_buf());
     let self_id = identity.endpoint_id_hex();
@@ -352,6 +405,16 @@ async fn start_node(
         PolicyBundle::default(),
     );
     let relay_config = Arc::new(parking_lot::RwLock::new(KnownRelayConfig::Unpublished));
+    let authority = coord_sk.as_ref().map(|_| {
+        let genesis = direct.genesis.clone();
+        DirectAuthority::load(
+            &paths,
+            direct.network_id,
+            genesis,
+            direct.topic_hash.clone(),
+        )
+        .unwrap()
+    });
 
     let (docs, _ticket, _ns) = DocsMembership::bootstrap(DocsBootstrap {
         docs: docs_engine.clone(),
@@ -372,6 +435,8 @@ async fn start_node(
         dns: DnsConfig::default(),
         relay_config,
         relay_runtime: None,
+        authority: authority.clone(),
+        catch_up_limits,
     })
     .await
     .unwrap();
@@ -401,6 +466,10 @@ async fn start_node(
             },
         );
     }
+    if let Some(authority) = authority.clone() {
+        let docs = docs.clone();
+        builder = builder.accept(JOIN_ALPN, JoinHandler { authority, docs });
+    }
     let router = builder.spawn();
 
     NodeFixture {
@@ -409,6 +478,7 @@ async fn start_node(
         endpoint,
         blobs,
         docs,
+        authority,
         router,
         self_id,
     }
@@ -806,6 +876,8 @@ struct SharedDocument {
     coord_sk: SigningKey,
     genesis: Genesis,
     alice: MembershipEntry,
+    /// She runs only once [`Self::start_alice`] is called.
+    alice_identity: AgentIdentity,
     bob: MembershipEntry,
     doc: Doc,
     member_author: AuthorId,
@@ -836,7 +908,9 @@ impl SharedDocument {
             transport,
         )
         .await;
-        let alice = member_at(&genesis, "alice", 1);
+        let alice_identity = AgentIdentity::generate();
+        let mut alice = member_at(&genesis, "alice", 1);
+        alice.endpoint_id = alice_identity.endpoint_id_hex();
         let bob = member_at(&genesis, "bob", 2);
         coord.docs.admit_peer(&alice).await.unwrap();
         coord.docs.admit_peer(&bob).await.unwrap();
@@ -848,6 +922,7 @@ impl SharedDocument {
             coord_sk,
             genesis,
             alice,
+            alice_identity,
             bob,
             doc,
             member_author,
@@ -858,6 +933,33 @@ impl SharedDocument {
     /// Restarts the coordinator, after `change` to its saved state.
     async fn restart(self, change: impl FnOnce(&mut DirectState)) -> NodeFixture {
         self.coord.restart(Some(self.coord_sk), change).await
+    }
+
+    /// The same, and lets it catch up with `member`.
+    async fn restart_answered_by(self, member: &NodeFixture) -> NodeFixture {
+        let disco = self.disco.clone();
+        let coord = self.restart_reaching(&disco).await;
+        catch_up(&coord, member).await;
+        coord
+    }
+
+    /// The same with an entry whose content nobody has, so nobody waits for it.
+    async fn restart_answered_despite_junk(self, member: &NodeFixture) -> NodeFixture {
+        let mut stopped = self.coord.stop().await;
+        stopped.limits.content = AT_ONCE;
+        let coord_sk = Some(self.coord_sk);
+        let coord = stopped
+            .start_on(&self.disco, self.transport, coord_sk, |_| {})
+            .await;
+        catch_up(&coord, member).await;
+        coord
+    }
+
+    async fn start_alice(&self) -> NodeFixture {
+        let admission = self.coord.docs.publish_admission(self.alice.clone());
+        let identity = self.alice_identity.clone();
+        self.start_admitted(self.transport, identity, admission.await.unwrap())
+            .await
     }
 
     /// Restarts the coordinator from its saved state, able to reach only the
@@ -936,6 +1038,16 @@ impl SharedDocument {
         second.joined_at = self.bob.joined_at + SignedDuration::from_secs(1);
         second
     }
+}
+
+/// The member dials: without a grant that it accepted, the coordinator takes
+/// its own dials for an answer only if they bring something.
+async fn catch_up(coord: &NodeFixture, member: &NodeFixture) {
+    let pairs = [(member, coord)];
+    wait_while_syncing("the coordinator to catch up", &pairs, async || {
+        coord.docs.has_caught_up()
+    })
+    .await;
 }
 
 fn member_at(genesis: &Genesis, hostname: &str, offset: u32) -> MembershipEntry {
@@ -1831,6 +1943,7 @@ fn sorted(mut ids: Vec<String>) -> Vec<String> {
 #[tokio::test]
 async fn a_member_left_behind_by_a_removal_is_a_member_again_after_a_restart() {
     let net = SharedDocument::new().await;
+    let alice_node = net.start_alice().await;
     let alice = net.alice.clone();
     let bob = net.bob.endpoint_id.clone();
     let author = CoordinatorAuthor::new(&net).await;
@@ -1841,7 +1954,7 @@ async fn a_member_left_behind_by_a_removal_is_a_member_again_after_a_restart() {
         std::slice::from_ref(&net.coord.self_id)
     );
 
-    let restarted = net.restart(|_| {}).await;
+    let restarted = net.restart_answered_by(&alice_node).await;
 
     assert_eq!(
         member_ids(&restarted),
@@ -1855,11 +1968,13 @@ async fn a_member_left_behind_by_a_removal_is_a_member_again_after_a_restart() {
     );
     assert_eq!(restarted.docs.revoked_snapshot(), HashSet::from([bob]));
     restarted.shutdown().await;
+    alice_node.shutdown().await;
 }
 
 #[tokio::test]
 async fn a_coordinator_left_behind_by_a_removal_is_a_member_again_after_a_restart() {
     let net = SharedDocument::new().await;
+    let alice_node = net.start_alice().await;
     let coordinator = net.coord.self_id.clone();
     let alice = net.alice.endpoint_id.clone();
     let author = CoordinatorAuthor::new(&net).await;
@@ -1867,16 +1982,48 @@ async fn a_coordinator_left_behind_by_a_removal_is_a_member_again_after_a_restar
     net.coord.docs.rebuild_from_doc().await.unwrap();
     assert_eq!(member_ids(&net.coord), std::slice::from_ref(&alice));
 
-    let restarted = net.restart(|_| {}).await;
+    let restarted = net.restart_answered_by(&alice_node).await;
 
     assert_eq!(member_ids(&restarted), sorted(vec![coordinator, alice]));
     assert_eq!(restarted.docs.current_grant().unwrap().network_epoch, 1);
     restarted.shutdown().await;
+    alice_node.shutdown().await;
+}
+
+/// Everyone refuses the grant that it saved, and has nothing new for it.
+async fn a_coordinator_left_behind_by_a_removal_catches_up_by_itself() {
+    let net = SharedDocument::between(Transport::Authenticated).await;
+    let alice = net.start_alice().await;
+    wait_until("every member at alice", || member_ids(&alice).len() == 3).await;
+    let author = CoordinatorAuthor::new(&net).await;
+    author.remove_bob_leaving_behind(&net.coord.self_id).await;
+    wait_while_syncing(
+        "the removal at alice",
+        &[(&alice, &net.coord)],
+        async || alice.docs.network_epoch() == 1,
+    )
+    .await;
+
+    let mut stopped = net.coord.stop().await;
+    stopped.limits.answers = NEVER;
+    let coord_sk = Some(net.coord_sk);
+    let coord = stopped
+        .start_on(&net.disco, Transport::Authenticated, coord_sk, |_| {})
+        .await;
+
+    wait_until("the end of catching up", || coord.docs.has_caught_up()).await;
+    let expected = sorted(vec![coord.self_id.clone(), alice.self_id.clone()]);
+    for node in [&coord, &alice] {
+        wait_until("both members", || member_ids(node) == expected).await;
+    }
+    alice.shutdown().await;
+    coord.shutdown().await;
 }
 
 #[tokio::test]
 async fn someone_removed_stays_removed_after_a_restart() {
     let net = SharedDocument::new().await;
+    let alice_node = net.start_alice().await;
     let alice = net.alice.endpoint_id.clone();
     let bob = net.bob.endpoint_id.clone();
     let author = CoordinatorAuthor::new(&net).await;
@@ -1884,12 +2031,13 @@ async fn someone_removed_stays_removed_after_a_restart() {
     let old_record = format!("peers/{bob}/record");
     copy_entry(&net.doc, net.member_author, &old_record, &old_record).await;
 
-    let restarted = net.restart(|_| {}).await;
+    let restarted = net.restart_answered_by(&alice_node).await;
 
     assert!(!member_ids(&restarted).contains(&bob));
     let record = signed_record(&restarted, &bob).await;
     assert_eq!(record.grant.network_epoch, 0, "bob was given a new grant");
     restarted.shutdown().await;
+    alice_node.shutdown().await;
 }
 
 /// As typed by someone who copies the shortened id that the CLI shows.
@@ -1927,16 +2075,18 @@ async fn written_by_coordinator(coord: &NodeFixture) -> Vec<(Vec<u8>, u64)> {
 #[tokio::test]
 async fn a_removal_by_part_of_an_id_does_not_bring_back_someone_removed() {
     let net = SharedDocument::new().await;
+    let alice_node = net.start_alice().await;
     let bob = net.bob.endpoint_id.clone();
     net.coord.docs.kick_peer(&bob).await.unwrap();
     // Its answer is the subject of another test.
     let _ = net.coord.docs.kick_peer(&start_of(&bob)).await;
 
-    let restarted = net.restart(|_| {}).await;
+    let restarted = net.restart_answered_by(&alice_node).await;
 
     assert!(!member_ids(&restarted).contains(&bob));
     assert!(restarted.docs.revoked_snapshot().contains(&bob));
     restarted.shutdown().await;
+    alice_node.shutdown().await;
 }
 
 #[tokio::test]
@@ -1944,6 +2094,7 @@ async fn a_document_with_a_removal_by_part_of_an_id_does_not_bring_back_someone_
     let warnings = Warnings::default();
     let _guard = warnings.capture();
     let net = SharedDocument::new().await;
+    let alice_node = net.start_alice().await;
     let bob = net.bob.endpoint_id.clone();
     let alice = net.alice.endpoint_id.clone();
     let author = CoordinatorAuthor::new(&net).await;
@@ -1953,7 +2104,7 @@ async fn a_document_with_a_removal_by_part_of_an_id_does_not_bring_back_someone_
     author.reissue_record(&net.coord.self_id, 2).await;
     author.write_epoch(2).await;
 
-    let restarted = net.restart(|_| {}).await;
+    let restarted = net.restart_answered_by(&alice_node).await;
 
     assert!(!member_ids(&restarted).contains(&bob));
     let record = signed_record(&restarted, &bob).await;
@@ -1962,6 +2113,7 @@ async fn a_document_with_a_removal_by_part_of_an_id_does_not_bring_back_someone_
     // Left behind as well, but nothing suggests that she was removed.
     assert!(member_ids(&restarted).contains(&alice));
     restarted.shutdown().await;
+    alice_node.shutdown().await;
 }
 
 #[tokio::test]
@@ -2072,76 +2224,89 @@ async fn assert_removal_of_bob_was_finished(coord: &NodeFixture, alice: &str, bo
 #[tokio::test]
 async fn an_interrupted_removal_is_finished_after_a_restart() {
     let net = SharedDocument::new().await;
+    let alice_node = net.start_alice().await;
     let (alice, bob) = (net.alice.endpoint_id.clone(), net.bob.endpoint_id.clone());
     interrupt_removal_of_bob(&net).await;
 
-    let restarted = net.restart(|_| {}).await;
+    let restarted = net.restart_answered_by(&alice_node).await;
 
     assert_removal_of_bob_was_finished(&restarted, &alice, &bob).await;
     restarted.shutdown().await;
+    alice_node.shutdown().await;
 }
 
 #[tokio::test]
 async fn an_interrupted_removal_is_finished_whatever_a_member_filed_as_the_epoch() {
     let net = SharedDocument::new().await;
+    let alice_node = net.start_alice().await;
     let (alice, bob) = (net.alice.endpoint_id.clone(), net.bob.endpoint_id.clone());
     interrupt_removal_of_bob(&net).await;
     announce_without_content(&net.doc, net.member_author, "meta/epoch".into()).await;
 
-    let restarted = net.restart(|_| {}).await;
+    let restarted = net.restart_answered_despite_junk(&alice_node).await;
 
     assert_removal_of_bob_was_finished(&restarted, &alice, &bob).await;
     restarted.shutdown().await;
+    alice_node.shutdown().await;
 }
 
 #[tokio::test]
 async fn nobody_is_repaired_while_a_revocation_by_the_coordinator_is_unread() {
     let net = SharedDocument::new().await;
+    let dave = net.start_member(member_at(&net.genesis, "dave", 3)).await;
     let alice = net.alice.endpoint_id.clone();
     let author = CoordinatorAuthor::new(&net).await;
     author.remove_bob_leaving_behind(&alice).await;
     let key = format!("revocations/{alice}");
     announce_without_content(&net.doc, author.author, key).await;
 
-    let restarted = net.restart(|_| {}).await;
+    let restarted = net.restart_answered_despite_junk(&dave).await;
 
     assert!(!member_ids(&restarted).contains(&alice));
     let record = signed_record(&restarted, &alice).await;
     assert_eq!(record.grant.network_epoch, 0, "alice was given a new grant");
     restarted.shutdown().await;
+    dave.shutdown().await;
 }
 
 #[tokio::test]
 async fn an_unread_revocation_filed_by_a_member_does_not_prevent_a_repair() {
     let net = SharedDocument::new().await;
+    let alice_node = net.start_alice().await;
     let alice = net.alice.endpoint_id.clone();
     let author = CoordinatorAuthor::new(&net).await;
     author.remove_bob_leaving_behind(&alice).await;
     let key = format!("revocations/{alice}");
     announce_without_content(&net.doc, net.member_author, key).await;
 
-    let restarted = net.restart(|_| {}).await;
+    let restarted = net.restart_answered_despite_junk(&alice_node).await;
 
     assert!(member_ids(&restarted).contains(&alice));
     restarted.shutdown().await;
+    alice_node.shutdown().await;
 }
 
 #[tokio::test]
 async fn a_second_start_signs_nothing_new() {
     let net = SharedDocument::new().await;
-    let coord_sk = net.coord_sk.clone();
+    let alice_node = net.start_alice().await;
+    let (disco, coord_sk) = (net.disco.clone(), net.coord_sk.clone());
     let alice = net.alice.endpoint_id.clone();
     let author = CoordinatorAuthor::new(&net).await;
     author.remove_bob_leaving_behind(&alice).await;
-    let first = net.restart(|_| {}).await;
+    let first = net.restart_answered_by(&alice_node).await;
     assert!(member_ids(&first).contains(&alice));
     let after_first = written_by_coordinator(&first).await;
 
-    let second = first.restart(Some(coord_sk), |_| {}).await;
+    let second = first
+        .restart_on(&disco, Transport::Open, Some(coord_sk), |_| {})
+        .await;
+    catch_up(&second, &alice_node).await;
 
     assert_eq!(written_by_coordinator(&second).await, after_first);
     assert!(member_ids(&second).contains(&alice));
     second.shutdown().await;
+    alice_node.shutdown().await;
 }
 
 async fn a_restarted_coordinator_delivers_a_repair_and_then_a_removal() {
@@ -2235,6 +2400,7 @@ async fn a_removal_takes_effect_where_the_removed_person_withheld_its_content() 
     };
     let coord = net.coord.stop().await;
     let coord = start_coordinator(coord, &net.disco, Transport::OpenWithAuthServer).await;
+    catch_up(&coord, &mallory).await;
     coord.docs.kick_peer(&mallory.self_id).await.unwrap();
     let mut signed = Vec::new();
     for key in [
@@ -2328,6 +2494,7 @@ async fn a_revocation_the_coordinator_cannot_read_is_fetched_and_no_longer_block
     let coord = coord
         .restart_on(&disco, Transport::Authenticated, Some(coord_sk), |_| {})
         .await;
+    catch_up(&coord, &dave).await;
 
     let members = member_ids(&coord);
     assert!(members.contains(&alice));
@@ -3013,6 +3180,528 @@ async fn a_node_that_stops_being_a_member_while_publishing_its_ssh_key_keeps_run
     publishing.await.unwrap();
 }
 
+/// Someone who asks to join, from the same endpoint each time.
+struct Joiner {
+    endpoint: Endpoint,
+    told_to_wait: Arc<tokio::sync::Notify>,
+    waited_for: Arc<Mutex<Vec<JoinWait>>>,
+    answered: tokio::sync::Notify,
+}
+
+impl Joiner {
+    async fn new() -> Self {
+        let endpoint = Endpoint::bind(iroh::endpoint::presets::Minimal);
+        Self {
+            endpoint: endpoint.await.unwrap(),
+            told_to_wait: Arc::default(),
+            waited_for: Arc::default(),
+            answered: tokio::sync::Notify::new(),
+        }
+    }
+
+    fn id(&self) -> String {
+        self.endpoint.id().to_string()
+    }
+
+    /// Asks once, and returns the answer that ends the wait.
+    async fn join(&self, coord: &NodeFixture, invite: &str) -> JoinResponse {
+        let conn = self.endpoint.connect(coord.endpoint.addr(), JOIN_ALPN);
+        let conn = conn.await.unwrap();
+        let told_to_wait = self.told_to_wait.clone();
+        let waited_for = self.waited_for.clone();
+        let answer = run_join_client_notified(&conn, invite, "joiner", move |wait| {
+            waited_for.lock().push(wait);
+            told_to_wait.notify_one();
+        })
+        .await;
+        self.answered.notify_one();
+        answer.unwrap()
+    }
+}
+
+async fn one_time_invite(coord: &NodeFixture) -> String {
+    let authority = coord.authority.as_ref().unwrap();
+    let expires = jiff::Span::new().hours(1);
+    let invite = authority.issue_invite(&coord.self_id, false, false, expires);
+    invite.await.unwrap().invite_secret
+}
+
+/// A network whose coordinator is about to be restored from a backup.
+struct BackedUp {
+    net: SharedDocument,
+    /// A member that runs all the time, and knows all that happened since.
+    dave: NodeFixture,
+    backup: StoppedNode,
+}
+
+impl BackedUp {
+    /// Takes the backup after `before`.
+    async fn new(before: impl AsyncFnOnce(&SharedDocument)) -> Self {
+        let mut net = SharedDocument::between(Transport::Authenticated).await;
+        let dave = net.start_member(member_at(&net.genesis, "dave", 3)).await;
+        wait_until("every member at dave", || member_ids(&dave).len() == 4).await;
+        before(&net).await;
+        let stopped = net.coord.stop().await;
+        let backup = stopped.copy();
+        net.coord = stopped
+            .start_on(
+                &net.disco,
+                Transport::Authenticated,
+                Some(net.coord_sk.clone()),
+                |_| {},
+            )
+            .await;
+        wait_until("the coordinator to catch up", || {
+            net.coord.docs.has_caught_up()
+        })
+        .await;
+        Self { net, dave, backup }
+    }
+
+    /// Removes someone, and waits until dave has all of it: he is the only one who
+    /// can tell the backup.
+    async fn remove(&self, endpoint_id: &str) {
+        self.net.coord.docs.kick_peer(endpoint_id).await.unwrap();
+        let epoch = self.net.coord.docs.network_epoch();
+        wait_until("a removal at dave", || {
+            self.dave.docs.revoked_snapshot().contains(endpoint_id)
+                && self.dave.docs.network_epoch() == epoch
+                && self.dave.docs.current_grant().unwrap().network_epoch == epoch
+        })
+        .await;
+    }
+
+    /// Stops the coordinator for good and starts its backup, which reaches
+    /// nobody until [`Restored::reach_dave`].
+    async fn restore(self) -> Restored {
+        let Self {
+            net,
+            dave,
+            mut backup,
+        } = self;
+        backup.limits.answers = NEVER;
+        net.coord.shutdown().await;
+        let disco = MemoryLookup::new();
+        let coord = backup
+            .start_on(
+                &disco,
+                Transport::Authenticated,
+                Some(net.coord_sk.clone()),
+                |_| {},
+            )
+            .await;
+        Restored {
+            coord,
+            dave,
+            disco,
+            coord_sk: net.coord_sk,
+            alice: net.alice,
+            bob: net.bob,
+        }
+    }
+}
+
+struct Restored {
+    coord: NodeFixture,
+    dave: NodeFixture,
+    disco: MemoryLookup,
+    coord_sk: SigningKey,
+    alice: MembershipEntry,
+    bob: MembershipEntry,
+}
+
+impl Restored {
+    fn reach_dave(&self) {
+        self.disco.add_endpoint_info(self.dave.endpoint.addr());
+    }
+
+    async fn shutdown(self) {
+        self.dave.shutdown().await;
+        self.coord.shutdown().await;
+    }
+}
+
+async fn someone_removed_since_the_backup_is_not_let_in_with_an_old_invite() {
+    let mut invite = String::new();
+    let network = BackedUp::new(async |net: &SharedDocument| {
+        // Neither runs, so neither could answer.
+        for member in [&net.alice, &net.bob] {
+            net.coord.docs.kick_peer(&member.endpoint_id).await.unwrap();
+        }
+        invite = one_time_invite(&net.coord).await;
+    })
+    .await;
+    let mallory = Joiner::new().await;
+    let joined = mallory.join(&network.net.coord, &invite).await;
+    assert_eq!(joined.status, JoinStatus::Admitted);
+    mallory.answered.notified().await;
+    network.remove(&mallory.id()).await;
+
+    let restored = network.restore().await;
+    let (answer, ()) = tokio::join!(mallory.join(&restored.coord, &invite), async {
+        tokio::select! {
+            () = mallory.told_to_wait.notified() => restored.reach_dave(),
+            () = mallory.answered.notified() => {}
+        }
+    });
+
+    assert_eq!(answer.reason.as_deref(), Some("revoked"), "{answer:?}");
+    assert!(!member_ids(&restored.coord).contains(&mallory.id()));
+    restored.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_coordinator_without_members_lets_people_in_at_once() {
+    let net = SharedDocument::new().await;
+    for member in [&net.alice, &net.bob] {
+        net.coord.docs.kick_peer(&member.endpoint_id).await.unwrap();
+    }
+    let joins_at_once = async |coord: &NodeFixture| {
+        let joiner = Joiner::new().await;
+        let joined = joiner.join(coord, &one_time_invite(coord).await).await;
+        assert_eq!(joined.status, JoinStatus::Admitted);
+        assert_eq!(*joiner.waited_for.lock(), []);
+        coord.docs.kick_peer(&joiner.id()).await.unwrap();
+    };
+
+    // The network is new.
+    joins_at_once(&net.coord).await;
+    let mut stopped = net.coord.stop().await;
+    stopped.limits.answers = NEVER;
+    let coord = stopped
+        .start_on(&net.disco, Transport::Open, Some(net.coord_sk), |_| {})
+        .await;
+
+    joins_at_once(&coord).await;
+    coord.shutdown().await;
+}
+
+async fn a_join_right_after_an_ordinary_start_waits_only_for_the_members() {
+    let mut invite = String::new();
+    let network = BackedUp::new(async |net: &SharedDocument| {
+        // Neither runs, so neither could answer.
+        for member in [&net.alice, &net.bob] {
+            net.coord.docs.kick_peer(&member.endpoint_id).await.unwrap();
+        }
+        invite = one_time_invite(&net.coord).await;
+    })
+    .await;
+
+    // Nothing has happened since the backup, but the coordinator cannot know.
+    let restored = network.restore().await;
+    // Dave would like it to believe that it lost something.
+    let (doc, author) = open_as_member(&restored.dave).await;
+    let own = format!("peers/{}/record", restored.coord.self_id);
+    copy_entry(&doc, author, "meta/epoch", "meta/epoch").await;
+    copy_entry(&doc, author, "meta/genesis", &own).await;
+    let joiner = Joiner::new().await;
+    let (joined, ()) = tokio::join!(joiner.join(&restored.coord, &invite), async {
+        joiner.told_to_wait.notified().await;
+        let pending = restored.coord.authority.as_ref().unwrap().pending().await;
+        assert!(pending.is_empty(), "nobody has to decide");
+        restored.reach_dave();
+    });
+
+    assert_eq!(joined.status, JoinStatus::Admitted, "{joined:?}");
+    assert_eq!(*joiner.waited_for.lock(), [JoinWait::CatchingUp]);
+    restored.shutdown().await;
+}
+
+/// Lets everyone's clock jump ahead.
+async fn pass(time: Duration) {
+    tokio::time::pause();
+    tokio::time::advance(time).await;
+    tokio::time::resume();
+}
+
+#[tokio::test]
+async fn a_member_that_withholds_content_holds_up_joins_only_until_the_limit() {
+    let net = SharedDocument::between(Transport::Authenticated).await;
+    let mallory = member_at(&net.genesis, "mallory", 3);
+    let mallory = net
+        .start_member_over(Transport::WithholdingContent, mallory)
+        .await;
+    for member in [&net.alice, &net.bob] {
+        net.coord.docs.kick_peer(&member.endpoint_id).await.unwrap();
+    }
+    let (doc, author) = open_as_member(&mallory).await;
+    announce_without_content(&doc, author, "revocations/junk".into()).await;
+    let invite = one_time_invite(&net.coord).await;
+    let mut stopped = net.coord.stop().await;
+    stopped.limits.answers = CATCH_UP_LIMIT;
+    let coord_sk = Some(net.coord_sk);
+    let coord = stopped
+        .start_on(&net.disco, Transport::Authenticated, coord_sk, |_| {})
+        .await;
+    let (own_doc, _) = open_as_member(&coord).await;
+    wait_while_syncing("the junk", &[(&coord, &mallory)], async || {
+        let junk = Query::all().key_exact("revocations/junk");
+        own_doc.get_one(junk).await.unwrap().is_some()
+    })
+    .await;
+
+    pass(CATCH_UP_LIMIT / 2).await;
+    assert!(coord.docs.is_catching_up());
+    pass(CATCH_UP_LIMIT / 2).await;
+    wait_until("the limit", || !coord.docs.is_catching_up()).await;
+
+    let joined = Joiner::new().await.join(&coord, &invite).await;
+    assert_eq!(joined.status, JoinStatus::Admitted, "{joined:?}");
+    mallory.shutdown().await;
+    coord.shutdown().await;
+}
+
+async fn a_removal_waits_for_a_member_to_sign_the_others_also_after_the_limit() {
+    let network = BackedUp::new(async |_: &SharedDocument| {}).await;
+    network.remove(&network.net.bob.endpoint_id).await;
+    let mut restored = network.restore().await;
+    let restart = async |coord: NodeFixture| {
+        let sk = Some(restored.coord_sk.clone());
+        coord
+            .restart_on(&restored.disco, Transport::Authenticated, sk, |_| {})
+            .await
+    };
+    // The limit of its next start passes at once, and nobody answers.
+    restored.coord = restart(restored.coord).await;
+    wait_until("the limit", || !restored.coord.docs.is_catching_up()).await;
+    let alice = restored.alice.endpoint_id.clone();
+    let dave = restored.dave.self_id.clone();
+    let before = signed_record(&restored.coord, &dave).await.sequence;
+
+    let removal = restored.coord.docs.kick_peer(&alice).await.unwrap();
+
+    assert_eq!(removal, Removal::RecordsFollow);
+    assert!(!member_ids(&restored.coord).contains(&alice));
+    signed_by_coordinator(&restored.coord, &format!("revocations/{alice}")).await;
+    // What is left of it survives a restart.
+    restored.coord = restart(restored.coord).await;
+    assert!(restored.coord.docs.revoked_snapshot().contains(&alice));
+    let record = signed_record(&restored.coord, &dave).await;
+    assert_eq!(record.sequence, before, "signed dave from an old record");
+
+    restored.reach_dave();
+    wait_until("the end of alice's removal", || {
+        [&restored.coord, &restored.dave].iter().all(|node| {
+            node.docs.network_epoch() == 2
+                && node.docs.current_grant().unwrap().network_epoch == 2
+                && node.docs.revoked_snapshot().contains(&alice)
+        })
+    })
+    .await;
+    restored.shutdown().await;
+}
+
+/// Whether someone who asks with `invite` waits for a person, or is let in.
+async fn needs_approval(joiner: &Joiner, coord: &NodeFixture, invite: &str) -> bool {
+    let is_listed = async || {
+        let pending = coord.authority.as_ref().unwrap().pending().await;
+        pending.iter().any(|join| join.endpoint_id == joiner.id())
+    };
+    let listed = async {
+        while !is_listed().await {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    };
+    tokio::select! {
+        answer = joiner.join(coord, invite) => {
+            assert_eq!(answer.status, JoinStatus::Admitted, "{answer:?}");
+            false
+        }
+        () = listed => true,
+    }
+}
+
+async fn an_invite_used_since_the_backup_needs_approval() {
+    let mut invite = String::new();
+    let network = BackedUp::new(async |net: &SharedDocument| {
+        // Neither runs, so neither could answer.
+        for member in [&net.alice, &net.bob] {
+            net.coord.docs.kick_peer(&member.endpoint_id).await.unwrap();
+        }
+        invite = one_time_invite(&net.coord).await;
+    })
+    .await;
+    let erin = Joiner::new().await;
+    let joined = erin.join(&network.net.coord, &invite).await;
+    assert_eq!(joined.status, JoinStatus::Admitted);
+    network.net.coord.docs.rebuild_from_doc().await.unwrap();
+    wait_until("erin at dave", || {
+        member_ids(&network.dave).contains(&erin.id())
+    })
+    .await;
+    // She does not run either.
+    network.remove(&erin.id()).await;
+
+    let mut restored = network.restore().await;
+    restored.reach_dave();
+    let frank = Joiner::new().await;
+    assert!(needs_approval(&frank, &restored.coord, &invite).await);
+
+    // It has all it lacked by now, so nothing shows that it was restored.
+    restored.coord = restored
+        .coord
+        .restart_on(
+            &restored.disco,
+            Transport::Authenticated,
+            Some(restored.coord_sk.clone()),
+            |_| {},
+        )
+        .await;
+    let grace = Joiner::new().await;
+    let still = needs_approval(&frank, &restored.coord, &invite).await;
+    assert!(still, "forgot that it was restored");
+    let new_invite = one_time_invite(&restored.coord).await;
+    assert!(!needs_approval(&grace, &restored.coord, &new_invite).await);
+    restored.shutdown().await;
+}
+
+async fn a_stop_before_it_is_noted_does_not_hide_that_a_coordinator_was_restored() {
+    let mut invite = String::new();
+    let network = BackedUp::new(async |net: &SharedDocument| {
+        invite = one_time_invite(&net.coord).await;
+    })
+    .await;
+    network.remove(&network.net.bob.endpoint_id).await;
+    let mut restored = network.restore().await;
+    let network_id = restored.coord.docs.current_grant().unwrap().network_id;
+    let authority = restored.coord.paths.authority_file(network_id);
+    let before_syncing = std::fs::read(&authority).unwrap();
+    restored.reach_dave();
+    let bob = restored.bob.endpoint_id.clone();
+    wait_until("bob's removal", || {
+        restored.coord.docs.revoked_snapshot().contains(&bob)
+    })
+    .await;
+
+    // What a stop right after the entries arrived leaves.
+    let stopped = restored.coord.stop().await;
+    std::fs::write(&authority, before_syncing).unwrap();
+    let coord_sk = Some(restored.coord_sk.clone());
+    restored.coord = stopped
+        .start_on(&restored.disco, Transport::Authenticated, coord_sk, |_| {})
+        .await;
+
+    assert!(needs_approval(&Joiner::new().await, &restored.coord, &invite).await);
+    restored.shutdown().await;
+}
+
+async fn an_invite_from_before_the_document_was_lost_needs_approval() {
+    let net = SharedDocument::new().await;
+    let invite = one_time_invite(&net.coord).await;
+    let ticket = net.coord.docs.share_write_ticket().await.unwrap();
+    // A copy, because nothing has its files open.
+    let stopped = net.coord.stop().await.copy();
+    let paths = StatePaths::from_dir(stopped.state_dir.path().to_path_buf());
+    std::fs::remove_dir_all(paths.docs_root_dir()).unwrap();
+    let disco = MemoryLookup::new();
+
+    let coord = stopped
+        .start_on(&disco, Transport::Open, Some(net.coord_sk), |state| {
+            state.doc_ticket = Some(ticket);
+            // With it, the network would not start.
+            state.namespace_id = None;
+        })
+        .await;
+
+    assert!(needs_approval(&Joiner::new().await, &coord, &invite).await);
+    coord.shutdown().await;
+}
+
+async fn a_removal_on_a_restored_coordinator_signs_nobody_from_old_records() {
+    let network = BackedUp::new(async |_: &SharedDocument| {}).await;
+    network.remove(&network.net.bob.endpoint_id).await;
+    let mut moved = member_at(&network.net.genesis, "dave", 9);
+    moved.endpoint_id = network.dave.self_id.clone();
+    network.net.coord.docs.admit_peer(&moved).await.unwrap();
+    wait_until("dave's new address at dave", || {
+        network.dave.docs.self_record().ipv4 == moved.ipv4
+    })
+    .await;
+
+    let restored = network.restore().await;
+    let (coord, dave) = (&restored.coord, &restored.dave);
+    let alice = &restored.alice.endpoint_id;
+    let before = signed_record_entry(coord, &dave.self_id).await;
+    coord.docs.kick_peer(alice).await.unwrap();
+
+    assert!(coord.docs.revoked_snapshot().contains(alice));
+    assert!(!member_ids(coord).contains(alice));
+    let after = signed_record_entry(coord, &dave.self_id).await;
+    assert_eq!(
+        after.content_hash(),
+        before.content_hash(),
+        "signed dave again from an old record"
+    );
+
+    restored.reach_dave();
+    wait_until("the end of alice's removal", || {
+        dave.docs.revoked_snapshot().contains(alice)
+            && [coord, dave].iter().all(|node| {
+                node.docs.network_epoch() == 2
+                    && node.docs.current_grant().unwrap().network_epoch == 2
+            })
+    })
+    .await;
+    for node in [coord, dave] {
+        wait_until("dave on his new address", || {
+            address_of(node, &dave.self_id) == Some(moved.ipv4)
+        })
+        .await;
+        let revoked = node.docs.revoked_snapshot();
+        assert!(revoked.contains(&restored.bob.endpoint_id) && revoked.contains(alice));
+    }
+    restored.shutdown().await;
+}
+
+async fn a_start_that_ends_during_the_first_sync_leads_to_no_repair() {
+    let network = BackedUp::new(async |net: &SharedDocument| {
+        // She does not run, so she could not answer.
+        let alice = &net.alice.endpoint_id;
+        net.coord.docs.kick_peer(alice).await.unwrap();
+    })
+    .await;
+    network.remove(&network.net.bob.endpoint_id).await;
+
+    let mut restored = network.restore().await;
+    // All that arrives before it stops: the epoch, and not whom it removed.
+    let bob = restored.bob.endpoint_id.clone();
+    let epoch = EpochRecord {
+        network_epoch: restored.dave.docs.network_epoch(),
+        sig: String::new(),
+    };
+    let epoch = sign_epoch(&restored.coord_sk, epoch).unwrap();
+    let before = signed_record(&restored.coord, &bob).await.sequence;
+    let docs = restored.coord.docs.docs_protocol();
+    let namespace = restored.coord.docs.namespace_id();
+    let doc = docs.open(namespace).await.unwrap().unwrap();
+    doc.set_bytes(
+        docs.author_default().await.unwrap(),
+        "meta/epoch",
+        serde_json::to_vec(&epoch).unwrap(),
+    )
+    .await
+    .unwrap();
+    restored.coord = restored
+        .coord
+        .restart_on(
+            &restored.disco,
+            Transport::Authenticated,
+            Some(restored.coord_sk.clone()),
+            |_| {},
+        )
+        .await;
+
+    let bobs_record = async || signed_record(&restored.coord, &bob).await.sequence;
+    assert_eq!(bobs_record().await, before, "signed bob again");
+    restored.reach_dave();
+    wait_until("bob's removal", || {
+        restored.coord.docs.revoked_snapshot().contains(&bob)
+    })
+    .await;
+    assert_eq!(bobs_record().await, before, "signed bob again");
+    restored.shutdown().await;
+}
+
 /// Runs each test on one thread, where the order of events is easier to follow,
 /// and on many, as the product does.
 macro_rules! on_both_runtimes {
@@ -3042,6 +3731,7 @@ on_both_runtimes! {
     a_removal_reaches_a_member_after_another_member_wrote_hostile_entries,
     a_restarted_coordinator_delivers_a_repair_and_then_a_removal,
     a_removal_reaches_a_member_once_the_restarted_coordinator_can,
+    a_coordinator_left_behind_by_a_removal_catches_up_by_itself,
     a_removal_takes_effect_where_the_removed_person_withheld_its_content,
     a_revocation_the_coordinator_cannot_read_is_fetched_and_no_longer_blocks_a_repair,
     a_coordinator_restored_from_a_backup_catches_up_with_its_members,
@@ -3052,4 +3742,12 @@ on_both_runtimes! {
     a_left_out_member_let_in_again_has_its_new_address_on_every_node,
     a_left_out_node_does_not_publish_its_record_again_when_it_restarts,
     a_node_left_out_as_it_starts_publishes_its_ssh_host_key,
+    someone_removed_since_the_backup_is_not_let_in_with_an_old_invite,
+    a_join_right_after_an_ordinary_start_waits_only_for_the_members,
+    a_removal_waits_for_a_member_to_sign_the_others_also_after_the_limit,
+    an_invite_used_since_the_backup_needs_approval,
+    a_stop_before_it_is_noted_does_not_hide_that_a_coordinator_was_restored,
+    an_invite_from_before_the_document_was_lost_needs_approval,
+    a_removal_on_a_restored_coordinator_signs_nobody_from_old_records,
+    a_start_that_ends_during_the_first_sync_leads_to_no_repair,
 }

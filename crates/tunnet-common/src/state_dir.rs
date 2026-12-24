@@ -401,9 +401,10 @@ mod tests {
     }
 
     /// Every entry in a state directory of an earlier version.
-    const ENTRIES: [(&str, Kind); 32] = [
+    const ENTRIES: [(&str, Kind); 33] = [
         ("state.json", FILE),
         ("state.enc", FILE),
+        ("state.enc.meta", FILE),
         ("tunnet.toml", FILE),
         ("identity.hex", FILE),
         ("routing_cache.json", FILE),

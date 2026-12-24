@@ -5,6 +5,7 @@ use std::sync::Arc;
 use anyhow::Context;
 use clap::Parser;
 use tokio::sync::Notify;
+use tokio_util::task::AbortOnDropHandle;
 use tunnet_core::{PersistedState, StatePaths};
 
 use crate::auto_update::PendingCheck;
@@ -137,7 +138,41 @@ fn init_service_logging(
         .with_ansi(false)
         .with_writer(writer)
         .try_init();
+    if let Err(error) = send_errors_to(&path) {
+        tracing::warn!(%error, "a panic will not be in this log");
+    }
     Some(guard)
+}
+
+/// Appends what this process writes to its error stream, which a service does
+/// not have, to the file at `path`. That includes the message of a stack that is
+/// used up, and that of a panic, also if the log has been rotated by then.
+#[cfg(windows)]
+fn send_errors_to(path: &std::path::Path) -> std::io::Result<()> {
+    set_error_stream(path)?;
+    let path = path.to_path_buf();
+    let report = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        let _ = set_error_stream(&path);
+        report(info);
+    }));
+    Ok(())
+}
+
+#[cfg(windows)]
+fn set_error_stream(path: &std::path::Path) -> std::io::Result<()> {
+    use std::os::windows::io::IntoRawHandle;
+    use windows_sys::Win32::System::Console::{STD_ERROR_HANDLE, SetStdHandle};
+
+    let log = std::fs::File::options()
+        .append(true)
+        .create(true)
+        .open(path)?;
+    // SAFETY: nobody closes the handle, so it stays valid.
+    match unsafe { SetStdHandle(STD_ERROR_HANDLE, log.into_raw_handle()) } {
+        0 => Err(std::io::Error::last_os_error()),
+        _ => Ok(()),
+    }
 }
 
 /// Size-rotated file appender behind a bounded lossy queue.
@@ -203,14 +238,34 @@ async fn run_daemon(
             PendingCheck::NothingPending
         }
     };
+    #[cfg(unix)]
+    if !matches!(check, PendingCheck::RolledBack) {
+        let policy = tunnet_core::SealPolicy::from_env_and_flag(config.no_encrypt_state);
+        let taken = crate::key_of_v0_10_5::take(&host, policy).await;
+        if taken && !matches!(check, PendingCheck::OnTrial(_)) {
+            // It was only needed for this. A record that cannot be deleted would
+            // have a later start go back.
+            crate::unit_swap::drop_previous(&host.paths);
+        }
+    }
     #[cfg(windows)]
     let installation = host.installation;
     let paths = host.paths;
     let loaded = Arc::new(Notify::new());
-    let agent = run_agent(config, paths.clone(), shutdown, on_ready, loaded.clone());
+    // In a task, because the thread that this runs on can have a small stack:
+    // Windows gives 1 MiB to that of a service. A load that blocks its thread
+    // cannot keep a trial from ending either.
+    let agent = {
+        let (paths, loaded) = (paths.clone(), loaded.clone());
+        || {
+            AbortOnDropHandle::new(tokio::spawn(run_agent(
+                config, paths, shutdown, on_ready, loaded,
+            )))
+        }
+    };
     match check {
         #[cfg(not(windows))]
-        PendingCheck::NothingPending => agent.await,
+        PendingCheck::NothingPending => outcome(agent().await),
         // As long as an update would be on trial after one by hand.
         #[cfg(windows)]
         PendingCheck::NothingPending => {
@@ -223,7 +278,7 @@ async fn run_daemon(
                 std::future::pending().await
             };
             tokio::select! {
-                result = agent => result,
+                result = agent() => outcome(result),
                 () = finish => unreachable!("it never ends"),
             }
         }
@@ -233,18 +288,23 @@ async fn run_daemon(
         PendingCheck::OnTrial(trial) => {
             // The runtime treats unreadable state as belonging to no network.
             PersistedState::try_load(&paths).context("read network state")?;
-            // A task of its own, so that a load that blocks its thread cannot
-            // keep the trial from ending.
-            let mut agent = tokio::spawn(agent);
             tokio::select! {
-                result = &mut agent => result.context("agent task")?,
-                failure = trial.failure(&loaded) => {
-                    agent.abort();
-                    Err(failure)
-                }
+                result = agent() => outcome(result),
+                failure = trial.failure(&loaded) => Err(failure),
             }
         }
     }
+}
+
+/// How the agent ended.
+fn outcome(joined: Result<anyhow::Result<()>, tokio::task::JoinError>) -> anyhow::Result<()> {
+    // Windows starts a service again only if its process ends without a report. The
+    // other service managers do so whenever it ends.
+    #[cfg(windows)]
+    if joined.as_ref().is_err_and(|error| error.is_panic()) {
+        std::process::abort();
+    }
+    joined.context("agent task")?
 }
 
 /// Notifies `loaded` once the Local API answers and the network, if this
@@ -449,6 +509,98 @@ mod tests {
         );
     }
 
+    /// Such as the message of a panic, which the test runner would catch.
+    #[cfg(windows)]
+    #[test]
+    fn what_a_service_writes_to_its_error_stream_is_in_its_log() {
+        use windows_sys::Win32::System::Console::{GetStdHandle, STD_ERROR_HANDLE, SetStdHandle};
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("service.log");
+        std::fs::write(&path, "before\n").unwrap();
+        // SAFETY: it is put back as it was.
+        let before = unsafe { GetStdHandle(STD_ERROR_HANDLE) };
+
+        super::send_errors_to(&path).unwrap();
+        std::io::stderr().write_all(b"why it ended\n").unwrap();
+        // SAFETY: the handle is still open.
+        unsafe { SetStdHandle(STD_ERROR_HANDLE, before) };
+
+        let log = std::fs::read_to_string(&path).unwrap();
+        assert_eq!(log, "before\nwhy it ended\n");
+    }
+
+    /// The log is renamed, packed and deleted once it is large.
+    #[cfg(windows)]
+    #[test]
+    fn a_panic_is_in_the_log_that_is_written_now() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("service.log");
+        std::fs::write(&path, "").unwrap();
+        // What Rust does by itself, but the test runner cannot catch it.
+        std::panic::set_hook(Box::new(|info| {
+            let line = format!("{info}\n");
+            std::io::stderr().write_all(line.as_bytes()).unwrap();
+        }));
+        super::send_errors_to(&path).unwrap();
+        std::fs::rename(&path, dir.path().join("service.log.1")).unwrap();
+        std::fs::write(&path, "after the rotation\n").unwrap();
+
+        let panicked = std::thread::spawn(|| panic!("why it ended")).join();
+
+        let _ = std::panic::take_hook();
+        assert!(panicked.is_err());
+        let log = std::fs::read_to_string(&path).unwrap();
+        assert!(log.starts_with("after the rotation\n"), "{log}");
+        assert!(log.contains("why it ended"), "{log}");
+    }
+
+    /// The worker that goes back moves the directory of the log, and Windows moves
+    /// none in which something is open.
+    #[cfg(windows)]
+    #[test]
+    fn a_worker_does_not_keep_the_log_of_the_daemon_open() {
+        use windows_sys::Win32::Foundation::CloseHandle;
+        use windows_sys::Win32::System::Console::{GetStdHandle, STD_ERROR_HANDLE, SetStdHandle};
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let state = dir.path().join("state");
+        std::fs::create_dir(&state).unwrap();
+        std::fs::write(state.join("service.log"), "").unwrap();
+        let worker = dir.path().join("worker.cmd");
+        let script = "@echo off\r\n\
+            echo started> \"%~dp0started\"\r\n\
+            %SystemRoot%\\System32\\ping.exe -n 60 127.0.0.1 > nul\r\n\
+            echo ended> \"%~dp0ended\"\r\n";
+        std::fs::write(&worker, script).unwrap();
+        let paths = tunnet_core::StatePaths::from_dir(state.clone());
+
+        // SAFETY: it is put back as it was.
+        let before = unsafe { GetStdHandle(STD_ERROR_HANDLE) };
+        super::send_errors_to(&state.join("service.log")).unwrap();
+        crate::core_update::schedule_rollback(&worker, &paths).unwrap();
+        // As if the daemon had ended.
+        // SAFETY: nobody else has the handle of the log.
+        unsafe {
+            let log = GetStdHandle(STD_ERROR_HANDLE);
+            SetStdHandle(STD_ERROR_HANDLE, before);
+            CloseHandle(log);
+        }
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        while !dir.path().join("started").exists() {
+            assert!(std::time::Instant::now() < deadline, "it does not start");
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+
+        let moved = std::fs::rename(&state, dir.path().join("moved"));
+
+        assert!(
+            !dir.path().join("ended").exists(),
+            "it was too late to tell"
+        );
+        moved.unwrap();
+    }
+
     /// Below capacity nothing is dropped: guard shutdown flushes every line.
     #[test]
     fn pipeline_flushes_everything_on_shutdown() {
@@ -467,6 +619,75 @@ mod tests {
     }
 }
 
+/// What the service managers see of a daemon that panics.
+#[cfg(all(test, feature = "updater"))]
+mod panic_tests {
+    use std::process::Command;
+    use std::sync::Arc;
+
+    use tunnet_core::{PlatformSealer, SealError};
+
+    use super::*;
+    use crate::runtime::DataPlaneMode;
+    use crate::state_of_v0_10_5;
+
+    struct Panics;
+
+    impl PlatformSealer for Panics {
+        fn wrap(&self, _: &[u8]) -> Result<Vec<u8>, SealError> {
+            panic!("while it seals")
+        }
+
+        fn unwrap(&self, _: &[u8]) -> Result<Vec<u8>, SealError> {
+            panic!("while it loads")
+        }
+    }
+
+    const STATE_DIR: &str = "TUNNET_TEST_DAEMON_THAT_PANICS";
+
+    /// A daemon that panics while it loads its network.
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "a program that another test starts"]
+    async fn a_daemon_that_panics() {
+        let Some(dir) = std::env::var_os(STATE_DIR) else {
+            return;
+        };
+        // Nobody needs an image of its memory.
+        #[cfg(target_os = "linux")]
+        // SAFETY: this only changes whether there is one.
+        unsafe {
+            libc::prctl(libc::PR_SET_DUMPABLE, 0, 0, 0, 0)
+        };
+        let paths = StatePaths::from_dir(dir.into());
+        state_of_v0_10_5::unpack("coordinator", paths.root());
+        state_of_v0_10_5::seal_with_keystore(&paths);
+        tunnet_core::set_platform_sealer(Arc::new(Panics));
+        let config = AgentConfig::new(paths.root()).with_data_plane(DataPlaneMode::Disabled);
+
+        let ended = run_daemon(config, UpdateHost::current(paths).unwrap(), None, None).await;
+
+        // A service of Windows then reports that it has stopped, and stays so. The
+        // others look at the exit code.
+        let is_started_again = ended.is_err() && cfg!(unix);
+        std::process::exit(i32::from(is_started_again));
+    }
+
+    #[test]
+    fn a_daemon_that_panics_is_started_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let output = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "daemon::panic_tests::a_daemon_that_panics"])
+            .args(["--ignored", "--nocapture"])
+            .env(STATE_DIR, dir.path().join("state"))
+            .output()
+            .unwrap();
+
+        let written = String::from_utf8_lossy(&output.stderr);
+        assert!(written.contains("while it loads"), "{written}");
+        assert!(!output.status.success(), "{written}");
+    }
+}
+
 #[cfg(all(test, not(windows)))]
 mod update_tests {
     use std::time::{Duration, Instant};
@@ -478,6 +699,7 @@ mod update_tests {
 
     use super::*;
     use crate::runtime::DataPlaneMode;
+    use crate::state_of_v0_10_5;
     use crate::update_host::test_support::{ReadOnly, TestInstall, write_unit};
 
     /// Longer than any start below should take to end by itself.
@@ -529,8 +751,8 @@ mod update_tests {
     }
 
     impl Daemon {
-        fn start(install: &TestInstall) -> Self {
-            let config = AgentConfig {
+        fn config(install: &TestInstall) -> AgentConfig {
+            AgentConfig {
                 metrics_bind: "127.0.0.1:0".into(),
                 no_mdns: true,
                 no_encrypt_state: true,
@@ -541,7 +763,11 @@ mod update_tests {
                 ..AgentConfig::new(install.paths().root())
                     .with_hostname("updated")
                     .with_data_plane(DataPlaneMode::Disabled)
-            };
+            }
+        }
+
+        fn start(install: &TestInstall) -> Self {
+            let config = Self::config(install);
             let shutdown = CancellationToken::new();
             let (ready_tx, ready) = oneshot::channel();
             Self {
@@ -614,6 +840,239 @@ mod update_tests {
 
         Daemon::start(&install).ended_by_itself().await;
         assert_rolled_back(&install);
+    }
+
+    /// A daemon of v0.10.5 that belongs to a network, updated to this version.
+    async fn updated_from_v0_10_5(window: Duration) -> (TestInstall, MutexGuard<'static, ()>) {
+        let (install, guard) = updated_install(window).await;
+        state_of_v0_10_5::unpack("coordinator", install.paths().root());
+        (install, guard)
+    }
+
+    /// Something that changes the saved secrets.
+    fn save_a_relay_token(paths: &StatePaths) {
+        tunnet_core::store_relay_auth(paths, "https://new.example.com", "new").unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn v0_10_5_finds_its_networks_after_an_update_that_goes_back() {
+        let (install, _guard) = updated_from_v0_10_5(Duration::from_secs(3600)).await;
+        let paths = install.paths();
+        let before = state_of_v0_10_5::files(&paths);
+        assert_eq!(before.len(), 3);
+
+        let mut first = Daemon::start(&install);
+        (&mut first.ready).await.expect("the new version starts");
+        save_a_relay_token(&paths);
+        assert_ne!(state_of_v0_10_5::files(&paths), before);
+        create_another_network(&paths).await;
+        first.stop().await;
+        assert_undecided(&install);
+        Daemon::start(&install).ended_by_itself().await;
+
+        assert_rolled_back(&install);
+        assert_eq!(state_of_v0_10_5::files(&paths), before);
+        assert!(!paths.update_previous_dir().exists());
+    }
+
+    /// Fails unless `daemon` starts with the network of v0.10.5.
+    async fn assert_starts_with_its_network(daemon: &mut Daemon, paths: &StatePaths) {
+        if (&mut daemon.ready).await.is_err() {
+            let ended = (&mut daemon.task).await.unwrap();
+            panic!("the new version does not start: {:#}", ended.unwrap_err());
+        }
+        let policy = tunnet_core::SealPolicy::from_env_and_flag(false);
+        let (_, state, _) = tunnet_core::load_agent(paths, policy).unwrap();
+        let network = &state.direct_networks()[0];
+        assert!(network.coordinator_signing_key.is_some());
+        let copies = state_of_v0_10_5::copies_of_secrets(paths.root());
+        let left: Vec<_> = copies
+            .iter()
+            .filter(|copy| !copy.starts_with("update/previous/"))
+            .collect();
+        assert_eq!(left, ["state.enc"], "a copy in plain form can be left");
+    }
+
+    /// Only the program that stored it gets the key from the Keychain of macOS.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_update_has_the_program_of_v0_10_5_take_the_key_from_the_keychain() {
+        let (install, _guard) = updated_from_v0_10_5(Duration::from_secs(3600)).await;
+        let paths = install.paths();
+        state_of_v0_10_5::seal_with_keychain(&paths);
+        state_of_v0_10_5::install_stand_in(&paths.update_previous_dir().join("tunnetd"));
+        let before = state_of_v0_10_5::files(&paths);
+
+        let mut first = Daemon::start(&install);
+        assert_starts_with_its_network(&mut first, &paths).await;
+        first.stop().await;
+
+        // And v0.10.5 can still go on with that key.
+        Daemon::start(&install).ended_by_itself().await;
+        assert_rolled_back(&install);
+        assert_eq!(state_of_v0_10_5::files(&paths), before);
+    }
+
+    /// The program with the key has to outlive whatever ends the update before the
+    /// key is taken.
+    async fn assert_takes_the_key_and_cleans_up(install: &TestInstall) {
+        let paths = install.paths();
+        let mut daemon = Daemon::start(install);
+        assert_starts_with_its_network(&mut daemon, &paths).await;
+        daemon.stop().await;
+
+        let mut daemon = Daemon::start(install);
+        (&mut daemon.ready).await.expect("it starts again");
+        assert!(!paths.update_previous_dir().exists());
+        assert!(!paths.update_pending_file().exists());
+        daemon.stop().await;
+    }
+
+    fn count_a_failed_start(paths: &StatePaths) {
+        let record = std::fs::read_to_string(paths.update_pending_file()).unwrap();
+        let record = record.replace("\"boots\":0", "\"boots\":1");
+        assert!(record.contains("\"boots\":1"), "{record}");
+        std::fs::write(paths.update_pending_file(), record).unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_rollback_that_fails_leaves_the_program_that_gets_the_key() {
+        let (install, _guard) = updated_from_v0_10_5(Duration::from_secs(3600)).await;
+        let paths = install.paths();
+        state_of_v0_10_5::seal_with_keychain(&paths);
+        state_of_v0_10_5::install_stand_in(&paths.update_previous_dir().join("tunnetd"));
+        count_a_failed_start(&paths);
+        let Some(_programs) = ReadOnly::new(install.install_dir()) else {
+            return;
+        };
+
+        assert_takes_the_key_and_cleans_up(&install).await;
+        assert_eq!(install.installed(), ["new", "new"]);
+    }
+
+    /// The next start would go back, over what was saved since.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn nothing_goes_back_once_the_key_is_taken_after_an_update_has_failed() {
+        let (install, _guard) = updated_from_v0_10_5(Duration::from_secs(3600)).await;
+        let paths = install.paths();
+        state_of_v0_10_5::seal_with_keychain(&paths);
+        state_of_v0_10_5::install_stand_in(&paths.update_previous_dir().join("tunnetd"));
+        count_a_failed_start(&paths);
+        let (Some(update), Some(programs)) = (
+            ReadOnly::new(paths.update_dir()),
+            ReadOnly::new(install.install_dir()),
+        ) else {
+            return;
+        };
+
+        // The update cannot be undone, and its record cannot be deleted.
+        let mut daemon = Daemon::start(&install);
+        assert_starts_with_its_network(&mut daemon, &paths).await;
+        save_a_relay_token(&paths);
+        daemon.stop().await;
+        drop((update, programs));
+        assert!(paths.update_pending_file().exists());
+
+        let mut daemon = Daemon::start(&install);
+        let started = (&mut daemon.ready).await;
+        assert_eq!(install.installed(), ["new", "new"]);
+        started.expect("it starts again");
+        assert_eq!(tunnet_core::load_relay_auth(&paths).unwrap().len(), 2);
+        daemon.stop().await;
+    }
+
+    /// v0.10.5 replaces the programs before it records that it did.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_update_cut_short_before_its_record_leaves_the_program_that_gets_the_key() {
+        let (install, _guard) = updated_from_v0_10_5(Duration::from_secs(3600)).await;
+        let paths = install.paths();
+        state_of_v0_10_5::seal_with_keychain(&paths);
+        state_of_v0_10_5::install_stand_in(&paths.update_previous_dir().join("tunnetd"));
+        std::fs::remove_file(paths.update_pending_file()).unwrap();
+
+        assert_takes_the_key_and_cleans_up(&install).await;
+    }
+
+    /// Windows gives a service's own thread, and the main thread, 1 MiB. In debug
+    /// builds, starting a network needs more.
+    #[test]
+    fn a_daemon_with_a_network_starts_on_the_small_stack_of_a_windows_service() {
+        let start = || {
+            let runtime = tokio::runtime::Runtime::new().unwrap();
+            runtime.block_on(async {
+                let _guard = ONE_DAEMON.lock().await;
+                let install = TestInstall::new(ServiceManager::Systemd, "new");
+                tunnet_core::local_api::transport::set_api_path_override(
+                    install.runtime_dir().join("tunnetd.sock"),
+                );
+                state_of_v0_10_5::unpack("coordinator", install.paths().root());
+                let shutdown = CancellationToken::new();
+                let (ready_tx, ready) = oneshot::channel();
+                let daemon = run_daemon(
+                    Daemon::config(&install),
+                    install.host(),
+                    Some(shutdown.clone()),
+                    Some(ready_tx),
+                );
+                let stop = async {
+                    ready.await.expect("the daemon starts");
+                    shutdown.cancel();
+                };
+                tokio::join!(daemon, stop).0.unwrap();
+            });
+        };
+        let thread = std::thread::Builder::new().stack_size(1 << 20);
+        thread.spawn(start).unwrap().join().unwrap();
+    }
+
+    /// `install.sh` keeps that program next to the one that it installs.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_version_installed_by_hand_takes_the_key_with_the_program_kept_for_it() {
+        let _guard = ONE_DAEMON.lock().await;
+        let install = TestInstall::new(ServiceManager::Launchd, "new");
+        tunnet_core::local_api::transport::set_api_path_override(
+            install.runtime_dir().join("tunnetd.sock"),
+        );
+        let paths = install.paths();
+        state_of_v0_10_5::unpack("coordinator", paths.root());
+        state_of_v0_10_5::seal_with_keychain(&paths);
+        let kept = install.install_dir().join("tunnetd.v0.10.5");
+        state_of_v0_10_5::install_stand_in(&kept);
+
+        let mut daemon = Daemon::start(&install);
+        assert_starts_with_its_network(&mut daemon, &paths).await;
+
+        assert!(!kept.exists(), "it is not needed any more");
+        daemon.stop().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_version_that_gets_no_key_says_what_to_do_and_changes_nothing() {
+        let (install, _guard) = updated_from_v0_10_5(Duration::from_secs(3600)).await;
+        let paths = install.paths();
+        state_of_v0_10_5::seal_with_keychain(&paths);
+        let before = state_of_v0_10_5::files(&paths);
+
+        let ended = Daemon::start(&install).ended_by_itself().await;
+
+        let error = format!("{:#}", ended.expect("it ends").unwrap_err());
+        assert!(error.contains("install v0.10.5 again"), "{error}");
+        assert_eq!(state_of_v0_10_5::files(&paths), before);
+        let copies = state_of_v0_10_5::copies_of_secrets(paths.root());
+        assert_eq!(copies, ["state.enc", "state.enc.meta"]);
+    }
+
+    async fn create_another_network(paths: &StatePaths) {
+        let args = crate::cmds_direct::CreateArgs {
+            hostname: Some("updated".into()),
+            open: false,
+            network_name: Some("made-by-the-new-version".into()),
+            secret: None,
+            cidr: None,
+            no_encrypt_state: true,
+        };
+        crate::cmds_direct::persist_direct_create(args, paths.root().to_str())
+            .await
+            .unwrap();
     }
 
     /// Makes loading block for as long as nothing writes to `tunnet.toml`.
