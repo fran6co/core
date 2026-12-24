@@ -365,6 +365,31 @@ pub fn restart(state_dir: Option<&str>) -> anyhow::Result<()> {
         let Some(manager) = ServiceManager::installed().filter(|_| is_root()) else {
             return start(state_dir);
         };
+        #[cfg(target_os = "linux")]
+        // Best effort, as for a start.
+        let _ = run_cmd("systemctl", &["enable", SERVICE_NAME]);
+        #[cfg(target_os = "macos")]
+        {
+            install_inner(state_dir, false)?;
+            let Some(loaded) = loaded_launchd_service() else {
+                return start(state_dir);
+            };
+            let plist = std::fs::read_to_string(launchd_plist_path())?;
+            if manager::is_loaded_from_earlier_plist(&loaded, &plist) {
+                eprintln!(
+                    "The service got another program or state directory, so it is stopped \
+                     first. If this shell is connected through Tunnet, it can end before the \
+                     start: then run `sudo tunnet service start` on the Mac itself."
+                );
+                stop(state_dir)?;
+                return start(state_dir);
+            }
+        }
+        println!(
+            "Restarting tunnet service…\n\
+             If this shell is connected through Tunnet, it can end now. The service starts \
+             without it: connect again in a moment."
+        );
         manager::replace_daemon(manager, ServiceCommand::run_to_end)?;
         wait_for_local_api(std::time::Duration::from_secs(60))?;
         println!("Service is running.");
@@ -410,10 +435,7 @@ pub fn probe() -> ServiceProbe {
         if !plist.exists() {
             return ServiceProbe::not_installed();
         }
-        let output = std::process::Command::new("launchctl")
-            .args(["print", &format!("system/{LAUNCHD_LABEL}")])
-            .output();
-        let ok = output.map(|o| o.status.success()).unwrap_or(false);
+        let ok = loaded_launchd_service().is_some();
         ServiceProbe {
             installed: true,
             active: ok,
@@ -494,8 +516,13 @@ pub fn reload_after_config(state_dir: Option<&str>) -> anyhow::Result<()> {
             return Ok(());
         }
         if is_root() {
-            let _ = stop(state_dir);
-            let _ = start(state_dir);
+            // The daemon calls this too, and cannot stop while it waits.
+            if probe.active {
+                restart_command(ServiceManager::Launchd).run()?;
+                wait_for_local_api(std::time::Duration::from_secs(60))?;
+            } else {
+                start(state_dir)?;
+            }
             println!("Agent reloading from {}…", dir.display());
         } else {
             println!(
@@ -669,6 +696,17 @@ fn uninstall_systemd() -> anyhow::Result<()> {
 #[cfg(target_os = "macos")]
 fn launchd_plist_path() -> std::path::PathBuf {
     std::path::PathBuf::from(format!("/Library/LaunchDaemons/{LAUNCHD_LABEL}.plist"))
+}
+
+/// What launchd says about the service, if it has loaded it.
+#[cfg(target_os = "macos")]
+fn loaded_launchd_service() -> Option<String> {
+    let output = std::process::Command::new("launchctl")
+        .args(["print", &format!("system/{LAUNCHD_LABEL}")])
+        .output()
+        .ok()?;
+    let is_loaded = output.status.success();
+    is_loaded.then(|| String::from_utf8_lossy(&output.stdout).into_owned())
 }
 
 #[cfg(target_os = "macos")]

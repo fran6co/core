@@ -55,6 +55,7 @@ impl ServiceCommand {
     }
 
     /// Fails if the manager refuses the command or cannot do it.
+    #[cfg(not(windows))]
     pub(crate) fn run_to_end(&self) -> anyhow::Result<()> {
         let status = std::process::Command::new(self.program)
             .args(&self.args)
@@ -104,23 +105,31 @@ pub fn restart_command(manager: ServiceManager) -> ServiceCommand {
 }
 
 /// Has the manager replace the running daemon, for a person who waits for it.
+///
+/// A single command here too: a shell over Tunnet's SSH ends with the daemon, and
+/// whatever it was about to do is not done.
+#[cfg(not(windows))]
 pub(crate) fn replace_daemon(
     manager: ServiceManager,
     run: impl Fn(&ServiceCommand) -> anyhow::Result<()>,
 ) -> anyhow::Result<()> {
-    let service = format!("system/{LAUNCHD_LABEL}");
-    let plist = format!("/Library/LaunchDaemons/{LAUNCHD_LABEL}.plist");
-    let [stop, start] = match manager {
-        ServiceManager::Systemd => {
-            ["stop", "start"].map(|verb| ServiceCommand::new("systemctl", [verb, SERVICE_NAME]))
-        }
-        ServiceManager::Launchd => [
-            ServiceCommand::new("launchctl", ["bootout", &service]),
-            ServiceCommand::new("launchctl", ["bootstrap", "system", &plist]),
-        ],
-    };
-    run(&stop)?;
-    run(&start)
+    run(&match manager {
+        // It returns once the new daemon runs, so the old one does not answer after it.
+        ServiceManager::Systemd => ServiceCommand::new("systemctl", ["restart", SERVICE_NAME]),
+        ServiceManager::Launchd => restart_command(manager),
+    })
+}
+
+/// Whether launchd runs the service as an earlier plist described it: it reads the
+/// file only when it loads the service. `loaded` is what `launchctl print` says.
+#[cfg(any(all(test, unix), target_os = "macos"))]
+pub(crate) fn is_loaded_from_earlier_plist(loaded: &str, plist: &str) -> bool {
+    ["program = ", "TUNNET_STATE_DIR => "].iter().any(|name| {
+        let value = loaded
+            .lines()
+            .find_map(|line| line.trim().strip_prefix(name));
+        value.is_some_and(|value| !plist.contains(&format!("<string>{value}</string>")))
+    })
 }
 
 #[cfg(all(test, unix))]
@@ -157,6 +166,28 @@ mod tests {
             assert_eq!(commands.get(), 1);
             assert!(service_runs.get(), "{manager:?} leaves the service stopped");
         }
+    }
+
+    #[test]
+    fn launchd_loads_a_plist_again_only_if_it_differs() {
+        let plist = |daemon, dir| {
+            format!(
+                "<array>\n<string>{daemon}</string>\n</array>\n\
+                 <key>TUNNET_STATE_DIR</key>\n<string>{dir}</string>"
+            )
+        };
+        let loaded = "system/com.tunnet.agent = {\n\tstate = running\n\n\
+                      \tprogram = /usr/local/bin/tunnetd\n\
+                      \tenvironment = {\n\t\tTUNNET_STATE_DIR => /var/lib/tunnet\n\t}\n}";
+        let same = plist("/usr/local/bin/tunnetd", "/var/lib/tunnet");
+        let other_dir = plist("/usr/local/bin/tunnetd", "/srv/tunnet");
+        let other_daemon = plist("/opt/tunnetd", "/var/lib/tunnet");
+
+        assert!(!is_loaded_from_earlier_plist(loaded, &same));
+        assert!(is_loaded_from_earlier_plist(loaded, &other_dir));
+        assert!(is_loaded_from_earlier_plist(loaded, &other_daemon));
+        // Then the restart that needs no shell is the better guess.
+        assert!(!is_loaded_from_earlier_plist("unknown", &same));
     }
 
     #[test]
