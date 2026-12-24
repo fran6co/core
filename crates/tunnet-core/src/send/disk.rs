@@ -9,8 +9,6 @@ use parking_lot::Mutex;
 /// The node leaves this much of a disk free, or a twentieth of a small one.
 const SPARE_DISK_BYTES: u64 = 1024 * 1024 * 1024;
 const SPARE_DISK_FRACTION: u64 = 20;
-/// How much is written before looking again whether the rest still fits.
-pub(super) const DISK_CHECK_BYTES: u64 = 64 * 1024 * 1024;
 
 /// [`disk_space`], except in tests.
 pub(super) type LookAtDisk = fn(&Path) -> io::Result<DiskSpace>;
@@ -30,8 +28,8 @@ impl DiskSpace {
     }
 }
 
-/// The bytes that running uploads and downloads have claimed on one disk and not
-/// written yet.
+/// The bytes that uploads and the copies of downloads have claimed on one disk
+/// and not written yet.
 #[derive(Debug, Default)]
 pub(super) struct DiskLedger(Mutex<u64>);
 
@@ -45,6 +43,13 @@ pub(super) struct DiskClaim {
 /// The disk has no room for a claim.
 #[derive(Debug, PartialEq, Eq)]
 pub(super) struct NoRoom;
+
+impl DiskLedger {
+    /// Whether `bytes` fit in `usable` with all claims.
+    pub(super) fn has_room(&self, bytes: u64, usable: u64) -> bool {
+        self.0.lock().saturating_add(bytes) <= usable
+    }
+}
 
 impl DiskClaim {
     pub(super) fn new(ledger: Arc<DiskLedger>) -> Self {

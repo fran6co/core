@@ -21,7 +21,7 @@ use tokio_util::sync::CancellationToken;
 use tunnet_common::upload::{MAX_UPLOAD_HEADER_BYTES, SendContent, SendFileRequest, UploadEntry};
 use uuid::Uuid;
 
-use super::disk::{DISK_CHECK_BYTES, DiskClaim, LookAtDisk, NoRoom, disk_space};
+use super::disk::{DiskClaim, LookAtDisk, NoRoom, disk_space};
 use super::inbox::{DaemonDir, InboxError, ProcessRights, Readers, prepare_private};
 use super::received_name::{NameRules, UnsafeName, check_received_name, shortened};
 use super::{SendManager, TransferRecord};
@@ -37,6 +37,7 @@ const PROGRESS_BYTES: usize = 16 * 1024;
 const NAMES_LIMIT_BYTES: usize = 32 * 1024 * 1024;
 /// What a file costs in memory besides the bytes of its name.
 const ENTRY_BYTES: usize = 96;
+const DISK_CHECK_BYTES: u64 = 64 * 1024 * 1024;
 
 /// Why an upload was refused. The message is for the client.
 #[derive(Debug, thiserror::Error)]
