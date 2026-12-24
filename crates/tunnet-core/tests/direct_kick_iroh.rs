@@ -2491,6 +2491,67 @@ async fn someone_removed_is_not_kept_while_a_record_is_on_its_way() {
     assert!(docs.revoked_snapshot().contains(&net.alice.endpoint_id));
 }
 
+/// A coordinator restored from a backup learns of a removal like this.
+#[tokio::test]
+async fn someone_whose_removal_the_coordinator_cannot_read_is_out() {
+    let net = SharedDocument::new().await;
+    let docs = &net.coord.docs;
+    let (alice, bob) = (&net.alice.endpoint_id, &net.bob.endpoint_id);
+    let carol = member_at(&net.genesis, "carol", 3);
+    docs.admit_peer(&carol).await.unwrap();
+    let coordinator_author = docs.docs_protocol().author_default().await.unwrap();
+    for (author, removed) in [(coordinator_author, bob), (net.member_author, alice)] {
+        announce_without_content(&net.doc, author, format!("revocations/{removed}")).await;
+    }
+
+    docs.rebuild_from_doc().await.unwrap();
+
+    let members = [&net.coord.self_id, alice, &carol.endpoint_id].map(Clone::clone);
+    assert_eq!(member_ids(&net.coord), sorted(members.into()));
+    let (auth, routes) = (AuthCache::new(), RoutingTable::new());
+    let myself = SelfIdentity {
+        endpoint_hex: net.coord.self_id.clone(),
+        ip: docs.self_record().ipv4,
+        tags: vec![],
+        network: net.genesis.network_name.clone(),
+    };
+    let acl = AclEngine::new(myself, routes.clone(), PolicyBundle::default());
+    // He authenticated before his removal was known.
+    auth.insert(bob.clone(), net.genesis.network_id);
+    docs.project_runtime(&auth, &routes, &acl, &PolicyBundle::default());
+    assert!(auth.contains(alice) && !auth.contains(bob));
+    assert!(routes.lookup_endpoint(alice).is_some());
+    assert!(routes.lookup_endpoint(bob).is_none());
+    let networks = [(net.genesis.network_id, docs.clone())].into();
+    let server = build_auth_server_context(&networks);
+    assert!((server.is_revoked)(net.genesis.network_id, bob));
+    assert!(!(server.is_revoked)(net.genesis.network_id, alice));
+
+    docs.kick_peer(&carol.endpoint_id).await.unwrap();
+    let epoch_of = async |id: &str| signed_record(&net.coord, id).await.grant.network_epoch;
+    assert_eq!(epoch_of(alice).await, 1);
+    assert_eq!(epoch_of(bob).await, 0, "bob was given a new grant");
+}
+
+/// Only on the coordinator does filing one prove a removal.
+#[tokio::test]
+async fn a_revocation_that_a_member_filed_itself_removes_nobody() {
+    let net = SharedDocument::new().await;
+    let dave = net.start_member(member_at(&net.genesis, "dave", 3)).await;
+    let alice = &net.alice.endpoint_id;
+    wait_until("every member at dave", || member_ids(&dave).len() == 4).await;
+    let docs = dave.docs.docs_protocol();
+    let doc = docs.open(dave.docs.namespace_id()).await.unwrap().unwrap();
+    let author = docs.author_default().await.unwrap();
+
+    announce_without_content(&doc, author, format!("revocations/{alice}")).await;
+    dave.docs.rebuild_from_doc().await.unwrap();
+
+    assert!(member_ids(&dave).contains(alice));
+    assert!(dave.docs.revoked_snapshot().is_empty());
+    dave.shutdown().await;
+}
+
 async fn admit_on_bobs_address(net: &SharedDocument) -> String {
     let second = net.member_on_bobs_address();
     file_record(&net.coord, &net.coord_sk, &second).await;

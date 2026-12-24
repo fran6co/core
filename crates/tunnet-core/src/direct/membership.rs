@@ -2576,6 +2576,23 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_removal_signs_nobody_whose_own_removal_has_just_arrived() {
+        let coordinator = OpenedCoordinator::new().await;
+        let docs = &coordinator.docs;
+        let alice = coordinator.admit("alice", 2).await;
+        let bob = coordinator.admit("bob", 3).await;
+        // No rebuild has seen it yet.
+        announce_revocation(docs, docs.inner.author, &bob).await;
+
+        docs.kick_peer(&alice).await.unwrap();
+
+        assert!(!coordinator.is_member(&bob));
+        assert_eq!(docs.newest_record(&bob).await.unwrap().epoch, 0);
+        docs.rebuild_from_doc().await.unwrap();
+        assert!(!coordinator.is_member(&bob));
+    }
+
+    #[tokio::test]
     async fn a_removal_by_part_of_an_id_that_cannot_be_read_calls_for_approval() {
         let coordinator = OpenedCoordinator::new().await;
         let docs = &coordinator.docs;
