@@ -4,7 +4,6 @@
 use std::collections::BTreeMap;
 use std::path::Path;
 
-#[cfg(not(windows))]
 use tunnet_core::StatePaths;
 
 macro_rules! archive {
@@ -78,7 +77,17 @@ pub(crate) fn seal_with_keychain(paths: &StatePaths) {
     );
 }
 
-#[cfg(not(windows))]
+/// The same secrets, sealed with a key that needs a `PlatformSealer`.
+pub(crate) fn seal_with_keystore(paths: &StatePaths) {
+    write_secrets(
+        paths.root(),
+        include_bytes!("../../tunnet-core/tests/fixtures/state-v0.10.5/sealed/keystore/state.enc"),
+        include_bytes!(
+            "../../tunnet-core/tests/fixtures/state-v0.10.5/sealed/keystore/state.enc.meta"
+        ),
+    );
+}
+
 fn write_secrets(dir: &Path, state_enc: &[u8], meta: &[u8]) {
     std::fs::write(dir.join("state.enc"), state_enc).unwrap();
     std::fs::write(dir.join("state.enc.meta"), meta).unwrap();

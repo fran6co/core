@@ -504,6 +504,77 @@ mod tests {
         assert_eq!(log, "before\nwhy it ended\n");
     }
 
+    /// The log is renamed, packed and deleted once it is large.
+    #[cfg(windows)]
+    #[test]
+    fn a_panic_is_in_the_log_that_is_written_now() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("service.log");
+        std::fs::write(&path, "").unwrap();
+        // What Rust does by itself, but the test runner cannot catch it.
+        std::panic::set_hook(Box::new(|info| {
+            let line = format!("{info}\n");
+            std::io::stderr().write_all(line.as_bytes()).unwrap();
+        }));
+        super::send_errors_to(&path).unwrap();
+        std::fs::rename(&path, dir.path().join("service.log.1")).unwrap();
+        std::fs::write(&path, "after the rotation\n").unwrap();
+
+        let panicked = std::thread::spawn(|| panic!("why it ended")).join();
+
+        let _ = std::panic::take_hook();
+        assert!(panicked.is_err());
+        let log = std::fs::read_to_string(&path).unwrap();
+        assert!(log.starts_with("after the rotation\n"), "{log}");
+        assert!(log.contains("why it ended"), "{log}");
+    }
+
+    /// The worker that goes back moves the directory of the log, and Windows moves
+    /// none in which something is open.
+    #[cfg(windows)]
+    #[test]
+    fn a_worker_does_not_keep_the_log_of_the_daemon_open() {
+        use windows_sys::Win32::Foundation::CloseHandle;
+        use windows_sys::Win32::System::Console::{GetStdHandle, STD_ERROR_HANDLE, SetStdHandle};
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let state = dir.path().join("state");
+        std::fs::create_dir(&state).unwrap();
+        std::fs::write(state.join("service.log"), "").unwrap();
+        let worker = dir.path().join("worker.cmd");
+        let script = "@echo off\r\n\
+            echo started> \"%~dp0started\"\r\n\
+            %SystemRoot%\\System32\\ping.exe -n 60 127.0.0.1 > nul\r\n\
+            echo ended> \"%~dp0ended\"\r\n";
+        std::fs::write(&worker, script).unwrap();
+        let paths = tunnet_core::StatePaths::from_dir(state.clone());
+
+        // SAFETY: it is put back as it was.
+        let before = unsafe { GetStdHandle(STD_ERROR_HANDLE) };
+        super::send_errors_to(&state.join("service.log")).unwrap();
+        crate::core_update::schedule_rollback(&worker, &paths).unwrap();
+        // As if the daemon had ended.
+        // SAFETY: nobody else has the handle of the log.
+        unsafe {
+            let log = GetStdHandle(STD_ERROR_HANDLE);
+            SetStdHandle(STD_ERROR_HANDLE, before);
+            CloseHandle(log);
+        }
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        while !dir.path().join("started").exists() {
+            assert!(std::time::Instant::now() < deadline, "it does not start");
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+
+        let moved = std::fs::rename(&state, dir.path().join("moved"));
+
+        assert!(
+            !dir.path().join("ended").exists(),
+            "it was too late to tell"
+        );
+        moved.unwrap();
+    }
+
     /// Below capacity nothing is dropped: guard shutdown flushes every line.
     #[test]
     fn pipeline_flushes_everything_on_shutdown() {
@@ -519,6 +590,75 @@ mod tests {
         assert_eq!(body.lines().count(), 100);
         assert!(body.contains("line-0000"));
         assert!(body.contains("line-0099"));
+    }
+}
+
+/// What the service managers see of a daemon that panics.
+#[cfg(all(test, feature = "updater"))]
+mod panic_tests {
+    use std::process::Command;
+    use std::sync::Arc;
+
+    use tunnet_core::{PlatformSealer, SealError};
+
+    use super::*;
+    use crate::runtime::DataPlaneMode;
+    use crate::state_of_v0_10_5;
+
+    struct Panics;
+
+    impl PlatformSealer for Panics {
+        fn wrap(&self, _: &[u8]) -> Result<Vec<u8>, SealError> {
+            panic!("while it seals")
+        }
+
+        fn unwrap(&self, _: &[u8]) -> Result<Vec<u8>, SealError> {
+            panic!("while it loads")
+        }
+    }
+
+    const STATE_DIR: &str = "TUNNET_TEST_DAEMON_THAT_PANICS";
+
+    /// A daemon that panics while it loads its network.
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "a program that another test starts"]
+    async fn a_daemon_that_panics() {
+        let Some(dir) = std::env::var_os(STATE_DIR) else {
+            return;
+        };
+        // Nobody needs an image of its memory.
+        #[cfg(target_os = "linux")]
+        // SAFETY: this only changes whether there is one.
+        unsafe {
+            libc::prctl(libc::PR_SET_DUMPABLE, 0, 0, 0, 0)
+        };
+        let paths = StatePaths::from_dir(dir.into());
+        state_of_v0_10_5::unpack("coordinator", paths.root());
+        state_of_v0_10_5::seal_with_keystore(&paths);
+        tunnet_core::set_platform_sealer(Arc::new(Panics));
+        let config = AgentConfig::new(paths.root()).with_data_plane(DataPlaneMode::Disabled);
+
+        let ended = run_daemon(config, UpdateHost::current(paths).unwrap(), None, None).await;
+
+        // A service of Windows then reports that it has stopped, and stays so. The
+        // others look at the exit code.
+        let is_started_again = ended.is_err() && cfg!(unix);
+        std::process::exit(i32::from(is_started_again));
+    }
+
+    #[test]
+    fn a_daemon_that_panics_is_started_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let output = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "daemon::panic_tests::a_daemon_that_panics"])
+            .args(["--ignored", "--nocapture"])
+            .env(STATE_DIR, dir.path().join("state"))
+            .output()
+            .unwrap();
+
+        let written = String::from_utf8_lossy(&output.stderr);
+        assert!(written.contains("while it loads"), "{written}");
+        assert!(!output.status.success(), "{written}");
     }
 }
 

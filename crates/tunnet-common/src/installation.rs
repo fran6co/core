@@ -1678,6 +1678,42 @@ mod tests {
         machine.assert_state("state.json");
     }
 
+    /// Such as by a virus scanner that blocks a new program.
+    #[test]
+    fn an_update_whose_program_cannot_be_read_can_be_taken_back() {
+        let Some(machine) = Machine::new() else {
+            return;
+        };
+        machine.update().unwrap();
+        let daemon = machine.installation.daemon();
+        // Of the same length, so that only their contents can tell them apart.
+        std::fs::write(&daemon, "N".repeat(OLD_PROGRAM.len())).unwrap();
+        #[cfg(windows)]
+        let _in_use = {
+            use std::os::windows::fs::OpenOptionsExt;
+            File::options()
+                .read(true)
+                .share_mode(0)
+                .open(&daemon)
+                .unwrap()
+        };
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&daemon, PermissionsExt::from_mode(0o000)).unwrap();
+        }
+        if File::open(&daemon).is_ok() {
+            // Permissions do not stop root.
+            return;
+        }
+
+        assert!(machine.installation.can_go_back());
+        machine.installation.go_back(&machine).unwrap();
+
+        let earlier = machine.installation.old_dir.join(OLD_PROGRAM);
+        assert_eq!(*machine.program.borrow(), Some(earlier));
+    }
+
     fn require_closed_already(dir: &Path) {
         assert!(dir.exists(), "every account can make it");
         require_closed(dir).unwrap();
