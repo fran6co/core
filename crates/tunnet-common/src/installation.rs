@@ -186,7 +186,8 @@ impl Installation {
             };
             std::fs::create_dir_all(self.programs())?;
             put_programs()?;
-            self.reserve_old_dir()?;
+            // `finish` tries this again, and says if it fails.
+            let _ = self.reserve_old_dir();
             service.use_program(&self.daemon())?;
             Ok(not_used)
         };
@@ -219,7 +220,9 @@ impl Installation {
         let Some(program) = program.filter(|program| runs_from(program, &self.old_dir)) else {
             return Ok(None);
         };
-        if is_same_file(&program, &self.daemon())? {
+        // The programs of an earlier version can be in both places. Only this one
+        // makes the state directory.
+        if self.state_dir().try_exists()? && is_same_file(&program, &self.daemon())? {
             return Ok(None);
         }
         // The earlier version may have gone on after a copy that was not used, and
@@ -234,7 +237,7 @@ impl Installation {
         let state_dir = self.state_dir();
         let program = service.program().ok()?;
         let is_earlier = program.is_some_and(|program| runs_from(&program, &self.old_dir));
-        let is_moving = self.can_go_back() || state_dir.join(LEFT_BEHIND).exists();
+        let is_moving = self.is_moving() || state_dir.join(LEFT_BEHIND).exists();
         if is_earlier || is_moving || has_state(&state_dir) || !self.has_trusted_old_state().ok()? {
             return None;
         }
@@ -297,7 +300,7 @@ impl Installation {
         let state_dir = self.state_dir();
         require_closed(&state_dir)?;
         let note = state_dir.join(LEFT_BEHIND);
-        if self.can_go_back() || note.try_exists()? {
+        if self.is_moving() || note.try_exists()? {
             return Ok(());
         }
         if !has_state(&state_dir) && self.has_trusted_old_state()? {
@@ -332,14 +335,27 @@ impl Installation {
         )
     }
 
-    /// Whether the earlier version can still run in place of this one.
+    /// Whether the earlier version can still run in place of this one. An old
+    /// desktop app may have copied this one over it.
     pub fn can_go_back(&self) -> bool {
+        let earlier = read(&self.moved_from_file()).map(|moved| moved.program);
+        earlier.is_ok_and(|program| {
+            program.is_file() && is_same_file(&program, &self.daemon()).is_ok_and(|same| !same)
+        })
+    }
+
+    /// Whether the state is a copy, and this version has not proved to work.
+    fn is_moving(&self) -> bool {
         self.moved_from_file().exists()
     }
 
     /// Makes the service run the earlier version again. State that this version
     /// wrote is deleted.
     pub fn go_back(&self, service: &dyn Service) -> Result<()> {
+        ensure!(
+            self.can_go_back(),
+            "the program of the earlier version is gone"
+        );
         let MovedFrom { program, .. } = read(&self.moved_from_file())?;
         service.stop()?;
         if let Err(error) = service.use_program(&program) {
@@ -369,22 +385,23 @@ impl Installation {
     /// while the service runs another version.
     pub fn finish(&self, service: &dyn Service) -> Result<Option<PathBuf>> {
         let program = service.program()?;
+        let mut reserved = Ok(());
         if let Some(program) = program {
             if !is_same_name(&program, &self.daemon()) {
                 return Ok(None);
             }
             platform::replace_in_machine_path(&self.old_dir.join("bin"), &self.programs())?;
-            self.reserve_old_dir()?;
+            reserved = self.reserve_old_dir();
         }
         let left_behind = self.state_dir().join(LEFT_BEHIND);
-        if self.can_go_back() {
+        if self.is_moving() {
             // Its old program is about to go.
             platform::flush_service_registration()?;
             step()?;
             platform::rename(&self.moved_from_file(), &left_behind)?;
         }
         if !left_behind.exists() {
-            return Ok(None);
+            return reserved.map(|()| None);
         }
         let MovedFrom { program, not_used } = read(&left_behind)?;
         step()?;
@@ -394,13 +411,15 @@ impl Installation {
         }
         step()?;
         std::fs::remove_file(left_behind)?;
-        Ok(self.earlier_inbox())
+        reserved.map(|()| self.earlier_inbox())
     }
 
     /// Makes the old directory if it is missing. Another account that makes it owns
     /// it, and could replace a program that an old desktop app copies there.
-    fn reserve_old_dir(&self) -> io::Result<()> {
-        platform::create_closed(&self.old_dir).map(drop)
+    fn reserve_old_dir(&self) -> Result<()> {
+        platform::create_closed(&self.old_dir)
+            .with_context(|| format!("make {}", self.old_dir.display()))?;
+        Ok(())
     }
 
     fn moved_from_file(&self) -> PathBuf {
@@ -452,7 +471,7 @@ impl Installation {
 
     /// Deletes unfinished copies, and one that is not used.
     fn discard_copies(&self) -> Result<()> {
-        if self.can_go_back() {
+        if self.is_moving() {
             // Without that file, half of it would count as complete.
             step()?;
             platform::rename(&self.state_dir(), &self.unfinished())

@@ -137,8 +137,10 @@ fn install_inner(state_dir: Option<&str>, announce: bool) -> anyhow::Result<()> 
         } else {
             let put_programs = paths::stage_programs;
             if !installation.daemon().is_file() {
-                // They show whether the registered program is only a copy of them.
+                // With these two, a registered program that is the same is known as
+                // a copy, and not taken for an earlier version.
                 std::fs::create_dir_all(installation.programs())?;
+                require_closed(&installation.state_dir())?;
                 put_programs()?;
             }
             warn_about(installation.change_over(&service, &state_dir, put_programs)?);
