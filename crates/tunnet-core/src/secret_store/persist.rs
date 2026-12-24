@@ -5,6 +5,7 @@ use std::collections::BTreeMap;
 use anyhow::Context;
 use uuid::Uuid;
 
+use crate::direct::addrplan::validate_peer_cidr;
 use crate::identity::AgentIdentity;
 use crate::secret_store::{self, AgentSecrets, NetworkSecrets, SealPolicy, SealTier};
 use crate::state::{DirectState, PersistedState, SAVED_STATE, SavedStateLock, StatePaths};
@@ -22,7 +23,8 @@ impl SavedAgent {
         networks.iter_mut().find(|n| n.network_id == network_id)
     }
 
-    /// Adds a network that knows this node by the identity it had when it asked.
+    /// Adds a network that knows this node by the identity it had when it asked,
+    /// unless it clashes with one that is saved by now.
     pub fn add_network(&mut self, network: DirectState) -> anyhow::Result<()> {
         anyhow::ensure!(
             self.identity.endpoint_id_hex() == network.self_record.endpoint_id,
@@ -36,11 +38,20 @@ impl SavedAgent {
             .get_or_insert(none)
             .direct_networks_mut()
             .context("this node was enrolled in a Managed network meanwhile")?;
-        anyhow::ensure!(
-            networks.iter().all(|n| n.network_id != network.network_id),
-            "already joined '{}'",
-            network.network_name
-        );
+        let mut plans = Vec::new();
+        for saved in networks.iter() {
+            anyhow::ensure!(
+                saved.network_id != network.network_id
+                    && !saved
+                        .network_name
+                        .eq_ignore_ascii_case(&network.network_name),
+                "already joined a network named '{}'",
+                saved.network_name
+            );
+            plans.push((saved.network_id, saved.genesis.address_plan.peer_cidr));
+        }
+        // The node would not start on two networks that overlap.
+        validate_peer_cidr(&network.genesis.address_plan.peer_cidr, &plans, &[])?;
         networks.push(network);
         Ok(())
     }
