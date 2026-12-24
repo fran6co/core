@@ -3258,12 +3258,14 @@ impl BackedUp {
         Self { net, dave, backup }
     }
 
-    /// Removes someone, and waits until dave knows it.
+    /// Removes someone, and waits until dave has all of it: he is the only one who
+    /// can tell the backup.
     async fn remove(&self, endpoint_id: &str) {
         self.net.coord.docs.kick_peer(endpoint_id).await.unwrap();
         let epoch = self.net.coord.docs.network_epoch();
         wait_until("a removal at dave", || {
             self.dave.docs.revoked_snapshot().contains(endpoint_id)
+                && self.dave.docs.network_epoch() == epoch
                 && self.dave.docs.current_grant().unwrap().network_epoch == epoch
         })
         .await;
