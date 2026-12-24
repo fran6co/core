@@ -7,6 +7,7 @@
 use std::collections::HashSet;
 use std::path::Path;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use anyhow::Context;
@@ -36,6 +37,12 @@ const MOST_DELETED_AT_ONCE: usize = 5000;
 /// How often to check that the store still works while it deletes.
 const CHECK_INTERVAL: Duration = Duration::from_secs(5);
 
+/// How many files the next run may delete, after one of `batch` that `took` so
+/// long.
+fn next_batch(_batch: usize, _took: Duration) -> usize {
+    MOST_DELETED_AT_ONCE
+}
+
 /// Deletes everything but `needed` and what has a tag.
 struct Run {
     needed: HashSet<Hash>,
@@ -54,6 +61,8 @@ pub(crate) struct CollectedStore {
     store: FsStore,
     runs: mpsc::Sender<Run>,
     ended: CancellationToken,
+    /// How many files the next run may delete.
+    batch: AtomicUsize,
 }
 
 impl CollectedStore {
@@ -70,7 +79,12 @@ impl CollectedStore {
         let store = FsStore::load_with_opts(dir.join("blobs.db"), options)
             .await
             .map_err(|e| anyhow::anyhow!("open the blob store {}: {e}", dir.display()))?;
-        Ok(Self { store, runs, ended })
+        Ok(Self {
+            store,
+            runs,
+            ended,
+            batch: AtomicUsize::new(MOST_DELETED_AT_ONCE),
+        })
     }
 
     pub(crate) fn store(&self) -> &FsStore {
@@ -97,7 +111,7 @@ impl CollectedStore {
         if unneeded.is_empty() {
             return Ok(None);
         }
-        let later = unneeded.split_off(unneeded.len().min(MOST_DELETED_AT_ONCE));
+        let later = unneeded.split_off(unneeded.len().min(self.batch.load(Ordering::Relaxed)));
         let is_all = later.is_empty();
         needed.extend(later);
         Ok(Some(Plan { needed, is_all }))
@@ -106,12 +120,16 @@ impl CollectedStore {
     /// Returns whether nothing is left for another run.
     async fn run(&self, plan: Plan) -> anyhow::Result<bool> {
         let Plan { needed, is_all } = plan;
+        let started = Instant::now();
         let (done, mut is_done) = oneshot::channel();
         self.runs.send(Run { needed, done }).await?;
         loop {
             tokio::select! {
                 done = &mut is_done => {
                     done.context("the blob store was closed")?;
+                    let batch = self.batch.load(Ordering::Relaxed);
+                    let batch = next_batch(batch, started.elapsed());
+                    self.batch.store(batch, Ordering::Relaxed);
                     return Ok(is_all);
                 }
                 // An error ends the loop without a word.
@@ -245,6 +263,20 @@ mod tests {
     use iroh_blobs::store::fs::options::InlineOptions;
 
     use super::*;
+
+    #[test]
+    fn a_run_deletes_as_many_files_as_the_disk_can_in_a_short_time() {
+        let quick = Duration::from_millis(1);
+        let slow = Duration::from_secs(10);
+
+        assert_eq!(next_batch(16, quick), 32);
+        assert_eq!(
+            next_batch(MOST_DELETED_AT_ONCE, quick),
+            MOST_DELETED_AT_ONCE
+        );
+        assert_eq!(next_batch(16, slow), 8);
+        assert_eq!(next_batch(1, slow), 1);
+    }
 
     async fn open(dir: &Path) -> CollectedStore {
         let opened = CollectedStore::open(dir, InlineOptions::default());

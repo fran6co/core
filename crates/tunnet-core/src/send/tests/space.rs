@@ -326,6 +326,25 @@ async fn deleting_waits_for_an_import_and_holds_up_no_other() {
     deleting.await.unwrap();
 }
 
+/// One account could otherwise keep the store from ever giving space back.
+#[tokio::test]
+async fn imports_that_overlap_cannot_put_off_deleting_for_good() {
+    let node = Node::spawn(&MemoryLookup::new()).await;
+    let content = &node.mgr.inner.content;
+    let first_import = content.taking.read().await;
+
+    tokio::time::pause();
+    let mut deleting = std::pin::pin!(content.delete_unused());
+    let long = Duration::from_secs(10 * 60);
+    assert!(tokio::time::timeout(long, &mut deleting).await.is_err());
+    tokio::time::resume();
+
+    let next_import = content.taking.try_read();
+    assert!(next_import.is_err(), "it goes before the deletion");
+    drop(first_import);
+    deleting.await.unwrap();
+}
+
 /// A user sends the same file again right after a transfer has failed.
 #[tokio::test(flavor = "multi_thread")]
 async fn content_that_comes_back_while_it_is_deleted_is_whole() {
