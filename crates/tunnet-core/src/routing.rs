@@ -580,9 +580,9 @@ impl RoutingTable {
 
             let removed_set: std::collections::HashSet<&str> =
                 removed.iter().map(String::as_str).collect();
-            slice.peers.retain(|p| {
-                p.endpoint_id != self_endpoint_id && !removed_set.contains(p.endpoint_id.as_str())
-            });
+            slice
+                .peers
+                .retain(|p| !removed_set.contains(p.endpoint_id.as_str()));
 
             for peer in added {
                 if peer.endpoint_id == self_endpoint_id {
@@ -1056,7 +1056,10 @@ mod tests {
         let peer_b = "c".repeat(64);
         let nid = Uuid::nil();
         table.replace(
-            &[peer(&peer_a, "10.7.0.5", "alice")],
+            &[
+                peer(&peer_a, "10.7.0.5", "alice"),
+                peer(&self_id, "10.7.0.1", "myself"),
+            ],
             &[],
             &[],
             &[],
@@ -1069,6 +1072,7 @@ mod tests {
         );
         assert!(table.lookup_endpoint(&peer_a).is_some());
         assert!(table.lookup_endpoint(&peer_b).is_none());
+        assert!(table.lookup_endpoint(&self_id).is_some());
 
         table.apply_peer_delta(
             nid,
@@ -1092,6 +1096,7 @@ mod tests {
         assert_eq!(table.version(), 3);
         assert!(table.lookup_endpoint(&peer_a).is_none());
         assert!(table.lookup_endpoint(&peer_b).is_some());
+        assert!(table.lookup_endpoint(&self_id).is_some());
     }
 
     #[tokio::test]

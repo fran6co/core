@@ -5,7 +5,8 @@ use anyhow::Context;
 use clap::Args;
 use tunnet_core::direct::MembershipEntry;
 use tunnet_core::{
-    AgentIdentity, ManagedState, PersistedState, SealPolicy, StatePaths, load_agent, persist_agent,
+    AgentIdentity, ManagedState, PersistedState, SealPolicy, SealTier, StatePaths, change_agent,
+    load_agent, persist_new_agent,
 };
 
 fn paths(cli_state_dir: Option<&str>) -> StatePaths {
@@ -48,6 +49,37 @@ pub struct EnrollArgs {
 pub struct UpgradeArgs {
     pub control_url: String,
     pub token: Option<String>,
+}
+
+/// Saves the first network of a node, whose control plane may have taken long
+/// to let it in.
+fn save_enrollment(
+    paths: &StatePaths,
+    identity: &AgentIdentity,
+    managed: PersistedState,
+    policy: SealPolicy,
+) -> anyhow::Result<SealTier> {
+    persist_new_agent(paths, identity, managed, policy)
+}
+
+/// Saves the managed network that takes the place of a Direct one. The control
+/// plane knows this node as `identity`.
+fn save_upgrade(
+    paths: &StatePaths,
+    identity: &AgentIdentity,
+    managed: PersistedState,
+    policy: SealPolicy,
+) -> anyhow::Result<()> {
+    change_agent(paths, policy, |saved| {
+        anyhow::ensure!(
+            saved.identity.endpoint_id_hex() == identity.endpoint_id_hex(),
+            "the identity of this node was changed meanwhile"
+        );
+        let state = saved.state.as_ref().context("no Direct networks joined")?;
+        state.require_direct_network(None)?;
+        saved.state = Some(managed);
+        Ok(())
+    })
 }
 
 pub async fn run_enroll(args: EnrollArgs, state_dir: Option<&str>) -> anyhow::Result<()> {
@@ -179,7 +211,7 @@ pub async fn run_enroll(args: EnrollArgs, state_dir: Option<&str>) -> anyhow::Re
         local_ui: tunnet_common::local_api::LocalUiPolicy::default(),
     });
     let policy = SealPolicy::from_env_and_flag(args.no_encrypt_state);
-    let tier = persist_agent(&paths, &identity, persisted, policy)?;
+    let tier = save_enrollment(&paths, &identity, persisted, policy)?;
     tunnet_core::state::save_snapshot_cache(&paths, &resp.snapshot)?;
 
     tracing::info!(
@@ -315,7 +347,7 @@ pub async fn run_upgrade(args: UpgradeArgs, state_dir: Option<&str>) -> anyhow::
         dashboard_url: None,
         local_ui: tunnet_common::local_api::LocalUiPolicy::default(),
     });
-    persist_agent(&paths, &identity, managed, policy)?;
+    save_upgrade(&paths, &identity, managed, policy)?;
     tunnet_core::state::save_snapshot_cache(&paths, &resp.snapshot)?;
 
     let notice = serde_json::json!({
@@ -336,4 +368,76 @@ pub async fn run_upgrade(args: UpgradeArgs, state_dir: Option<&str>) -> anyhow::
         resp.network_name
     );
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use tunnet_core::persist_agent;
+
+    use super::*;
+    use crate::cmds_direct::{CreateArgs, persist_direct_create};
+
+    const POLICY: SealPolicy = SealPolicy {
+        allow_encrypt: false,
+    };
+
+    fn managed() -> PersistedState {
+        PersistedState::Managed(ManagedState {
+            control_url: "https://control.example.com".into(),
+            network_name: "managed".into(),
+            network_id: uuid::Uuid::nil(),
+            organization_id: "org".into(),
+            enrolled_at: jiff::Timestamp::now(),
+            management_url: None,
+            dashboard_url: None,
+            local_ui: Default::default(),
+        })
+    }
+
+    async fn node_with_a_direct_network() -> (tempfile::TempDir, StatePaths) {
+        let dir = tempfile::tempdir().unwrap();
+        let args = CreateArgs {
+            hostname: Some("me".into()),
+            open: false,
+            network_name: Some("home".into()),
+            secret: None,
+            cidr: None,
+            no_encrypt_state: true,
+        };
+        let paths = paths(dir.path().to_str());
+        persist_direct_create(args, dir.path().to_str())
+            .await
+            .unwrap();
+        (dir, paths)
+    }
+
+    #[tokio::test]
+    async fn a_network_created_while_an_enrollment_waits_is_kept() {
+        let (_dir, paths) = node_with_a_direct_network().await;
+        let (before, _, _) = load_agent(&paths, POLICY).unwrap();
+
+        let saved = save_enrollment(&paths, &AgentIdentity::generate(), managed(), POLICY);
+
+        let error = saved.expect_err("the enrollment replaced the network");
+        assert!(error.to_string().contains("home"), "{error:#}");
+        let (identity, state, _) = load_agent(&paths, POLICY).unwrap();
+        assert_eq!(identity.endpoint_id_hex(), before.endpoint_id_hex());
+        assert!(state.direct_networks()[0].coordinator_signing_key.is_some());
+    }
+
+    #[tokio::test]
+    async fn an_upgrade_does_not_bring_an_earlier_identity_back() {
+        let (_dir, paths) = node_with_a_direct_network().await;
+        let (earlier, state, _) = load_agent(&paths, POLICY).unwrap();
+        let identity = AgentIdentity::generate();
+        persist_agent(&paths, &identity, state, POLICY).unwrap();
+
+        assert!(save_upgrade(&paths, &earlier, managed(), POLICY).is_err());
+
+        let (now, state, _) = load_agent(&paths, POLICY).unwrap();
+        assert_eq!(now.endpoint_id_hex(), identity.endpoint_id_hex());
+        assert!(state.is_direct());
+        save_upgrade(&paths, &identity, managed(), POLICY).unwrap();
+        assert!(load_agent(&paths, POLICY).unwrap().1.is_managed());
+    }
 }

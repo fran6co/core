@@ -233,7 +233,8 @@ impl Installation {
             "{} has state of an earlier version. It is not used, because no service runs from \
              there. To keep its networks, run as an administrator:\n\
              tunnet service install --take-over\n\
-             If you do not need them, delete that directory, which every account can read.",
+             If you do not need them, delete that directory, which every account can read. \
+             Files you received may be in its `inbox`: save those first.",
             shown(&self.old_dir)
         ))
     }

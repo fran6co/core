@@ -7,8 +7,13 @@ use uuid::Uuid;
 use zeroize::{Zeroize, ZeroizeOnDrop};
 
 /// Held from reading the saved state until it is written back with a change, so
-/// that no change made meanwhile is lost.
+/// that no change made meanwhile is lost. Whatever writes takes it as proof.
+///
+/// One for all state directories of this process. Another process, such as
+/// `tunnet leave` while the daemon does not answer, does not wait for it.
 pub(crate) static SAVED_STATE: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
+
+pub(crate) type SavedStateLock = parking_lot::MutexGuard<'static, ()>;
 
 /// Filesystem layout for all agent state. Single boundary between the agent
 /// and disk: every state path is derived here, never constructed ad hoc.
@@ -312,17 +317,17 @@ pub enum PersistedState {
 }
 
 impl PersistedState {
-    /// Write public (non-secret) fields to `state.json`.
-    pub fn save_public(&self, paths: &StatePaths) -> anyhow::Result<()> {
+    /// Write public (non-secret) fields to `state.json`. Secrets go through
+    /// [`crate::secret_store`].
+    pub(crate) fn save_public(
+        &self,
+        _lock: &SavedStateLock,
+        paths: &StatePaths,
+    ) -> anyhow::Result<()> {
         paths.ensure()?;
         let json = serde_json::to_vec_pretty(self)?;
         tunnet_common::persistence::atomic_write(paths.state_file(), json)?;
         Ok(())
-    }
-
-    /// Alias: public state only. Secrets go through [`crate::secret_store`].
-    pub fn save(&self, paths: &StatePaths) -> anyhow::Result<()> {
-        self.save_public(paths)
     }
 
     pub fn load(paths: &StatePaths) -> anyhow::Result<Self> {

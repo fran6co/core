@@ -97,6 +97,18 @@ impl AuthCache {
         }
     }
 
+    /// Takes a network away from everyone.
+    pub fn forget_network(&self, network_id: Uuid) {
+        let mut changed = false;
+        self.inner.lock().retain(|_, networks| {
+            changed |= networks.remove(&network_id);
+            !networks.is_empty()
+        });
+        if changed {
+            self.version.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
     pub fn version(&self) -> u64 {
         self.version.load(Ordering::Relaxed)
     }

@@ -11,6 +11,7 @@ use serde::{Deserialize, Serialize};
 
 #[cfg(feature = "local_api")]
 use crate::direct::CONNECT_ALPN;
+use crate::direct::contact::contact_id_from_hex;
 #[cfg(feature = "local_api")]
 use crate::direct::contact::{contact_id_from_endpoint, parse_contact_id};
 #[cfg(feature = "local_api")]
@@ -23,10 +24,8 @@ use tunnet_common::local_api::DirectConnectPendingInfo;
 #[cfg(feature = "local_api")]
 use crate::local_api::LocalApiState;
 #[cfg(feature = "local_api")]
-use crate::routing::PeerInfo;
+use crate::state::DirectState;
 use crate::state::StatePaths;
-#[cfg(feature = "local_api")]
-use crate::state::{DirectState, PersistedState};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ConnectPending {
@@ -35,6 +34,15 @@ pub struct ConnectPending {
     pub hostname: String,
     pub received_at: Timestamp,
 }
+
+/// More than anyone goes through by hand. Each member has one request, and
+/// beyond this new ones are refused, so nobody pushes out that of another.
+const MAX_PENDING: usize = 128;
+/// In bytes. A longer hostname is not valid.
+const MAX_HOSTNAME_LEN: usize = 63;
+
+/// Held from reading the list of waiting requests until it is written back.
+static PENDING: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
 
 #[cfg(feature = "local_api")]
 fn load_allowlist(state: &LocalApiState) -> anyhow::Result<HashSet<String>> {
@@ -48,7 +56,6 @@ fn save_allowlist(state: &LocalApiState, set: &HashSet<String>) -> anyhow::Resul
     crate::agent_config::save_connect_allowlist(&state.node.paths, set.iter().cloned())
 }
 
-#[cfg(feature = "local_api")]
 fn load_pending(paths: &StatePaths) -> anyhow::Result<Vec<ConnectPending>> {
     let p = paths.connect_pending_file();
     if !p.exists() {
@@ -57,16 +64,24 @@ fn load_pending(paths: &StatePaths) -> anyhow::Result<Vec<ConnectPending>> {
     Ok(serde_json::from_slice(&std::fs::read(&p)?)?)
 }
 
-#[cfg(feature = "local_api")]
-fn save_pending(paths: &StatePaths, list: &[ConnectPending]) -> anyhow::Result<()> {
+/// Changes the list of waiting requests, unless `change` fails. A list that
+/// cannot be read counts as empty.
+fn change_pending<T>(
+    paths: &StatePaths,
+    change: impl FnOnce(&mut Vec<ConnectPending>) -> anyhow::Result<T>,
+) -> anyhow::Result<T> {
+    let _pending = PENDING.lock();
+    let mut list = load_pending(paths).unwrap_or_default();
+    let changed = change(&mut list)?;
     paths.ensure()?;
     tunnet_common::persistence::atomic_write(
         paths.connect_pending_file(),
-        serde_json::to_vec_pretty(list)?,
+        serde_json::to_vec_pretty(&list)?,
     )?;
-    Ok(())
+    Ok(changed)
 }
 
+/// Gives a member a route and lets it pass the transport check.
 #[cfg(feature = "local_api")]
 fn install_peer_route(
     state: &LocalApiState,
@@ -74,52 +89,38 @@ fn install_peer_route(
     hostname: &str,
     ip: std::net::Ipv4Addr,
 ) -> anyhow::Result<()> {
-    let direct = state.node.persisted.require_direct_network(None)?;
-    let network_id = direct.network_id;
-    let network_name = direct.network_name.clone();
-
-    let hex = format!("{endpoint}");
-    let _info = std::sync::Arc::new(PeerInfo {
-        endpoint,
-        endpoint_hex: hex.clone(),
-        hostname: hostname.to_string(),
-        ip,
-        tags: vec!["connect".into()],
-        network_id,
-        network_name: network_name.clone(),
-        ssh_host_key: None,
-    });
-    // Merge into routing table via replace with existing peers + this one.
-    let mut peers: Vec<tunnet_common::PeerEntry> = state
-        .node
-        .routes
-        .peers()
-        .into_iter()
-        .filter(|p| p.endpoint_hex != hex && p.network_id == network_id)
-        .map(|p| tunnet_common::PeerEntry {
-            ip: p.ip,
-            endpoint_id: p.endpoint_hex.clone(),
-            hostname: p.hostname.clone(),
-            tags: p.tags.clone(),
-            ssh_host_key: p.ssh_host_key.clone(),
-        })
-        .collect();
-    peers.push(tunnet_common::PeerEntry {
+    let node = &state.node;
+    let network = node.persisted.require_direct_network(None)?;
+    let network_id = network.network_id;
+    let hex = endpoint.to_string();
+    let change_route = |added: &[tunnet_common::PeerEntry], removed: &[String]| {
+        node.routes.apply_peer_delta(
+            network_id,
+            added,
+            removed,
+            node.routes.version() + 1,
+            &node.endpoint_id_hex(),
+            &network.network_name,
+        );
+    };
+    let route = tunnet_common::PeerEntry {
         ip,
         endpoint_id: hex.clone(),
         hostname: hostname.to_string(),
         tags: vec!["connect".into()],
         ssh_host_key: None,
-    });
-    let version = state.node.routes.version() + 1;
-    let self_id = state.node.endpoint_id_hex();
-    let dns = crate::agent_config::load_dns(&state.node.paths);
-    state
-        .node
-        .routes
-        .replace_network(network_id, &peers, &dns, &network_name, &self_id, version);
-    if let Some(auth) = &state.node.direct_auth {
-        auth.insert(hex, network_id);
+    };
+    change_route(&[route], &[]);
+    if let Some(auth) = &node.direct_auth {
+        auth.insert(hex.clone(), network_id);
+    }
+    // In this order, so that a removal in the meantime wins.
+    if let Err(removed) = require_member(state, network, &endpoint) {
+        if let Some(auth) = &node.direct_auth {
+            auth.remove_network(&hex, network_id);
+        }
+        change_route(&[], &[hex]);
+        return Err(removed);
     }
     Ok(())
 }
@@ -262,12 +263,11 @@ pub fn list_pending(state: &LocalApiState) -> anyhow::Result<Vec<DirectConnectPe
 #[cfg(feature = "local_api")]
 pub async fn accept_pending(state: &LocalApiState, contact_id: &str) -> anyhow::Result<String> {
     let direct = state.node.persisted.require_direct_network(None)?.clone();
-    let mut list = load_pending(&state.node.paths)?;
-    let Some(idx) = list.iter().position(|p| p.contact_id == contact_id) else {
-        anyhow::bail!("no pending connect from {contact_id}");
-    };
-    let pending = list.remove(idx);
-    save_pending(&state.node.paths, &list)?;
+    let pending = change_pending(&state.node.paths, |list| {
+        let idx = list.iter().position(|p| p.contact_id == contact_id);
+        let idx = idx.with_context(|| format!("no pending connect from {contact_id}"))?;
+        Ok(list.remove(idx))
+    })?;
 
     let peer: EndpointId = pending
         .endpoint_id
@@ -300,30 +300,26 @@ pub async fn accept_pending(state: &LocalApiState, contact_id: &str) -> anyhow::
 #[cfg(feature = "local_api")]
 pub fn deny_pending(state: &LocalApiState, contact_id: &str) -> anyhow::Result<String> {
     let _ = state.node.persisted.require_direct_network(None)?;
-    let mut list = load_pending(&state.node.paths)?;
-    let before = list.len();
-    list.retain(|p| p.contact_id != contact_id);
-    if list.len() == before {
-        anyhow::bail!("no pending connect from {contact_id}");
-    }
-    save_pending(&state.node.paths, &list)?;
+    change_pending(&state.node.paths, |list| {
+        let before = list.len();
+        list.retain(|p| p.contact_id != contact_id);
+        anyhow::ensure!(list.len() < before, "no pending connect from {contact_id}");
+        Ok(())
+    })?;
     Ok(format!("Denied {contact_id}"))
 }
 
 #[cfg(feature = "local_api")]
 pub async fn rotate_identity(state: &LocalApiState) -> anyhow::Result<String> {
-    let networks = state.node.persisted.direct_networks().to_vec();
-    if networks.is_empty() {
+    if state.node.persisted.direct_networks().is_empty() {
         anyhow::bail!("no Direct networks joined");
     }
     let new_id = AgentIdentity::generate();
-    let persisted = PersistedState::Direct { networks };
-    crate::secret_store::persist_agent(
-        &state.node.paths,
-        &new_id,
-        persisted,
-        crate::secret_store::SealPolicy::from_env_and_flag(false),
-    )?;
+    let policy = crate::secret_store::SealPolicy::from_env_and_flag(false);
+    crate::secret_store::change_agent(&state.node.paths, policy, |saved| {
+        saved.identity = new_id.clone();
+        Ok(())
+    })?;
     let contact = contact_id_from_endpoint(
         &new_id
             .endpoint_id_hex()
@@ -334,6 +330,7 @@ pub async fn rotate_identity(state: &LocalApiState) -> anyhow::Result<String> {
 }
 
 /// Handle an inbound connect request (CONNECT_ALPN). Grant is verified by the caller.
+/// Whatever the request says, it is from `remote_hex`.
 pub async fn handle_inbound_connect(
     paths: &StatePaths,
     remote_hex: &str,
@@ -346,21 +343,13 @@ pub async fn handle_inbound_connect(
     if req.get("type").and_then(|v| v.as_str()) != Some("connect_request") {
         anyhow::bail!("not a connect request");
     }
-    let contact_id = req
-        .get("contact_id")
-        .and_then(|v| v.as_str())
-        .unwrap_or("")
-        .to_string();
-    let hostname = req
+    let contact_id = contact_id_from_hex(remote_hex)?;
+    let mut hostname = req
         .get("hostname")
         .and_then(|v| v.as_str())
         .unwrap_or("peer")
         .to_string();
-    let endpoint_id = req
-        .get("endpoint_id")
-        .and_then(|v| v.as_str())
-        .unwrap_or(remote_hex)
-        .to_string();
+    hostname.truncate(hostname.floor_char_boundary(MAX_HOSTNAME_LEN));
 
     if allowlist.contains(&contact_id) {
         let resp = serde_json::json!({
@@ -372,32 +361,38 @@ pub async fn handle_inbound_connect(
         return Ok((true, serde_json::to_vec(&resp)?));
     }
 
-    // Queue pending.
-    let pending_path = paths.connect_pending_file();
-    let mut list: Vec<ConnectPending> = if pending_path.exists() {
-        serde_json::from_slice(&std::fs::read(&pending_path)?).unwrap_or_default()
-    } else {
-        vec![]
-    };
-    list.retain(|p| p.contact_id != contact_id);
-    list.push(ConnectPending {
-        contact_id: contact_id.clone(),
-        endpoint_id,
-        hostname,
-        received_at: Timestamp::now(),
-    });
-    let _ =
-        tunnet_common::persistence::atomic_write(&pending_path, serde_json::to_vec_pretty(&list)?);
+    let waits = change_pending(paths, |list| {
+        let before = list.len();
+        list.retain(|p| p.endpoint_id != remote_hex);
+        let has_room = list.len() < before || before < MAX_PENDING;
+        if has_room {
+            list.push(ConnectPending {
+                contact_id,
+                endpoint_id: remote_hex.to_string(),
+                hostname,
+                received_at: Timestamp::now(),
+            });
+        }
+        Ok(has_room)
+    })?;
+    if !waits {
+        tracing::warn!(
+            peer = remote_hex,
+            "refused a connect request: too many are waiting"
+        );
+    }
 
     let resp = serde_json::json!({
         "type": "connect_response",
-        "status": "pending",
+        "status": if waits { "pending" } else { "denied" },
     });
     Ok((false, serde_json::to_vec(&resp)?))
 }
 
 #[cfg(all(test, feature = "local_api"))]
 mod tests {
+    use std::net::Ipv4Addr;
+
     use axum::http::{Method, StatusCode};
     use axum::response::Response;
     use iroh::Endpoint;
@@ -488,6 +483,14 @@ mod tests {
     }
 
     async fn receive(conn: &Connection, answer: &str) -> anyhow::Result<String> {
+        receive_and_answer_after(conn, answer, async {}).await
+    }
+
+    async fn receive_and_answer_after(
+        conn: &Connection,
+        answer: &str,
+        meanwhile: impl Future<Output = ()>,
+    ) -> anyhow::Result<String> {
         let (mut send, mut recv) = conn.accept_bi().await?;
         let mut len = [0; 4];
         recv.read_exact(&mut len).await?;
@@ -496,6 +499,7 @@ mod tests {
         let message: Value = serde_json::from_slice(&message)?;
         let key = &message["grant"]["content_key"];
         let key = key.as_str().context("no content key")?;
+        meanwhile.await;
 
         let answer = json!({ "status": answer }).to_string();
         let answer = [&(answer.len() as u32).to_be_bytes(), answer.as_bytes()].concat();
@@ -594,6 +598,86 @@ mod tests {
         expect_not_a_member(response).await;
     }
 
+    fn passes_the_transport_check(api: &ApiFixture, id: EndpointId) -> bool {
+        let auth = api.state.node.direct_auth.as_ref().unwrap();
+        auth.contains(&id.to_string())
+    }
+
+    fn has_a_route(api: &ApiFixture, id: EndpointId) -> bool {
+        let routes = &api.state.node.routes;
+        routes.lookup_endpoint(&id.to_string()).is_some()
+    }
+
+    #[tokio::test]
+    async fn a_contact_removed_before_it_accepts_is_not_put_back() {
+        let api = ApiFixture::new().await;
+        let contact = Contact::reachable_from(&api).await;
+        let id = contact.endpoint.id();
+        api.admit(id, api.address(1)).await;
+
+        let request = ask_to_connect(&api, PeerIdentity::OtherUser, &contact);
+        // The node is half-way through applying the removal: only the routes lag.
+        let remove = async {
+            api.docs().kick_peer(&id.to_string()).await.unwrap();
+            let auth = api.state.node.direct_auth.as_ref().unwrap();
+            api.docs().evict_revoked_from_auth(auth);
+        };
+        let accept = async {
+            let conn = contact.next_dial().await.await.unwrap();
+            receive_and_answer_after(&conn, "accepted", remove).await
+        };
+        let (response, received) = tokio::join!(request, accept);
+
+        received.unwrap();
+        assert!(!passes_the_transport_check(&api, id), "it is back");
+        assert!(!has_a_route(&api, id));
+        expect_not_a_member(response).await;
+    }
+
+    #[tokio::test]
+    async fn this_node_still_resolves_its_own_name_after_a_connect() {
+        let api = ApiFixture::new().await;
+        let contact = Contact::reachable_from(&api).await;
+        let address = api.address(1);
+        api.admit(contact.endpoint.id(), address).await;
+        let resolved = || {
+            let routes = &api.state.node.routes;
+            let own = api.state.node.self_ipv4;
+            let name = routes.resolve_dns_ptr(own).expect("this node has no name");
+            assert_eq!(routes.resolve_dns_a(&name), Some(own));
+        };
+        resolved();
+
+        let request = ask_to_connect(&api, PeerIdentity::OtherUser, &contact);
+        let (response, _) = contact.watch("accepted", request).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        resolved();
+
+        // Taking a route back must not cost it either.
+        api.docs()
+            .kick_peer(&contact.endpoint.id().to_string())
+            .await
+            .unwrap();
+        install_peer_route(&api.state, contact.endpoint.id(), "contact", address).unwrap_err();
+        resolved();
+    }
+
+    /// The removal comes after the check that every caller makes first.
+    #[tokio::test]
+    async fn a_contact_removed_before_its_route_is_written_is_not_put_back() {
+        let api = ApiFixture::new().await;
+        let id = iroh::SecretKey::generate().public();
+        let address = api.address(1);
+        api.admit(id, address).await;
+        api.remove(id).await;
+
+        let installed = install_peer_route(&api.state, id, "contact", address);
+
+        assert!(!passes_the_transport_check(&api, id), "it is back");
+        assert!(!has_a_route(&api, id));
+        assert!(installed.is_err());
+    }
+
     #[rstest]
     #[case::accepted("accepted", "Connected to ")]
     #[case::pending("pending", "Connection request sent to ")]
@@ -653,7 +737,11 @@ mod tests {
             hostname: "contact".into(),
             received_at: Timestamp::now(),
         };
-        save_pending(&api.state.node.paths, &[pending]).unwrap();
+        change_pending(&api.state.node.paths, |list| {
+            list.push(pending);
+            Ok(())
+        })
+        .unwrap();
         let path = format!("/v1/direct/connect/pending/{contact_id}/accept");
         let request = json_request(Method::POST, &path, json!({}));
         api.call(ApiRouter::Mesh, PeerIdentity::AdminUser, request)
@@ -696,5 +784,168 @@ mod tests {
         // The node hangs up without waiting for the notice to arrive.
         assert_eq!(received.len(), 1, "the member was not notified");
         assert_eq!(response.status(), StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn a_new_identity_does_not_undo_what_was_saved_since_the_start() {
+        let api = ApiFixture::new().await;
+        let member = iroh::SecretKey::generate().public();
+        api.admit(member, api.address(1)).await;
+        // This node's own record is signed again.
+        api.remove(member).await;
+        let paths = &api.state.node.paths;
+        let policy = crate::secret_store::SealPolicy::from_env_and_flag(false);
+        let load = || crate::secret_store::load_agent(paths, policy).unwrap();
+        let (before, saved, _) = load();
+        let record = saved.direct_networks()[0].self_record.clone();
+        assert_eq!(record.grant.network_epoch, 1);
+
+        rotate_identity(&api.state).await.unwrap();
+
+        let (after, saved, _) = load();
+        assert_ne!(after.endpoint_id_hex(), before.endpoint_id_hex());
+        let network = &saved.direct_networks()[0];
+        assert_eq!(network.self_record.sequence, record.sequence);
+        assert!(network.coordinator_signing_key.is_some());
+    }
+
+    struct Inbox {
+        _dir: tempfile::TempDir,
+        paths: StatePaths,
+    }
+
+    impl Inbox {
+        fn new() -> Self {
+            let dir = tempfile::tempdir().unwrap();
+            let paths = StatePaths::from_dir(dir.path().to_path_buf());
+            Self { _dir: dir, paths }
+        }
+
+        /// Asks as the member `id`, who claims to be `claimed`. Returns the answer.
+        async fn ask(&self, id: EndpointId, claimed: EndpointId, hostname: &str) -> String {
+            let request = json!({
+                "type": "connect_request",
+                "contact_id": contact_id_from_endpoint(&claimed),
+                "endpoint_id": claimed.to_string(),
+                "hostname": hostname,
+            });
+            let (_, answer) = handle_inbound_connect(
+                &self.paths,
+                &id.to_string(),
+                request.to_string().as_bytes(),
+                &HashSet::new(),
+                "me",
+                Ipv4Addr::LOCALHOST,
+            )
+            .await
+            .unwrap();
+            let answer: Value = serde_json::from_slice(&answer).unwrap();
+            answer["status"].as_str().unwrap().into()
+        }
+
+        /// The endpoints that wait, each under its own contact id.
+        fn waiting(&self) -> Vec<EndpointId> {
+            let list = load_pending(&self.paths).unwrap();
+            list.iter()
+                .map(|request| {
+                    let id = request.endpoint_id.parse().unwrap();
+                    assert_eq!(request.contact_id, contact_id_from_endpoint(&id));
+                    id
+                })
+                .collect()
+        }
+    }
+
+    fn someone() -> EndpointId {
+        iroh::SecretKey::generate().public()
+    }
+
+    #[tokio::test]
+    async fn a_member_has_one_request_whoever_it_claims_to_be() {
+        let inbox = Inbox::new();
+        let (alice, mallory) = (someone(), someone());
+        assert_eq!(inbox.ask(alice, alice, "alice").await, "pending");
+
+        for _ in 0..5 {
+            assert_eq!(inbox.ask(mallory, someone(), "m").await, "pending");
+        }
+        assert_eq!(inbox.ask(mallory, alice, "alice").await, "pending");
+
+        assert_eq!(inbox.waiting(), [alice, mallory]);
+    }
+
+    #[tokio::test]
+    async fn waiting_requests_are_limited_and_the_first_ones_stay() {
+        let inbox = Inbox::new();
+        let mut waiting = Vec::new();
+        for _ in 0..150 {
+            let id = someone();
+            if inbox.ask(id, id, "peer").await == "pending" {
+                waiting.push(id);
+            }
+        }
+
+        assert!((64..150).contains(&waiting.len()), "{}", waiting.len());
+        assert_eq!(inbox.waiting(), waiting);
+        // Someone who waits can ask again.
+        assert_eq!(inbox.ask(waiting[0], waiting[0], "a").await, "pending");
+        waiting.rotate_left(1);
+        assert_eq!(inbox.waiting(), waiting);
+    }
+
+    /// Before there was a limit, the list could grow above it.
+    #[tokio::test]
+    async fn someone_who_waits_can_ask_again_when_the_list_is_overfull() {
+        let inbox = Inbox::new();
+        let waiting: Vec<_> = std::iter::repeat_with(someone).take(200).collect();
+        let requests = waiting.iter().map(|id| ConnectPending {
+            contact_id: contact_id_from_endpoint(id),
+            endpoint_id: id.to_string(),
+            hostname: "peer".into(),
+            received_at: Timestamp::now(),
+        });
+        change_pending(&inbox.paths, |list| {
+            list.extend(requests);
+            Ok(())
+        })
+        .unwrap();
+        let newcomer = someone();
+
+        assert_eq!(inbox.ask(newcomer, newcomer, "new").await, "denied");
+        assert_eq!(inbox.waiting(), waiting);
+        assert_eq!(inbox.ask(waiting[0], waiting[0], "a").await, "pending");
+
+        let still: HashSet<_> = inbox.waiting().into_iter().collect();
+        assert_eq!(still, waiting.into_iter().collect());
+    }
+
+    #[tokio::test]
+    async fn a_waiting_request_takes_little_space() {
+        let inbox = Inbox::new();
+        let id = someone();
+
+        inbox.ask(id, id, &"é".repeat(20_000)).await;
+
+        let size = std::fs::metadata(inbox.paths.connect_pending_file()).unwrap();
+        assert!(size.len() < 1024, "{} bytes", size.len());
+        assert!(
+            load_pending(&inbox.paths).unwrap()[0]
+                .hostname
+                .starts_with("éé")
+        );
+    }
+
+    #[test]
+    fn requests_that_arrive_together_all_wait() {
+        let inbox = Inbox::new();
+        let members: HashSet<_> = std::iter::repeat_with(someone).take(16).collect();
+        std::thread::scope(|scope| {
+            for &id in &members {
+                let ask = inbox.ask(id, id, "peer");
+                scope.spawn(move || futures_util::FutureExt::now_or_never(ask).unwrap());
+            }
+        });
+
+        assert_eq!(inbox.waiting().into_iter().collect::<HashSet<_>>(), members);
     }
 }
