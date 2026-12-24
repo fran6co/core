@@ -426,9 +426,7 @@ fn seal_secrets(
     blob.extend_from_slice(&ciphertext);
 
     step()?;
-    if let Err(error) =
-        tunnet_common::persistence::atomic_write_private(paths.secrets_file(), &blob)
-    {
+    if let Err(error) = tunnet_common::persistence::atomic_write(paths.secrets_file(), &blob) {
         delete_unused_key(paths, &own_account, &header);
         return Err(error).with_context(|| format!("write {}", paths.secrets_file().display()));
     }

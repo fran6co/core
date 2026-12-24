@@ -261,7 +261,7 @@ fn read_pending(record: &Path) -> Result<PendingUpdate> {
 }
 
 pub(crate) fn write_pending(paths: &StatePaths, pending: &PendingUpdate) -> Result<()> {
-    std::fs::create_dir_all(paths.update_dir())?;
+    tunnet_common::persistence::create_private_dir_all(paths.update_dir())?;
     let json = serde_json::to_vec_pretty(pending)?;
     tunnet_common::persistence::atomic_write(paths.update_pending_file(), json)?;
     Ok(())

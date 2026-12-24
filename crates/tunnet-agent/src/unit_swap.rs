@@ -11,7 +11,7 @@ use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 
 use anyhow::Result;
-use tunnet_common::persistence::{atomic_copy, sync_directory};
+use tunnet_common::persistence::{atomic_copy, create_private_dir_all, sync_directory};
 use tunnet_core::StatePaths;
 use tunnet_core::secret_store::restore_state_of_v0_10_5;
 
@@ -54,7 +54,7 @@ impl Step {
                 if previous.exists() {
                     std::fs::remove_dir_all(&previous)?;
                 }
-                std::fs::create_dir_all(&previous)?;
+                create_private_dir_all(&previous)?;
                 sync_directory(host.paths.update_dir())?;
                 sync_directory(host.paths.root())?;
             }

@@ -122,9 +122,10 @@ pub type RelayConfigCell = std::sync::Arc<parking_lot::RwLock<KnownRelayConfig>>
 pub fn persist_relay_config(paths: &StatePaths, record: &SignedRelayConfig) -> anyhow::Result<()> {
     let path = paths.relay_config_file(record.network_id);
     if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent).with_context(|| format!("mkdir {}", parent.display()))?;
+        tunnet_common::persistence::create_private_dir_all(parent)
+            .with_context(|| format!("mkdir {}", parent.display()))?;
     }
-    tunnet_common::persistence::atomic_write_private(&path, serde_json::to_vec_pretty(record)?)
+    tunnet_common::persistence::atomic_write(&path, serde_json::to_vec_pretty(record)?)
         .with_context(|| format!("write {}", path.display()))
 }
 

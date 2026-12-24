@@ -79,14 +79,6 @@ pub fn run_service_install(
     let mut cfg = tunnet_core::TunnetConfig::ensure(&paths)?;
     cfg.add_local_api_admin_users(operators);
     cfg.save(&paths)?;
-    #[cfg(unix)]
-    {
-        // tunnetd ignores admin_users in a group- or world-writable tunnet.toml.
-        use std::os::unix::fs::PermissionsExt;
-        let file = paths.config_toml_file();
-        let mode = std::fs::metadata(&file)?.permissions().mode();
-        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(mode & !0o022))?;
-    }
     println!(
         "Local API admin users: {} ({})",
         cfg.local_api.admin_users.join(", "),

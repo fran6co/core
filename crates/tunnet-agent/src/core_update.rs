@@ -154,7 +154,7 @@ impl CoreUpdater {
         if stage.exists() {
             std::fs::remove_dir_all(&stage)?;
         }
-        std::fs::create_dir_all(&stage)?;
+        tunnet_common::persistence::create_private_dir_all(&stage)?;
         std::fs::write(stage.join("core-manifest.json"), raw)?;
         self.set(CoreUpdatePhase::Downloading, |s| {
             s.available_version = Some(manifest.version.clone())

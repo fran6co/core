@@ -9,7 +9,7 @@ use std::path::Path;
 
 use anyhow::{Context, bail};
 use serde::Deserialize;
-use tunnet_common::persistence::{atomic_copy, atomic_write_private, sync_directory};
+use tunnet_common::persistence::{atomic_copy, atomic_write, sync_directory};
 
 use super::{
     ENVELOPE_MAGIC, Envelope, KeyNotRead, NONCE_LEN, SealError, SealHeader, SealPolicy, SealTier,
@@ -140,7 +140,7 @@ pub fn is_key_withheld(paths: &StatePaths) -> bool {
 /// Copies the secrets, still sealed, and nothing else.
 pub fn copy_secrets_of_v0_10_5(paths: &StatePaths, to: &StatePaths) -> anyhow::Result<()> {
     for name in [SECRETS, META] {
-        atomic_write_private(
+        atomic_write(
             to.root().join(name),
             std::fs::read(paths.root().join(name))?,
         )?;
@@ -200,13 +200,13 @@ pub(crate) fn keep_for_going_back(paths: &StatePaths) -> anyhow::Result<()> {
     std::fs::create_dir_all(&kept)?;
     let root = paths.root();
     step()?;
-    atomic_write_private(kept.join(META), std::fs::read(root.join(META))?)?;
+    atomic_write(kept.join(META), std::fs::read(root.join(META))?)?;
     if paths.state_file().exists() {
         step()?;
         atomic_copy(paths.state_file(), kept.join(NETWORKS))?;
     }
     step()?;
-    atomic_write_private(kept.join(SECRETS), std::fs::read(paths.secrets_file())?)?;
+    atomic_write(kept.join(SECRETS), std::fs::read(paths.secrets_file())?)?;
     sync_directory(kept)?;
     Ok(())
 }
