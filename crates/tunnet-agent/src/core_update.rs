@@ -337,9 +337,15 @@ async fn run_worker(
     let done = match task {
         WorkerTask::Activate => replace_programs(host, staged, verify).await,
         WorkerTask::RollBack if host.can_go_back() => host.installation.go_back(&*host.service),
+        // Another worker has already gone back.
+        WorkerTask::RollBack if !unit_swap::has_saved_daemon(host) => Ok(()),
         WorkerTask::RollBack => {
             let stopped = host.service.stop();
-            stopped.and_then(|_| crate::auto_update::revert_to_previous(host))
+            let reverted = stopped.and_then(|_| crate::auto_update::revert_to_previous(host));
+            if reverted.is_err() {
+                let _ = host.service.start();
+            }
+            reverted
         }
     };
     if let Err(error) = &done {
