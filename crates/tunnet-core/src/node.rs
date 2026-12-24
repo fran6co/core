@@ -55,6 +55,7 @@ use crate::state::{PersistedState, StatePaths};
 use crate::stream::TUNNEL_STREAM_ALPN;
 #[cfg(feature = "managed")]
 use crate::sync::{apply_membership, membership_for_network};
+use crate::transport_auth::TransportAuth;
 #[cfg(feature = "tunnel")]
 use crate::tunnel::TunnelManager;
 #[cfg(feature = "direct")]
@@ -451,11 +452,12 @@ impl CoreNode {
             });
         }
 
+        let members = TransportAuth::managed(&routes);
         #[cfg(feature = "serve")]
-        let serves = ServeManager::new(membership.assigned_ipv4, routes.clone());
+        let serves = ServeManager::new(membership.assigned_ipv4, members.clone());
         let pool = ConnPool::new(endpoint.clone(), TUNNEL_STREAM_ALPN);
         let tunnel_pool = ConnPool::with_shared_policy(endpoint.clone(), TUNNEL_ALPN, &pool);
-        pool.set_transport_auth(crate::transport_auth::TransportAuth::managed(&routes));
+        pool.set_transport_auth(members);
         pool.set_cloud_relay_urls(
             snapshot
                 .connectivity_relays
@@ -690,11 +692,12 @@ impl CoreNode {
             });
         }
 
+        let members = TransportAuth::direct(&auth, &routes);
         #[cfg(feature = "serve")]
-        let serves = ServeManager::new(self_ipv4, routes.clone());
+        let serves = ServeManager::new(self_ipv4, members.clone());
         let pool = ConnPool::new(endpoint.clone(), TUNNEL_STREAM_ALPN);
         let tunnel_pool = ConnPool::with_shared_policy(endpoint.clone(), TUNNEL_ALPN, &pool);
-        pool.set_transport_auth(crate::transport_auth::TransportAuth::direct(&auth));
+        pool.set_transport_auth(members.clone());
         let effective_config = cfg.effective_config.clone().unwrap_or_default();
         pool.set_keep_alive(cfg.keep_alive);
         #[cfg(feature = "tunnel")]
@@ -737,7 +740,7 @@ impl CoreNode {
             if let Some(key) = primary.content_key.clone() {
                 mgr.set_content_key(Some(key));
             }
-            mgr.set_transport_auth(crate::transport_auth::TransportAuth::direct(&auth));
+            mgr.set_transport_auth(members);
             mgr
         };
 

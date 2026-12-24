@@ -88,7 +88,7 @@ async fn a_removal_of_the_sender_ends_the_download(#[case] direct: bool) {
         auth.insert(sender_id.clone(), Uuid::nil());
         receiver
             .mgr
-            .set_transport_auth(TransportAuth::direct(&auth));
+            .set_transport_auth(TransportAuth::direct(&auth, &receiver.routes));
     }
     let accept = async {
         let (mgr, id) = (receiver.mgr.clone(), transfer.id.clone());

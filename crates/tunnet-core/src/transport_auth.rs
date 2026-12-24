@@ -54,6 +54,7 @@ enum TransportAuthInner {
     #[cfg(feature = "direct")]
     Direct {
         auth: AuthCache,
+        routes: RoutingTable,
     },
 }
 
@@ -67,9 +68,20 @@ impl TransportAuth {
     }
 
     #[cfg(feature = "direct")]
-    pub fn direct(auth: &AuthCache) -> Self {
+    pub fn direct(auth: &AuthCache, routes: &RoutingTable) -> Self {
         Self {
-            inner: TransportAuthInner::Direct { auth: auth.clone() },
+            inner: TransportAuthInner::Direct {
+                auth: auth.clone(),
+                routes: routes.clone(),
+            },
+        }
+    }
+
+    pub fn routes(&self) -> &RoutingTable {
+        match &self.inner {
+            TransportAuthInner::Managed { routes } => routes,
+            #[cfg(feature = "direct")]
+            TransportAuthInner::Direct { routes, .. } => routes,
         }
     }
 
@@ -77,7 +89,7 @@ impl TransportAuth {
         match &self.inner {
             TransportAuthInner::Managed { routes } => routes.lookup_endpoint(peer_hex).is_some(),
             #[cfg(feature = "direct")]
-            TransportAuthInner::Direct { auth } => auth.contains(peer_hex),
+            TransportAuthInner::Direct { auth, .. } => auth.contains(peer_hex),
         }
     }
 
@@ -88,7 +100,7 @@ impl TransportAuth {
         match &self.inner {
             TransportAuthInner::Managed { routes } => routes.change_seq(),
             #[cfg(feature = "direct")]
-            TransportAuthInner::Direct { auth } => auth.version(),
+            TransportAuthInner::Direct { auth, .. } => auth.version(),
         }
     }
 }
@@ -302,7 +314,7 @@ mod tests {
     #[test]
     fn direct_admission_follows_auth_cache_generation() {
         let cache = AuthCache::new();
-        let auth = TransportAuth::direct(&cache);
+        let auth = TransportAuth::direct(&cache, &RoutingTable::new());
         let peer = "bb".repeat(32);
         assert!(!auth.allows(&peer));
         let first = auth.generation();
