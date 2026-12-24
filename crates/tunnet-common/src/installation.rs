@@ -424,6 +424,12 @@ impl Installation {
         Ok(())
     }
 
+    /// Wipes the state directories without networks that made way for one with them,
+    /// except for the files that they received.
+    pub fn wipe_earlier_states(&self) -> io::Result<()> {
+        Ok(())
+    }
+
     fn moved_from_file(&self) -> PathBuf {
         self.state_dir().join(MOVED_FROM)
     }
@@ -1202,6 +1208,34 @@ mod tests {
         assert_eq!(kept.len(), 1);
     }
 
+    /// It can hold a login. The files that it received are not wiped either.
+    #[test]
+    fn a_reset_wipes_the_state_that_was_put_aside() {
+        let Some(machine) = Machine::new() else {
+            return;
+        };
+        let installation = &machine.installation;
+        std::fs::create_dir_all(&installation.dir).unwrap();
+        for name in ["state.enc", RECEIVED] {
+            require_closed(&installation.state_dir()).unwrap();
+            put(&installation.state_dir(), name, name);
+            machine.update().unwrap();
+            installation.go_back(&machine).unwrap();
+        }
+        machine.update_and_finish().unwrap();
+        let in_use = files_in(&installation.state_dir());
+
+        installation.wipe_earlier_states().unwrap();
+
+        let mut left = files_in(&installation.dir);
+        left.retain(|path, _| !path.starts_with("state") && !path.starts_with("bin"));
+        let left: Vec<_> = left.into_values().collect();
+        assert_eq!(left, [RECEIVED]);
+        assert_eq!(files_in(&installation.state_dir()), in_use);
+        let dirs = names_in(&installation.dir).unwrap();
+        assert_eq!(dirs.len(), 3, "an empty one is left: {dirs:?}");
+    }
+
     /// Whoever moved the file in can also make it look trustworthy later.
     #[test]
     fn what_was_not_copied_stays_also_if_it_looks_trustworthy_later() {
@@ -1217,6 +1251,32 @@ mod tests {
         machine.installation.finish(&machine).unwrap();
 
         assert!(config.exists());
+    }
+
+    /// v0.10.5 never deleted a transfer, and keeps the documents in the same store.
+    #[cfg(not(windows))]
+    #[test]
+    fn a_full_disk_is_explained_by_the_old_transfers() {
+        let Some(machine) = Machine::new() else {
+            return;
+        };
+        let blobs = machine.installation.old_dir.join("blobs");
+        put(&blobs, "data/film.data", "");
+        let film = File::options()
+            .write(true)
+            .open(blobs.join("data/film.data"));
+        film.unwrap().set_len(3 << 30).unwrap();
+        platform::FREE_SPACE.set(1 << 30);
+
+        let error = machine.update().unwrap_err().to_string();
+
+        platform::FREE_SPACE.set(u64::MAX);
+        assert!(error.contains("3328 MiB are needed"), "{error}");
+        assert!(error.contains("1024 MiB are free"), "{error}");
+        let transfers = format!("3072 MiB of that are in {}", blobs.display());
+        assert!(error.contains(&transfers), "{error}");
+        assert!(error.contains("do not delete"), "{error}");
+        assert!(machine.runs.get() && !machine.has_new_version());
     }
 
     #[test]

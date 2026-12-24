@@ -1,7 +1,7 @@
 //! Stands in for Windows, so that the sequence is tested everywhere. All files
 //! belong to administrators, and only links and second names are not trusted.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::fs::File;
 use std::io;
 use std::os::unix::fs::MetadataExt;
@@ -89,10 +89,11 @@ pub(super) fn flush_service_registration() -> io::Result<()> {
 }
 
 pub(super) fn free_space(_dir: &Path) -> io::Result<u64> {
-    Ok(u64::MAX)
+    Ok(FREE_SPACE.get())
 }
 
 thread_local! {
+    pub(super) static FREE_SPACE: Cell<u64> = const { Cell::new(u64::MAX) };
     /// The search path of the machine.
     pub(super) static MACHINE_PATH: RefCell<String> = const { RefCell::new(String::new()) };
 }
