@@ -227,7 +227,7 @@ impl ReplacedNetwork {
         let relay_config = self.relay_config_file();
         match &self.previous_relay_config {
             Some(bytes) => {
-                tunnet_common::persistence::atomic_write_private(&relay_config, bytes)?;
+                tunnet_common::persistence::atomic_write(&relay_config, bytes)?;
             }
             None => match std::fs::remove_file(&relay_config) {
                 Err(error) if error.kind() != std::io::ErrorKind::NotFound => return Err(error)?,

@@ -1,6 +1,6 @@
 //! On-disk asciinema cast store + SQLite index.
 
-use std::fs::{self, File};
+use std::fs::File;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -33,7 +33,8 @@ pub struct FinalizedCast {
 
 impl RecordingStore {
     pub fn open(dir: PathBuf) -> anyhow::Result<Self> {
-        fs::create_dir_all(&dir).context("create recordings dir")?;
+        tunnet_common::persistence::create_private_dir_all(&dir)
+            .context("create recordings dir")?;
         let db_path = dir.join("index.sqlite");
         let db = Connection::open(&db_path).context("open recordings sqlite")?;
         db.execute_batch(

@@ -613,6 +613,7 @@ pub fn render_systemd_unit(exe: &str, state_dir: Option<&str>) -> String {
          TimeoutStartSec=30\n\
          TimeoutStopSec=30\n\
          StateDirectory=tunnet\n\
+         StateDirectoryMode=0711\n\
          RuntimeDirectory=tunnet\n\
          RuntimeDirectoryMode=0755\n\
          Environment=TUNNET_STATE_DIR={dir}\n\
@@ -629,7 +630,7 @@ fn install_systemd(exe: &str, state_dir: Option<&str>) -> anyhow::Result<()> {
     use anyhow::Context;
     let unit = render_systemd_unit(exe, state_dir);
     let path = std::path::Path::new("/etc/systemd/system/tunnet.service");
-    tunnet_common::persistence::atomic_write(path, unit)
+    tunnet_common::persistence::atomic_write_shared(path, unit)
         .with_context(|| format!("write {}", path.display()))?;
     run_cmd("systemctl", &["daemon-reload"])?;
     Ok(())
@@ -682,7 +683,7 @@ fn install_launchd(exe: &str, state_dir: Option<&str>) -> anyhow::Result<()> {
 "#
     );
     let path = launchd_plist_path();
-    tunnet_common::persistence::atomic_write(&path, plist)
+    tunnet_common::persistence::atomic_write_shared(&path, plist)
         .with_context(|| format!("write {}", path.display()))?;
     Ok(())
 }
@@ -713,6 +714,8 @@ mod tests {
         assert!(unit.contains("ExecReload=/bin/kill -HUP $MAINPID"));
         assert!(unit.contains("TUNNET_STATE_DIR=/var/lib/tunnet"));
         assert!(unit.contains("StateDirectory=tunnet"));
+        // Others can open what is for them by its name, and cannot list the rest.
+        assert!(unit.contains("StateDirectoryMode=0711"));
         assert!(unit.contains("RuntimeDirectory=tunnet"));
         assert!(unit.contains("RuntimeDirectoryMode=0755"));
         assert!(unit.contains("TUNNET_RUNTIME_DIR=/run/tunnet"));

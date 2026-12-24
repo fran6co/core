@@ -36,7 +36,7 @@ pub fn known_hosts_line(hosts: &[&str], openssh_pubkey: &str) -> Option<String> 
 /// Rewrite the Tunnet `known_hosts` file from peers that advertise an SSH host key.
 pub fn sync_known_hosts(path: &Path, peers: &[PeerEntry], dns_suffix: &str) -> anyhow::Result<()> {
     if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)
+        tunnet_common::persistence::create_state_dir(parent)
             .with_context(|| format!("create known_hosts dir {}", parent.display()))?;
     }
 
@@ -90,7 +90,7 @@ pub fn upsert_known_hosts_entry(
         return Ok(());
     };
     if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
+        tunnet_common::persistence::create_state_dir(parent)?;
     }
 
     let existing = std::fs::read_to_string(path).unwrap_or_default();
