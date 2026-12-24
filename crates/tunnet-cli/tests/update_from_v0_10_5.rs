@@ -354,9 +354,22 @@ fn an_installation_by_hand_keeps_a_chosen_state_directory_on_a_disposable_machin
     let earlier = EarlierRelease::install_in("/var/lib/tunnet-chosen");
     earlier.run_old(&["service", "start"]);
     run_install_script(&earlier);
+    tunnet(&["service", "install", "--operator", "root"]);
+    let config = std::fs::read_to_string(earlier.state("tunnet.toml")).unwrap();
+    assert!(config.contains("\"root\""), "{config}");
     tunnet(&["service", "restart"]);
 
     earlier.assert_replaced();
+
+    // Nobody names the directory here either.
+    let asked = client(&["reset"]).output().unwrap();
+    let asked = String::from_utf8_lossy(&asked.stderr).into_owned();
+    assert!(asked.contains("/var/lib/tunnet-chosen"), "{asked}");
+    assert!(asked.contains("Tunnet's own SSH"), "{asked}");
+    tunnet(&["reset", "--yes"]);
+    let network = &earlier.node[1];
+    let state = std::fs::read_to_string(earlier.state("state.json")).unwrap_or_default();
+    assert!(!state.contains(network), "{state}");
 }
 
 /// No daemon starts that could delete it.
