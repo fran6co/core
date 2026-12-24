@@ -593,17 +593,22 @@ mod tests {
             .start_local_inspect(port, Some(&any), mesh_ip)
             .await
             .unwrap();
-        let client = tokio::net::TcpSocket::new_v4().unwrap();
-        client.bind((mesh_ip, 0).into()).unwrap();
-        let mut client = client.connect((mesh_ip, port).into()).await.unwrap();
+        let connect = async || {
+            let client = tokio::net::TcpSocket::new_v4().unwrap();
+            client.bind((mesh_ip, 0).into()).unwrap();
+            client.connect((mesh_ip, port).into()).await.unwrap()
+        };
+        let client = connect().await;
         let _served = app.accept().await.unwrap();
 
         set_members(&[]);
 
-        let mut rest = Vec::new();
-        let ended = client.read_to_end(&mut rest);
-        let ended = tokio::time::timeout(Duration::from_secs(10), ended).await;
-        ended.expect("the connection is still served").ok();
+        for mut client in [client, connect().await] {
+            let mut rest = Vec::new();
+            let ended = client.read_to_end(&mut rest);
+            let ended = tokio::time::timeout(Duration::from_secs(10), ended).await;
+            ended.expect("the connection is still served").ok();
+        }
         tunnels.shutdown().await;
     }
 
