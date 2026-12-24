@@ -22,6 +22,7 @@ use tunnet_common::ws::ClientMsg;
 use crate::accept::next_connection;
 use crate::routing::RoutingTable;
 use crate::task_group::TaskGroup;
+use crate::transport_auth::TransportAuth;
 use tunnet_common::local_api::ServeInfo;
 
 #[derive(Debug, Clone)]
@@ -45,7 +46,7 @@ impl Default for ServeAcl {
 pub struct ServeManager {
     inner: Arc<Mutex<Inner>>,
     mesh_ip: Ipv4Addr,
-    routes: RoutingTable,
+    members: TransportAuth,
     /// Optional WS client channel for ServePeerJoined / ServePeerLeft.
     client_tx: Arc<Mutex<Option<mpsc::Sender<ClientMsg>>>>,
     next_generation: Arc<AtomicU64>,
@@ -74,13 +75,13 @@ struct ActiveServe {
 }
 
 impl ServeManager {
-    pub fn new(mesh_ip: Ipv4Addr, routes: RoutingTable) -> Self {
+    pub fn new(mesh_ip: Ipv4Addr, members: TransportAuth) -> Self {
         Self {
             inner: Arc::new(Mutex::new(Inner {
                 serves: HashMap::new(),
             })),
             mesh_ip,
-            routes,
+            members,
             client_tx: Arc::new(Mutex::new(None)),
             next_generation: Arc::new(AtomicU64::new(1)),
             tasks: TaskGroup::default(),
@@ -179,7 +180,7 @@ impl ServeManager {
         let (finished_tx, finished_rx) = oneshot::channel();
         let (ready_tx, ready_rx) = oneshot::channel::<anyhow::Result<()>>();
         let bind = SocketAddr::from((self.mesh_ip, port));
-        let routes = self.routes.clone();
+        let members = self.members.clone();
         let acl_slot = Arc::new(ArcSwap::from_pointee(acl));
         let acl_for_task = acl_slot.clone();
         let client_tx = self.client_tx.clone();
@@ -194,7 +195,7 @@ impl ServeManager {
                 let result = run_tcp_proxy(
                     bind,
                     local,
-                    routes,
+                    members,
                     acl_for_task,
                     serve_id,
                     client_tx,
@@ -218,7 +219,7 @@ impl ServeManager {
                     bind,
                     local,
                     acceptor,
-                    routes,
+                    members,
                     acl_for_task,
                     serve_id,
                     client_tx,
@@ -443,7 +444,7 @@ fn build_tls_acceptor(cert_pem: &str, key_pem: &str) -> anyhow::Result<TlsAccept
 async fn run_tcp_proxy(
     bind: SocketAddr,
     local: SocketAddr,
-    routes: RoutingTable,
+    members: TransportAuth,
     acl: Arc<ArcSwap<ServeAcl>>,
     serve_id: String,
     client_tx: Arc<Mutex<Option<mpsc::Sender<ClientMsg>>>>,
@@ -470,12 +471,17 @@ async fn run_tcp_proxy(
                 break;
             }
             (mut inbound, peer) = next_connection("serve TCP", || listener.accept()) => {
-                if !allow_peer(&routes, &acl.load(), peer) {
+                if !allow_peer(members.routes(), &acl.load(), peer) {
                     tracing::debug!(%peer, "serve ACL denied");
                     let _ = inbound.shutdown().await;
                     continue;
                 }
-                let (peer_endpoint_id, peer_hostname) = peer_identity(&routes, peer);
+                let Some(removal) = members.removal_at(peer) else {
+                    tracing::debug!(%peer, "no member has this address");
+                    let _ = inbound.shutdown().await;
+                    continue;
+                };
+                let (peer_endpoint_id, peer_hostname) = peer_identity(members.routes(), peer);
                 let serve_id = serve_id.clone();
                 let client_tx = client_tx.clone();
                 report(
@@ -487,7 +493,10 @@ async fn run_tcp_proxy(
                     },
                 );
                 connections.spawn(async move {
-                    let result = proxy_tcp(inbound, local).await;
+                    let result = tokio::select! {
+                        () = removal => Ok((0, 0)),
+                        result = proxy_tcp(inbound, local) => result,
+                    };
                     let (bytes_in, bytes_out) = result.unwrap_or((0, 0));
                     report(
                         &client_tx,
@@ -510,7 +519,7 @@ async fn run_tls_proxy(
     bind: SocketAddr,
     local: SocketAddr,
     acceptor: TlsAcceptor,
-    routes: RoutingTable,
+    members: TransportAuth,
     acl: Arc<ArcSwap<ServeAcl>>,
     serve_id: String,
     client_tx: Arc<Mutex<Option<mpsc::Sender<ClientMsg>>>>,
@@ -537,12 +546,17 @@ async fn run_tls_proxy(
                 break;
             }
             (mut inbound, peer) = next_connection("serve HTTPS", || listener.accept()) => {
-                if !allow_peer(&routes, &acl.load(), peer) {
+                if !allow_peer(members.routes(), &acl.load(), peer) {
                     tracing::debug!(%peer, "serve ACL denied");
                     let _ = inbound.shutdown().await;
                     continue;
                 }
-                let (peer_endpoint_id, peer_hostname) = peer_identity(&routes, peer);
+                let Some(removal) = members.removal_at(peer) else {
+                    tracing::debug!(%peer, "no member has this address");
+                    let _ = inbound.shutdown().await;
+                    continue;
+                };
+                let (peer_endpoint_id, peer_hostname) = peer_identity(members.routes(), peer);
                 let serve_id = serve_id.clone();
                 let client_tx = client_tx.clone();
                 let acceptor = acceptor.clone();
@@ -555,23 +569,16 @@ async fn run_tls_proxy(
                     },
                 );
                 connections.spawn(async move {
-                    let tls = match acceptor.accept(inbound).await {
-                        Ok(s) => s,
-                        Err(e) => {
+                    let serve = async {
+                        let tls = acceptor.accept(inbound).await.inspect_err(|e| {
                             tracing::debug!(?e, %peer, "TLS handshake failed");
-                            report(
-                                &client_tx,
-                                ClientMsg::ServePeerLeft {
-                                    serve_id,
-                                    peer_endpoint_id,
-                                    bytes_in: 0,
-                                    bytes_out: 0,
-                                },
-                            );
-                            return;
-                        }
+                        })?;
+                        proxy_tls(tls, local).await
                     };
-                    let result = proxy_tls(tls, local).await;
+                    let result = tokio::select! {
+                        () = removal => Ok((0, 0)),
+                        result = serve => result,
+                    };
                     let (bytes_in, bytes_out) = result.unwrap_or((0, 0));
                     report(
                         &client_tx,
@@ -684,7 +691,10 @@ mod tests {
         let port = listener.local_addr().unwrap().port();
         drop(listener);
 
-        let mgr = ServeManager::new(Ipv4Addr::LOCALHOST, RoutingTable::new());
+        let mgr = ServeManager::new(
+            Ipv4Addr::LOCALHOST,
+            TransportAuth::managed(&RoutingTable::new()),
+        );
         let info = mgr
             .start(
                 "serve-1".into(),
@@ -752,7 +762,10 @@ mod tests {
         let port = listener.local_addr().unwrap().port();
         drop(listener);
 
-        let mgr = ServeManager::new(Ipv4Addr::LOCALHOST, RoutingTable::new());
+        let mgr = ServeManager::new(
+            Ipv4Addr::LOCALHOST,
+            TransportAuth::managed(&RoutingTable::new()),
+        );
         mgr.start(
             "managed-1".into(),
             port,
@@ -782,7 +795,10 @@ mod tests {
         let port = listener.local_addr().unwrap().port();
         drop(listener);
 
-        let mgr = ServeManager::new(Ipv4Addr::LOCALHOST, RoutingTable::new());
+        let mgr = ServeManager::new(
+            Ipv4Addr::LOCALHOST,
+            TransportAuth::managed(&RoutingTable::new()),
+        );
         mgr.start(
             "serve-2".into(),
             port,
@@ -837,7 +853,7 @@ mod tests {
         let port = mesh.local_addr().unwrap().port();
         drop(mesh);
         let routes = routes_with(&[peer_entry(&"aa".repeat(32), "127.0.0.1")]);
-        let manager = ServeManager::new(Ipv4Addr::LOCALHOST, routes);
+        let manager = ServeManager::new(Ipv4Addr::LOCALHOST, TransportAuth::managed(&routes));
         let acl = ServeAcl {
             access_mode: "all_peers".into(),
             ..Default::default()
@@ -867,6 +883,92 @@ mod tests {
         assert!(is_ended(client).await, "the connection is still served");
     }
 
+    #[rstest]
+    #[case::tcp("tcp")]
+    #[case::before_a_tls_handshake("https")]
+    #[tokio::test]
+    async fn a_removal_ends_the_served_connections_of_that_member(#[case] protocol: &str) {
+        let app = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let mesh = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let port = mesh.local_addr().unwrap().port();
+        drop(mesh);
+        let member = peer_entry(&"aa".repeat(32), "127.0.0.1");
+        let routes = routes_with(std::slice::from_ref(&member));
+        let manager = ServeManager::new(Ipv4Addr::LOCALHOST, TransportAuth::managed(&routes));
+        let (reporter, mut reports) = mpsc::channel(8);
+        manager.set_client_tx(reporter);
+        let acl = ServeAcl {
+            access_mode: "all_peers".into(),
+            ..Default::default()
+        };
+        let target = Some(app.local_addr().unwrap());
+        // Fails if another test was faster.
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let tls = rcgen::generate_simple_self_signed(["host".to_string()]).unwrap();
+        manager
+            .start(
+                "app".into(),
+                port,
+                protocol,
+                "host",
+                Some(&tls.cert.pem()),
+                Some(&tls.signing_key.serialize_pem()),
+                acl,
+                target,
+                false,
+            )
+            .await
+            .unwrap();
+        let client = tokio::net::TcpStream::connect((Ipv4Addr::LOCALHOST, port))
+            .await
+            .unwrap();
+        let joined = reports.recv().await.unwrap();
+        assert!(matches!(joined, ClientMsg::ServePeerJoined { .. }));
+
+        let (id, added) = (Uuid::nil(), []);
+        routes.apply_peer_delta(id, &added, &[member.endpoint_id], 2, "self", "net");
+
+        assert!(is_ended(client).await, "the connection is still served");
+        let left = reports.recv().await.unwrap();
+        assert!(matches!(left, ClientMsg::ServePeerLeft { .. }));
+        manager.shutdown().await;
+    }
+
+    /// As right after a removal, which such a connection would not notice.
+    #[tokio::test]
+    async fn nobody_is_served_at_an_address_that_no_member_has() {
+        let app = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let mesh = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let port = mesh.local_addr().unwrap().port();
+        drop(mesh);
+        let routes = routes_with(&[peer_entry(&"aa".repeat(32), "10.7.0.2")]);
+        let manager = ServeManager::new(Ipv4Addr::LOCALHOST, TransportAuth::managed(&routes));
+        let acl = ServeAcl {
+            access_mode: "all_peers".into(),
+            ..Default::default()
+        };
+        let target = Some(app.local_addr().unwrap());
+        manager
+            .start(
+                "app".into(),
+                port,
+                "tcp",
+                "host",
+                None,
+                None,
+                acl,
+                target,
+                false,
+            )
+            .await
+            .unwrap();
+
+        let client = tokio::net::TcpStream::connect((Ipv4Addr::LOCALHOST, port)).await;
+
+        assert!(is_ended(client.unwrap()).await, "the connection is served");
+        manager.shutdown().await;
+    }
+
     /// The next node on this address could not have the port.
     #[rstest]
     #[case::asked_before_the_stop(true)]
@@ -876,7 +978,10 @@ mod tests {
         let mesh = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
         let address = mesh.local_addr().unwrap();
         drop(mesh);
-        let manager = ServeManager::new(Ipv4Addr::LOCALHOST, RoutingTable::new());
+        let manager = ServeManager::new(
+            Ipv4Addr::LOCALHOST,
+            TransportAuth::managed(&RoutingTable::new()),
+        );
         let mut start = std::pin::pin!(manager.start(
             "app".into(),
             address.port(),
@@ -913,7 +1018,7 @@ mod tests {
             let address = mesh.local_addr().unwrap();
             drop(mesh);
             let routes = routes_with(&[peer_entry(&"aa".repeat(32), "127.0.0.1")]);
-            let manager = ServeManager::new(Ipv4Addr::LOCALHOST, routes);
+            let manager = ServeManager::new(Ipv4Addr::LOCALHOST, TransportAuth::managed(&routes));
             let acl = ServeAcl {
                 access_mode: "all_peers".into(),
                 ..Default::default()

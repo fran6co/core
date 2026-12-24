@@ -159,20 +159,22 @@ pub fn apply_membership(
         OrgRevision(org_version),
         NetworkRevision(membership.version),
         || {
-            routes.replace(
-                &peers,
-                &membership.subnet_routes,
-                &membership.hostname_routes,
-                &membership.exit_nodes,
-                &membership.device_profile,
-                &membership.dns,
-                &membership.network_name,
-                membership.network_id,
-                self_endpoint_id,
-                membership.version,
-            );
-            acl.replace_bundle(merged);
-            acl.replace_self_tags(membership.self_tags.clone());
+            acl.change_together(|| {
+                routes.replace(
+                    &peers,
+                    &membership.subnet_routes,
+                    &membership.hostname_routes,
+                    &membership.exit_nodes,
+                    &membership.device_profile,
+                    &membership.dns,
+                    &membership.network_name,
+                    membership.network_id,
+                    self_endpoint_id,
+                    membership.version,
+                );
+                acl.replace_bundle(merged);
+                acl.replace_self_tags(membership.self_tags.clone());
+            })
         },
     );
     if !applied {

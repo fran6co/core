@@ -9,11 +9,17 @@ use kameo::actor::{ActorRef, Spawn};
 use rstest::rstest;
 use russh::client::{AuthResult, Handle, Msg};
 use russh::{Channel, ChannelMsg, ChannelWriteHalf};
-use tokio::io::AsyncReadExt;
-use tokio::sync::mpsc;
+use russh_sftp::client::SftpSession;
+#[cfg(target_os = "linux")]
+use russh_sftp::protocol::ReadLink;
+use russh_sftp::protocol::{FileAttributes, Init, Open, OpenFlags, Packet, Write};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::sync::{mpsc, watch};
 use tunnet_common::policy::PolicyBundle;
 use tunnet_common::ws::ClientMsg;
 use tunnet_common::{DnsConfig, PeerEntry};
+use tunnet_core::agent_config::DirectSshSection;
+use tunnet_core::direct::AuthCache;
 use tunnet_core::handle_shortage::{Shortage, run_alone};
 use tunnet_core::stream::TUNNEL_STREAM_ALPN;
 use tunnet_core::{AclEngine, ConnPool, RoutingTable, SelfIdentity, StatePaths};
@@ -24,16 +30,26 @@ use super::{SshBinding, SshIntercept, SshServeDeps, SshServer, start_ssh_server}
 use crate::actors::ssh_registry::{KillSession, SshRegistryActor};
 
 /// Longer than anything below should take, so that only a hang ends it.
-const PATIENCE: Duration = Duration::from_secs(30);
-const NETWORK: Uuid = Uuid::from_u128(1);
+pub(super) const PATIENCE: Duration = Duration::from_secs(30);
+pub(super) const NETWORK: Uuid = Uuid::from_u128(1);
 /// Every system has it. Nothing runs as this user in a test.
 pub(crate) const USER: &str = "root";
 
 pub(crate) struct Mesh {
-    dir: tempfile::TempDir,
+    pub(super) dir: tempfile::TempDir,
     paths: StatePaths,
     endpoint: iroh::Endpoint,
     address: SocketAddrV4,
+}
+
+pub(super) fn member(ip: Ipv4Addr, hostname: &str) -> PeerEntry {
+    PeerEntry {
+        ip,
+        endpoint_id: iroh::SecretKey::generate().public().to_string(),
+        hostname: hostname.into(),
+        tags: vec![],
+        ssh_host_key: None,
+    }
 }
 
 impl Mesh {
@@ -54,67 +70,82 @@ impl Mesh {
         is_member: bool,
         allowed_user: &str,
     ) -> anyhow::Result<Started> {
-        let routes = RoutingTable::new();
-        let peer = PeerEntry {
-            ip: Ipv4Addr::LOCALHOST,
-            endpoint_id: iroh::SecretKey::generate().public().to_string(),
-            hostname: "peer".into(),
-            tags: vec![],
-            ssh_host_key: None,
-        };
+        let peer = member(Ipv4Addr::LOCALHOST, "peer");
         let peers = if is_member { vec![peer] } else { vec![] };
+        self.start_with(&peers, &[allowed_user], |_, _| {}).await
+    }
+
+    /// The server is one of a Direct network, unless `change` makes it another.
+    pub(super) async fn start_with(
+        &self,
+        members: &[PeerEntry],
+        users: &[&str],
+        change: impl FnOnce(&mut SshServeDeps, &mut SshBinding),
+    ) -> anyhow::Result<Started> {
+        let routes = RoutingTable::new();
         let own_id = self.endpoint.id().to_string();
-        routes.replace_network(NETWORK, &peers, &DnsConfig::default(), "home", &own_id, 1);
         let own = SelfIdentity {
             endpoint_hex: own_id,
             ip: *self.address.ip(),
             tags: vec![],
             network: "home".into(),
         };
-        let binding = SshBinding {
+        let settings = watch::Sender::new(ssh_settings(users));
+        let mut binding = SshBinding {
             address: self.address,
             network_id: NETWORK,
             network_name: "home".into(),
             policy: BindingPolicy::Direct {
-                allowed_users: [allowed_user.to_string()].into(),
+                settings: settings.subscribe(),
             },
         };
+        let auth = AuthCache::new();
         let sessions = SshRegistryActor::spawn(());
         let (reporter, reports) = mpsc::channel(64);
-        let deps = SshServeDeps {
+        let mut deps = SshServeDeps {
             acl: AclEngine::new(own, routes.clone(), PolicyBundle::default()),
             routes,
+            direct_auth: Some(auth.clone()),
             sessions: sessions.clone(),
             cp_tx: Some(reporter),
             pool: ConnPool::new(self.endpoint.clone(), TUNNEL_STREAM_ALPN),
             store: None,
             signed: None,
             hostname: "node".into(),
+            idle_limit: super::IDLE_LIMIT,
             network_name: "home".into(),
         };
+        change(&mut deps, &mut binding);
+        let (routes, acl) = (deps.routes.clone(), deps.acl.clone());
         let intercept = SshIntercept::new();
         let server = start_ssh_server(vec![binding], intercept, &self.paths, deps).await?;
-        Ok(Started {
+        let started = Started {
             server,
             sessions,
             reports,
-        })
+            routes,
+            acl,
+            auth,
+            settings,
+        };
+        started.set_members(members);
+        Ok(started)
     }
 
     /// Does nothing for a while.
-    fn pause() -> String {
+    pub(super) fn pause() -> String {
         format!("{} 0.1", program("sleep"))
     }
 
     /// A command that ignores that its terminal is gone, and does `what` again
     /// and again until this test ends.
-    fn stubborn(&self, what: &str) -> String {
+    pub(super) fn stubborn(&self, what: &str) -> String {
         let dir = self.dir.path().display();
         format!("trap '' HUP; echo $$; while [ -d '{dir}' ]; do {what}; done")
     }
 
     /// A command that ends when its terminal is gone, or else with this test.
-    fn idle(&self) -> String {
+    pub(super) fn idle(&self) -> String {
         let dir = self.dir.path().display();
         let pause = Self::pause();
         format!("echo $$; while [ -t 0 ] && [ -d '{dir}' ]; do {pause}; done")
@@ -122,11 +153,25 @@ impl Mesh {
 
     /// Also whether the server let the client in.
     pub(crate) async fn log_in(&self) -> (Handle<Client>, bool) {
-        let mut client = russh::client::connect(Arc::default(), self.address, Client)
+        self.log_in_as(USER, Ipv4Addr::LOCALHOST).await
+    }
+
+    pub(super) async fn log_in_as(&self, user: &str, from: Ipv4Addr) -> (Handle<Client>, bool) {
+        let socket = tokio::net::TcpSocket::new_v4().unwrap();
+        socket.bind(SocketAddrV4::new(from, 0).into()).unwrap();
+        let socket = socket.connect(self.address.into()).await.unwrap();
+        let mut client = russh::client::connect_stream(Arc::default(), socket, Client)
             .await
             .unwrap();
-        let answer = client.authenticate_none(USER).await.unwrap();
-        (client, matches!(answer, AuthResult::Success))
+        let answer = client.authenticate_none(user).await;
+        (client, matches!(answer, Ok(AuthResult::Success)))
+    }
+}
+
+pub(super) fn ssh_settings(users: &[&str]) -> DirectSshSection {
+    DirectSshSection {
+        enabled: true,
+        users: users.iter().map(|user| user.to_string()).collect(),
     }
 }
 
@@ -144,7 +189,7 @@ fn address_of_its_own() -> SocketAddrV4 {
 }
 
 /// A shell of the server looks in fewer places than this test.
-fn program(name: &str) -> String {
+pub(super) fn program(name: &str) -> String {
     let path = std::env::var_os("PATH").unwrap();
     let mut places = std::env::split_paths(&path).map(|dir| dir.join(name));
     let program = places.find(|program| program.exists()).unwrap();
@@ -156,11 +201,31 @@ pub(crate) struct Started {
     sessions: ActorRef<SshRegistryActor>,
     /// What the control plane learns.
     reports: mpsc::Receiver<ClientMsg>,
+    pub(super) routes: RoutingTable,
+    pub(super) acl: AclEngine,
+    pub(super) auth: AuthCache,
+    pub(super) settings: watch::Sender<DirectSshSection>,
 }
 
 impl Started {
+    /// As a Direct node does with every change of its membership.
+    pub(super) fn set_members(&self, members: &[PeerEntry]) {
+        for member in members {
+            self.auth.insert(member.endpoint_id.clone(), NETWORK);
+        }
+        for peer in self.routes.peers() {
+            if members.iter().all(|m| m.endpoint_id != peer.endpoint_hex) {
+                self.auth.remove_network(&peer.endpoint_hex, NETWORK);
+            }
+        }
+        let (dns, own_id) = (DnsConfig::default(), &self.acl.self_id.load().endpoint_hex);
+        let version = self.routes.version() + 1;
+        self.routes
+            .replace_network(NETWORK, members, &dns, "home", own_id, version);
+    }
+
     /// The id of the next session that starts.
-    async fn next_session(&mut self) -> String {
+    pub(super) async fn next_session(&mut self) -> String {
         match self.next_report().await {
             ClientMsg::SshSessionStarted { session_id, .. } => session_id,
             other => panic!("no session started: {other:?}"),
@@ -168,7 +233,7 @@ impl Started {
     }
 
     /// How the session `id` ended, which has to be the next that does.
-    async fn next_end(&mut self, id: &str) -> String {
+    pub(super) async fn next_end(&mut self, id: &str) -> String {
         match self.next_report().await {
             ClientMsg::SshSessionEnded {
                 session_id, status, ..
@@ -177,7 +242,7 @@ impl Started {
         }
     }
 
-    async fn next_report(&mut self) -> ClientMsg {
+    pub(super) async fn next_report(&mut self) -> ClientMsg {
         let report = tokio::time::timeout(PATIENCE, self.reports.recv()).await;
         report.expect("nothing is reported").unwrap()
     }
@@ -215,15 +280,15 @@ async fn a_server_started_after_another_on_its_address_serves_by_its_own_rules()
 }
 
 /// A shell that this test runs through the server. It is killed with the test.
-struct Shell {
-    pid: libc::pid_t,
+pub(super) struct Shell {
+    pub(super) pid: libc::pid_t,
     /// What it printed right after its process id.
     output: String,
 }
 
 impl Shell {
     /// `command` prints its process id first.
-    async fn run(client: &Handle<Client>, command: &str) -> (Channel<Msg>, Self) {
+    pub(super) async fn run(client: &Handle<Client>, command: &str) -> (Channel<Msg>, Self) {
         let mut channel = client.channel_open_session().await.unwrap();
         channel.exec(true, command).await.unwrap();
         let mut output = Vec::new();
@@ -243,17 +308,28 @@ impl Shell {
         (channel, shell)
     }
 
-    /// Also if it has ended, but nobody waited for it.
-    fn is_there(&self) -> bool {
+    /// A process that the server has started.
+    #[cfg(target_os = "linux")]
+    pub(super) fn of(pid: libc::pid_t) -> Self {
+        let output = String::new();
+        Self { pid, output }
+    }
+
+    /// Whether it still runs. tokio sometimes only takes note of the end of a
+    /// killed process when the next one ends.
+    pub(super) fn is_there(&self) -> bool {
         let options = libc::WEXITED | libc::WNOHANG | libc::WNOWAIT;
         // SAFETY: `info` is valid for writes, and the shell keeps its state.
         unsafe {
             let mut info = std::mem::zeroed();
-            libc::waitid(libc::P_PID, self.pid as libc::id_t, &mut info, options) == 0
+            let is_child =
+                libc::waitid(libc::P_PID, self.pid as libc::id_t, &mut info, options) == 0;
+            // Only the end of the process sets it.
+            is_child && info.si_signo == 0
         }
     }
 
-    async fn ends(&self) {
+    pub(super) async fn ends(&self) {
         let ended = async {
             while self.is_there() {
                 tokio::time::sleep(Duration::from_millis(20)).await;
@@ -382,6 +458,135 @@ async fn a_shell_ends_when_its_client_closes_the_channel(
 
     shell.ends().await;
     assert_eq!(ssh.next_end(&session).await, "ended");
+    assert!(!client.is_closed());
+    ssh.server.stop().await;
+}
+
+/// A client that has asked for SFTP, as the only user who needs no privileges.
+pub(super) async fn open_sftp(
+    mesh: &Mesh,
+    idle_limit: Duration,
+) -> (Started, Handle<Client>, Channel<Msg>) {
+    let user = whoami::username().unwrap();
+    let members = [member(Ipv4Addr::LOCALHOST, "peer")];
+    let ssh = mesh
+        .start_with(&members, &[&user], |deps, _| deps.idle_limit = idle_limit)
+        .await
+        .unwrap();
+    let (client, is_in) = mesh.log_in_as(&user, Ipv4Addr::LOCALHOST).await;
+    assert!(is_in);
+    let channel = client.channel_open_session().await.unwrap();
+    channel.request_subsystem(true, "sftp").await.unwrap();
+    (ssh, client, channel)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_sftp_client_gets_back_what_it_wrote() {
+    let mesh = Mesh::new().await;
+    let (ssh, _client, channel) = open_sftp(&mesh, super::IDLE_LIMIT).await;
+    let content = vec![7; 3 * MIB];
+    let path = mesh.dir.path().join("file");
+    let path = path.to_str().unwrap();
+
+    let session = async {
+        let sftp = SftpSession::new(channel.into_stream()).await.unwrap();
+        let mut file = sftp.create(path).await.unwrap();
+        file.write_all(&content).await.unwrap();
+        file.shutdown().await.unwrap();
+        let mut read = Vec::new();
+        let mut file = sftp.open(path).await.unwrap();
+        file.read_to_end(&mut read).await.unwrap();
+        read
+    };
+    let read = tokio::time::timeout(PATIENCE, session).await;
+
+    assert!(read.expect("it answers") == content);
+    ssh.server.stop().await;
+}
+
+/// It ends its input at once, while most of what it asked for is still to do.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_sftp_client_that_ends_its_input_gets_everything_done() {
+    let mesh = Mesh::new().await;
+    let (ssh, _client, mut channel) = open_sftp(&mesh, super::IDLE_LIMIT).await;
+    let path = mesh.dir.path().join("file");
+    let open = Packet::Open(Open {
+        id: 0,
+        filename: path.to_str().unwrap().into(),
+        pflags: OpenFlags::WRITE | OpenFlags::CREATE,
+        attrs: FileAttributes::empty(),
+    });
+    let mut requests = vec![Packet::Init(Init::new()), open];
+    requests.extend((0..1000).map(|id| {
+        Packet::Write(Write {
+            id,
+            handle: "f1".into(),
+            offset: u64::from(id) * 1000,
+            data: vec![7; 1000],
+        })
+    }));
+    let requests = requests.into_iter().map(bytes::Bytes::try_from);
+    let requests: Vec<_> = requests.map(Result::unwrap).collect();
+
+    channel.data(&requests.concat()[..]).await.unwrap();
+    channel.eof().await.unwrap();
+
+    let closed = async { while channel.wait().await.is_some() {} };
+    let closed = tokio::time::timeout(PATIENCE, closed).await;
+    closed.expect("the session goes on");
+    assert_eq!(std::fs::metadata(path).unwrap().len(), 1_000_000);
+    ssh.server.stop().await;
+}
+
+/// Linux tells the client the id of the process.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread")]
+async fn an_sftp_session_ends_with_its_process() {
+    let mesh = Mesh::new().await;
+    let (ssh, client, channel) = open_sftp(&mesh, super::IDLE_LIMIT).await;
+    let (mut output, input) = channel.split();
+    let question = [
+        Packet::Init(Init::new()),
+        Packet::ReadLink(ReadLink {
+            id: 1,
+            path: "/proc/self".into(),
+        }),
+    ];
+    for packet in question {
+        let packet = bytes::Bytes::try_from(packet).unwrap();
+        input.data(&packet[..]).await.unwrap();
+    }
+    let mut answers = Vec::new();
+    let process = async {
+        loop {
+            match output.wait().await.expect("the channel stays open") {
+                ChannelMsg::Data { data } => answers.extend_from_slice(&data),
+                _ => continue,
+            }
+            // Each answer has its length in front.
+            let length = |at| Some(u32::from_be_bytes(*answers.get(at..)?.first_chunk()?) as usize);
+            let Some(second) = length(0).map(|first| 4 + first) else {
+                continue;
+            };
+            let end = length(second).map(|length| second + 4 + length);
+            let Some(mut answer) = end.and_then(|end| answers.get(second..end)) else {
+                continue;
+            };
+            answer = &answer[4..];
+            let answer = Packet::try_from(&mut bytes::Bytes::copy_from_slice(answer)).unwrap();
+            let Packet::Name(name) = answer else {
+                panic!("{answer:?}");
+            };
+            break name.files[0].filename.parse().unwrap();
+        }
+    };
+    let process = tokio::time::timeout(PATIENCE, process).await;
+
+    drop(Shell::of(process.expect("it answers")));
+
+    let closed = async { while output.wait().await.is_some() {} };
+    let closed = tokio::time::timeout(PATIENCE, closed).await;
+    closed.expect("the client still waits");
     assert!(!client.is_closed());
     ssh.server.stop().await;
 }
@@ -527,7 +732,7 @@ async fn the_control_plane_ends_a_session_that_waits_for_its_client() {
 /// As for a daemon that is not root, whose client made the shell another
 /// user's. From now on, no process that starts here can be signalled.
 #[cfg(target_os = "linux")]
-fn forbid_signals() {
+pub(super) fn forbid_signals() {
     const ALLOW: u32 = libc::SECCOMP_RET_ALLOW;
     const FORBID: u32 = libc::SECCOMP_RET_ERRNO | libc::EPERM as u32;
     let skip_unless = |call: libc::c_long| {

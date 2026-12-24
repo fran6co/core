@@ -2794,6 +2794,36 @@ mod tests {
         assert_eq!(coordinator.decide(&authority, &alice).await, alices);
     }
 
+    /// Whoever has something open for them must not take this for a removal.
+    #[tokio::test]
+    async fn those_left_behind_by_a_removal_have_no_route_but_stay_authenticated() {
+        let coordinator = OpenedCoordinator::new().await;
+        let docs = &coordinator.docs;
+        let network = coordinator.genesis.network_id;
+        let alice = coordinator.admit("alice", 2).await;
+        let (auth, routes) = (AuthCache::new(), RoutingTable::new());
+        let own = SelfIdentity {
+            endpoint_hex: docs.inner.self_endpoint_id.clone(),
+            ip: address(&coordinator.genesis, 1),
+            tags: vec![],
+            network: "home".into(),
+        };
+        let acl = AclEngine::new(own, routes.clone(), Default::default());
+        let state = || {
+            docs.project_runtime(&auth, &routes, &acl, &Default::default());
+            let route = routes.lookup_endpoint_in(network, &alice);
+            (auth.contains_network(&alice, network), route.is_some())
+        };
+        assert_eq!(state(), (true, true));
+
+        docs.publish_epoch(1).await.unwrap();
+        docs.rebuild_from_doc().await.unwrap();
+        assert_eq!(state(), (true, false));
+
+        docs.kick_peer(&alice).await.unwrap();
+        assert_eq!(state(), (false, false));
+    }
+
     #[tokio::test]
     async fn the_address_of_a_coordinator_that_is_no_member_is_not_given_out() {
         let coordinator = OpenedCoordinator::new().await;

@@ -5,7 +5,9 @@ use std::time::{Duration, Instant};
 use iroh::EndpointId;
 use tokio::sync::mpsc;
 use tunnet_common::policy::Selector;
-use tunnet_common::recording::{RecordingMeta, asciinema_header_line, asciinema_output_event};
+use tunnet_common::recording::{
+    RecordingMeta, asciinema_header_line, asciinema_marker_event, asciinema_output_event,
+};
 use tunnet_core::recording::dial_recording;
 use tunnet_core::{AclEngine, ConnPool, RoutingTable};
 
@@ -154,8 +156,17 @@ impl RecordingTee {
     }
 
     pub fn write_output(&mut self, data: &[u8]) -> anyhow::Result<()> {
+        self.write_event(asciinema_output_event, &String::from_utf8_lossy(data))
+    }
+
+    /// Notes something that a player shows beside the output.
+    pub fn write_marker(&mut self, label: &str) -> anyhow::Result<()> {
+        self.write_event(asciinema_marker_event, label)
+    }
+
+    fn write_event(&mut self, event: fn(f64, &str) -> String, text: &str) -> anyhow::Result<()> {
         match self {
-            Self::Local(w) => w.write_output(data),
+            Self::Local(w) => w.write_event(event, text),
             Self::Remote {
                 tx,
                 start,
@@ -169,9 +180,7 @@ impl RecordingTee {
                     batch.push('\n');
                     *header_sent = true;
                 }
-                let text = String::from_utf8_lossy(data);
-                let t = start.elapsed().as_secs_f64();
-                batch.push_str(&asciinema_output_event(t, &text));
+                batch.push_str(&event(start.elapsed().as_secs_f64(), text));
                 batch.push('\n');
                 if tx.try_send(batch.into_bytes()).is_err() {
                     anyhow::bail!("recording channel full or closed");

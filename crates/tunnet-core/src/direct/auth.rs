@@ -5,7 +5,6 @@
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
 
 use anyhow::Context;
 use ed25519_dalek::VerifyingKey;
@@ -16,6 +15,7 @@ use iroh::endpoint::{
 };
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
+use tokio::sync::watch;
 use uuid::Uuid;
 
 use super::{CONNECT_ALPN, JOIN_ALPN};
@@ -36,7 +36,7 @@ pub struct AuthCache {
     /// endpoint_hex → set of network_ids
     inner: Arc<Mutex<HashMap<String, HashSet<Uuid>>>>,
     /// Bumped on every insert/remove so connection state can retry on change, not on timers.
-    version: Arc<AtomicU64>,
+    version: watch::Sender<u64>,
 }
 
 impl AuthCache {
@@ -49,7 +49,7 @@ impl AuthCache {
         let changed = g.entry(endpoint_hex.into()).or_default().insert(network_id);
         drop(g);
         if changed {
-            self.version.fetch_add(1, Ordering::Relaxed);
+            self.version.send_modify(|version| *version += 1);
         }
     }
 
@@ -78,7 +78,7 @@ impl AuthCache {
 
     pub fn remove(&self, endpoint_hex: &str) {
         if self.inner.lock().remove(endpoint_hex).is_some() {
-            self.version.fetch_add(1, Ordering::Relaxed);
+            self.version.send_modify(|version| *version += 1);
         }
     }
 
@@ -93,7 +93,7 @@ impl AuthCache {
         }
         drop(g);
         if changed {
-            self.version.fetch_add(1, Ordering::Relaxed);
+            self.version.send_modify(|version| *version += 1);
         }
     }
 
@@ -105,12 +105,16 @@ impl AuthCache {
             !networks.is_empty()
         });
         if changed {
-            self.version.fetch_add(1, Ordering::Relaxed);
+            self.version.send_modify(|version| *version += 1);
         }
     }
 
     pub fn version(&self) -> u64 {
-        self.version.load(Ordering::Relaxed)
+        *self.version.borrow()
+    }
+
+    pub fn subscribe_changes(&self) -> watch::Receiver<u64> {
+        self.version.subscribe()
     }
 }
 
@@ -331,6 +335,8 @@ pub fn build_auth_server_context(
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::Ordering;
+
     use super::*;
     use crate::direct::grants::{
         MemberRole, generate_coordinator_keypair, grant_expiry, sign_grant,

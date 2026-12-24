@@ -11,6 +11,10 @@ path = "src/main.rs"
 required-features = ["daemon-base"]
 
 [[test]]
+name = "sftp_session"
+required-features = ["daemon-base"]
+
+[[test]]
 name = "update_worker"
 required-features = ["daemon-base"]
 

@@ -171,8 +171,43 @@ fn set_winsize(master: &impl AsRawFd, cols: u16, rows: u16) {
     }
 }
 
+#[cfg(not(test))]
+fn sftp_command() -> anyhow::Result<Command> {
+    session_child()
+}
+
+/// Where a test program that serves SFTP finds what is its standard output
+/// otherwise.
+#[cfg(test)]
+pub const SFTP_OUTPUT: std::os::fd::RawFd = 100;
+
+/// The test program does the same in one of its tests. What it prints about
+/// that test would disturb the client.
+#[cfg(test)]
+fn sftp_command() -> anyhow::Result<Command> {
+    let null = File::options().write(true).open("/dev/null")?;
+    let mut cmd = Command::new(this_program()?);
+    let test = "ssh::session_child::tests::serves_sftp_for_another_test";
+    cmd.args(["--exact", test, "--nocapture"]);
+    let redirect = move || {
+        // SAFETY: both only change descriptors of the new process.
+        let is_done = unsafe {
+            libc::dup2(libc::STDOUT_FILENO, SFTP_OUTPUT) >= 0
+                && libc::dup2(null.as_raw_fd(), libc::STDOUT_FILENO) >= 0
+        };
+        if is_done {
+            Ok(())
+        } else {
+            Err(std::io::Error::last_os_error())
+        }
+    };
+    // SAFETY: it only makes calls that are allowed between fork and exec.
+    unsafe { cmd.pre_exec(redirect) };
+    Ok(cmd)
+}
+
 pub fn spawn_sftp(account: &LocalAccount) -> anyhow::Result<tokio::process::Child> {
-    let mut cmd = tokio::process::Command::from(session_child()?);
+    let mut cmd = tokio::process::Command::from(sftp_command()?);
     cmd.env_clear();
     cmd.env("PATH", sanitized_path());
     cmd.env("HOME", &account.home_dir);

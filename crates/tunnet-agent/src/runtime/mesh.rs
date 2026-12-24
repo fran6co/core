@@ -660,6 +660,7 @@ async fn compose_mesh(
         let ssh_deps = crate::ssh::SshServeDeps {
             routes: node.routes.clone(),
             acl: node.acl.clone(),
+            direct_auth: node.direct_auth.clone(),
             sessions: ssh_registry.clone(),
             #[cfg(feature = "local-api")]
             cp_tx: node.serves.client_tx(),
@@ -669,10 +670,10 @@ async fn compose_mesh(
             store: recording_store.clone(),
             signed: crate::managed::control_client(&node),
             hostname: hostname.clone(),
+            idle_limit: crate::ssh::IDLE_LIMIT,
             network_name: network_name.clone(),
         };
-        let bindings =
-            bindings_from_runtime(&node, is_direct, network_id, &network_name, &agent_cfg);
+        let bindings = bindings_from_runtime(&node, is_direct, network_id, &network_name);
         let ssh = if bindings.is_empty() {
             tracing::info!("embedded SSH disabled (no enabled network bindings)");
             None
@@ -713,6 +714,7 @@ async fn compose_mesh(
         metrics: metrics.clone(),
         tun: published.clone(),
         stream_handler,
+        members: node.transport_auth(),
         #[cfg(feature = "ssh")]
         cp_tx: {
             #[cfg(feature = "local-api")]

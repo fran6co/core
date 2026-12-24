@@ -481,6 +481,10 @@ impl ConnPool {
         *self.gate.write() = Some(auth);
     }
 
+    pub fn transport_auth(&self) -> Option<TransportAuth> {
+        self.gate.read().clone()
+    }
+
     fn gate_allows(&self, peer_hex: &str) -> bool {
         self.gate.read().as_ref().is_none_or(|g| g.allows(peer_hex))
     }

@@ -1,14 +1,14 @@
 //! Authorize an SSH login after Tunnet has already authenticated the source.
 
-use std::collections::BTreeSet;
 use std::net::SocketAddr;
 
-use tunnet_common::policy::{SshAction, SshEvalCtx, evaluate_ssh};
-use tunnet_core::RoutingTable;
+use tokio::sync::watch;
+use tunnet_common::policy::{SshAction, SshEvalCtx, SshPolicyRule, evaluate_ssh};
 use tunnet_core::agent_config::DirectSshSection;
+use tunnet_core::{RoutingTable, SelfIdentity};
 use uuid::Uuid;
 
-use super::account::{self, LocalAccount};
+use super::account::LocalAccount;
 use super::capabilities::SshCapabilities;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -40,18 +40,30 @@ pub enum CheckState {
     Required { period_secs: u64 },
 }
 
+/// The OS account someone asks for.
 #[derive(Debug, Clone)]
-pub struct AuthorizedSession {
-    pub source_endpoint: String,
-    pub source_hostname: Option<String>,
-    pub source_network: Uuid,
-    pub dest_network: Uuid,
-    pub dest_user: String,
-    pub account: LocalAccount,
+pub struct RequestedAccount {
+    pub name: String,
+    /// Whether it is among [`super::account::interactive_usernames`]. Looked up only
+    /// once, because a lookup that fails later must not end a session.
+    pub is_interactive: bool,
+}
+
+/// What the rules allow someone.
+#[derive(Debug, Clone)]
+pub struct Permission {
     pub mode: AuthorizationMode,
     pub capabilities: SshCapabilities,
     pub recording: RecordingPolicy,
     pub check: CheckState,
+}
+
+#[derive(Debug, Clone)]
+pub struct AuthorizedSession {
+    pub source: MeshSource,
+    pub requested: RequestedAccount,
+    pub account: LocalAccount,
+    pub permission: Permission,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -59,9 +71,17 @@ pub enum AuthzFailure {
     UnknownMeshSource,
     NotCurrentMember,
     ServiceDisabled,
-    UserNotAllowed { requested: String },
-    AccountMissing { requested: String },
+    UserNotAllowed {
+        requested: String,
+    },
+    AccountMissing {
+        requested: String,
+    },
     ManagedDeny,
+    /// Only of someone who was logged in, like the others below.
+    NoLongerMember,
+    AddressLost,
+    CheckRequired,
 }
 
 impl AuthzFailure {
@@ -79,32 +99,25 @@ impl AuthzFailure {
                 format!("destination OS account `{requested}` does not exist")
             }
             Self::ManagedDeny => "managed SSH policy denied the session".into(),
+            Self::NoLongerMember => "ssh source is no longer a member of the network".into(),
+            Self::AddressLost => "ssh source no longer has the address it came from".into(),
+            Self::CheckRequired => "managed SSH policy now requires a re-authentication".into(),
         }
     }
 }
 
 #[derive(Debug, Clone)]
 pub enum BindingPolicy {
-    Direct { allowed_users: BTreeSet<String> },
+    Direct {
+        settings: watch::Receiver<DirectSshSection>,
+    },
     Managed,
-}
-
-impl BindingPolicy {
-    pub fn from_direct(ssh: &DirectSshSection) -> Option<Self> {
-        if !ssh.enabled {
-            return None;
-        }
-        Some(Self::Direct {
-            allowed_users: ssh.users.iter().map(|u| u.trim().to_string()).collect(),
-        })
-    }
 }
 
 #[derive(Debug, Clone)]
 pub struct MeshSource {
     pub endpoint: String,
     pub hostname: Option<String>,
-    pub network_id: Uuid,
     pub network_name: String,
     pub tags: Vec<String>,
 }
@@ -132,130 +145,75 @@ pub fn identify_source(
     Ok(MeshSource {
         endpoint: member.endpoint_hex.clone(),
         hostname,
-        network_id: member.network_id,
         network_name: member.network_name.clone(),
         tags: member.tags.clone(),
     })
 }
 
-pub fn authorize_direct(
-    source: &MeshSource,
-    dest_network: Uuid,
+pub fn permit_direct(
+    settings: &DirectSshSection,
     requested_user: &str,
-    allowed_users: &BTreeSet<String>,
-) -> Result<AuthorizedSession, AuthzFailure> {
-    if allowed_users.is_empty() {
+) -> Result<Permission, AuthzFailure> {
+    if !settings.enabled || settings.users.is_empty() {
         return Err(AuthzFailure::ServiceDisabled);
     }
-    if !allowed_users
-        .iter()
-        .any(|u| user_matches(u, requested_user))
-    {
+    if !settings.allows(requested_user) {
         return Err(AuthzFailure::UserNotAllowed {
             requested: requested_user.to_string(),
         });
     }
-    finish(
-        source,
-        dest_network,
-        requested_user,
-        AuthorizationMode::Direct,
-        SshCapabilities::direct(),
-        RecordingPolicy::none(),
-        CheckState::None,
-    )
+    Ok(Permission {
+        mode: AuthorizationMode::Direct,
+        capabilities: SshCapabilities::direct(),
+        recording: RecordingPolicy::none(),
+        check: CheckState::None,
+    })
 }
 
-pub fn authorize_managed(
+pub fn permit_managed(
     source: &MeshSource,
-    dest_network: Uuid,
+    dest: &SelfIdentity,
     dest_network_name: &str,
-    dest_endpoint_hex: &str,
-    dest_tags: &[String],
-    requested_user: &str,
-    ssh_rules: &[tunnet_common::policy::SshPolicyRule],
-) -> Result<AuthorizedSession, AuthzFailure> {
-    let local_accounts = account::interactive_usernames();
+    requested: &RequestedAccount,
+    ssh_rules: &[SshPolicyRule],
+) -> Result<Permission, AuthzFailure> {
+    let local_accounts = requested.is_interactive.then(|| requested.name.clone());
     let ctx = SshEvalCtx {
         src_endpoint_hex: &source.endpoint,
         src_tags: &source.tags,
         src_network: &source.network_name,
-        dst_endpoint_hex: dest_endpoint_hex,
-        dst_tags: dest_tags,
+        dst_endpoint_hex: &dest.endpoint_hex,
+        dst_tags: &dest.tags,
         dst_network: dest_network_name,
-        requested_user,
-        local_accounts: &local_accounts,
+        requested_user: &requested.name,
+        local_accounts: local_accounts.as_slice(),
     };
     let Some(rule) = evaluate_ssh(ssh_rules, &ctx) else {
         return Err(AuthzFailure::ManagedDeny);
     };
-    if rule.action == SshAction::Deny {
-        return Err(AuthzFailure::ManagedDeny);
-    }
-    let check = if rule.action == SshAction::Check {
-        CheckState::Required {
+    let check = match rule.action {
+        SshAction::Deny => return Err(AuthzFailure::ManagedDeny),
+        SshAction::Check => CheckState::Required {
             period_secs: rule.check_period_secs.unwrap_or(3600),
-        }
-    } else {
-        CheckState::None
+        },
+        SshAction::Accept => CheckState::None,
     };
-    finish(
-        source,
-        dest_network,
-        requested_user,
-        AuthorizationMode::Managed,
-        SshCapabilities::managed(),
-        RecordingPolicy {
+    Ok(Permission {
+        mode: AuthorizationMode::Managed,
+        capabilities: SshCapabilities::managed(),
+        recording: RecordingPolicy {
             record: rule.record,
             enforce_recorder: rule.enforce_recorder,
             recorder: rule.recorder.clone(),
         },
         check,
-    )
-}
-
-fn finish(
-    source: &MeshSource,
-    dest_network: Uuid,
-    requested_user: &str,
-    mode: AuthorizationMode,
-    capabilities: SshCapabilities,
-    recording: RecordingPolicy,
-    check: CheckState,
-) -> Result<AuthorizedSession, AuthzFailure> {
-    let account = account::resolve(requested_user).map_err(|_| AuthzFailure::AccountMissing {
-        requested: requested_user.to_string(),
-    })?;
-    Ok(AuthorizedSession {
-        source_endpoint: source.endpoint.clone(),
-        source_hostname: source.hostname.clone(),
-        source_network: source.network_id,
-        dest_network,
-        dest_user: account.username.clone(),
-        account,
-        mode,
-        capabilities,
-        recording,
-        check,
     })
-}
-
-fn user_matches(allowed: &str, requested: &str) -> bool {
-    #[cfg(windows)]
-    {
-        allowed.eq_ignore_ascii_case(requested)
-    }
-    #[cfg(not(windows))]
-    {
-        allowed == requested
-    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::net::{IpAddr, Ipv4Addr, SocketAddr};
-    use tunnet_common::policy::{Selector, SshPolicyRule};
     use tunnet_common::{DeviceProfile, DnsConfig, PeerEntry};
 
     fn net(octet: u8) -> (Uuid, Ipv4Addr) {
@@ -296,34 +254,13 @@ mod tests {
         "a".repeat(64)
     }
 
-    fn source(routes: &RoutingTable, network: Uuid, ip: Ipv4Addr) -> MeshSource {
-        identify_source(SocketAddr::new(IpAddr::V4(ip), 1234), network, routes).unwrap()
-    }
-
-    #[test]
-    fn direct_missing_os_account_fails_closed() {
-        let (network, ip) = net(2);
-        let peer = eid();
-        let routes = table(network, &[(&peer, ip)]);
-        let src = source(&routes, network, ip);
-        let err = authorize_direct(&src, network, "alice", &BTreeSet::from(["alice".into()]))
-            .unwrap_err();
-        assert_eq!(
-            err,
-            AuthzFailure::AccountMissing {
-                requested: "alice".into()
-            }
-        );
-    }
-
     #[test]
     fn direct_disallowed_user_fails() {
-        let (network, ip) = net(2);
-        let peer = eid();
-        let routes = table(network, &[(&peer, ip)]);
-        let src = source(&routes, network, ip);
-        let err =
-            authorize_direct(&src, network, "root", &BTreeSet::from(["alice".into()])).unwrap_err();
+        let settings = DirectSshSection {
+            enabled: true,
+            users: vec!["alice".into()],
+        };
+        let err = permit_direct(&settings, "root").unwrap_err();
         assert_eq!(
             err,
             AuthzFailure::UserNotAllowed {
@@ -345,11 +282,11 @@ mod tests {
 
     #[test]
     fn empty_allowlist_is_disabled() {
-        let (network, ip) = net(2);
-        let peer = eid();
-        let routes = table(network, &[(&peer, ip)]);
-        let src = source(&routes, network, ip);
-        let err = authorize_direct(&src, network, "alice", &BTreeSet::new()).unwrap_err();
+        let nobody = DirectSshSection {
+            enabled: true,
+            users: vec![],
+        };
+        let err = permit_direct(&nobody, "alice").unwrap_err();
         assert_eq!(err, AuthzFailure::ServiceDisabled);
     }
 
@@ -368,53 +305,24 @@ mod tests {
     }
 
     #[test]
-    fn managed_accept_requires_account() {
-        let src = MeshSource {
-            endpoint: "aa".into(),
-            hostname: None,
-            network_id: Uuid::nil(),
-            network_name: "prod".into(),
-            tags: vec![],
-        };
-        let err = authorize_managed(
-            &src,
-            Uuid::nil(),
-            "prod",
-            "bb",
-            &[],
-            "missing-user-xyz",
-            &[SshPolicyRule {
-                src: Selector::Any,
-                dst: Selector::Any,
-                action: SshAction::Accept,
-                users: vec!["missing-user-xyz".into()],
-                record: false,
-                recorder: None,
-                enforce_recorder: false,
-                check_period_secs: None,
-                priority: 1,
-            }],
-        )
-        .unwrap_err();
-        assert_eq!(
-            err,
-            AuthzFailure::AccountMissing {
-                requested: "missing-user-xyz".into()
-            }
-        );
-    }
-
-    #[test]
     fn managed_deny_without_rule() {
         let src = MeshSource {
             endpoint: "aa".into(),
             hostname: None,
-            network_id: Uuid::nil(),
             network_name: "prod".into(),
             tags: vec![],
         };
-        let err =
-            authorize_managed(&src, Uuid::nil(), "prod", "bb", &[], "alice", &[]).unwrap_err();
+        let dest = SelfIdentity {
+            endpoint_hex: "bb".into(),
+            ip: Ipv4Addr::new(10, 7, 0, 1),
+            tags: vec![],
+            network: "prod".into(),
+        };
+        let requested = RequestedAccount {
+            name: "alice".into(),
+            is_interactive: true,
+        };
+        let err = permit_managed(&src, &dest, "prod", &requested, &[]).unwrap_err();
         assert_eq!(err, AuthzFailure::ManagedDeny);
     }
 }

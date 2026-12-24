@@ -642,7 +642,7 @@ fn spawn_stream_acceptor(
 
     let builder = Router::builder(node.endpoint.clone()).accept(
         tunnet_core::TUNNEL_STREAM_ALPN,
-        StreamProtocolHandler::new(handler),
+        StreamProtocolHandler::new(handler, node.transport_auth()),
     );
 
     #[cfg(feature = "send")]

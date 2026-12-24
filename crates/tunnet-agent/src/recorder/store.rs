@@ -8,7 +8,7 @@ use std::sync::Mutex;
 use anyhow::Context;
 use rusqlite::{Connection, params};
 use sha2::{Digest, Sha256};
-use tunnet_common::recording::{RecordingMeta, asciinema_header_line, asciinema_output_event};
+use tunnet_common::recording::{RecordingMeta, asciinema_header_line};
 
 pub struct RecordingStore {
     dir: PathBuf,
@@ -134,11 +134,14 @@ impl ActiveCastWriter {
         Ok(())
     }
 
-    pub fn write_output(&mut self, data: &[u8]) -> anyhow::Result<()> {
+    /// `event` builds its line.
+    pub fn write_event(
+        &mut self,
+        event: fn(f64, &str) -> String,
+        text: &str,
+    ) -> anyhow::Result<()> {
         self.write_header()?;
-        let text = String::from_utf8_lossy(data);
-        let t = self.start.elapsed().as_secs_f64();
-        let line = asciinema_output_event(t, &text);
+        let line = event(self.start.elapsed().as_secs_f64(), text);
         self.write_line(&line)
     }
 

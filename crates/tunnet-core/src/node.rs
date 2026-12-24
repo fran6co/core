@@ -55,6 +55,7 @@ use crate::state::{PersistedState, StatePaths};
 use crate::stream::TUNNEL_STREAM_ALPN;
 #[cfg(feature = "managed")]
 use crate::sync::{apply_membership, membership_for_network};
+use crate::transport_auth::TransportAuth;
 #[cfg(feature = "tunnel")]
 use crate::tunnel::TunnelManager;
 #[cfg(feature = "direct")]
@@ -72,6 +73,8 @@ pub struct DirectNetworkRuntime {
     pub presence: Option<Arc<PresenceTable>>,
     /// Coordinator-only join/invite authority.
     pub authority: Option<Arc<DirectAuthority>>,
+    /// The SSH settings in force.
+    pub ssh: tokio::sync::watch::Sender<crate::agent_config::DirectSshSection>,
 }
 
 #[derive(Clone)]
@@ -449,11 +452,12 @@ impl CoreNode {
             });
         }
 
+        let members = TransportAuth::managed(&routes);
         #[cfg(feature = "serve")]
-        let serves = ServeManager::new(membership.assigned_ipv4, routes.clone());
+        let serves = ServeManager::new(membership.assigned_ipv4, members.clone());
         let pool = ConnPool::new(endpoint.clone(), TUNNEL_STREAM_ALPN);
         let tunnel_pool = ConnPool::with_shared_policy(endpoint.clone(), TUNNEL_ALPN, &pool);
-        pool.set_transport_auth(crate::transport_auth::TransportAuth::managed(&routes));
+        pool.set_transport_auth(members);
         pool.set_cloud_relay_urls(
             snapshot
                 .connectivity_relays
@@ -688,11 +692,12 @@ impl CoreNode {
             });
         }
 
+        let members = TransportAuth::direct(&auth, &routes);
         #[cfg(feature = "serve")]
-        let serves = ServeManager::new(self_ipv4, routes.clone());
+        let serves = ServeManager::new(self_ipv4, members.clone());
         let pool = ConnPool::new(endpoint.clone(), TUNNEL_STREAM_ALPN);
         let tunnel_pool = ConnPool::with_shared_policy(endpoint.clone(), TUNNEL_ALPN, &pool);
-        pool.set_transport_auth(crate::transport_auth::TransportAuth::direct(&auth));
+        pool.set_transport_auth(members.clone());
         let effective_config = cfg.effective_config.clone().unwrap_or_default();
         pool.set_keep_alive(cfg.keep_alive);
         #[cfg(feature = "tunnel")]
@@ -735,7 +740,7 @@ impl CoreNode {
             if let Some(key) = primary.content_key.clone() {
                 mgr.set_content_key(Some(key));
             }
-            mgr.set_transport_auth(crate::transport_auth::TransportAuth::direct(&auth));
+            mgr.set_transport_auth(members);
             mgr
         };
 
@@ -744,6 +749,7 @@ impl CoreNode {
         let mut persisted_networks = Vec::new();
         let mut new_documents = Vec::new();
         let mut skipped = Vec::new();
+        let config = crate::TunnetConfig::load(&paths).unwrap_or_default();
 
         for mut direct in networks.into_iter() {
             let network_name = direct.network_name.clone();
@@ -784,6 +790,9 @@ impl CoreNode {
                             discovery: parts.discovery,
                             presence: None,
                             authority: parts.authority,
+                            ssh: tokio::sync::watch::Sender::new(
+                                config.ssh_for_network(&network_name),
+                            ),
                         },
                     );
                     persisted_networks.push(direct);
@@ -881,6 +890,15 @@ impl CoreNode {
     /// Shared Gossip for presence / service-relay topics.
     pub fn shared_gossip(&self) -> Option<iroh_gossip::net::Gossip> {
         self.gossip.clone()
+    }
+
+    /// Says who is a member.
+    pub fn transport_auth(&self) -> TransportAuth {
+        #[cfg(feature = "direct")]
+        if let Some(auth) = &self.direct_auth {
+            return TransportAuth::direct(auth, &self.routes);
+        }
+        TransportAuth::managed(&self.routes)
     }
 
     pub fn endpoint_id_hex(&self) -> String {

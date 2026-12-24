@@ -91,6 +91,7 @@ impl TunnelManager {
             mesh_ip,
             local_port,
             inspect_addr,
+            self.pool.transport_auth(),
             &self.tasks,
         )
         .await?;
@@ -557,6 +558,58 @@ mod tests {
         };
         let ended = tokio::time::timeout(Duration::from_secs(10), ended).await;
         ended.expect("a connection is still served");
+    }
+
+    /// macOS has only one loopback address, which the app has already.
+    #[cfg(not(target_os = "macos"))]
+    #[tokio::test]
+    async fn a_removal_ends_the_inspected_connections_of_that_member() {
+        use crate::routing::RoutingTable;
+        use crate::transport_auth::TransportAuth;
+        use tokio::io::AsyncReadExt;
+        use tunnet_common::{DnsConfig, PeerEntry};
+
+        let endpoint = iroh::Endpoint::builder(iroh::endpoint::presets::Minimal);
+        let pool = ConnPool::new(endpoint.bind().await.unwrap(), TUNNEL_STREAM_ALPN);
+        let routes = RoutingTable::new();
+        let set_members = |members: &[PeerEntry]| {
+            let (id, dns) = (uuid::Uuid::nil(), DnsConfig::default());
+            routes.replace_network(id, members, &dns, "home", "self", 1);
+        };
+        let mesh_ip = Ipv4Addr::new(127, 0, 0, 4);
+        set_members(&[PeerEntry {
+            ip: mesh_ip,
+            endpoint_id: iroh::SecretKey::generate().public().to_string(),
+            hostname: "member".into(),
+            tags: vec![],
+            ssh_host_key: None,
+        }]);
+        pool.set_transport_auth(TransportAuth::managed(&routes));
+        let tunnels = TunnelManager::new(pool);
+        let app = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let port = app.local_addr().unwrap().port();
+        let any = format!("{mesh_ip}:0");
+        tunnels
+            .start_local_inspect(port, Some(&any), mesh_ip)
+            .await
+            .unwrap();
+        let connect = async || {
+            let client = tokio::net::TcpSocket::new_v4().unwrap();
+            client.bind((mesh_ip, 0).into()).unwrap();
+            client.connect((mesh_ip, port).into()).await.unwrap()
+        };
+        let client = connect().await;
+        let _served = app.accept().await.unwrap();
+
+        set_members(&[]);
+
+        for mut client in [client, connect().await] {
+            let mut rest = Vec::new();
+            let ended = client.read_to_end(&mut rest);
+            let ended = tokio::time::timeout(Duration::from_secs(10), ended).await;
+            ended.expect("the connection is still served").ok();
+        }
+        tunnels.shutdown().await;
     }
 
     #[tokio::test]
