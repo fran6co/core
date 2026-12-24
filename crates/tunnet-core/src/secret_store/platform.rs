@@ -95,10 +95,11 @@ pub fn keychain_account(state_dir: &std::path::Path) -> String {
     format!("state-dek-{}", hex::encode(&digest[..16]))
 }
 
-/// An account that no DEK is stored under yet.
-pub fn new_keychain_account(state_dir: &std::path::Path) -> String {
+/// An account that no DEK is stored under yet, for the state directory with this
+/// [`keychain_account`].
+pub fn new_keychain_account(own_account: &str) -> String {
     let unique: [u8; 8] = rand::random();
-    format!("{}-{}", keychain_account(state_dir), hex::encode(unique))
+    format!("{own_account}-{}", hex::encode(unique))
 }
 
 #[cfg(test)]

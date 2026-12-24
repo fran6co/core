@@ -310,14 +310,17 @@ fn read_existing_header(paths: &StatePaths) -> Option<SealHeader> {
 /// a write can also fail after it has replaced the file. Leaves alone the key
 /// of another state directory, which this one may be a copy of, and the one
 /// that all of them shared.
-fn delete_unused_key(paths: &StatePaths, header: &SealHeader) {
+///
+/// `own_account` is the [`platform::keychain_account`] of this directory, from
+/// before anything changed: it is another one once the directory is gone.
+fn delete_unused_key(paths: &StatePaths, own_account: &str, header: &SealHeader) {
     let SealHeader::Keychain {
         account: Some(unused),
     } = header
     else {
         return;
     };
-    if !unused.starts_with(&platform::keychain_account(paths.root())) {
+    if !unused.starts_with(own_account) {
         return;
     }
     let needed = match read_existing_header(paths) {
@@ -379,6 +382,7 @@ fn seal_secrets(
     secrets: &AgentSecrets,
     tier: SealTier,
 ) -> anyhow::Result<SealTier> {
+    let own_account = platform::keychain_account(paths.root());
     let previous = read_existing_header(paths);
     let identity_seed_hex = Zeroizing::new(hex::encode(secrets.identity_seed));
     let payload = SensitivePayloadRef {
@@ -392,7 +396,7 @@ fn seal_secrets(
         Zeroizing::new(serde_json::to_vec(&payload).context("serialize sensitive payload")?);
 
     let dek: Zeroizing<[u8; 32]> = Zeroizing::new(rand::random());
-    let header = seal_header(paths, tier, dek.as_slice())?;
+    let header = seal_header(&own_account, tier, dek.as_slice())?;
     let mut blob = envelope_prefix(&header)?;
     let cipher =
         Aes256Gcm::new_from_slice(dek.as_slice()).map_err(|_| anyhow::anyhow!("invalid DEK"))?;
@@ -413,14 +417,14 @@ fn seal_secrets(
     if let Err(error) =
         tunnet_common::persistence::atomic_write_private(paths.secrets_file(), &blob)
     {
-        delete_unused_key(paths, &header);
+        delete_unused_key(paths, &own_account, &header);
         return Err(error).with_context(|| format!("write {}", paths.secrets_file().display()));
     }
     // Until then a power cut may bring the previous file back.
     if let Some(previous) = &previous
         && tunnet_common::persistence::sync_directory(paths.root()).is_ok()
     {
-        delete_unused_key(paths, previous);
+        delete_unused_key(paths, &own_account, previous);
     }
 
     tracing::info!(tier = %tier.as_str(), "agent secrets sealed");
@@ -472,7 +476,7 @@ pub fn load_secrets(paths: &StatePaths) -> anyhow::Result<(AgentSecrets, SealTie
     Ok((secrets, tier))
 }
 
-fn seal_header(paths: &StatePaths, tier: SealTier, dek: &[u8]) -> anyhow::Result<SealHeader> {
+fn seal_header(own_account: &str, tier: SealTier, dek: &[u8]) -> anyhow::Result<SealHeader> {
     Ok(match tier {
         SealTier::Plaintext => SealHeader::Plaintext {
             dek_hex: hex::encode(dek),
@@ -491,7 +495,7 @@ fn seal_header(paths: &StatePaths, tier: SealTier, dek: &[u8]) -> anyhow::Result
             ),
         },
         SealTier::Keychain => {
-            let account = platform::new_keychain_account(paths.root());
+            let account = platform::new_keychain_account(own_account);
             platform::store_dek_keychain(&account, dek)?;
             SealHeader::Keychain {
                 account: Some(account),
@@ -609,13 +613,14 @@ fn nonce_from_bytes(bytes: &[u8]) -> anyhow::Result<Nonce<aes_gcm::aead::consts:
 /// belongs to this directory. Call it before wiping the directory.
 pub fn clear_secrets(paths: &StatePaths) -> anyhow::Result<()> {
     let _saved_state = SAVED_STATE.lock();
+    let own_account = platform::keychain_account(paths.root());
     let previous = read_existing_header(paths);
     let path = paths.secrets_file();
     if path.exists() {
         std::fs::remove_file(&path).with_context(|| format!("remove {}", path.display()))?;
     }
     if let Some(previous) = &previous {
-        delete_unused_key(paths, previous);
+        delete_unused_key(paths, &own_account, previous);
     }
     Ok(())
 }
