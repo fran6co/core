@@ -3,6 +3,8 @@
 //! The multithreaded agent execs this process instead of forking, then this
 //! process becomes the destination user and execs the shell or SFTP handler.
 
+use tokio_util::sync::{CancellationToken, DropGuard};
+
 pub fn maybe_run() -> bool {
     let mut args = std::env::args();
     let _exe = args.next();
@@ -116,12 +118,16 @@ fn run_sftp(user: String, home: std::path::PathBuf) -> anyhow::Result<()> {
         .enable_all()
         .build()?;
     rt.block_on(async {
+        let ended = CancellationToken::new();
         let stream = StdioDuplex {
             reader: tokio::io::stdin(),
             writer: tokio::io::stdout(),
+            _end: ended.clone().drop_guard(),
         };
         let handler = super::sftp::SftpSession::for_account(user, home)?;
+        // Only starts a task, which drops the stream at the end of its input.
         russh_sftp::server::run(stream, handler).await;
+        ended.cancelled().await;
         Ok(())
     })
 }
@@ -129,6 +135,7 @@ fn run_sftp(user: String, home: std::path::PathBuf) -> anyhow::Result<()> {
 struct StdioDuplex {
     reader: tokio::io::Stdin,
     writer: tokio::io::Stdout,
+    _end: DropGuard,
 }
 
 impl tokio::io::AsyncRead for StdioDuplex {
