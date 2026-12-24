@@ -926,6 +926,41 @@ mod tests {
         manager.shutdown().await;
     }
 
+    /// As right after a removal, which such a connection would not notice.
+    #[tokio::test]
+    async fn nobody_is_served_at_an_address_that_no_member_has() {
+        let app = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let mesh = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let port = mesh.local_addr().unwrap().port();
+        drop(mesh);
+        let routes = routes_with(&[peer_entry(&"aa".repeat(32), "10.7.0.2")]);
+        let manager = ServeManager::new(Ipv4Addr::LOCALHOST, TransportAuth::managed(&routes));
+        let acl = ServeAcl {
+            access_mode: "all_peers".into(),
+            ..Default::default()
+        };
+        let target = Some(app.local_addr().unwrap());
+        manager
+            .start(
+                "app".into(),
+                port,
+                "tcp",
+                "host",
+                None,
+                None,
+                acl,
+                target,
+                false,
+            )
+            .await
+            .unwrap();
+
+        let client = tokio::net::TcpStream::connect((Ipv4Addr::LOCALHOST, port)).await;
+
+        assert!(is_ended(client.unwrap()).await, "the connection is served");
+        manager.shutdown().await;
+    }
+
     /// The next node on this address could not have the port.
     #[rstest]
     #[case::asked_before_the_stop(true)]

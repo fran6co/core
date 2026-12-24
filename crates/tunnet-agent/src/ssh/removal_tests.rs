@@ -113,6 +113,20 @@ async fn someone_removed_after_the_login_gets_no_shell() {
     ssh.server.stop().await;
 }
 
+/// Someone can be authenticated and taken out again without a change of routes.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_shell_ends_when_its_owner_is_no_longer_authenticated() {
+    let mesh = Mesh::new().await;
+    let ssh = mesh.start(true, USER).await.unwrap();
+    let (client, _) = mesh.log_in().await;
+    let (_channel, shell) = Shell::run(&client, &mesh.idle()).await;
+
+    ssh.auth.forget_network(super::listener_tests::NETWORK);
+
+    shell.ends().await;
+    ssh.server.stop().await;
+}
+
 #[rstest]
 #[case::one_user_less(false)]
 #[case::ssh_is_turned_off(true)]
@@ -422,6 +436,66 @@ mod managed {
         let (_, _, last): (f64, String, String) =
             serde_json::from_str(recording.lines().last().unwrap()).unwrap();
         assert!(last.contains(&reason.unwrap()), "{last}");
+        managed.ssh.server.stop().await;
+    }
+
+    /// The tags of someone and the rule for them, where neither fits what the
+    /// other was before.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_snapshot_that_renames_a_tag_ends_nothing() {
+        let mesh = Mesh::new().await;
+        let alice = member(HERE, "alice");
+        let tagged = |tag: &str| {
+            let alice = PeerEntry {
+                tags: vec![tag.into()],
+                ..alice.clone()
+            };
+            let rule = SshPolicyRule {
+                src: Selector::Tag(tag.into()),
+                ..rule()
+            };
+            (alice, vec![rule])
+        };
+        let (member, rules) = tagged("ops");
+        let mut managed = Managed::start(&mesh, &[member], rules, None).await;
+        let (client, _) = mesh.log_in().await;
+        let (channel, _shell) = Shell::run(&client, &mesh.idle()).await;
+        let session = managed.ssh.next_session().await;
+
+        for tag in ["admin", "ops"].repeat(500) {
+            let (member, rules) = tagged(tag);
+            managed.apply_snapshot(&[member], rules);
+        }
+
+        channel.close().await.unwrap();
+        let reason = reason_of_next_end(&mut managed.ssh, &session).await;
+        assert_eq!(reason, None);
+        managed.ssh.server.stop().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_login_from_before_a_recording_rule_starts_recorded_shells() {
+        let mesh = Mesh::new().await;
+        let members = [member(HERE, "alice")];
+        let mut managed = Managed::start(&mesh, &members, vec![rule()], None).await;
+        let (client, _) = mesh.log_in().await;
+        let (_channel, shell) = Shell::run(&client, &mesh.idle()).await;
+        managed.ssh.next_session().await;
+
+        let recorded = SshPolicyRule {
+            record: true,
+            recorder: Some(Selector::Any),
+            ..rule()
+        };
+        managed.apply_snapshot(&members, vec![recorded]);
+        let (_second, _) = Shell::run(&client, &mesh.idle()).await;
+
+        let started = managed.ssh.next_report().await;
+        assert!(
+            matches!(started, ClientMsg::SshSessionStarted { recorded: true, .. }),
+            "{started:?}"
+        );
+        assert!(shell.is_there(), "the first one goes on");
         managed.ssh.server.stop().await;
     }
 

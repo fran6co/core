@@ -452,31 +452,20 @@ mod tests {
         assert_eq!(removed, Err(AuthzFailure::AddressLost));
     }
 
-    /// Neither fits what the other was before.
+    /// It may have been put back by a change that began before the removal.
     #[test]
-    fn a_policy_and_tags_that_change_together_end_nothing() {
-        let fixture = Fixture::new(false, ADDRESS);
-        let acl = &fixture.access.acl;
-        fixture.route(HOME, &[entry(&fixture.id, ADDRESS, "ops")]);
-        acl.replace_bundle(policy("ops"));
+    fn a_route_alone_lets_nobody_in() {
+        let fixture = Fixture::direct();
+        fixture.admit(HOME, ADDRESS);
         let source = fixture.log_in();
-        let (started, has_started) = std::sync::mpsc::channel();
 
-        let answer = std::thread::scope(|scope| {
-            let asking = acl.change_together(|| {
-                fixture.route(HOME, &[entry(&fixture.id, ADDRESS, "admin")]);
-                let asking = scope.spawn(|| {
-                    started.send(()).unwrap();
-                    fixture.ask_again(&source)
-                });
-                has_started.recv().unwrap();
-                acl.replace_bundle(policy("admin"));
-                asking
-            });
-            asking.join().unwrap()
-        });
+        fixture.remove(HOME);
+        fixture.route(HOME, &[entry(&fixture.id, ADDRESS, "ops")]);
 
-        assert_eq!(answer, Ok(()));
+        let again = fixture.ask_again(&source);
+        assert_eq!(again, Err(AuthzFailure::NoLongerMember));
+        let login = fixture.access.decide(&Fixture::requested(), None);
+        assert_eq!(login.unwrap_err(), AuthzFailure::NotCurrentMember);
     }
 
     #[test]

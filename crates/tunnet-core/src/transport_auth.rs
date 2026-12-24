@@ -353,7 +353,6 @@ mod tests {
         assert!(futures_util::poll!(&mut removal).is_pending());
 
         cache.remove(&peer);
-        routes.remove_network(uuid::Uuid::nil());
         assert!(futures_util::poll!(&mut removal).is_ready());
     }
 

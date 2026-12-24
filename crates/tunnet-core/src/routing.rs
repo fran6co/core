@@ -1121,6 +1121,33 @@ mod tests {
     }
 
     #[test]
+    fn a_change_of_one_network_undoes_none_of_another() {
+        let table = RoutingTable::new();
+        let member = peer(&"b".repeat(64), "10.7.0.5", "member");
+        let networks = [1, 2].map(Uuid::from_u128);
+        let turns = std::sync::Barrier::new(2);
+        let (table, member, turns) = (&table, &member, &turns);
+
+        std::thread::scope(|scope| {
+            for network in networks {
+                scope.spawn(move || {
+                    for turn in 0..2000 {
+                        let is_member = turn % 2 == 0;
+                        let members = is_member.then(|| member.clone());
+                        turns.wait();
+                        table.replace_network(network, members.as_slice(), &dns(), "n", "self", 1);
+                        turns.wait();
+                        for network in networks {
+                            let route = table.lookup_endpoint_in(network, &member.endpoint_id);
+                            assert_eq!(route.is_some(), is_member, "turn {turn}");
+                        }
+                    }
+                });
+            }
+        });
+    }
+
+    #[test]
     fn wildcard_hostname_route_never_aliases_the_gateway_ip() {
         let table = RoutingTable::new();
         let self_id = "a".repeat(64);
