@@ -197,6 +197,39 @@ mod tests {
         assert_not_taken(&install, LIMIT).await;
     }
 
+    /// v0.10.5 saves a new network in `state.json` first, and may end there.
+    #[tokio::test]
+    async fn a_network_without_saved_secrets_does_not_hold_up_the_others() {
+        let install = installed_by_hand("coordinator");
+        let state_file = install.paths().state_file();
+        let state = std::fs::read(&state_file).unwrap();
+        let mut state: serde_json::Value = serde_json::from_slice(&state).unwrap();
+        let networks = state["networks"].as_array_mut().unwrap();
+        let mut unfinished = networks[0].clone();
+        unfinished["network_id"] = "6b8c5cfa-0000-4000-8000-000000000105".into();
+        networks.push(unfinished);
+        std::fs::write(&state_file, state.to_string()).unwrap();
+        install_stand_in(&install.install_dir().join(KEPT));
+
+        take(&install.host(), PLAINTEXT).await;
+
+        assert_eq!(copies_of_secrets(install.paths().root()), ["state.enc"]);
+        let (secrets, _) = tunnet_core::secret_store::load_secrets(&install.paths()).unwrap();
+        assert_eq!(secrets.networks.len(), 1);
+    }
+
+    /// A reset wipes the state, not the programs.
+    #[tokio::test]
+    async fn the_kept_program_goes_once_there_is_no_state_that_needs_it() {
+        let install = TestInstall::new(ServiceManager::Launchd, "new");
+        let kept = install.install_dir().join(KEPT);
+        write_program(&install.install_dir(), KEPT, "exit 1");
+
+        take(&install.host(), PLAINTEXT).await;
+
+        assert!(!kept.exists());
+    }
+
     #[tokio::test]
     async fn secrets_in_plain_form_that_a_crash_left_are_deleted() {
         let install = TestInstall::new(ServiceManager::Launchd, "new");

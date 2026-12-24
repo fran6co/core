@@ -3,6 +3,8 @@
 
 use std::cell::Cell;
 use std::collections::BTreeMap;
+#[cfg(unix)]
+use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 
 use tempfile::TempDir;
@@ -180,6 +182,16 @@ fn the_first_save_leaves_only_the_new_format() {
     platform::load_dek_keychain(platform::LEGACY_KEYCHAIN_ACCOUNT).unwrap();
 }
 
+/// Fails if another account could read a file in `dir`, which v0.10.5 made.
+#[cfg(unix)]
+fn assert_closed(dir: &Path) {
+    for entry in std::fs::read_dir(dir).unwrap() {
+        let entry = entry.unwrap();
+        let mode = entry.metadata().unwrap().permissions().mode();
+        assert_eq!(mode & 0o077, 0, "{}", entry.path().display());
+    }
+}
+
 /// With and without an update that may have to go back.
 #[test]
 fn a_first_save_that_stops_after_any_step_leaves_state_that_opens() {
@@ -187,6 +199,9 @@ fn a_first_save_that_stops_after_any_step_leaves_state_that_opens() {
         for steps in 0.. {
             let (_dir, paths) = DERIVED.on_disk();
             std::fs::write(paths.state_file(), NETWORKS).unwrap();
+            // As v0.10.5 left it.
+            #[cfg(unix)]
+            std::fs::set_permissions(paths.state_file(), PermissionsExt::from_mode(0o644)).unwrap();
             if is_on_trial {
                 std::fs::create_dir_all(paths.update_previous_dir()).unwrap();
                 std::fs::write(paths.update_pending_file(), "{}").unwrap();
@@ -207,6 +222,8 @@ fn a_first_save_that_stops_after_any_step_leaves_state_that_opens() {
             if is_on_trial {
                 let kept = files_in(&paths.update_previous_dir());
                 assert_eq!(kept, before, "kept for v0.10.5 after {steps} steps");
+                #[cfg(unix)]
+                assert_closed(&paths.update_previous_dir());
             }
             if saved.is_ok() {
                 assert!(steps > 1, "the save did not stop at all");

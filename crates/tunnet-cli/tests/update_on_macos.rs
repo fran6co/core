@@ -17,6 +17,7 @@ const PROGRAMS: [&str; 2] = ["tunnet", "tunnetd"];
 
 /// The released v0.10.5 with a network, whose service is stopped.
 struct EarlierRelease {
+    released: PathBuf,
     built: PathBuf,
     /// The node and its networks.
     node: Vec<String>,
@@ -31,6 +32,7 @@ impl EarlierRelease {
         assert!(!Path::new(STATE).exists(), "Tunnet is in use here");
         // From here on, dropping it cleans up.
         let mut earlier = Self {
+            released: released.clone(),
             built,
             node: Vec::new(),
         };
@@ -188,6 +190,44 @@ fn an_update_keeps_the_networks_on_a_disposable_mac() {
 #[ignore = "replaces the Tunnet of this machine"]
 fn an_installation_by_hand_keeps_the_networks_on_a_disposable_mac() {
     let earlier = EarlierRelease::install();
+    run_install_script(&earlier);
+    tunnet(&["service", "start"]);
+
+    earlier.assert_replaced();
+}
+
+/// The README does not say to stop the service first.
+#[test]
+#[ignore = "replaces the Tunnet of this machine"]
+fn an_installation_while_the_service_runs_keeps_the_networks_on_a_disposable_mac() {
+    let earlier = EarlierRelease::install();
+    tunnet(&["service", "start"]);
+    run_install_script(&earlier);
+    tunnet(&["service", "restart"]);
+
+    earlier.assert_replaced();
+}
+
+/// The daemon of v0.10.5 then stores a new key, and its own file is gone.
+#[test]
+#[ignore = "replaces the Tunnet of this machine"]
+fn a_key_stored_after_the_installation_is_taken_too_on_a_disposable_mac() {
+    let earlier = EarlierRelease::install();
+    tunnet(&["service", "start"]);
+    run_install_script(&earlier);
+    let before = std::fs::read(state("state.enc")).unwrap();
+    let logout = Command::new(earlier.released.join("tunnet"))
+        .arg("logout")
+        .output();
+    let after = std::fs::read(state("state.enc")).unwrap();
+    assert_ne!(after, before, "it did not save: {logout:#?}");
+    tunnet(&["service", "restart"]);
+
+    earlier.assert_replaced();
+}
+
+/// Has `scripts/install.sh` download the programs built here.
+fn run_install_script(earlier: &EarlierRelease) {
     let dir = tempfile::tempdir().unwrap();
     // The script takes this for another version than the installed one.
     let name = format!(
@@ -222,7 +262,4 @@ fn an_installation_by_hand_keeps_the_networks_on_a_disposable_mac() {
         .output()
         .unwrap();
     assert!(output.status.success(), "{output:#?}");
-    tunnet(&["service", "start"]);
-
-    earlier.assert_replaced();
 }

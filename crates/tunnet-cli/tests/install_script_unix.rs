@@ -4,7 +4,7 @@
 
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Output};
 
 struct Mac(tempfile::TempDir);
 
@@ -22,7 +22,7 @@ impl Mac {
         );
         program(&commands.join("sudo"), "exec \"$@\"");
         // Called with `-fsSL -o <file> <url>`.
-        program(&commands.join("curl"), "cp \"$TEST_ARCHIVE\" \"$3\"");
+        program(&commands.join("curl"), "cat \"$TEST_ARCHIVE\" >\"$3\"");
         std::fs::create_dir(mac.path("state")).unwrap();
         let meta = format!("{{\n  \"version\": 2,\n  \"tier\": \"{tier}\"\n}}");
         std::fs::write(mac.path("state/state.enc.meta"), meta).unwrap();
@@ -42,6 +42,12 @@ impl Mac {
     }
 
     fn install(&self, version: &str) {
+        let output = self.run_script(version);
+        assert!(output.status.success(), "{output:#?}");
+        assert!(read(&self.bin().join("tunnetd")).contains(version));
+    }
+
+    fn run_script(&self, version: &str) -> Output {
         let name = format!("tunnet-headless-{version}-aarch64-apple-darwin");
         for program_name in ["tunnet", "tunnetd"] {
             let path = self.path(&name).join(program_name);
@@ -57,7 +63,7 @@ impl Mac {
             .status();
         assert!(packed.unwrap().success());
         let path = std::env::var("PATH").unwrap();
-        let output = Command::new("sh")
+        Command::new("sh")
             .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../scripts/install.sh"))
             .args(["--version", version, "--no-verify"])
             .env(
@@ -68,9 +74,7 @@ impl Mac {
             .env("TUNNET_INSTALL_DIR", self.bin())
             .env("TUNNET_STATE_DIR", self.path("state"))
             .output()
-            .unwrap();
-        assert!(output.status.success(), "{output:#?}");
-        assert!(read(&self.bin().join("tunnetd")).contains(version));
+            .unwrap()
     }
 }
 
@@ -94,6 +98,31 @@ fn the_daemon_of_v0_10_5_is_kept_if_its_key_is_in_the_keychain() {
 
     // The new version has not started yet.
     mac.install("99.1.0");
+    assert_eq!(read(&mac.kept()), "#!/bin/sh\necho tunnetd 0.10.5\n");
+}
+
+/// Otherwise the next run finds the new client, and says that all is installed.
+#[test]
+fn nothing_is_replaced_if_the_daemon_of_v0_10_5_cannot_be_kept() {
+    let mac = Mac::new("keychain");
+    let cp = mac.path("commands/cp");
+    program(&cp, "exit 1");
+
+    let output = mac.run_script("99.0.0");
+
+    let written = String::from_utf8_lossy(&output.stderr);
+    assert!(!output.status.success(), "{written}");
+    assert!(written.contains("nothing was changed"), "{written}");
+    for name in ["tunnet", "tunnetd"] {
+        let installed = read(&mac.bin().join(name));
+        assert!(
+            installed.contains(&format!("echo {name} 0.10.5")),
+            "{installed}"
+        );
+    }
+
+    std::fs::remove_file(cp).unwrap();
+    mac.install("99.0.0");
     assert_eq!(read(&mac.kept()), "#!/bin/sh\necho tunnetd 0.10.5\n");
 }
 
