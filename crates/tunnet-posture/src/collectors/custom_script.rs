@@ -138,8 +138,10 @@ fn rejected(message: impl Into<String>) -> PostureError {
 }
 
 /// Validates the scripts directory and returns its canonical path. The
-/// directory itself must not be a symlink and, on Unix, must be owned by root
-/// or the daemon user and not writable by group or others.
+/// directory itself must not be a symlink. On Unix it must be owned by root or
+/// the daemon user and not writable by group or others. On Windows only
+/// administrators, or the account of a daemon without special rights, may own
+/// it or add to it.
 async fn trusted_scripts_dir(dir: &Path) -> Result<PathBuf, PostureError> {
     let meta = fs::symlink_metadata(dir)
         .await
@@ -159,8 +161,8 @@ async fn trusted_scripts_dir(dir: &Path) -> Result<PathBuf, PostureError> {
 
 /// Resolves `path` against the canonical scripts directory `base` and returns
 /// the canonical script path to execute. Rejects `..` components, symlinks,
-/// non-regular files, paths outside `base`, and (on Unix) files not owned by
-/// root or the daemon user or writable by group or others.
+/// non-regular files, paths outside `base`, and files that someone else owns or
+/// can change. The same accounts are trusted as for the directory.
 async fn confine_script(base: &Path, path: &Path) -> Result<PathBuf, PostureError> {
     if path.components().any(|c| matches!(c, Component::ParentDir)) {
         return Err(rejected("path contains '..'"));
@@ -211,14 +213,31 @@ fn check_owner_and_mode(path: &Path, meta: &std::fs::Metadata) -> Result<(), Pos
     Ok(())
 }
 
-/// Windows ownership is ACL-based; operators must restrict the directory ACL.
-#[cfg(not(unix))]
-fn check_owner_and_mode(_path: &Path, _meta: &std::fs::Metadata) -> Result<(), PostureError> {
-    Ok(())
+#[cfg(windows)]
+fn check_owner_and_mode(path: &Path, _meta: &std::fs::Metadata) -> Result<(), PostureError> {
+    use tunnet_common::windows_security::{look_at, open_itself, program_owners};
+
+    let distrust = open_itself(path, Default::default())
+        .and_then(|file| Ok(look_at(&file)?.distrust_as_program(&program_owners()?)))
+        .map_err(|e| rejected(format!("{}: {e}", path.display())))?;
+    match distrust {
+        Some(why) => Err(rejected(format!("{}: {why}", path.display()))),
+        None => Ok(()),
+    }
+}
+
+#[cfg(not(any(unix, windows)))]
+fn check_owner_and_mode(path: &Path, _meta: &std::fs::Metadata) -> Result<(), PostureError> {
+    Err(rejected(format!(
+        "cannot tell who may change {}",
+        path.display()
+    )))
 }
 
 async fn run_script(path: &Path) -> Result<HashMap<String, PostureValue>, PostureError> {
     let (program, args) = script_command(path);
+    #[cfg(windows)]
+    let program = tunnet_common::windows_security::system_program(program);
 
     let mut cmd = Command::new(program);
     cmd.args(args)
@@ -261,6 +280,13 @@ async fn run_script(path: &Path) -> Result<HashMap<String, PostureValue>, Postur
     parse_script_output(&stdout)
 }
 
+#[cfg(windows)]
+const POWERSHELL: &str = r"WindowsPowerShell\v1.0\powershell.exe";
+#[cfg(not(windows))]
+const POWERSHELL: &str = "powershell";
+const CMD: &str = if cfg!(windows) { "cmd.exe" } else { "cmd" };
+
+/// The program that runs a script. On Windows it is relative to System32.
 fn script_command(path: &Path) -> (&'static str, Vec<String>) {
     let ext = path
         .extension()
@@ -270,7 +296,7 @@ fn script_command(path: &Path) -> (&'static str, Vec<String>) {
 
     match ext.as_str() {
         "ps1" => (
-            "powershell",
+            POWERSHELL,
             vec![
                 "-NoProfile".into(),
                 "-NonInteractive".into(),
@@ -280,7 +306,7 @@ fn script_command(path: &Path) -> (&'static str, Vec<String>) {
                 path.display().to_string(),
             ],
         ),
-        "bat" | "cmd" => ("cmd", vec!["/C".into(), path.display().to_string()]),
+        "bat" | "cmd" => (CMD, vec!["/C".into(), path.display().to_string()]),
         _ => {
             #[cfg(unix)]
             {
@@ -288,7 +314,7 @@ fn script_command(path: &Path) -> (&'static str, Vec<String>) {
             }
             #[cfg(not(unix))]
             {
-                ("cmd", vec!["/C".into(), path.display().to_string()])
+                (CMD, vec!["/C".into(), path.display().to_string()])
             }
         }
     }
@@ -492,5 +518,85 @@ mod tests {
         std::fs::create_dir(dir.path().join("sub")).unwrap();
         let base = trusted_scripts_dir(dir.path()).await.unwrap();
         assert!(confine_script(&base, Path::new("sub")).await.is_err());
+    }
+}
+
+#[cfg(all(test, windows))]
+mod windows_tests {
+    use std::process::Command;
+
+    use tunnet_common::windows_test::{OrdinaryAccount, describe, program_data};
+
+    use super::*;
+
+    /// Makes the scripts directory as an administrator does in `%ProgramData%`,
+    /// from which it inherits that every account can add to it.
+    fn scripts_dir(parent: &Path) -> PathBuf {
+        let dir = program_data(parent).join("posture.d");
+        std::fs::create_dir(&dir).unwrap();
+        dir
+    }
+
+    fn write_script(dir: &Path, name: &str) {
+        std::fs::write(dir.join(name), "@echo {}\r\n").unwrap();
+    }
+
+    fn icacls(path: &Path, args: &[&str]) {
+        let output = Command::new("icacls").arg(path).args(args).output();
+        let output = output.unwrap();
+        assert!(output.status.success(), "{output:?}");
+    }
+
+    /// Lets only SYSTEM and Administrators use `dir`.
+    fn close(dir: &Path) {
+        let full = ["*S-1-5-18:(OI)(CI)F", "*S-1-5-32-544:(OI)(CI)F"];
+        icacls(dir, &["/inheritance:r", "/grant:r", full[0], full[1]]);
+    }
+
+    #[tokio::test]
+    async fn only_scripts_that_administrators_alone_can_change_are_accepted() {
+        let Some(user) = OrdinaryAccount::create() else {
+            return;
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let scripts = scripts_dir(dir.path());
+        user.act(|| write_script(&scripts, "planted.cmd"));
+        write_script(&scripts, "trusted.cmd");
+        write_script(&scripts, "changeable.cmd");
+        close(&scripts);
+        let changeable = scripts.join("changeable.cmd");
+        icacls(&changeable, &["/grant", "*S-1-5-32-545:M"]);
+
+        let base = trusted_scripts_dir(&scripts).await;
+        let base = base.unwrap_or_else(|error| panic!("{error}\n{}", describe(&scripts)));
+        let (mut accepted, mut details) = (Vec::new(), String::new());
+        for script in discover_scripts(&base).await {
+            let checked = confine_script(&base, &script.path).await;
+            details += &format!("{checked:?}\n{}\n", describe(&script.path));
+            if checked.is_ok() {
+                accepted.push(script.name);
+            }
+        }
+
+        assert_eq!(accepted, ["trusted.cmd"], "{details}");
+    }
+
+    #[tokio::test]
+    async fn a_directory_that_ordinary_accounts_can_add_to_is_rejected() {
+        let Some(user) = OrdinaryAccount::create() else {
+            return;
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let scripts = scripts_dir(dir.path());
+        let planted = scripts.join("planted");
+        user.act(|| std::fs::create_dir(&planted)).unwrap();
+
+        for open in [&scripts, &planted] {
+            let checked = trusted_scripts_dir(open).await;
+            assert!(checked.is_err(), "accepted: {}", describe(open));
+        }
+        close(&scripts);
+        let checked = trusted_scripts_dir(&scripts).await;
+        assert!(checked.is_ok(), "{checked:?}\n{}", describe(&scripts));
     }
 }

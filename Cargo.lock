@@ -7926,6 +7926,8 @@ dependencies = [
  "tempfile",
  "thiserror 2.0.21",
  "uuid",
+ "windows 0.62.2",
+ "winreg",
 ]
 
 [[package]]
@@ -8089,6 +8091,7 @@ version = "0.10.5"
 dependencies = [
  "anyhow",
  "libc",
+ "tempfile",
  "tunnet-common",
  "windows-service",
  "windows-sys 0.61.2",

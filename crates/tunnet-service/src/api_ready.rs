@@ -24,11 +24,7 @@ fn api_path() -> PathBuf {
     }
     #[cfg(windows)]
     {
-        let base = std::env::var("PROGRAMDATA").unwrap_or_else(|_| r"C:\ProgramData".into());
-        PathBuf::from(base)
-            .join("tunnet")
-            .join("ipc")
-            .join("tunnetd.pipe")
+        PathBuf::from(tunnet_common::local_api::PIPE)
     }
     #[cfg(not(any(unix, windows)))]
     {
@@ -55,16 +51,11 @@ fn meta_ready() -> bool {
 
         use windows_sys::Win32::Foundation::{GENERIC_READ, GENERIC_WRITE, INVALID_HANDLE_VALUE};
         use windows_sys::Win32::Storage::FileSystem::{
-            CreateFileW, FILE_ATTRIBUTE_NORMAL, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
+            CreateFileW, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING, SECURITY_IDENTIFICATION,
+            SECURITY_SQOS_PRESENT,
         };
 
-        let marker = api_path();
-        let pipe = std::fs::read_to_string(&marker)
-            .ok()
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| r"\\.\pipe\tunnetd".into());
-
+        let pipe = tunnet_common::local_api::pipe_of(&api_path());
         let wide: Vec<u16> = std::ffi::OsStr::new(&pipe)
             .encode_wide()
             .chain(std::iter::once(0))
@@ -77,7 +68,8 @@ fn meta_ready() -> bool {
                 FILE_SHARE_READ | FILE_SHARE_WRITE,
                 std::ptr::null(),
                 OPEN_EXISTING,
-                FILE_ATTRIBUTE_NORMAL,
+                // Another account may own the pipe. It must not act as this one.
+                SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION,
                 std::ptr::null_mut(),
             )
         };

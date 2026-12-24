@@ -13,9 +13,9 @@ pub async fn run_reset(args: ResetArgs, state_dir: Option<&str>) -> anyhow::Resu
     tunnet_service::ensure_admin()?;
 
     let targets: Vec<std::path::PathBuf> = if let Some(dir) = state_dir {
-        vec![std::path::PathBuf::from(dir)]
+        vec![tunnet_service::resolve_state_dir(Some(dir))]
     } else if let Ok(env_dir) = std::env::var("TUNNET_STATE_DIR") {
-        let env_dir = std::path::PathBuf::from(env_dir);
+        let env_dir = tunnet_service::resolve_state_dir(Some(&env_dir));
         let system = tunnet_core::StatePaths::system_dir();
         if env_dir == system {
             vec![system]

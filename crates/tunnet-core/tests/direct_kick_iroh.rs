@@ -1333,7 +1333,7 @@ async fn oversized_entries_are_skipped_without_being_read() {
     }
 
     // Damaged content that was loaded would be rejected as unreadable instead.
-    damage_blob(&net.coord, hash);
+    damage_blob(&net.coord, hash).await;
     assert!(net.coord.blobs.get_bytes(hash).await.is_err());
     let warnings = Warnings::default();
     let _guard = warnings.capture();
@@ -1427,17 +1427,21 @@ impl std::io::Write for Warnings {
 
 /// Leaves `hash` complete in the blob store's database without its data, as a
 /// power loss can. Only content above 16 KiB has a data file.
-fn damage_blob(node: &NodeFixture, hash: iroh_blobs::Hash) {
+async fn damage_blob(node: &NodeFixture, hash: iroh_blobs::Hash) {
+    // While something reads a blob, the store keeps its file open, and on
+    // Windows mapped. Once idle, it opens the file again for the next reader.
+    tokio::time::timeout(Duration::from_secs(30), node.blobs.wait_idle())
+        .await
+        .expect("the blob store stays busy")
+        .unwrap();
     let data = node
         .paths
         .blobs_dir()
         .join(format!("data/{}.data", hash.to_hex()));
-    std::fs::OpenOptions::new()
-        .write(true)
-        .open(data)
-        .unwrap()
-        .set_len(0)
-        .unwrap();
+    // Windows does not shorten a file that anyone still has mapped, but lets it
+    // be renamed.
+    std::fs::rename(&data, data.with_extension("whole")).unwrap();
+    std::fs::File::create_new(data).unwrap();
 }
 
 /// One member's 20 KiB of junk under every kind of key, damaged once stored.
@@ -1462,7 +1466,7 @@ async fn write_damaged_junk(net: &SharedDocument) {
         junk = Some(hash);
     }
     let junk = junk.unwrap();
-    damage_blob(&net.coord, junk);
+    damage_blob(&net.coord, junk).await;
     assert!(net.coord.blobs.get_bytes(junk).await.is_err());
 }
 
@@ -1592,7 +1596,7 @@ async fn damaged_genuine_entries_keep_what_the_node_knew() {
     assert_known();
 
     for hash in large {
-        damage_blob(&net.coord, hash);
+        damage_blob(&net.coord, hash).await;
         assert!(net.coord.blobs.get_bytes(hash).await.is_err());
     }
     for _ in 0..2 {
@@ -2953,7 +2957,7 @@ async fn a_damaged_record_of_a_left_out_member_still_counts() {
         .unwrap();
     docs.rebuild_from_doc().await.unwrap();
     assert_eq!(member_ids(&net.coord), before);
-    damage_blob(&net.coord, hash);
+    damage_blob(&net.coord, hash).await;
     assert!(net.coord.blobs.get_bytes(hash).await.is_err());
     docs.rebuild_from_doc().await.unwrap();
     assert_eq!(member_ids(&net.coord), before);

@@ -11,7 +11,7 @@ use crate::unit_swap;
 use crate::update_host::UpdateHost;
 
 /// How long a new version has to load its network and stay up.
-const HEALTH_WINDOW_SECS: u64 = 30;
+pub(crate) const HEALTH_WINDOW_SECS: u64 = 30;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub(crate) struct PendingUpdate {
@@ -103,6 +103,8 @@ pub(crate) fn check_pending(host: &UpdateHost) -> Result<PendingCheck> {
     let window = Duration::from_secs(pending.health_window_secs.max(1));
     Ok(PendingCheck::OnTrial(Trial {
         paths: host.paths.clone(),
+        #[cfg(windows)]
+        installation: host.installation.clone(),
         pending,
         window,
         deadline: Instant::now() + window,
@@ -143,6 +145,8 @@ pub(crate) fn ensure_nothing_pending(paths: &StatePaths) -> Result<()> {
 /// The first start of a new version, up to the end of its health window.
 pub(crate) struct Trial {
     paths: StatePaths,
+    #[cfg(windows)]
+    installation: tunnet_common::installation::Installation,
     pending: PendingUpdate,
     window: Duration,
     deadline: Instant,
@@ -170,6 +174,10 @@ impl Trial {
                 unit_swap::drop_previous(&self.paths);
                 tracing::info!(to = %self.pending.to_version, "auto-update healthy; previous binary discarded");
                 crate::core_update::publish_complete().await;
+                #[cfg(windows)]
+                let service = tunnet_service::InstalledService::new(self.paths.root());
+                #[cfg(windows)]
+                crate::core_update::finish_move(self.installation, service, self.paths).await;
             }
             Err(error) => {
                 let error = error.context("the update is healthy, but cannot be confirmed");
@@ -186,6 +194,11 @@ impl Trial {
 /// So every restart follows a change to the installed programs that leaves
 /// nothing to restore, and cannot lead to another one.
 fn rollback(host: &UpdateHost) -> Result<PendingCheck> {
+    #[cfg(windows)]
+    if host.can_go_back() {
+        crate::core_update::schedule_rollback(&host.installation.daemon(), &host.paths)?;
+        return Ok(PendingCheck::RolledBack);
+    }
     if !unit_swap::has_saved_daemon(host) {
         tracing::error!("cannot roll back the update: the previous version was not saved");
         return abandon(host);
@@ -194,7 +207,7 @@ fn rollback(host: &UpdateHost) -> Result<PendingCheck> {
         return abandon(host);
     }
     #[cfg(windows)]
-    crate::core_update::schedule_rollback(&host.paths)?;
+    crate::core_update::schedule_saved_rollback(&host.paths)?;
     #[cfg(not(windows))]
     revert_to_previous(host)?;
     Ok(PendingCheck::RolledBack)

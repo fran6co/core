@@ -87,6 +87,26 @@ pub struct OkResponse {
     pub message: String,
 }
 
+/// The pipe of the daemon on Windows, whose name clients know without asking. Any
+/// account could answer with another one where an earlier version kept it.
+#[cfg(windows)]
+pub const PIPE: &str = r"\\.\pipe\tunnetd";
+
+/// The pipe for a chosen API path, which is either its name or that of a file with
+/// its name in it.
+#[cfg(windows)]
+pub fn pipe_of(path: &std::path::Path) -> String {
+    let shown = path.to_string_lossy();
+    if shown.starts_with(r"\\.\pipe\") {
+        return shown.into_owned();
+    }
+    let name = std::fs::read_to_string(path).unwrap_or_default();
+    match name.trim() {
+        "" => PIPE.into(),
+        name => name.into(),
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Local UI policy (managed-mode desktop / tray restrictions)
 // ---------------------------------------------------------------------------

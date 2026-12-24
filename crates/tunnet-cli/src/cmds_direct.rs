@@ -542,6 +542,8 @@ pub async fn run_leave(args: LeaveArgs, state_dir: Option<&str>) -> anyhow::Resu
         }
         Err(_) => {
             let paths = tunnet_core::StatePaths::resolve(state_dir);
+            #[cfg(windows)]
+            tunnet_common::installation::require_closed(paths.root())?;
             let policy = tunnet_core::SealPolicy::from_env_and_flag(false);
             let name = args.network.or(args.name);
             let nname = tunnet_core::leave_direct_network(&paths, policy, name.as_deref())?;

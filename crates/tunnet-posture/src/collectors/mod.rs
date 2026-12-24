@@ -31,8 +31,11 @@ pub use tpm::TpmCollector;
 use std::process::Stdio;
 use tokio::process::Command;
 
-/// Run a shell command and return stdout as a trimmed string.
+/// Run a program and return stdout as a trimmed string. On Windows `program` is
+/// relative to System32, without `.exe`.
 pub(crate) async fn run_command(program: &str, args: &[&str]) -> Option<String> {
+    #[cfg(windows)]
+    let program = tunnet_common::windows_security::system_program(&format!("{program}.exe"));
     let output = Command::new(program)
         .args(args)
         .stdout(Stdio::piped())
@@ -49,7 +52,7 @@ pub(crate) async fn run_command(program: &str, args: &[&str]) -> Option<String> 
 #[cfg(windows)]
 pub(crate) async fn run_powershell(script: &str) -> Option<String> {
     run_command(
-        "powershell",
+        r"WindowsPowerShell\v1.0\powershell",
         &[
             "-NoProfile",
             "-NonInteractive",

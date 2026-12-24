@@ -8,6 +8,20 @@ pub fn atomic_write(path: impl AsRef<Path>, contents: impl AsRef<[u8]>) -> io::R
     write_with_options(OpenOptions::new(), path.as_ref(), contents.as_ref())
 }
 
+/// Like [`atomic_write`], for a file that every local account reads. On Windows
+/// a file inherits who may read it, and an administrator's directory may be
+/// closed to others.
+pub fn atomic_write_shared(path: impl AsRef<Path>, contents: impl AsRef<[u8]>) -> io::Result<()> {
+    let mut file = OpenOptions::new().open(path)?;
+    file.write_all(contents.as_ref())?;
+    file.sync_all()?;
+    #[cfg(windows)]
+    if crate::windows_security::process_is_elevated()? {
+        crate::windows_security::let_everyone_read(file.as_file())?;
+    }
+    file.commit()
+}
+
 pub fn atomic_write_private(path: impl AsRef<Path>, contents: impl AsRef<[u8]>) -> io::Result<()> {
     #[cfg(not(unix))]
     let options = OpenOptions::new();
