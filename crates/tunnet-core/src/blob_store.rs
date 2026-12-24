@@ -88,9 +88,12 @@ impl CollectedStore {
 
     /// Returns `None` if there is nothing to delete.
     async fn plan(&self, mut needed: HashSet<Hash>) -> anyhow::Result<Option<Plan>> {
-        needed.extend(tagged_content(&self.store).await?);
+        let Tagged { content, arriving } = tagged_content(&self.store).await?;
+        needed.extend(content);
+        // The loop skips the files of a list that it is told to keep.
+        needed.retain(|hash| !arriving.contains(hash));
         let mut unneeded = self.store.list().hashes().await?;
-        unneeded.retain(|hash| !needed.contains(hash));
+        unneeded.retain(|hash| !needed.contains(hash) && !arriving.contains(hash));
         if unneeded.is_empty() {
             return Ok(None);
         }
@@ -193,9 +196,19 @@ async fn end_loop() -> ProtectOutcome {
     std::future::pending().await
 }
 
-/// Everything that a tag keeps. The library does the same, but goes on without
-/// the files of a directory whose list it cannot read.
-async fn tagged_content(store: &Store) -> anyhow::Result<HashSet<Hash>> {
+/// What tags keep.
+#[derive(Default)]
+struct Tagged {
+    content: HashSet<Hash>,
+    /// Lists of directories that are not complete yet, so their files are not
+    /// known. The loop looks at their tags again when it begins, and keeps by
+    /// itself what arrives after that.
+    arriving: HashSet<Hash>,
+}
+
+/// The library follows tags too, but goes on without the files of a directory
+/// whose list it cannot read.
+async fn tagged_content(store: &Store) -> anyhow::Result<Tagged> {
     let mut roots = HashSet::new();
     let mut tags = store.tags().list().await?;
     while let Some(tag) = tags.next().await {
@@ -205,21 +218,26 @@ async fn tagged_content(store: &Store) -> anyhow::Result<HashSet<Hash>> {
     while let Some(content) = temporary.next().await {
         roots.insert(content);
     }
-    let mut needed = HashSet::new();
+    let mut tagged = Tagged::default();
     for root in roots {
-        needed.insert(root.hash);
         let is_complete = matches!(
             store.blobs().status(root.hash).await?,
             BlobStatus::Complete { .. }
         );
-        if root.format.is_hash_seq() && is_complete {
+        if root.format.is_hash_seq() && !is_complete {
+            tagged.arriving.insert(root.hash);
+            continue;
+        }
+        tagged.content.insert(root.hash);
+        if root.format.is_hash_seq() {
             let list = store.get_bytes(root.hash).await;
             let list = list.with_context(|| format!("read the directory {}", root.hash))?;
             // A peer may have sent anything as a list.
-            needed.extend(HashSeq::try_from(list).into_iter().flatten());
+            let files = HashSeq::try_from(list).into_iter().flatten();
+            tagged.content.extend(files);
         }
     }
-    Ok(needed)
+    Ok(tagged)
 }
 
 #[cfg(test)]
