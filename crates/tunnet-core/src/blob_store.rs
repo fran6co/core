@@ -118,7 +118,7 @@ impl CollectedStore {
     async fn plan(
         &self,
         mut needed: HashSet<Hash>,
-        _after: Option<Hash>,
+        after: Option<Hash>,
     ) -> anyhow::Result<Option<Plan>> {
         let Tagged { content, arriving } = tagged_content(&self.store).await?;
         needed.extend(content);
@@ -126,6 +126,9 @@ impl CollectedStore {
         needed.retain(|hash| !arriving.contains(hash));
         let mut unneeded = self.store.list().hashes().await?;
         unneeded.retain(|hash| !needed.contains(hash) && !arriving.contains(hash));
+        // The library may keep some of it, so a run does not begin there again.
+        unneeded.retain(|hash| Some(*hash) > after);
+        unneeded.sort_unstable();
         if unneeded.is_empty() {
             return Ok(None);
         }
