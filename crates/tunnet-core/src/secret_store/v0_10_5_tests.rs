@@ -290,6 +290,42 @@ fn damaged_files_are_refused() {
     }
 }
 
+/// What was kept for v0.10.5 is used up by a rollback, also by one that is cut
+/// short and done again.
+#[test]
+fn what_was_kept_is_put_back_once() {
+    for has_networks in [true, false] {
+        for steps in 0.. {
+            let (_dir, paths) = DERIVED.on_disk();
+            if has_networks {
+                std::fs::write(paths.state_file(), NETWORKS).unwrap();
+            }
+            std::fs::create_dir_all(paths.update_previous_dir()).unwrap();
+            std::fs::write(paths.update_pending_file(), "{}").unwrap();
+            let before = files_in(paths.root());
+            save_again(&paths).unwrap();
+            std::fs::write(paths.state_file(), "networks of the new version").unwrap();
+
+            STEPS_LEFT.set(Some(steps));
+            let restored = restore_state_of_v0_10_5(&paths);
+            STEPS_LEFT.set(None);
+            restore_state_of_v0_10_5(&paths).unwrap();
+
+            let what = format!("{steps} steps, with networks: {has_networks}");
+            assert_eq!(files_in(paths.root()), before, "{what}");
+            assert!(files_in(&paths.update_previous_dir()).is_empty(), "{what}");
+            std::fs::write(paths.state_file(), "networks from later").unwrap();
+            restore_state_of_v0_10_5(&paths).unwrap();
+            let networks = std::fs::read_to_string(paths.state_file()).unwrap();
+            assert_eq!(networks, "networks from later", "{what}");
+            if restored.is_ok() {
+                assert!(steps > 1, "it did not stop at all");
+                break;
+            }
+        }
+    }
+}
+
 /// What a first save that was cut short leaves is no such pair.
 #[test]
 fn a_new_file_opens_beside_what_v0_10_5_left() {

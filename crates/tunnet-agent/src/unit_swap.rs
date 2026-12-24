@@ -330,7 +330,20 @@ mod crash_tests {
         }
     }
 
-    /// The new version has saved in its own format before it is taken back.
+    /// Starts what is installed until one keeps running. v0.10.5 always does, and
+    /// leaves the record and all that is saved next to it alone: it may not read
+    /// the record, and looks at it only if it has a network.
+    fn start_until_v0_10_5_runs(install: &TestInstall) {
+        while install.installed()[1] == NEW {
+            match check_pending(&install.host_running(NEW)).unwrap() {
+                PendingCheck::NothingPending => return,
+                PendingCheck::OnTrial(_) | PendingCheck::RolledBack => {}
+            }
+        }
+    }
+
+    /// The new version has saved in its own format before it is taken back. Later
+    /// a person installs it again by hand.
     #[test]
     fn a_rollback_stopped_after_any_step_ends_with_the_state_of_v0_10_5() {
         let stops = 0..=restoration().len();
@@ -349,8 +362,9 @@ mod crash_tests {
             assert_ne!(state_of_v0_10_5::files(&paths), before);
 
             run(&install, &restoration()[..done]);
-            assert_settles_on_the_old_version(&install, &format!("after {done} steps"));
+            start_until_v0_10_5_runs(&install);
 
+            assert_eq!(install.installed(), ["old", "old"], "after {done} steps");
             assert_eq!(
                 state_of_v0_10_5::files(&paths),
                 before,
@@ -362,6 +376,12 @@ mod crash_tests {
                 ["state.enc", "state.enc.meta"],
                 "after {done} steps"
             );
+
+            std::fs::write(paths.state_file(), "networks from later").unwrap();
+            let later = state_of_v0_10_5::files(&paths);
+            write_unit(&install.install_dir(), NEW);
+            start_until_v0_10_5_runs(&install);
+            assert_eq!(state_of_v0_10_5::files(&paths), later, "after {done} steps");
         }
     }
 

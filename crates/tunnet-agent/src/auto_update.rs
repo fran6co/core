@@ -307,6 +307,7 @@ mod start_tests {
     use tunnet_service::ServiceManager;
 
     use super::*;
+    use crate::state_of_v0_10_5;
     use crate::update_host::test_support::{ReadOnly, TestInstall, write_program, write_unit};
 
     const OLD: &str = "1.0.0";
@@ -450,5 +451,113 @@ mod start_tests {
         }
         assert_eq!(install.installed(), [TRIAL, TRIAL]);
         assert_eq!(install.service_calls(), []);
+    }
+
+    /// The record that v0.10.5 writes, with the fields that it needs to read it.
+    #[derive(Serialize, Deserialize)]
+    struct RecordOfV0_10_5 {
+        installed_at_unix: i64,
+        from_version: String,
+        to_version: String,
+        api_version: u32,
+        health_window_secs: u64,
+        boots: u32,
+    }
+
+    /// An update from v0.10.5, on its first start.
+    fn on_trial_after_v0_10_5() -> (TestInstall, Trial) {
+        let install = updated_install(TRIAL, Record::Valid);
+        let paths = install.paths();
+        state_of_v0_10_5::unpack("coordinator", paths.root());
+        let record = RecordOfV0_10_5 {
+            installed_at_unix: 1_800_000_000,
+            from_version: OLD.into(),
+            to_version: TRIAL.into(),
+            api_version: tunnet_common::local_api::API_VERSION,
+            health_window_secs: 1,
+            boots: 0,
+        };
+        let record = serde_json::to_vec(&record).unwrap();
+        std::fs::write(paths.update_pending_file(), record).unwrap();
+        let Ok(PendingCheck::OnTrial(trial)) = check_pending(&install.host_running(TRIAL)) else {
+            panic!("no trial");
+        };
+        (install, trial)
+    }
+
+    fn save(install: &TestInstall, token: &str) {
+        let relay = format!("https://{token}.example.com");
+        tunnet_core::store_relay_auth(&install.paths(), &relay, token).unwrap();
+    }
+
+    /// What was saved with [`save`].
+    fn saved(install: &TestInstall) -> Vec<String> {
+        let tokens = tunnet_core::load_relay_auth(&install.paths()).unwrap();
+        tokens
+            .into_values()
+            .filter(|t| t != "relay token")
+            .collect()
+    }
+
+    #[test]
+    fn a_rollback_that_fails_deletes_nothing_that_is_saved() {
+        let (install, _trial) = on_trial_after_v0_10_5();
+        save(&install, "1-on-trial");
+        let Some(programs) = ReadOnly::new(install.install_dir()) else {
+            return;
+        };
+
+        for token in ["2-later", "3-still-later"] {
+            assert_ne!(start(&install), Outcome::RolledBack);
+            save(&install, token);
+        }
+        drop(programs);
+        start(&install);
+
+        assert_eq!(saved(&install), ["1-on-trial", "2-later", "3-still-later"]);
+        assert_eq!(install.installed(), [TRIAL, TRIAL]);
+        let copies = state_of_v0_10_5::copies_of_secrets(install.paths().root());
+        assert_eq!(copies, ["state.enc"]);
+    }
+
+    #[tokio::test]
+    async fn a_healthy_version_stays_although_its_record_cannot_be_deleted() {
+        let (install, trial) = on_trial_after_v0_10_5();
+        save(&install, "1-on-trial");
+        let paths = install.paths();
+        let Some(update) = ReadOnly::new(paths.update_dir()) else {
+            return;
+        };
+
+        let loaded = Notify::new();
+        loaded.notify_one();
+        let saved_daemon = paths.update_previous_dir().join("tunnetd");
+        let is_decided = async {
+            while saved_daemon.exists() {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        };
+        let decided = tokio::select! {
+            error = trial.failure(&loaded) => panic!("{error:#}"),
+            decided = tokio::time::timeout(Duration::from_secs(10), is_decided) => decided,
+        };
+        drop(update);
+        save(&install, "2-later");
+        start(&install);
+
+        assert_eq!(saved(&install), ["1-on-trial", "2-later"]);
+        assert_eq!(install.installed(), [TRIAL, TRIAL]);
+        assert!(decided.is_ok(), "the version before could still come back");
+    }
+
+    /// Otherwise it keeps the record for good, and never updates itself again.
+    #[test]
+    fn v0_10_5_can_read_the_record_after_a_start_was_counted() {
+        let (install, _trial) = on_trial_after_v0_10_5();
+
+        let record = std::fs::read(install.paths().update_pending_file()).unwrap();
+
+        let record: RecordOfV0_10_5 = serde_json::from_slice(&record).unwrap();
+        assert_eq!((record.installed_at_unix, record.boots), (1_800_000_000, 1));
     }
 }
