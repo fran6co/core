@@ -213,13 +213,8 @@ impl CoreUpdater {
             let worker = paths.update_staging_dir().join("tunnet-update-worker.exe");
             std::fs::copy(staged_payload(&paths)?.join("tunnetd.exe"), &worker)?;
             // A worker that succeeds ends this process before it exits itself.
-            let status = tokio::process::Command::new(worker)
-                .arg("--activate-core-update")
-                .arg(paths.root())
-                .arg(std::process::id().to_string())
-                .creation_flags(0x08000000)
-                .status()
-                .await?;
+            let worker = worker_command(&worker, "--activate-core-update", &paths);
+            let status = tokio::process::Command::from(worker).status().await?;
             ensure!(
                 status.success(),
                 "the update worker failed ({status}); service.log says why"
@@ -511,13 +506,27 @@ pub fn schedule_saved_rollback(paths: &StatePaths) -> anyhow::Result<()> {
 
 #[cfg(windows)]
 pub fn schedule_rollback(worker: &Path, paths: &StatePaths) -> anyhow::Result<()> {
-    std::process::Command::new(worker)
-        .arg("--rollback-core-update")
+    worker_command(worker, "--rollback-core-update", paths).spawn()?;
+    Ok(())
+}
+
+/// Runs `program` as a worker that outlives this process. It gets nothing that is
+/// open here: it may have to move the directory of the log, to which this process
+/// writes its errors.
+#[cfg(windows)]
+fn worker_command(program: &Path, task: &str, paths: &StatePaths) -> std::process::Command {
+    use std::process::Stdio;
+
+    let mut command = std::process::Command::new(program);
+    command
+        .arg(task)
         .arg(paths.root())
         .arg(std::process::id().to_string())
-        .creation_flags(0x08000000)
-        .spawn()?;
-    Ok(())
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .creation_flags(0x08000000);
+    command
 }
 
 /// Has the installed program stop the service, which this process runs, and start
@@ -527,11 +536,9 @@ pub async fn start_service_again(
     paths: &StatePaths,
     told_to_stop: tokio_util::sync::CancellationToken,
 ) -> anyhow::Result<()> {
-    let mut worker = tokio::process::Command::new(Installation::system().daemon())
-        .arg("--start-service-again")
-        .arg(paths.root())
-        .arg(std::process::id().to_string())
-        .creation_flags(0x08000000)
+    let program = Installation::system().daemon();
+    let worker = worker_command(&program, "--start-service-again", paths);
+    let mut worker = tokio::process::Command::from(worker)
         .spawn()
         .context("start the program that starts the service again")?;
     tokio::select! {

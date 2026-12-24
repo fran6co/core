@@ -180,19 +180,19 @@ fn register(name: &str, exe: &Path) -> anyhow::Result<()> {
             .context("create tunnet service")?,
     };
     let _ = service.set_description("Tunnet mesh agent");
-    // For a daemon that crashes. Nothing else depends on it.
+    // For a daemon that crashes. Nothing else depends on it, so what registers the
+    // service goes on without it.
     let restart = ServiceAction {
         action_type: ServiceActionType::Restart,
         delay: Duration::from_secs(2),
     };
-    service
-        .update_failure_actions(ServiceFailureActions {
-            reset_period: ServiceFailureResetPeriod::After(Duration::ZERO),
-            reboot_msg: None,
-            command: None,
-            actions: Some(vec![restart]),
-        })
-        .context("have Windows start the tunnet service again if it ends")
+    let _ = service.update_failure_actions(ServiceFailureActions {
+        reset_period: ServiceFailureResetPeriod::After(Duration::ZERO),
+        reboot_msg: None,
+        command: None,
+        actions: Some(vec![restart]),
+    });
+    Ok(())
 }
 
 pub fn uninstall() -> anyhow::Result<()> {

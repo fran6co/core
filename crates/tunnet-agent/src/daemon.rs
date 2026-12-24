@@ -145,14 +145,29 @@ fn init_service_logging(
 }
 
 /// Appends what this process writes to its error stream, which a service does
-/// not have, to the file at `path`. That includes the message of a panic, and
-/// that of a stack that is used up.
+/// not have, to the file at `path`. That includes the message of a stack that is
+/// used up, and that of a panic, also if the log has been rotated by then.
 #[cfg(windows)]
 fn send_errors_to(path: &std::path::Path) -> std::io::Result<()> {
+    set_error_stream(path)?;
+    let path = path.to_path_buf();
+    let report = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        let _ = set_error_stream(&path);
+        report(info);
+    }));
+    Ok(())
+}
+
+#[cfg(windows)]
+fn set_error_stream(path: &std::path::Path) -> std::io::Result<()> {
     use std::os::windows::io::IntoRawHandle;
     use windows_sys::Win32::System::Console::{STD_ERROR_HANDLE, SetStdHandle};
 
-    let log = std::fs::File::options().append(true).open(path)?;
+    let log = std::fs::File::options()
+        .append(true)
+        .create(true)
+        .open(path)?;
     // SAFETY: nobody closes the handle, so it stays valid.
     match unsafe { SetStdHandle(STD_ERROR_HANDLE, log.into_raw_handle()) } {
         0 => Err(std::io::Error::last_os_error()),
@@ -250,7 +265,7 @@ async fn run_daemon(
     };
     match check {
         #[cfg(not(windows))]
-        PendingCheck::NothingPending => agent().await.context("agent task")?,
+        PendingCheck::NothingPending => outcome(agent().await),
         // As long as an update would be on trial after one by hand.
         #[cfg(windows)]
         PendingCheck::NothingPending => {
@@ -263,7 +278,7 @@ async fn run_daemon(
                 std::future::pending().await
             };
             tokio::select! {
-                result = agent() => result.context("agent task")?,
+                result = agent() => outcome(result),
                 () = finish => unreachable!("it never ends"),
             }
         }
@@ -274,11 +289,22 @@ async fn run_daemon(
             // The runtime treats unreadable state as belonging to no network.
             PersistedState::try_load(&paths).context("read network state")?;
             tokio::select! {
-                result = agent() => result.context("agent task")?,
+                result = agent() => outcome(result),
                 failure = trial.failure(&loaded) => Err(failure),
             }
         }
     }
+}
+
+/// How the agent ended.
+fn outcome(joined: Result<anyhow::Result<()>, tokio::task::JoinError>) -> anyhow::Result<()> {
+    // Windows starts a service again only if its process ends without a report. The
+    // other service managers do so whenever it ends.
+    #[cfg(windows)]
+    if joined.as_ref().is_err_and(|error| error.is_panic()) {
+        std::process::abort();
+    }
+    joined.context("agent task")?
 }
 
 /// Notifies `loaded` once the Local API answers and the network, if this
