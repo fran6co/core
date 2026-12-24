@@ -204,4 +204,42 @@ mod tests {
         let network = &secrets.networks[&uuid::Uuid::nil()];
         assert_eq!(network.doc_ticket.as_deref(), Some("new"));
     }
+
+    /// The caller has checked this too, but on what was saved earlier.
+    #[test]
+    fn a_network_that_clashes_with_one_saved_meanwhile_is_not_added() {
+        let identity = AgentIdentity::generate();
+        let network = |name: &str, id: u128, range: &str| {
+            let address = range.replace(".0/24", ".1");
+            let mut network =
+                crate::state::tests::test_direct(name, Uuid::from_u128(id), range, &address);
+            network.self_record.endpoint_id = identity.endpoint_id_hex();
+            network
+        };
+        let mut saved = SavedAgent {
+            identity: identity.clone(),
+            state: None,
+        };
+        saved
+            .add_network(network("home", 1, "10.21.0.0/24"))
+            .unwrap();
+
+        for (clash, reason) in [
+            (network("HOME", 2, "10.22.0.0/24"), "named 'home'"),
+            (network("office", 3, "10.21.0.0/24"), "overlaps"),
+        ] {
+            let error = saved.add_network(clash).expect_err("added a clash");
+            assert!(error.to_string().contains(reason), "{error:#}");
+        }
+
+        saved
+            .add_network(network("office", 4, "10.22.0.0/24"))
+            .unwrap();
+        let state = saved.state.unwrap();
+        let names = state
+            .direct_networks()
+            .iter()
+            .map(|n| n.network_name.as_str());
+        assert_eq!(names.collect::<Vec<_>>(), ["home", "office"]);
+    }
 }
