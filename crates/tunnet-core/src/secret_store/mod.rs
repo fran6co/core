@@ -316,8 +316,9 @@ fn delete_keychain_if_owned(header: &SealHeader) {
 }
 
 /// Deletes the Keychain key that `header` names, unless `state.enc` needs it:
-/// a write can also fail after it has replaced the file. Leaves the shared key
-/// alone, which other state directories may need.
+/// a write can also fail after it has replaced the file. Leaves alone the key
+/// of another state directory, which this one may be a copy of, and the one
+/// that all of them shared.
 fn delete_unused_key(paths: &StatePaths, header: &SealHeader) {
     let SealHeader::Keychain {
         account: Some(unused),
@@ -325,6 +326,9 @@ fn delete_unused_key(paths: &StatePaths, header: &SealHeader) {
     else {
         return;
     };
+    if !unused.starts_with(&platform::keychain_account(paths.root())) {
+        return;
+    }
     let needed = match read_existing_header(paths) {
         Some(SealHeader::Keychain { account }) => account.is_none_or(|account| account == *unused),
         Some(_) => false,
