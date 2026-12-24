@@ -741,6 +741,52 @@ mod update_tests {
         assert_eq!(state_of_v0_10_5::files(&paths), before);
     }
 
+    /// The program with the key has to outlive whatever ends the update before the
+    /// key is taken.
+    async fn assert_takes_the_key_and_cleans_up(install: &TestInstall) {
+        let paths = install.paths();
+        let mut daemon = Daemon::start(install);
+        assert_starts_with_its_network(&mut daemon, &paths).await;
+        daemon.stop().await;
+
+        let mut daemon = Daemon::start(install);
+        (&mut daemon.ready).await.expect("it starts again");
+        assert!(!paths.update_previous_dir().exists());
+        assert!(!paths.update_pending_file().exists());
+        daemon.stop().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_rollback_that_fails_leaves_the_program_that_gets_the_key() {
+        let (install, _guard) = updated_from_v0_10_5(Duration::from_secs(3600)).await;
+        let paths = install.paths();
+        state_of_v0_10_5::seal_with_keychain(&paths);
+        state_of_v0_10_5::install_stand_in(&paths.update_previous_dir().join("tunnetd"));
+        // The first start has failed.
+        let record = std::fs::read_to_string(paths.update_pending_file()).unwrap();
+        let record = record.replace("\"boots\":0", "\"boots\":1");
+        assert!(record.contains("\"boots\":1"), "{record}");
+        std::fs::write(paths.update_pending_file(), record).unwrap();
+        let Some(_programs) = ReadOnly::new(install.install_dir()) else {
+            return;
+        };
+
+        assert_takes_the_key_and_cleans_up(&install).await;
+        assert_eq!(install.installed(), ["new", "new"]);
+    }
+
+    /// v0.10.5 replaces the programs before it records that it did.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_update_cut_short_before_its_record_leaves_the_program_that_gets_the_key() {
+        let (install, _guard) = updated_from_v0_10_5(Duration::from_secs(3600)).await;
+        let paths = install.paths();
+        state_of_v0_10_5::seal_with_keychain(&paths);
+        state_of_v0_10_5::install_stand_in(&paths.update_previous_dir().join("tunnetd"));
+        std::fs::remove_file(paths.update_pending_file()).unwrap();
+
+        assert_takes_the_key_and_cleans_up(&install).await;
+    }
+
     /// Windows gives a service's own thread, and the main thread, 1 MiB. In debug
     /// builds, starting a network needs more.
     #[test]
