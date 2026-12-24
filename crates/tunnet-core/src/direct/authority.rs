@@ -1385,6 +1385,19 @@ mod tests {
         assert_eq!(doubts, [Some(JoinDoubt::MayHaveBeenRemoved), None]);
     }
 
+    /// Whoever waits chooses the hostname.
+    #[tokio::test]
+    async fn approve_takes_an_endpoint_id_for_nobodys_hostname() {
+        let (_d, auth, _) = tmp_auth();
+        let inv = issue_now(&auth, true, true).await;
+        let alice = iroh::SecretKey::generate().public().to_string();
+        auth.decide("mallory", alice.clone(), &inv.invite_secret, &empty_snap())
+            .await;
+
+        assert!(auth.approve(&alice).await.is_err());
+        assert!(auth.approve("mallory").await.is_ok());
+    }
+
     #[tokio::test]
     async fn approve_refuses_a_hostname_two_pending_peers_share() {
         let (_d, auth, _) = tmp_auth();
