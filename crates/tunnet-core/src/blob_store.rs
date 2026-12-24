@@ -42,6 +42,13 @@ struct Run {
     done: oneshot::Sender<()>,
 }
 
+struct Plan {
+    /// What the run keeps, besides what has a tag.
+    needed: HashSet<Hash>,
+    /// Whether nothing is left for another run.
+    is_all: bool,
+}
+
 /// Dropping it ends the loop. Nothing is deleted from the store after that.
 pub(crate) struct CollectedStore {
     store: FsStore,
@@ -72,17 +79,30 @@ impl CollectedStore {
 
     /// Deletes content that is neither in `needed` nor tagged, and returns
     /// whether nothing of it is left. Nobody may start to use any meanwhile.
-    pub(crate) async fn delete_unneeded(&self, mut needed: HashSet<Hash>) -> anyhow::Result<bool> {
+    pub(crate) async fn delete_unneeded(&self, needed: HashSet<Hash>) -> anyhow::Result<bool> {
+        match self.plan(needed).await? {
+            Some(plan) => self.run(plan).await,
+            None => Ok(true),
+        }
+    }
+
+    /// Returns `None` if there is nothing to delete.
+    async fn plan(&self, mut needed: HashSet<Hash>) -> anyhow::Result<Option<Plan>> {
         needed.extend(tagged_content(&self.store).await?);
         let mut unneeded = self.store.list().hashes().await?;
         unneeded.retain(|hash| !needed.contains(hash));
         if unneeded.is_empty() {
-            return Ok(true);
+            return Ok(None);
         }
         let later = unneeded.split_off(unneeded.len().min(MOST_DELETED_AT_ONCE));
         let is_all = later.is_empty();
         needed.extend(later);
+        Ok(Some(Plan { needed, is_all }))
+    }
 
+    /// Returns whether nothing is left for another run.
+    async fn run(&self, plan: Plan) -> anyhow::Result<bool> {
+        let Plan { needed, is_all } = plan;
         let (done, mut is_done) = oneshot::channel();
         self.runs.send(Run { needed, done }).await?;
         loop {
@@ -245,6 +265,32 @@ mod tests {
         // Longer than many intervals of the loop.
         tokio::time::sleep(Duration::from_millis(100)).await;
         assert!(store.has(hashes[0]).await.unwrap());
+    }
+
+    /// A download does not wait for a deletion, and brings the list first.
+    #[tokio::test]
+    async fn a_directory_that_begins_to_arrive_during_a_deletion_is_kept() {
+        let dir = tempfile::tempdir().unwrap();
+        let collected = open(dir.path()).await;
+        let store = collected.store().clone();
+        let unneeded = store.add_bytes("unneeded").temp_tag().await.unwrap().hash();
+        let file = Hash::new("a file");
+        let list: HashSeq = [file].into_iter().collect();
+        let list = bytes::Bytes::from(list);
+        let directory = iroh_blobs::HashAndFormat::hash_seq(Hash::new(&list));
+        let _downloading = store.tags().temp_tag(directory).await.unwrap();
+
+        let plan = collected.plan(HashSet::new()).await.unwrap().unwrap();
+        for content in [list, "a file".into()] {
+            drop(store.add_bytes(content).temp_tag().await.unwrap());
+        }
+        collected.run(plan).await.unwrap();
+
+        let mut left = Vec::new();
+        for hash in [unneeded, directory.hash, file] {
+            left.push(store.has(hash).await.unwrap());
+        }
+        assert_eq!(left, [false, true, true]);
     }
 
     /// The loop would otherwise keep it open, with all its threads.
