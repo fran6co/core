@@ -32,9 +32,9 @@ use tunnet_core::direct::grants::{
     sign_member_record, sign_revocation, verify_grant,
 };
 use tunnet_core::direct::{
-    AUTH_ALPN, AuthCache, CATCH_UP_LIMIT, DOCS_ALPN, DirectAuthHook, DirectAuthority,
-    DocsBootstrap, DocsMembership, EffectiveRelayPolicy, EpochRecord, GOSSIP_ALPN, Genesis,
-    JOIN_ALPN, JoinAdmission, JoinResponse, JoinStatus, JoinWait, KnownRelayConfig,
+    AUTH_ALPN, AuthCache, CATCH_UP_LIMIT, CatchUpLimits, DOCS_ALPN, DirectAuthHook,
+    DirectAuthority, DocsBootstrap, DocsMembership, EffectiveRelayPolicy, EpochRecord, GOSSIP_ALPN,
+    Genesis, JOIN_ALPN, JoinAdmission, JoinResponse, JoinStatus, JoinWait, KnownRelayConfig,
     MEMBER_SCHEMA_VERSION, MemberRole, MembershipEntry, NetworkGrant, Removal, Revocation,
     SharedAuthServerContext, SignedMemberRecord, build_auth_server_context, grant_expiry,
     queue_kick, run_auth_client, run_auth_server, run_join_client_notified, run_join_server,
@@ -134,7 +134,7 @@ struct StoppedNode {
     state_dir: tempfile::TempDir,
     namespace_id: String,
     /// For its next start.
-    catch_up_limit: Duration,
+    limits: CatchUpLimits,
 }
 
 impl StoppedNode {
@@ -158,7 +158,7 @@ impl StoppedNode {
         Self {
             state_dir,
             namespace_id: self.namespace_id.clone(),
-            catch_up_limit: self.catch_up_limit,
+            limits: self.limits,
         }
     }
 
@@ -181,7 +181,7 @@ impl StoppedNode {
         let mut direct = persisted.direct_networks().first().unwrap().clone();
         direct.namespace_id = Some(self.namespace_id);
         change(&mut direct);
-        let limit = self.catch_up_limit;
+        let limits = self.limits;
         start_node(
             self.state_dir,
             identity,
@@ -189,7 +189,7 @@ impl StoppedNode {
             direct,
             coord_sk,
             transport,
-            limit,
+            limits,
         )
         .await
     }
@@ -244,7 +244,10 @@ impl NodeFixture {
         StoppedNode {
             state_dir: self._tmp,
             namespace_id,
-            catch_up_limit: AT_ONCE,
+            limits: CatchUpLimits {
+                answers: AT_ONCE,
+                content: NEVER,
+            },
         }
     }
 }
@@ -337,7 +340,11 @@ async fn spawn_node(
         },
     )
     .unwrap();
-    start_node(tmp, identity, disco, direct, coord_sk, transport, NEVER).await
+    let limits = CatchUpLimits {
+        answers: NEVER,
+        content: NEVER,
+    };
+    start_node(tmp, identity, disco, direct, coord_sk, transport, limits).await
 }
 
 /// Starts a node on a state directory that may already hold its stores.
@@ -348,7 +355,7 @@ async fn start_node(
     direct: DirectState,
     coord_sk: Option<SigningKey>,
     transport: Transport,
-    catch_up_limit: Duration,
+    catch_up_limits: CatchUpLimits,
 ) -> NodeFixture {
     let paths = StatePaths::from_dir(tmp.path().to_path_buf());
     let self_id = identity.endpoint_id_hex();
@@ -429,7 +436,7 @@ async fn start_node(
         relay_config,
         relay_runtime: None,
         authority: authority.clone(),
-        catch_up_limit,
+        catch_up_limits,
     })
     .await
     .unwrap();
@@ -936,11 +943,15 @@ impl SharedDocument {
         coord
     }
 
-    /// The same, see [`catch_up_despite_junk`].
+    /// The same with an entry whose content nobody has, so nobody waits for it.
     async fn restart_answered_despite_junk(self, member: &NodeFixture) -> NodeFixture {
-        let disco = self.disco.clone();
-        let coord = self.restart_reaching(&disco).await;
-        catch_up_despite_junk(&coord, member).await;
+        let mut stopped = self.coord.stop().await;
+        stopped.limits.content = AT_ONCE;
+        let coord_sk = Some(self.coord_sk);
+        let coord = stopped
+            .start_on(&self.disco, self.transport, coord_sk, |_| {})
+            .await;
+        catch_up(&coord, member).await;
         coord
     }
 
@@ -1037,23 +1048,6 @@ async fn catch_up(coord: &NodeFixture, member: &NodeFixture) {
         coord.docs.has_caught_up()
     })
     .await;
-}
-
-/// The same with an entry whose content nobody has, so that the time in which it
-/// may arrive has to pass. Only on one thread.
-async fn catch_up_despite_junk(coord: &NodeFixture, member: &NodeFixture) {
-    let (doc, _) = open_as_member(member).await;
-    for _ in 0..30 {
-        doc.start_sync(vec![coord.endpoint.id().into()])
-            .await
-            .unwrap();
-        tokio::time::sleep(Duration::from_secs(1)).await;
-        pass(CATCH_UP_LIMIT).await;
-        if coord.docs.has_caught_up() {
-            return;
-        }
-    }
-    panic!("the coordinator never caught up");
 }
 
 fn member_at(genesis: &Genesis, hostname: &str, offset: u32) -> MembershipEntry {
@@ -2011,7 +2005,7 @@ async fn a_coordinator_left_behind_by_a_removal_catches_up_by_itself() {
     .await;
 
     let mut stopped = net.coord.stop().await;
-    stopped.catch_up_limit = NEVER;
+    stopped.limits.answers = NEVER;
     let coord_sk = Some(net.coord_sk);
     let coord = stopped
         .start_on(&net.disco, Transport::Authenticated, coord_sk, |_| {})
@@ -3283,7 +3277,7 @@ impl BackedUp {
             dave,
             mut backup,
         } = self;
-        backup.catch_up_limit = NEVER;
+        backup.limits.answers = NEVER;
         net.coord.shutdown().await;
         let disco = MemoryLookup::new();
         let coord = backup
@@ -3371,7 +3365,7 @@ async fn a_coordinator_without_members_lets_people_in_at_once() {
     // The network is new.
     joins_at_once(&net.coord).await;
     let mut stopped = net.coord.stop().await;
-    stopped.catch_up_limit = NEVER;
+    stopped.limits.answers = NEVER;
     let coord = stopped
         .start_on(&net.disco, Transport::Open, Some(net.coord_sk), |_| {})
         .await;
@@ -3432,7 +3426,7 @@ async fn a_member_that_withholds_content_holds_up_joins_only_until_the_limit() {
     announce_without_content(&doc, author, "revocations/junk".into()).await;
     let invite = one_time_invite(&net.coord).await;
     let mut stopped = net.coord.stop().await;
-    stopped.catch_up_limit = CATCH_UP_LIMIT;
+    stopped.limits.answers = CATCH_UP_LIMIT;
     let coord_sk = Some(net.coord_sk);
     let coord = stopped
         .start_on(&net.disco, Transport::Authenticated, coord_sk, |_| {})

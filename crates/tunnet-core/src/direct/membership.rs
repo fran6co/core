@@ -284,6 +284,24 @@ fn persist_adopted_self_record(
 /// How long joins wait for the members to answer after a start.
 pub const CATCH_UP_LIMIT: Duration = Duration::from_secs(30);
 
+/// How long the coordinator waits for its members after a start.
+#[derive(Debug, Clone, Copy)]
+pub struct CatchUpLimits {
+    /// Until joins go on.
+    pub answers: Duration,
+    /// For the content of what they have, from the first answer on.
+    pub content: Duration,
+}
+
+impl Default for CatchUpLimits {
+    fn default() -> Self {
+        Self {
+            answers: CATCH_UP_LIMIT,
+            content: CATCH_UP_LIMIT,
+        }
+    }
+}
+
 /// Whether the coordinator may still lack what it signed itself. It cannot tell
 /// an ordinary start from one on a backup, so after each it asks its members.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -488,6 +506,8 @@ struct DocsInner {
     reader: DocumentReader,
     author: AuthorId,
     started: Timestamp,
+    /// See [`CatchUpLimits::content`].
+    content_limit: Duration,
     /// The coordinator's. Not used while a lock of this struct is held.
     authority: Option<DirectAuthority>,
     applied: Mutex<AppliedMembership>,
@@ -565,8 +585,7 @@ pub struct DocsBootstrap<'a> {
     pub relay_runtime: Option<Arc<crate::direct::DirectRelayRuntime>>,
     /// The coordinator's.
     pub authority: Option<DirectAuthority>,
-    /// [`CATCH_UP_LIMIT`], except in tests.
-    pub catch_up_limit: Duration,
+    pub catch_up_limits: CatchUpLimits,
 }
 
 /// Non-owning handle to a [`DocsMembership`].
@@ -726,6 +745,7 @@ impl DocsMembership {
                 reader: DocumentReader::new(replica.doc.clone(), cfg.blobs.clone()),
                 author,
                 started: Timestamp::now(),
+                content_limit: cfg.catch_up_limits.content,
                 authority: cfg.authority.clone(),
                 applied: Mutex::new(AppliedMembership {
                     epoch: direct.network_epoch,
@@ -818,7 +838,7 @@ impl DocsMembership {
             acl,
             auth,
             policy,
-            catch_up_limit,
+            catch_up_limits,
             ..
         } = cfg;
         membership.project_runtime(&auth, &routes, &acl, &policy);
@@ -835,7 +855,7 @@ impl DocsMembership {
         let content_requests = membership.content_requests();
         let background = tokio::spawn(async move {
             let mut kick_tick = tokio::time::interval(Duration::from_secs(5));
-            let mut catch_up_limit = std::pin::pin!(tokio::time::sleep(catch_up_limit));
+            let mut catch_up_limit = std::pin::pin!(tokio::time::sleep(catch_up_limits.answers));
             let mut limit_passed = false;
             let apply = async |bg: &Self, limit_passed| {
                 bg.resync(&auth, &routes, &acl, &policy).await;
@@ -1036,7 +1056,7 @@ impl DocsMembership {
         };
         let heard_enough = limit_passed || (answered == members.len() && !document_lost);
         // Nobody can withhold content for longer.
-        let is_overdue = answered_at.is_some_and(|at| at.elapsed() >= CATCH_UP_LIMIT);
+        let is_overdue = answered_at.is_some_and(|at| at.elapsed() >= self.inner.content_limit);
         let has_content =
             async || matches!(self.missing_content().await, Ok(missing) if missing.is_empty());
         if answered > 0 && heard_enough && (is_overdue || has_content().await) {
@@ -2434,7 +2454,7 @@ mod tests {
                 relay_config: Arc::new(parking_lot::RwLock::new(KnownRelayConfig::Unpublished)),
                 relay_runtime: None,
                 authority: None,
-                catch_up_limit: CATCH_UP_LIMIT,
+                catch_up_limits: CatchUpLimits::default(),
             })
             .await
             .unwrap();

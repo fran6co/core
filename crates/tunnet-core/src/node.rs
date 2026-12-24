@@ -1104,7 +1104,7 @@ async fn bootstrap_one_direct_network(
         relay_config: args.relay_config,
         relay_runtime: Some(args.relay_runtime.clone()),
         authority: authority.as_deref().cloned(),
-        catch_up_limit: crate::direct::CATCH_UP_LIMIT,
+        catch_up_limits: Default::default(),
     })
     .await
     .with_context(|| {

@@ -102,7 +102,8 @@ pub use join::{
 pub use mdns::apply_mdns;
 #[cfg(feature = "direct")]
 pub use membership::{
-    CATCH_UP_LIMIT, DocsBootstrap, DocsMembership, MembershipEntry, Removal, WeakDocsMembership,
+    CATCH_UP_LIMIT, CatchUpLimits, DocsBootstrap, DocsMembership, MembershipEntry, Removal,
+    WeakDocsMembership,
 };
 #[cfg(feature = "direct")]
 pub use policy_docs::{
