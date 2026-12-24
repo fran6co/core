@@ -1376,14 +1376,13 @@ impl DocsMembership {
                 auth.insert(member.endpoint_id.clone(), network_id);
             }
         }
-        // They may refuse this node's outdated grant, and a sync with them is
-        // what brings the new one.
-        let may_sync = if self.has_caught_up() {
-            HashSet::new()
-        } else {
-            self.peers().into_iter().collect()
-        };
-        auth.allow_sync(network_id, may_sync);
+        if !self.has_caught_up() {
+            // They may refuse this node's outdated grant, and a sync with them
+            // is what brings the new one.
+            for peer in self.peers() {
+                auth.insert(peer, network_id);
+            }
+        }
         self.evict_revoked_from_auth(auth);
         self.apply_to_routes(routes, acl, policy);
     }
@@ -2068,11 +2067,6 @@ impl DocsMembership {
         peers.extend(self.inner.coordinator_endpoint_id.clone());
         peers.remove(&self.inner.self_endpoint_id);
         peers.into_iter().collect()
-    }
-
-    /// Whether a peer is among [`Self::peers`] only to be repaired.
-    pub(crate) fn is_left_behind(&self, peer: &str) -> bool {
-        self.inner.applied.lock().left_behind.contains_key(peer)
     }
 
     fn expect_everyone_to_sync(&self) {

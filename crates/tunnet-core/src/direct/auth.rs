@@ -30,23 +30,11 @@ fn is_bootstrap_alpn(alpn: &[u8]) -> bool {
     alpn == AUTH_ALPN || alpn == JOIN_ALPN || alpn == CONNECT_ALPN
 }
 
-/// Membership sync: entries, their live updates, and their content.
-fn is_sync_alpn(alpn: &[u8]) -> bool {
-    alpn == super::DOCS_ALPN || alpn == super::GOSSIP_ALPN || alpn == iroh_blobs::ALPN
-}
-
-#[derive(Default)]
-struct Access {
-    /// endpoint_hex → set of network_ids
-    authenticated: HashMap<String, HashSet<Uuid>>,
-    /// See [`AuthCache::allow_sync`].
-    may_sync: HashMap<Uuid, HashSet<String>>,
-}
-
 /// Peers that completed auth, keyed per network.
 #[derive(Clone, Default)]
 pub struct AuthCache {
-    inner: Arc<Mutex<Access>>,
+    /// endpoint_hex → set of network_ids
+    inner: Arc<Mutex<HashMap<String, HashSet<Uuid>>>>,
     /// Bumped on every insert/remove so connection state can retry on change, not on timers.
     version: Arc<AtomicU64>,
 }
@@ -58,36 +46,17 @@ impl AuthCache {
 
     pub fn insert(&self, endpoint_hex: impl Into<String>, network_id: Uuid) {
         let mut g = self.inner.lock();
-        let networks = g.authenticated.entry(endpoint_hex.into()).or_default();
-        let changed = networks.insert(network_id);
+        let changed = g.entry(endpoint_hex.into()).or_default().insert(network_id);
         drop(g);
         if changed {
             self.version.fetch_add(1, Ordering::Relaxed);
         }
     }
 
-    /// Lets these peers sync the membership of a network, and nothing else,
-    /// without having authenticated. Replaces those it was called with before.
-    pub fn allow_sync(&self, network_id: Uuid, peers: HashSet<String>) {
-        self.inner.lock().may_sync.insert(network_id, peers);
-    }
-
-    /// Whether a connection for `alpn` may be made with this peer.
-    fn admits(&self, endpoint_hex: &str, alpn: &[u8]) -> bool {
-        let may_sync = || {
-            let g = self.inner.lock();
-            g.may_sync
-                .values()
-                .any(|peers| peers.contains(endpoint_hex))
-        };
-        self.contains(endpoint_hex) || (is_sync_alpn(alpn) && may_sync())
-    }
-
     /// Authenticated for any joined network.
     pub fn contains(&self, endpoint_hex: &str) -> bool {
         self.inner
             .lock()
-            .authenticated
             .get(endpoint_hex)
             .is_some_and(|s| !s.is_empty())
     }
@@ -95,7 +64,6 @@ impl AuthCache {
     pub fn contains_network(&self, endpoint_hex: &str, network_id: Uuid) -> bool {
         self.inner
             .lock()
-            .authenticated
             .get(endpoint_hex)
             .is_some_and(|s| s.contains(&network_id))
     }
@@ -103,20 +71,13 @@ impl AuthCache {
     pub fn networks_for(&self, endpoint_hex: &str) -> Vec<Uuid> {
         self.inner
             .lock()
-            .authenticated
             .get(endpoint_hex)
             .map(|s| s.iter().copied().collect())
             .unwrap_or_default()
     }
 
     pub fn remove(&self, endpoint_hex: &str) {
-        if self
-            .inner
-            .lock()
-            .authenticated
-            .remove(endpoint_hex)
-            .is_some()
-        {
+        if self.inner.lock().remove(endpoint_hex).is_some() {
             self.version.fetch_add(1, Ordering::Relaxed);
         }
     }
@@ -124,10 +85,10 @@ impl AuthCache {
     pub fn remove_network(&self, endpoint_hex: &str, network_id: Uuid) {
         let mut g = self.inner.lock();
         let mut changed = false;
-        if let Some(set) = g.authenticated.get_mut(endpoint_hex) {
+        if let Some(set) = g.get_mut(endpoint_hex) {
             changed = set.remove(&network_id);
             if set.is_empty() {
-                g.authenticated.remove(endpoint_hex);
+                g.remove(endpoint_hex);
             }
         }
         drop(g);
@@ -139,13 +100,10 @@ impl AuthCache {
     /// Takes a network away from everyone.
     pub fn forget_network(&self, network_id: Uuid) {
         let mut changed = false;
-        let mut g = self.inner.lock();
-        g.authenticated.retain(|_, networks| {
+        self.inner.lock().retain(|_, networks| {
             changed |= networks.remove(&network_id);
             !networks.is_empty()
         });
-        g.may_sync.remove(&network_id);
-        drop(g);
         if changed {
             self.version.fetch_add(1, Ordering::Relaxed);
         }
@@ -185,7 +143,7 @@ impl EndpointHooks for DirectAuthHook {
         if is_bootstrap_alpn(alpn) {
             return BeforeConnectOutcome::Accept;
         }
-        if self.auth.admits(&peer_hex, alpn) {
+        if self.auth.contains(&peer_hex) {
             BeforeConnectOutcome::Accept
         } else {
             tracing::debug!(%peer_hex, "outbound connect blocked (not authenticated)");
@@ -202,7 +160,7 @@ impl EndpointHooks for DirectAuthHook {
         if is_bootstrap_alpn(alpn) {
             return AfterHandshakeOutcome::Accept;
         }
-        if self.auth.admits(&peer_hex, alpn) {
+        if self.auth.contains(&peer_hex) {
             AfterHandshakeOutcome::Accept
         } else {
             tracing::warn!(
@@ -389,26 +347,6 @@ mod tests {
         assert!(!is_bootstrap_alpn(GOSSIP_ALPN));
         assert!(!is_bootstrap_alpn(iroh_blobs::ALPN));
         assert!(!is_bootstrap_alpn(b"tunnet/tunnel/1"));
-    }
-
-    #[test]
-    fn whoever_may_only_sync_gets_no_other_connection() {
-        let auth = AuthCache::new();
-        let network = Uuid::new_v4();
-        auth.allow_sync(network, HashSet::from(["alice".into()]));
-        let admitted = |alpn| auth.admits("alice", alpn);
-        assert!(
-            [DOCS_ALPN, GOSSIP_ALPN, iroh_blobs::ALPN]
-                .into_iter()
-                .all(admitted)
-        );
-        assert!(!admitted(b"tunnet/tunnel/1"));
-        assert!(!auth.admits("bob", DOCS_ALPN));
-
-        auth.allow_sync(network, HashSet::new());
-        assert!(!auth.admits("alice", DOCS_ALPN));
-        auth.insert("alice", network);
-        assert!(auth.admits("alice", b"tunnet/tunnel/1"));
     }
 
     async fn bind() -> iroh::Endpoint {

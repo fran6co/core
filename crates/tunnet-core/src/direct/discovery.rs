@@ -225,7 +225,7 @@ impl PeerAuthentication {
         answer: Answer,
     ) -> bool {
         let id = peer.to_string();
-        if answer == Answer::Accepted && !docs.is_left_behind(&id) {
+        if answer == Answer::Accepted {
             self.auth.insert(id.clone(), self.network_id);
         }
         // In this order, so that a removal in the meantime wins.
