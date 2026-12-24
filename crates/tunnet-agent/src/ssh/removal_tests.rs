@@ -5,7 +5,7 @@ use std::time::Duration;
 
 use rstest::rstest;
 use russh::client::Handle;
-use russh_sftp::protocol::{FileAttributes, Init, Open, OpenFlags, Packet, Read};
+use russh_sftp::protocol::{FileAttributes, Init, Open, OpenFlags, Packet, Read, Stat};
 use tunnet_common::ws::ClientMsg;
 
 use super::listener_tests::{
@@ -163,36 +163,127 @@ async fn a_tightened_list_of_users_ends_the_shells_of_those_it_leaves_out(
     ssh.server.stop().await;
 }
 
-/// The client takes none of the answers, which keeps the SSH library from
-/// noticing much else, such as that the client has left.
-#[rstest]
-#[case::when_its_client_is_removed(true)]
-#[case::in_the_end_whether_or_not_its_client_is_there(false)]
+/// A pipe that an SFTP process opens for writing. Whoever reads it learns when
+/// the process is gone.
+struct Pipe {
+    path: String,
+    events: tokio::sync::mpsc::UnboundedReceiver<&'static str>,
+    reading: std::sync::mpsc::Sender<()>,
+}
+
+impl Pipe {
+    fn new(mesh: &Mesh, name: &str) -> Self {
+        let path = mesh.dir.path().join(name).display().to_string();
+        let c_path = std::ffi::CString::new(path.clone()).unwrap();
+        // SAFETY: the path outlives the call.
+        assert_eq!(unsafe { libc::mkfifo(c_path.as_ptr(), 0o600) }, 0);
+        let (happened, events) = tokio::sync::mpsc::unbounded_channel();
+        let (reading, may_read) = std::sync::mpsc::channel();
+        let pipe = path.clone();
+        // Not a task, because the runtime would wait for it.
+        std::thread::spawn(move || {
+            if may_read.recv().is_err() {
+                return;
+            }
+            let mut pipe = std::fs::File::open(pipe).unwrap();
+            happened.send("opened").ok();
+            std::io::copy(&mut pipe, &mut std::io::sink()).unwrap();
+            happened.send("gone").ok();
+        });
+        Self {
+            path,
+            events,
+            reading,
+        }
+    }
+
+    /// Until this, the process waits as well.
+    fn read(&self) {
+        self.reading.send(()).unwrap();
+    }
+
+    async fn expect(&mut self, event: &str) {
+        let happened = tokio::time::timeout(PATIENCE, self.events.recv()).await;
+        let happened = happened.unwrap_or_else(|_| panic!("not {event}"));
+        assert_eq!(happened, Some(event));
+    }
+}
+
+fn open_request(id: u32, filename: &str, pflags: OpenFlags) -> Packet {
+    Packet::Open(Open {
+        id,
+        filename: filename.into(),
+        pflags,
+        attrs: FileAttributes::empty(),
+    })
+}
+
+/// Sends `first`, and then more than fits in all buffers on the way. The SSH
+/// library waits for room and notices nothing else, such as that its client has
+/// left.
+async fn keep_library_waiting(
+    client: &Handle<Client>,
+    channel: &russh::Channel<russh::client::Msg>,
+    first: Vec<Packet>,
+    then: impl Fn(u32) -> Packet,
+) {
+    let encode = |packets: Vec<Packet>| {
+        let packets = packets.into_iter().map(bytes::Bytes::try_from);
+        packets.collect::<Result<Vec<_>, _>>().unwrap().concat()
+    };
+    let requests = first.into_iter().chain((10..60_000).map(&then));
+    let requests = encode(requests.collect());
+    channel.data(&requests[..]).await.unwrap();
+    // More messages than the library keeps for a channel.
+    for id in 60_000..60_300 {
+        channel.data(&encode(vec![then(id)])[..]).await.unwrap();
+    }
+    let waits = async {
+        let answer = || tokio::time::timeout(Duration::from_millis(200), client.send_ping());
+        while answer().await.is_ok() {}
+    };
+    let waits = tokio::time::timeout(PATIENCE, waits).await;
+    waits.expect("the library still notices what the client does");
+}
+
 #[tokio::test(flavor = "multi_thread")]
-async fn an_sftp_session_that_waits_for_its_client_ends(#[case] is_removed: bool) {
+async fn a_removal_ends_an_sftp_session() {
     let mesh = Mesh::new().await;
-    // Whoever reads this learns when the process that writes to it is gone.
-    let pipe = mesh.dir.path().join("pipe").display().to_string();
-    let c_pipe = std::ffi::CString::new(pipe.clone()).unwrap();
-    // SAFETY: the path outlives the call.
-    assert_eq!(unsafe { libc::mkfifo(c_pipe.as_ptr(), 0o600) }, 0);
+    let mut pipe = Pipe::new(&mesh, "pipe");
+    let never_read = Pipe::new(&mesh, "another");
+    let (ssh, client, channel) = open_sftp(&mesh, super::IDLE_LIMIT).await;
+    pipe.read();
+    let first = vec![
+        Packet::Init(Init::new()),
+        open_request(1, &pipe.path, OpenFlags::WRITE),
+        open_request(2, &never_read.path, OpenFlags::WRITE),
+    ];
+    let stat = |id| {
+        let path = ".".into();
+        Packet::Stat(Stat { id, path })
+    };
+    keep_library_waiting(&client, &channel, first, stat).await;
+    pipe.expect("opened").await;
+
+    ssh.set_members(&[]);
+
+    pipe.expect("gone").await;
+    ssh.server.stop().await;
+}
+
+/// Whether or not the client is still there.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_sftp_session_ends_when_its_client_takes_no_answers() {
+    let mesh = Mesh::new().await;
+    let mut pipe = Pipe::new(&mesh, "pipe");
     let large = mesh.dir.path().join("large").display().to_string();
     std::fs::write(&large, vec![7; 1 << 20]).unwrap();
-    let idle_limit = if is_removed {
-        super::IDLE_LIMIT
-    } else {
-        Duration::from_secs(1)
-    };
-    let (ssh, client, channel) = open_sftp(&mesh, idle_limit).await;
-    let open = |id, filename: &str, pflags| {
-        Packet::Open(Open {
-            id,
-            filename: filename.into(),
-            pflags,
-            attrs: FileAttributes::empty(),
-        })
-    };
-    // More than fit in the window, so that the process stops taking requests.
+    let (ssh, client, channel) = open_sftp(&mesh, Duration::from_secs(2)).await;
+    let first = vec![
+        Packet::Init(Init::new()),
+        open_request(1, &pipe.path, OpenFlags::WRITE),
+        open_request(2, &large, OpenFlags::READ),
+    ];
     let read = |id| {
         Packet::Read(Read {
             id,
@@ -202,44 +293,12 @@ async fn an_sftp_session_that_waits_for_its_client_ends(#[case] is_removed: bool
             len: 1 << 17,
         })
     };
-    let encode = |packets: Vec<Packet>| {
-        let packets = packets.into_iter().map(bytes::Bytes::try_from);
-        packets.collect::<Result<Vec<_>, _>>().unwrap().concat()
-    };
-    let mut requests = vec![
-        Packet::Init(Init::new()),
-        open(1, &pipe, OpenFlags::WRITE),
-        open(2, &large, OpenFlags::READ),
-    ];
-    requests.extend((3..8000).map(read));
-    let (events, mut happened) = tokio::sync::mpsc::unbounded_channel();
-    // Not a task, because the runtime would wait for it.
-    std::thread::spawn(move || {
-        let mut pipe = std::fs::File::open(pipe).unwrap();
-        events.send("opened").ok();
-        std::io::copy(&mut pipe, &mut std::io::sink()).unwrap();
-        events.send("gone").ok();
-    });
-    channel.data(&encode(requests)[..]).await.unwrap();
-    // More messages than the library keeps for a channel.
-    for id in 8000..8300 {
-        channel.data(&encode(vec![read(id)])[..]).await.unwrap();
-    }
-    let opened = tokio::time::timeout(PATIENCE, happened.recv()).await;
-    assert_eq!(opened.expect("it answers"), Some("opened"));
-    if is_removed {
-        let stuck = async {
-            let answer = || tokio::time::timeout(Duration::from_millis(200), client.send_ping());
-            while answer().await.is_ok() {}
-        };
-        let stuck = tokio::time::timeout(PATIENCE, stuck).await;
-        stuck.expect("the library still notices what the client does");
+    keep_library_waiting(&client, &channel, first, read).await;
 
-        ssh.set_members(&[]);
-    }
+    pipe.read();
 
-    let gone = tokio::time::timeout(PATIENCE, happened.recv()).await;
-    assert_eq!(gone.expect("the process goes on"), Some("gone"));
+    pipe.expect("opened").await;
+    pipe.expect("gone").await;
     ssh.server.stop().await;
 }
 
