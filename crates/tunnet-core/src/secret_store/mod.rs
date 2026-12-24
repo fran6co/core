@@ -1514,4 +1514,28 @@ mod tests {
         };
         assert_eq!(save_during(new_network, store_token).relay_auth.len(), 2);
     }
+
+    /// Another state directory with the same `state.enc`, as a backup has it.
+    fn copy_of(paths: &StatePaths) -> (TempDir, StatePaths) {
+        let (dir, copy) = test_paths();
+        std::fs::copy(paths.secrets_file(), copy.secrets_file()).unwrap();
+        (dir, copy)
+    }
+
+    #[test]
+    fn a_save_in_a_copied_state_directory_leaves_the_original_readable() {
+        let (_dir, original, secrets) = sealed_with_keychain();
+        let (_tmp, copy) = copy_of(&original);
+
+        for _ in 0..2 {
+            let (loaded, tier) = load_secrets(&copy).unwrap();
+            assert_same_secrets(&loaded, &secrets);
+            seal_secrets(&copy, &loaded, tier).unwrap();
+        }
+
+        let (loaded, _) = load_secrets(&original).unwrap();
+        assert_same_secrets(&loaded, &secrets);
+        assert_eq!(keys_in_keychain(&original), 1);
+        assert_eq!(keys_in_keychain(&copy), 1);
+    }
 }
