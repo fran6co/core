@@ -38,6 +38,13 @@ const DAEMON: &str = "tunnetd.exe";
 /// Every daemon that has networks has this file. A login alone is in `state.enc`.
 const NETWORKS: &str = "state.json";
 
+/// How the name of a state directory begins that made way for one with networks.
+const EARLIER_STATE: &str = "earlier-state-";
+
+/// Where v0.10.5 kept every file that was sent or received, and the documents of
+/// the networks. Only its database tells which is which.
+const BLOBS: &str = "blobs";
+
 /// Free space for the programs, besides the state.
 const ROOM_FOR_PROGRAMS: u64 = 256 << 20;
 
@@ -427,6 +434,25 @@ impl Installation {
     /// Wipes the state directories without networks that made way for one with them,
     /// except for the files that they received.
     pub fn wipe_earlier_states(&self) -> io::Result<()> {
+        for name in names_in(&self.dir)? {
+            if !name.to_string_lossy().starts_with(EARLIER_STATE) {
+                continue;
+            }
+            let dir = self.dir.join(name);
+            for entry in names_in(&dir)? {
+                let path = dir.join(&entry);
+                if entry == crate::send::INBOX_DIR_NAME {
+                    continue;
+                }
+                if std::fs::symlink_metadata(&path)?.is_dir() {
+                    std::fs::remove_dir_all(path)?;
+                } else {
+                    std::fs::remove_file(path)?;
+                }
+            }
+            // Works only if there is nothing in it.
+            let _ = std::fs::remove_dir(dir);
+        }
         Ok(())
     }
 
@@ -435,15 +461,21 @@ impl Installation {
     }
 
     fn check_space(&self, program: &Path) -> Result<()> {
-        let needed = Old::hold(old_root(program))?.size() + ROOM_FOR_PROGRAMS;
+        let old = Old::hold(old_root(program))?;
+        let needed = old.size(|_| true) + ROOM_FOR_PROGRAMS;
         std::fs::create_dir_all(&self.dir)?;
         let free = platform::free_space(&self.dir)?;
         ensure!(
             free >= needed,
-            "{} MiB are needed on the disk of {}, and {} MiB are free",
+            "{} MiB are needed on the disk of {}, and {} MiB are free. {} MiB of that are in {}, \
+             where the earlier version kept every file that was sent or received. What the \
+             networks need is there too, so do not delete it: make room elsewhere on the disk, \
+             and try again",
             needed >> 20,
             self.dir.display(),
-            free >> 20
+            free >> 20,
+            old.size(|relative| relative.starts_with(BLOBS)) >> 20,
+            shown(&old.root.join(BLOBS))
         );
         Ok(())
     }
@@ -466,7 +498,7 @@ impl Installation {
         write(&copy.join(note), &mut moved_from.as_slice())?;
         if self.state_dir().try_exists()? {
             // It has no networks, but may have received files.
-            let kept = self.dir.join(format!("earlier-state-{}", Uuid::new_v4()));
+            let kept = self.dir.join(format!("{EARLIER_STATE}{}", Uuid::new_v4()));
             step()?;
             platform::rename(&self.state_dir(), &kept)?;
             // Works only if there is nothing in it.
@@ -550,11 +582,12 @@ impl Old {
         })
     }
 
-    /// The size of what is there. An account that changes it meanwhile only makes
-    /// the copy fail.
-    fn size(&self) -> u64 {
+    /// The size of what is copied and for which `counts` holds. An account that
+    /// changes it meanwhile only makes the copy fail.
+    fn size(&self, counts: impl Fn(&Path) -> bool) -> u64 {
         let mut size = 0;
-        for relative in all_in(&self.root, |relative| !stays_behind(relative)) {
+        let copied = all_in(&self.root, |relative| !stays_behind(relative));
+        for relative in copied.into_iter().filter(|relative| counts(relative)) {
             let meta = std::fs::symlink_metadata(self.root.join(relative));
             size += meta.map_or(0, |meta| meta.len());
         }

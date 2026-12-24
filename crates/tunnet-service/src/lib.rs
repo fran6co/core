@@ -73,6 +73,10 @@ pub fn is_admin() -> bool {
 const SERVICE_NAME: &str = "tunnet";
 const LAUNCHD_LABEL: &str = "com.tunnet.agent";
 
+/// The program that `install.sh` keeps next to the new ones on macOS, because the
+/// Keychain gives the key of its state to no other.
+pub const DAEMON_OF_V0_10_5: &str = "tunnetd.v0.10.5";
+
 /// Snapshot of the OS-managed Tunnet service (systemd / launchd / SCM).
 #[derive(Debug, Clone)]
 pub struct ServiceProbe {
