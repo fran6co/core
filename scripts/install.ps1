@@ -108,31 +108,39 @@ else {
 }
 
 $SERVICE_NAME = "tunnet"
-# After an installation that failed, an earlier version may still be the service.
-function Test-IsService([string]$Daemon) {
+# Whether the service runs this daemon. After an installation that failed, it can
+# be stopped, or still be an earlier version.
+function Test-ServiceRuns([string]$Daemon) {
     $service = Get-ItemProperty -LiteralPath "HKLM:\SYSTEM\CurrentControlSet\Services\$SERVICE_NAME" -Name ImagePath -ErrorAction SilentlyContinue
-    return $service -and $service.ImagePath.ToLowerInvariant().Contains($Daemon.ToLowerInvariant())
+    if (-not $service -or -not $service.ImagePath.ToLowerInvariant().Contains($Daemon.ToLowerInvariant())) {
+        return $false
+    }
+    return (Get-Service -Name $SERVICE_NAME -ErrorAction SilentlyContinue).Status -eq 'Running'
 }
 
-$existingBin = Join-Path $InstallDir "tunnet.exe"
-if ((Test-Path $existingBin) -and ($NoService -or (Test-IsService (Join-Path $InstallDir "tunnetd.exe")))) {
-    try {
-        $installedOutput = & $existingBin --version 2>&1
-        if ($installedOutput -match '(\d+\.\d+\.\d+)') {
-            $installed = $Matches[1]
-            if ($installed -eq $versionBare) {
-                Write-Info "Tunnet v${versionBare} is already installed"
-                foreach ($op in $Operator) {
-                    Write-Info "To add operator ${op}: tunnet service install --operator `"$op`""
-                }
-                exit 0
-            }
-            Write-Info "Upgrading Tunnet v${installed} -> v${versionBare}"
+# Whether every program that would be installed is there with this version.
+function Test-AllInstalled {
+    foreach ($bin in $Bins) {
+        $name = if ($bin.EndsWith(".exe")) { $bin } else { "$bin.exe" }
+        $program = Join-Path $InstallDir $name
+        if (-not (Test-Path $program)) { return $false }
+        try {
+            $output = & $program --version 2>&1
         }
+        catch {
+            return $false
+        }
+        if (-not ("$output" -match '(\d+\.\d+\.\d+)') -or $Matches[1] -ne $versionBare) { return $false }
     }
-    catch {
-        # Existing binary broken - continue with install
+    return $true
+}
+
+if (($NoService -or (Test-ServiceRuns (Join-Path $InstallDir "tunnetd.exe"))) -and (Test-AllInstalled)) {
+    Write-Info "Tunnet v${versionBare} is already installed"
+    foreach ($op in $Operator) {
+        Write-Info "To add operator ${op}: tunnet service install --operator `"$op`""
     }
+    exit 0
 }
 
 $archiveCandidates = @(
