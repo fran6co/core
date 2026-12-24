@@ -485,6 +485,14 @@ mod tests {
     }
 
     async fn receive(conn: &Connection, answer: &str) -> anyhow::Result<String> {
+        receive_and_answer_after(conn, answer, async {}).await
+    }
+
+    async fn receive_and_answer_after(
+        conn: &Connection,
+        answer: &str,
+        meanwhile: impl Future<Output = ()>,
+    ) -> anyhow::Result<String> {
         let (mut send, mut recv) = conn.accept_bi().await?;
         let mut len = [0; 4];
         recv.read_exact(&mut len).await?;
@@ -493,6 +501,7 @@ mod tests {
         let message: Value = serde_json::from_slice(&message)?;
         let key = &message["grant"]["content_key"];
         let key = key.as_str().context("no content key")?;
+        meanwhile.await;
 
         let answer = json!({ "status": answer }).to_string();
         let answer = [&(answer.len() as u32).to_be_bytes(), answer.as_bytes()].concat();
@@ -589,6 +598,58 @@ mod tests {
 
         assert_eq!(received, None);
         expect_not_a_member(response).await;
+    }
+
+    fn passes_the_transport_check(api: &ApiFixture, id: EndpointId) -> bool {
+        let auth = api.state.node.direct_auth.as_ref().unwrap();
+        auth.contains(&id.to_string())
+    }
+
+    fn has_a_route(api: &ApiFixture, id: EndpointId) -> bool {
+        let routes = &api.state.node.routes;
+        routes.lookup_endpoint(&id.to_string()).is_some()
+    }
+
+    #[tokio::test]
+    async fn a_contact_removed_before_it_accepts_is_not_put_back() {
+        let api = ApiFixture::new().await;
+        let contact = Contact::reachable_from(&api).await;
+        let id = contact.endpoint.id();
+        api.admit(id, api.address(1)).await;
+
+        let request = ask_to_connect(&api, PeerIdentity::OtherUser, &contact);
+        // The node is half-way through applying the removal: only the routes lag.
+        let remove = async {
+            api.docs().kick_peer(&id.to_string()).await.unwrap();
+            let auth = api.state.node.direct_auth.as_ref().unwrap();
+            api.docs().evict_revoked_from_auth(auth);
+        };
+        let accept = async {
+            let conn = contact.next_dial().await.await.unwrap();
+            receive_and_answer_after(&conn, "accepted", remove).await
+        };
+        let (response, received) = tokio::join!(request, accept);
+
+        received.unwrap();
+        assert!(!passes_the_transport_check(&api, id), "it is back");
+        assert!(!has_a_route(&api, id));
+        expect_not_a_member(response).await;
+    }
+
+    /// The removal comes after the check that every caller makes first.
+    #[tokio::test]
+    async fn a_contact_removed_before_its_route_is_written_is_not_put_back() {
+        let api = ApiFixture::new().await;
+        let id = iroh::SecretKey::generate().public();
+        let address = api.address(1);
+        api.admit(id, address).await;
+        api.remove(id).await;
+
+        let installed = install_peer_route(&api.state, id, "contact", address);
+
+        assert!(!passes_the_transport_check(&api, id), "it is back");
+        assert!(!has_a_route(&api, id));
+        assert!(installed.is_err());
     }
 
     #[rstest]
