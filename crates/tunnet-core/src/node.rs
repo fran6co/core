@@ -763,6 +763,7 @@ impl CoreNode {
                         .cloned()
                         .expect("a relay config cell per network"),
                     relay_runtime: &direct_relay,
+                    opened: &mut opened.memberships,
                 },
                 &mut direct,
             )
@@ -925,6 +926,7 @@ struct OpenedParts {
     endpoint: Option<Endpoint>,
     blobs: Option<iroh_blobs::store::fs::FsStore>,
     docs: Option<Docs>,
+    memberships: Vec<DocsMembership>,
 }
 
 #[cfg(feature = "direct")]
@@ -988,6 +990,7 @@ struct BootstrapOneArgs<'a> {
     endpoint_signing_key: &'a ed25519_dalek::SigningKey,
     relay_config: crate::direct::RelayConfigCell,
     relay_runtime: &'a Arc<crate::direct::DirectRelayRuntime>,
+    opened: &'a mut Vec<DocsMembership>,
 }
 
 #[cfg(feature = "direct")]
@@ -1088,6 +1091,8 @@ async fn bootstrap_one_direct_network(
             direct.network_name
         )
     })?;
+
+    args.opened.push(docs.clone());
 
     let mut new_document = false;
     if let Some(ticket) = new_ticket {
@@ -1210,5 +1215,44 @@ mod tests {
         assert!(saved.auto_accept_firewall);
         assert_eq!(saved.self_record.sequence, home.self_record.sequence);
         assert!(saved.doc_ticket.is_some() && saved.namespace_id.is_some());
+    }
+
+    /// Whether the background tasks of a membership were told to end.
+    fn is_stopped(membership: &DocsMembership) -> bool {
+        membership.stopping().is_cancelled()
+    }
+
+    #[tokio::test]
+    async fn a_start_that_fails_stops_the_memberships_it_opened() {
+        let node = NewNode::new();
+        // The tickets of the new documents cannot be saved.
+        std::fs::remove_file(node.paths.state_file()).unwrap();
+        std::fs::create_dir_all(node.paths.state_file().join("in the way")).unwrap();
+
+        let mut opened = OpenedParts::default();
+        assert!(node.start(&mut opened).await.is_err());
+        let memberships = opened.memberships.clone();
+        opened.close().await;
+
+        assert_eq!(memberships.len(), 2);
+        assert!(memberships.iter().all(is_stopped));
+    }
+
+    #[tokio::test]
+    async fn a_network_that_does_not_start_has_no_membership_running() {
+        let node = NewNode::new();
+        let [home, other] = [0, 1].map(|index| node.networks[index].network_id);
+        let authority = node.paths.authority_file(other);
+        std::fs::create_dir_all(authority.parent().unwrap()).unwrap();
+        std::fs::write(authority, "damaged").unwrap();
+
+        let mut opened = OpenedParts::default();
+        let started = node.start(&mut opened).await.unwrap();
+
+        assert!(started.direct.contains_key(&home) && !started.direct.contains_key(&other));
+        let running = opened.memberships.iter().filter(|m| !is_stopped(m));
+        let running: Vec<_> = running.map(DocsMembership::network_id).collect();
+        assert_eq!(running, [home]);
+        started.shutdown().await;
     }
 }
