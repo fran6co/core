@@ -1451,6 +1451,39 @@ mod tests {
         );
     }
 
+    /// Their removal arrives while they wait, as it does at a restored coordinator.
+    #[tokio::test]
+    async fn someone_removed_can_no_longer_be_approved() {
+        let api = ApiFixture::new().await;
+        let network = api.state.node.direct.values().next().unwrap();
+        let (docs, authority) = (&network.docs, network.authority.as_ref().unwrap());
+        let expires = jiff::Span::new().hours(1);
+        let invite = authority.issue_invite("c", true, true, expires).await;
+        let secret = invite.unwrap().invite_secret;
+        let removed = iroh::SecretKey::generate().public();
+        let ask_to_join = async || {
+            let id = removed.to_string();
+            let snapshot = docs.snapshot();
+            authority.decide(&id, "h".into(), &secret, &snapshot).await
+        };
+        assert!(matches!(ask_to_join().await, JoinDecision::Pending));
+        assert_eq!(join_requests(&api).await.len(), 1);
+
+        api.remove(removed).await;
+
+        assert_eq!(join_requests(&api).await, [] as [serde_json::Value; 0]);
+        let path = format!("/v1/direct/requests/{removed}/accept");
+        let request = json_request(Method::POST, &path, json!({}));
+        let response = api.call(ApiRouter::Mesh, PeerIdentity::Owner, request);
+        let answer = body_text(response.await).await;
+        assert!(answer.contains("was removed"), "{answer}");
+        // Nor does the request stay once they ask again.
+        assert_eq!(authority.pending().await.len(), 1);
+        let asked = ask_to_join().await;
+        assert!(matches!(asked, JoinDecision::Denied { reason: "revoked" }));
+        assert_eq!(authority.pending().await.len(), 0);
+    }
+
     #[tokio::test]
     async fn whoever_approves_or_removes_is_told_that_the_coordinator_catches_up() {
         let member = iroh::SecretKey::generate().public();
