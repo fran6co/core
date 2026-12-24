@@ -1742,6 +1742,59 @@ mod tests {
         assert_eq!(*network.ssh.borrow(), expected);
     }
 
+    /// Whatever else it wrote back would be as old as when it was read, and could
+    /// undo a removal.
+    #[cfg(feature = "managed")]
+    #[tokio::test]
+    async fn a_reload_of_a_managed_node_changes_only_the_dns_settings() {
+        let mut api = ApiFixture::new().await;
+        // Only a Direct node has any.
+        Arc::get_mut(&mut api.state).unwrap().node.direct.clear();
+        let node = &api.state.node;
+        let gateway = iroh::SecretKey::generate().public().to_string();
+        let address = "10.0.0.2".parse().unwrap();
+        let dns = |suffix: &str| tunnet_common::DnsConfig {
+            suffix: suffix.into(),
+            ..Default::default()
+        };
+        let peer = tunnet_common::PeerEntry {
+            ip: address,
+            endpoint_id: gateway.clone(),
+            hostname: "gateway".into(),
+            tags: vec![],
+            ssh_host_key: None,
+        };
+        let subnet = tunnet_common::SubnetRoute {
+            cidr: "192.168.7.0/24".parse().unwrap(),
+            via_endpoint_id: gateway.clone(),
+            via_ip: address,
+        };
+        node.routes.replace(
+            &[peer],
+            &[subnet],
+            &[],
+            &[],
+            &Default::default(),
+            &dns("before"),
+            node.persisted.primary_network_name().unwrap(),
+            node.persisted.primary_network_id().unwrap(),
+            &node.endpoint_id_hex(),
+            1,
+        );
+
+        let request = json_request(Method::POST, "/v1/reload", json!({}));
+        let response = api.call(ApiRouter::Mesh, PeerIdentity::Elevated, request);
+
+        assert_eq!(response.await.status(), StatusCode::OK);
+        assert_eq!(node.routes.dns_suffix(), dns("tunnet").suffix);
+        let through = |address: &str| {
+            let peer = node.routes.lookup_ip(&address.parse().unwrap());
+            peer.map(|peer| peer.endpoint_hex.clone())
+        };
+        assert_eq!(through("10.0.0.2"), Some(gateway.clone()));
+        assert_eq!(through("192.168.7.1"), Some(gateway));
+    }
+
     #[tokio::test]
     async fn removing_a_member_by_hostname_is_refused() {
         let api = ApiFixture::new().await;
