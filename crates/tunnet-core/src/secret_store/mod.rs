@@ -1542,4 +1542,20 @@ mod tests {
         assert_eq!(keys_in_keychain(&original), 1);
         assert_eq!(keys_in_keychain(&copy), 1);
     }
+
+    #[test]
+    fn a_reset_deletes_only_the_key_of_its_own_directory() {
+        let (_dir, original, _) = sealed_with_keychain();
+        let (_tmp, copy) = copy_of(&original);
+        clear_secrets(&copy).unwrap();
+        load_secrets(&original).unwrap();
+
+        clear_secrets(&original).unwrap();
+        assert_eq!(keys_in_keychain(&original), 0);
+
+        let (_tmp, paths) = test_paths();
+        seal_with_shared_key(&paths, &full_secrets(), None);
+        clear_secrets(&paths).unwrap();
+        platform::load_dek_keychain(platform::LEGACY_KEYCHAIN_ACCOUNT).unwrap();
+    }
 }
