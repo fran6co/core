@@ -6,6 +6,9 @@
 
 mod client;
 mod daemon;
+mod listener;
+#[cfg(all(test, any(unix, windows)))]
+mod listener_tests;
 #[cfg(feature = "managed")]
 mod managed;
 mod source_dir;

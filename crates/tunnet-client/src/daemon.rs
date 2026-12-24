@@ -3,6 +3,7 @@
 use std::io;
 use std::path::PathBuf;
 
+use crate::listener::Caller;
 use crate::transport::{ClientStream, connect, default_api_path};
 
 /// Where a client finds the daemon.
@@ -12,6 +13,8 @@ pub(crate) struct Daemon {
     pub(crate) named: Option<PathBuf>,
     /// Where a daemon usually listens.
     pub(crate) places: Vec<PathBuf>,
+    #[allow(dead_code)]
+    pub(crate) caller: fn() -> io::Result<Caller>,
 }
 
 impl Daemon {
@@ -20,6 +23,7 @@ impl Daemon {
         Self {
             named: is_named.then(default_api_path),
             places: usual_places(),
+            caller: Caller::current,
         }
     }
 
