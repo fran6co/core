@@ -662,6 +662,25 @@ mod tests {
         resolved();
     }
 
+    /// As when someone else was removed, and the new record of this member has not
+    /// arrived yet.
+    #[tokio::test]
+    async fn a_contact_without_a_record_loses_no_access_it_had() {
+        let api = ApiFixture::new().await;
+        let auth = api.state.node.direct_auth.as_ref().unwrap();
+        let network_id = api.state.node.persisted.primary_network_id().unwrap();
+        let [member, stranger] = [(); 2].map(|()| iroh::SecretKey::generate().public());
+        auth.insert(member.to_string(), network_id);
+
+        for (id, had_access) in [(member, true), (stranger, false)] {
+            let installed = install_peer_route(&api.state, id, "contact", api.address(1));
+
+            installed.unwrap_err();
+            assert_eq!(passes_the_transport_check(&api, id), had_access);
+            assert!(!has_a_route(&api, id));
+        }
+    }
+
     /// The removal comes after the check that every caller makes first.
     #[tokio::test]
     async fn a_contact_removed_before_its_route_is_written_is_not_put_back() {
