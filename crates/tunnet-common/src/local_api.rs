@@ -98,7 +98,7 @@ pub fn named_api_path() -> Option<PathBuf> {
 }
 
 fn path_in(variable: Option<OsString>) -> Option<PathBuf> {
-    variable.map(PathBuf::from)
+    variable.filter(|path| !path.is_empty()).map(PathBuf::from)
 }
 
 /// The pipe of the daemon on Windows, whose name clients know without asking. Any
