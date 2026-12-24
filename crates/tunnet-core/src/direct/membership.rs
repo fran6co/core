@@ -3231,6 +3231,46 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn the_answer_of_someone_removed_uses_up_no_time_of_the_next() {
+        let coordinator = OpenedCoordinator::new().await;
+        let docs = &coordinator.docs;
+        let [alice, dave] = [8, 7].map(endpoint);
+        coordinator
+            .admit_endpoint(&alice.to_string(), "alice", 2)
+            .await;
+        coordinator
+            .admit_endpoint(&dave.to_string(), "dave", 3)
+            .await;
+        coordinator.start_catching_up();
+        docs.note_answer(&SyncEvent {
+            peer: alice,
+            ..dialled(0, Ok(()))
+        });
+        docs.try_catch_up(false).await;
+        docs.kick_peer(&alice.to_string()).await.unwrap();
+        tokio::time::pause();
+        tokio::time::advance(CATCH_UP_LIMIT).await;
+        tokio::time::resume();
+
+        // Dave was given another address since the backup.
+        let late = coordinator.announce_record(&dave.to_string(), 9).await;
+        let announced = coordinator.filed_record(&dave.to_string()).await;
+        docs.note_answer(&dialled(0, Ok(())));
+        docs.try_catch_up(true).await;
+
+        assert_eq!(
+            coordinator.filed_record(&dave.to_string()).await,
+            announced,
+            "signed dave from an old record"
+        );
+        docs.blobs().add_bytes(late).await.unwrap();
+        docs.try_catch_up(true).await;
+        let record = docs.current_record(&dave.to_string()).unwrap();
+        assert_eq!(record.ipv4, address(&coordinator.genesis, 9));
+        assert_eq!(record.grant.network_epoch, 1);
+    }
+
+    #[tokio::test]
     async fn content_that_never_arrives_holds_up_a_removal_only_until_the_limit() {
         let coordinator = OpenedCoordinator::new().await;
         let docs = &coordinator.docs;
