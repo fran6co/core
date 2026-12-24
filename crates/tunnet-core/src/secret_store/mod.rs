@@ -1322,6 +1322,25 @@ mod tests {
         assert_eq!(keys_in_keychain(&paths), 1);
     }
 
+    /// As on macOS, where the temporary directory is behind a link.
+    #[cfg(unix)]
+    #[test]
+    fn a_save_that_fails_behind_a_link_leaves_no_key() {
+        let (dir, state, secrets) = sealed_with_keychain();
+        let link = dir.path().join("link");
+        std::os::unix::fs::symlink(state.root(), &link).unwrap();
+        let paths = StatePaths::from_dir(link);
+        let (state, aside) = (state.root().to_path_buf(), dir.path().join("aside"));
+        let (from, to) = (state.clone(), aside.clone());
+        stand_in_keychain::once_stored(move || std::fs::rename(from, to).unwrap());
+
+        seal_secrets(&paths, &sample_secrets(), SealTier::Keychain).unwrap_err();
+
+        std::fs::rename(aside, state).unwrap();
+        assert_same_secrets(&load_secrets(&paths).unwrap().0, &secrets);
+        assert_eq!(keys_in_keychain(&paths), 1);
+    }
+
     #[test]
     fn what_was_saved_still_opens_when_a_later_save_is_cut_short() {
         let (_dir, paths, secrets) = sealed_with_keychain();
