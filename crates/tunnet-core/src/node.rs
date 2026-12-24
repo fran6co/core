@@ -722,6 +722,7 @@ impl CoreNode {
         let send = {
             let mgr = SendManager::from_store(
                 blobs.clone(),
+                blobs_dir,
                 pool.clone(),
                 routes.clone(),
                 acl.clone(),

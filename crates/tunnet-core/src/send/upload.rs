@@ -21,7 +21,7 @@ use tokio_util::sync::CancellationToken;
 use tunnet_common::upload::{MAX_UPLOAD_HEADER_BYTES, SendContent, SendFileRequest, UploadEntry};
 use uuid::Uuid;
 
-use super::disk::{DiskClaim, DiskLedger, DiskSpace, NoRoom, disk_space};
+use super::disk::{DISK_CHECK_BYTES, DiskClaim, LookAtDisk, NoRoom, disk_space};
 use super::inbox::{DaemonDir, InboxError, ProcessRights, Readers, prepare_private};
 use super::received_name::{NameRules, UnsafeName, check_received_name, shortened};
 use super::{SendManager, TransferRecord};
@@ -37,10 +37,6 @@ const PROGRESS_BYTES: usize = 16 * 1024;
 const NAMES_LIMIT_BYTES: usize = 32 * 1024 * 1024;
 /// What a file costs in memory besides the bytes of its name.
 const ENTRY_BYTES: usize = 96;
-/// Uploads leave this much of the disk free, or a twentieth of a small one.
-const SPARE_DISK_BYTES: u64 = 1024 * 1024 * 1024;
-const SPARE_DISK_FRACTION: u64 = 20;
-const DISK_CHECK_BYTES: u64 = 64 * 1024 * 1024;
 
 /// Why an upload was refused. The message is for the client.
 #[derive(Debug, thiserror::Error)]
@@ -81,7 +77,7 @@ impl UploadError {
 pub(super) struct Limits {
     pub(super) stall: Duration,
     pub(super) names: usize,
-    pub(super) disk_space: fn(&Path) -> std::io::Result<DiskSpace>,
+    pub(super) disk_space: LookAtDisk,
 }
 
 impl Default for Limits {
@@ -95,11 +91,8 @@ impl Default for Limits {
 }
 
 impl Limits {
-    /// The free space of the disk of `dir`, without the part to leave free.
     fn usable_disk(&self, dir: &Path) -> std::io::Result<u64> {
-        let space = (self.disk_space)(dir)?;
-        let spare = SPARE_DISK_BYTES.min(space.total / SPARE_DISK_FRACTION);
-        Ok(space.available.saturating_sub(spare))
+        Ok((self.disk_space)(dir)?.usable())
     }
 }
 
@@ -108,7 +101,6 @@ pub struct UploadArea {
     rights: ProcessRights,
     pub(super) dir: DaemonDir,
     pub(super) slots: Arc<Semaphore>,
-    disk: Arc<DiskLedger>,
     pub(super) limits: Limits,
     stopping: CancellationToken,
 }
@@ -130,7 +122,6 @@ impl UploadArea {
                 Readers::Administrators,
             ),
             slots: Arc::new(Semaphore::new(MAX_UPLOADS)),
-            disk: Arc::default(),
             limits: Limits::default(),
             stopping: CancellationToken::new(),
         }
@@ -213,7 +204,7 @@ impl UploadArea {
             // The one in the store, and in a Direct network the encrypted one.
             copies: if send.content_key().is_some() { 2 } else { 1 },
         };
-        let claim = DiskClaim::new(self.disk.clone());
+        let claim = DiskClaim::new(send.inner.disk.clone());
         let mut upload =
             StagedUpload::create(&self.prepare_dir()?, self.limits, needs, claim, slot)?;
         match request.content {
@@ -562,6 +553,7 @@ impl Patience {
 
 #[cfg(test)]
 mod tests {
+    use super::super::disk::DiskSpace;
     use super::*;
 
     const LIMIT: Duration = Duration::from_secs(60);
