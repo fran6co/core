@@ -4,7 +4,7 @@
 //! The loop is made to wait here for a [`Run`], so that the owner of the store
 //! decides when something is deleted, and what.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::io::ErrorKind;
 use std::path::Path;
 use std::sync::Arc;
@@ -13,6 +13,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::Context;
 use futures_util::StreamExt;
+use iroh_blobs::api::Tag;
 use iroh_blobs::api::blobs::BlobStatus;
 use iroh_blobs::hashseq::HashSeq;
 use iroh_blobs::store::fs::FsStore;
@@ -25,6 +26,11 @@ use tunnet_common::persistence::create_private_dir_all;
 
 /// Begins the name of a tag that keeps content for good. v0.10.5 does the same.
 pub(crate) const PIN_PREFIX: &str = "pin-";
+
+/// The longest list of the files of a directory that anything here reads, which is
+/// about a million files. A peer can send anything as a list, and it is held in
+/// memory. Whatever is longer never counts as a list.
+pub(crate) const MAX_LIST_BYTES: u64 = 32 * 1024 * 1024;
 
 /// Comes right after all names that begin with [`PIN_PREFIX`].
 const AFTER_PINS: &str = "pin.";
@@ -71,7 +77,9 @@ impl Plan {
     async fn kept(&self, contents: &Contents) -> anyhow::Result<HashSet<Hash>> {
         // Before the tags: every list among it has its tag already.
         let stored = contents.store.list().hashes().await?;
-        let Tagged { content, arriving } = contents.tagged().await?;
+        let Tagged {
+            content, arriving, ..
+        } = contents.tagged().await?;
         let mut kept = content;
         kept.extend(
             stored
@@ -125,6 +133,12 @@ impl CollectedStore {
         &self.contents.store
     }
 
+    /// How much of some content is here, or a little more.
+    #[cfg(feature = "send")]
+    pub(crate) async fn stored_bytes(&self, hash: Hash) -> anyhow::Result<u64> {
+        self.contents.stored_bytes(hash).await
+    }
+
     /// Deletes some content that is neither in `needed` nor tagged, and returns
     /// what to pass as `after` to go on, or `None` at the end of the store.
     /// Nobody may start to use any meanwhile.
@@ -147,7 +161,17 @@ impl CollectedStore {
         mut needed: HashSet<Hash>,
         after: Option<Hash>,
     ) -> anyhow::Result<Option<Plan>> {
-        let Tagged { content, arriving } = self.contents.tagged().await?;
+        let mut tagged = self.contents.tagged().await?;
+        if !tagged.too_long.is_empty() {
+            for tag in tagged.too_long {
+                tracing::warn!(%tag, "deleting a directory with too many files");
+                self.store().tags().delete(tag).await?;
+            }
+            tagged = self.contents.tagged().await?;
+        }
+        let Tagged {
+            content, arriving, ..
+        } = tagged;
         needed.extend(content);
         let started = Instant::now();
         let mut unneeded = self.store().list().hashes().await?;
@@ -290,6 +314,9 @@ struct Tagged {
     /// known. The loop looks at their tags again when it begins, and keeps by
     /// itself what arrives after that.
     arriving: HashSet<Hash>,
+    /// The lasting tags of directories whose list is above [`MAX_LIST_BYTES`].
+    /// `content` has the list as well, so that the loop does not read it.
+    too_long: Vec<Tag>,
 }
 
 /// A store, and where it keeps its files.
@@ -305,20 +332,25 @@ impl Contents {
     /// The library follows tags too, but goes on without the files of a directory
     /// whenever it cannot read the list.
     async fn tagged(&self) -> anyhow::Result<Tagged> {
-        let mut roots = HashSet::new();
+        let mut roots: HashMap<HashAndFormat, Vec<Tag>> = HashMap::new();
         let mut tags = self.store.tags().list().await?;
         while let Some(tag) = tags.next().await {
-            roots.insert(tag?.hash_and_format());
+            let tag = tag?;
+            let root = roots.entry(tag.hash_and_format()).or_default();
+            root.push(tag.name);
         }
         let mut temporary = self.store.tags().list_temp_tags().await?;
         while let Some(content) = temporary.next().await {
-            roots.insert(content);
+            roots.entry(content).or_default();
         }
         let mut tagged = Tagged::default();
-        for HashAndFormat { hash, format } in roots {
+        for (HashAndFormat { hash, format }, tags) in roots {
             let status = self.store.status(hash).await?;
             if !format.is_hash_seq() {
                 tagged.content.insert(hash);
+            } else if self.stored_bytes(hash).await? > MAX_LIST_BYTES {
+                tagged.content.insert(hash);
+                tagged.too_long.extend(tags);
             } else if let BlobStatus::Complete { size } = status {
                 tagged.content.insert(hash);
                 tagged.content.extend(self.read_list(hash, size).await?);
@@ -327,6 +359,19 @@ impl Contents {
             }
         }
         Ok(tagged)
+    }
+
+    /// See [`CollectedStore::stored_bytes`].
+    async fn stored_bytes(&self, hash: Hash) -> anyhow::Result<u64> {
+        Ok(match self.store.status(hash).await? {
+            BlobStatus::Complete { size } => size,
+            BlobStatus::NotFound => 0,
+            // The store knows the size only at the end.
+            BlobStatus::Partial { .. } => {
+                let file = tokio::fs::metadata(self.paths.data_path(&hash)).await;
+                file.map_or(0, |file| file.len())
+            }
+        })
     }
 
     /// The files of a directory, or none if its list is damaged: without it, they

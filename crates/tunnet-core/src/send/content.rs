@@ -18,8 +18,8 @@ use iroh_blobs::{BlobFormat, Hash, HashAndFormat};
 use parking_lot::Mutex;
 use tokio::sync::{Notify, RwLock, RwLockWriteGuard};
 
-use super::ReceiveError;
-use crate::blob_store::{CollectedStore, PIN_PREFIX};
+use super::{MAX_NAMES_BYTES, ReceiveError};
+use crate::blob_store::{CollectedStore, MAX_LIST_BYTES, PIN_PREFIX};
 
 /// How long what a failed download has brought stays, for another try.
 const RETENTION: Duration = Duration::from_secs(60 * 60);
@@ -32,6 +32,12 @@ const PAUSE_CHECK_INTERVAL: Duration = Duration::from_secs(1);
 /// How long imports that overlap can put off a deletion, besides the last one.
 const LONGEST_WAIT: Duration = Duration::from_secs(60);
 
+/// How long the lists of all unfinished directories may be together. Each
+/// deletion holds them in memory.
+const MAX_LISTS_BYTES: u64 = 2 * MAX_LIST_BYTES;
+/// A list up to this length, about a thousand files, does not count.
+const SHORT_LIST_BYTES: u64 = 32 * 1024;
+
 const PARTIAL_PREFIX: &str = "partial-";
 
 pub(super) struct TransferContent {
@@ -42,10 +48,25 @@ pub(super) struct TransferContent {
     pub(super) taking: RwLock<()>,
     released: Arc<Notify>,
     offered: Mutex<HashMap<HashAndFormat, Weak<Held>>>,
-    /// When to give up on what failed downloads have brought.
-    partial: Mutex<HashMap<HashAndFormat, Instant>>,
+    /// The downloads with a tag that outlasts a crash.
+    unfinished: Mutex<HashMap<HashAndFormat, Unfinished>>,
     /// [`RETENTION`], except in tests.
     pub(super) retention: Mutex<Duration>,
+}
+
+#[derive(Default)]
+struct Unfinished {
+    /// When to give up on what a failed download has brought. `None` while the
+    /// download runs.
+    until: Option<Instant>,
+    /// How long the list is, if it is a directory.
+    list_bytes: u64,
+}
+
+impl Unfinished {
+    fn has_expired(&self) -> bool {
+        self.until.is_some_and(|until| until <= Instant::now())
+    }
 }
 
 /// Content that is in use, so it is not deleted.
@@ -73,10 +94,17 @@ impl TransferContent {
     pub(super) async fn open(dir: &Path) -> anyhow::Result<Arc<Self>> {
         // The database gives back little of its space, so no file is kept in it.
         let store = CollectedStore::open(dir, InlineOptions::NO_INLINE).await?;
-        let mut partial = HashMap::new();
+        let mut unfinished = HashMap::new();
         let mut tags = store.store().tags().list_prefix(PARTIAL_PREFIX).await?;
         while let Some(tag) = tags.next().await {
-            partial.insert(tag?.hash_and_format(), Instant::now() + RETENTION);
+            let content = tag?.hash_and_format();
+            unfinished.insert(
+                content,
+                Unfinished {
+                    until: Some(Instant::now() + RETENTION),
+                    list_bytes: 0,
+                },
+            );
         }
         let released = Arc::new(Notify::new());
         // For what was in use when the node last stopped.
@@ -86,9 +114,10 @@ impl TransferContent {
             taking: RwLock::new(()),
             released: released.clone(),
             offered: Mutex::default(),
-            partial: Mutex::new(partial),
+            unfinished: Mutex::new(unfinished),
             retention: Mutex::new(RETENTION),
         });
+        content.follow_what_fits().await?;
         tokio::spawn(delete_what_is_released(Arc::downgrade(&content), released));
         Ok(content)
     }
@@ -121,6 +150,12 @@ impl TransferContent {
         &self,
         files: Vec<(String, Held)>,
     ) -> anyhow::Result<Held> {
+        let names: usize = files.iter().map(|(name, _)| name.len()).sum();
+        // The names take a place in the list as well.
+        let list_bytes = (files.len() as u64 + 1) * size_of::<Hash>() as u64;
+        if list_bytes > MAX_LIST_BYTES || names as u64 > MAX_NAMES_BYTES {
+            return Err(ReceiveError::TooManyFiles.into());
+        }
         let list: Collection = files
             .iter()
             .map(|(name, file)| (name.clone(), file.content.hash))
@@ -165,7 +200,7 @@ impl TransferContent {
         // Outlasts a crash.
         let tag = tag_name(PARTIAL_PREFIX, content);
         self.store().tags().set(tag, content).await?;
-        self.partial.lock().remove(&content);
+        self.unfinished.lock().entry(content).or_default().until = None;
         Ok(Download {
             keep: Some(*self.retention.lock()),
             all: self.clone(),
@@ -173,16 +208,72 @@ impl TransferContent {
         })
     }
 
-    /// Notes how long the list of an unfinished directory is.
-    pub(super) fn take_list(&self, _: HashAndFormat, _: u64) -> Result<(), ReceiveError> {
+    /// How much of some content is here, or a little more.
+    pub(super) async fn stored_bytes(&self, hash: Hash) -> anyhow::Result<u64> {
+        self.store.stored_bytes(hash).await
+    }
+
+    /// Notes how long the list of a directory is, before it arrives or is read.
+    /// Fails if there is no room for it beside the other unfinished ones. What
+    /// failed downloads have brought gives way.
+    pub(super) fn take_list(
+        &self,
+        directory: HashAndFormat,
+        list_bytes: u64,
+    ) -> Result<(), ReceiveError> {
+        if list_bytes > MAX_LIST_BYTES {
+            return Err(ReceiveError::TooManyFiles);
+        }
+        let mut unfinished = self.unfinished.lock();
+        unfinished.entry(directory).or_default().list_bytes = 0;
+        if list_bytes <= SHORT_LIST_BYTES {
+            return Ok(());
+        }
+        let has_room = |unfinished: &HashMap<_, Unfinished>| {
+            let others: u64 = unfinished.values().map(|other| other.list_bytes).sum();
+            others + list_bytes <= MAX_LISTS_BYTES
+        };
+        if !has_room(&unfinished) {
+            for failed in unfinished.values_mut().filter(|one| one.until.is_some()) {
+                *failed = Unfinished {
+                    until: Some(Instant::now()),
+                    list_bytes: 0,
+                };
+            }
+        }
+        if !has_room(&unfinished) {
+            return Err(ReceiveError::Crowded);
+        }
+        unfinished.entry(directory).or_default().list_bytes = list_bytes;
+        Ok(())
+    }
+
+    /// Gives up on the unfinished directories of an earlier run that do not fit
+    /// together. Their lists have not been read yet.
+    async fn follow_what_fits(&self) -> anyhow::Result<()> {
+        let contents: Vec<_> = self.unfinished.lock().keys().copied().collect();
+        let mut listed = 0;
+        for content in contents {
+            if !content.format.is_hash_seq() {
+                continue;
+            }
+            let list_bytes = self.stored_bytes(content.hash).await?;
+            let mut unfinished = self.unfinished.lock();
+            let entry = unfinished.entry(content).or_default();
+            if listed + list_bytes <= MAX_LISTS_BYTES {
+                listed += list_bytes;
+                entry.list_bytes = list_bytes;
+            } else {
+                entry.until = Some(Instant::now());
+            }
+        }
         Ok(())
     }
 
     async fn drop_expired(&self) -> anyhow::Result<()> {
-        let now = Instant::now();
         let expired: Vec<_> = {
-            let mut partial = self.partial.lock();
-            let expired = partial.extract_if(|_, until| *until <= now);
+            let mut unfinished = self.unfinished.lock();
+            let expired = unfinished.extract_if(|_, one| one.has_expired());
             expired.map(|(content, _)| content).collect()
         };
         for content in expired {
@@ -206,9 +297,10 @@ impl TransferContent {
 
     /// Deletes what nobody uses, whenever no content is being taken into use.
     pub(super) async fn delete_unused(&self) -> anyhow::Result<()> {
-        self.drop_expired().await?;
         let mut after = None;
         loop {
+            // Each time, because the lists of what has expired are not counted.
+            self.drop_expired().await?;
             let _nobody_takes = self.wait_for_pause().await;
             after = self.store.delete_unneeded(HashSet::new(), after).await?;
             if after.is_none() {
@@ -229,9 +321,8 @@ async fn delete_what_is_released(content: Weak<TransferContent>, released: Arc<N
         tokio::select! {
             () = released.notified() => {}
             () = tokio::time::sleep(EXPIRY_CHECK_INTERVAL) => {
-                let now = Instant::now();
                 let Some(content) = content.upgrade() else { return };
-                if content.partial.lock().values().all(|until| *until > now) {
+                if !content.unfinished.lock().values().any(Unfinished::has_expired) {
                     continue;
                 }
             }
@@ -277,6 +368,7 @@ impl Download {
     /// The transfer needs its content no more.
     pub(super) async fn finish(mut self) {
         self.keep = None;
+        self.all.unfinished.lock().remove(&self.held.content);
         let tag = tag_name(PARTIAL_PREFIX, self.held.content);
         if let Err(error) = self.all.store().tags().delete(tag).await {
             tracing::debug!(%error, "cannot release the content of a transfer");
@@ -287,8 +379,9 @@ impl Download {
 impl Drop for Download {
     fn drop(&mut self) {
         if let Some(keep) = self.keep {
-            let until = Instant::now() + keep;
-            self.all.partial.lock().insert(self.held.content, until);
+            let mut unfinished = self.all.unfinished.lock();
+            let entry = unfinished.entry(self.held.content).or_default();
+            entry.until = Some(Instant::now() + keep);
         }
     }
 }

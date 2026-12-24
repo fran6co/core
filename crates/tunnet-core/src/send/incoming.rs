@@ -16,7 +16,7 @@ const TOLERANCE_FRACTION: u64 = 100;
 /// What encryption adds to each file.
 const SEAL_BYTES: u64 = 28;
 /// What a directory may bring besides its files: their names, their hashes and
-/// their seals. Enough for about 1.5 million files with names of 100 bytes.
+/// their seals. Enough for the longest list with the longest names.
 const LISTING_BYTES: u64 = 256 * 1024 * 1024;
 
 /// The most that the files of a transfer may hold.
