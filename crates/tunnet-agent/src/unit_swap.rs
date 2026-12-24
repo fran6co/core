@@ -6,12 +6,14 @@
 //! starts and finds the record can then always restore it. Only a version that
 //! stays, but whose record cannot be deleted, leaves one without the other.
 
+#[cfg(windows)]
 use std::fs::File;
-use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 
 use anyhow::Result;
-use tunnet_common::persistence::{atomic_copy, create_private_dir_all, sync_directory};
+use tunnet_common::persistence::{
+    atomic_copy, create_private_dir_all, is_same_file, sync_directory,
+};
 use tunnet_core::StatePaths;
 use tunnet_core::secret_store::{is_key_withheld, restore_state_of_v0_10_5};
 
@@ -168,13 +170,16 @@ pub(crate) fn all_restored(host: &UpdateHost) -> Result<bool> {
 /// Whether the installed daemon is the one an update replaced.
 pub(crate) fn daemon_is_saved(host: &UpdateHost) -> Result<bool> {
     let saved = host.paths.update_previous_dir().join(DAEMON);
-    is_same_file(&saved, &host.install_dir.join(DAEMON))
+    Ok(is_same_file(&saved, &host.install_dir.join(DAEMON))?)
 }
 
 /// Whether the installed daemon is the one last staged by an update.
 pub(crate) fn daemon_is_staged(host: &UpdateHost) -> Result<bool> {
     match crate::core_update::staged_payload(&host.paths) {
-        Ok(payload) => is_same_file(&payload.join(DAEMON), &host.install_dir.join(DAEMON)),
+        Ok(payload) => Ok(is_same_file(
+            &payload.join(DAEMON),
+            &host.install_dir.join(DAEMON),
+        )?),
         Err(_) => Ok(false),
     }
 }
@@ -182,7 +187,10 @@ pub(crate) fn daemon_is_staged(host: &UpdateHost) -> Result<bool> {
 /// Whether the installed daemon is the one in `payload`.
 #[cfg(windows)]
 pub(crate) fn daemon_is(host: &UpdateHost, payload: &Path) -> Result<bool> {
-    is_same_file(&payload.join(DAEMON), &host.install_dir.join(DAEMON))
+    Ok(is_same_file(
+        &payload.join(DAEMON),
+        &host.install_dir.join(DAEMON),
+    )?)
 }
 
 /// Whether the installed program is the saved one. A program that was not
@@ -190,27 +198,6 @@ pub(crate) fn daemon_is(host: &UpdateHost, payload: &Path) -> Result<bool> {
 fn is_restored(host: &UpdateHost, program: &str) -> Result<bool> {
     let saved = host.paths.update_previous_dir().join(program);
     Ok(!saved.is_file() || is_same_file(&saved, &host.install_dir.join(program))?)
-}
-
-/// Compares contents. A missing file is not the same as any other.
-fn is_same_file(a: &Path, b: &Path) -> Result<bool> {
-    if !a.is_file() || !b.is_file() || a.metadata()?.len() != b.metadata()?.len() {
-        return Ok(false);
-    }
-    let mut a = BufReader::new(File::open(a)?);
-    let mut b = BufReader::new(File::open(b)?);
-    loop {
-        let (left, right) = (a.fill_buf()?, b.fill_buf()?);
-        let n = left.len().min(right.len());
-        if left[..n] != right[..n] {
-            return Ok(false);
-        }
-        if n == 0 {
-            return Ok(left.len() == right.len());
-        }
-        a.consume(n);
-        b.consume(n);
-    }
 }
 
 /// Ends an update whose installed version stays. Nothing goes back without what
@@ -228,7 +215,7 @@ pub(crate) fn discard_prepared(host: &UpdateHost) {
     }
 }
 
-fn forget_pending(paths: &StatePaths) -> Result<()> {
+pub(crate) fn forget_pending(paths: &StatePaths) -> Result<()> {
     let pending = paths.update_pending_file();
     if pending.exists() {
         std::fs::remove_file(&pending)?;

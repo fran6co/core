@@ -372,6 +372,7 @@ fn an_installation_by_hand_keeps_the_networks_on_a_disposable_machine() {
 
     assert!(output.status.success(), "{}", written(&output));
     earlier.assert_replaced();
+    assert_eq!(earlier.left(), ["inbox"]);
 }
 
 #[test]

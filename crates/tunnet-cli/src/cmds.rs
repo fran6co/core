@@ -465,6 +465,10 @@ fn print_daemon_lines(out: &Output, daemon_up: bool, service: &tunnet_service::S
         out.writeln("  ssh        run `tunnet ssh config` again, or `ssh` does not find Tunnet");
     }
     #[cfg(windows)]
+    if !daemon_up && let Some(message) = tunnet_service::runs_elsewhere() {
+        out.writeln(message);
+    }
+    #[cfg(windows)]
     if let Some(message) = tunnet_service::state_not_taken_over() {
         out.writeln(message);
     }

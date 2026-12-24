@@ -296,6 +296,7 @@ pub fn maybe_run_activation_worker() -> anyhow::Result<bool> {
     let task = match args.get(1).and_then(|v| v.to_str()) {
         Some("--activate-core-update") => WorkerTask::Activate,
         Some("--rollback-core-update") => WorkerTask::RollBack,
+        Some("--start-service-again") => WorkerTask::StartAgain,
         _ => return Ok(false),
     };
     let state = args
@@ -325,6 +326,8 @@ pub fn maybe_run_activation_worker() -> anyhow::Result<bool> {
 enum WorkerTask {
     Activate,
     RollBack,
+    /// The service is registered with another program than the one it runs.
+    StartAgain,
 }
 
 /// Replaces the programs of the service. Nobody reads what the worker writes to
@@ -350,6 +353,11 @@ async fn run_worker(
                 let _ = host.service.start();
             }
             reverted
+        }
+        WorkerTask::StartAgain => {
+            let stopped = host.service.stop();
+            // Also if its process does not end.
+            host.service.start().and(stopped.map(drop))
         }
     };
     if let Err(error) = &done {
@@ -510,6 +518,26 @@ pub fn schedule_rollback(worker: &Path, paths: &StatePaths) -> anyhow::Result<()
         .creation_flags(0x08000000)
         .spawn()?;
     Ok(())
+}
+
+/// Has the installed program stop the service, which this process runs, and start
+/// it again. Returns once this process has been told to stop.
+#[cfg(windows)]
+pub async fn start_service_again(
+    paths: &StatePaths,
+    told_to_stop: tokio_util::sync::CancellationToken,
+) -> anyhow::Result<()> {
+    let mut worker = tokio::process::Command::new(Installation::system().daemon())
+        .arg("--start-service-again")
+        .arg(paths.root())
+        .arg(std::process::id().to_string())
+        .creation_flags(0x08000000)
+        .spawn()
+        .context("start the program that starts the service again")?;
+    tokio::select! {
+        () = told_to_stop.cancelled() => Ok(()),
+        status = worker.wait() => anyhow::bail!("the service was not started again ({})", status?),
+    }
 }
 
 /// Deletes what an earlier version left where every account can read it.
@@ -1369,6 +1397,23 @@ mod worker_tests {
         let _ = run_worker(&machine.host, WorkerTask::RollBack, &staged, unused).await;
 
         assert_eq!(machine.calls(), before);
+    }
+
+    /// The daemon that ran the copy of a desktop app has registered this one, and
+    /// waits until it is told to stop.
+    #[tokio::test]
+    async fn a_service_that_was_put_right_is_stopped_and_started() {
+        let Some(machine) = Machine::new(true) else {
+            return;
+        };
+
+        let staged = machine.host.paths.update_staging_dir();
+        let unused = async |_: &Path, _: &_, _: &_| anyhow::bail!("nothing to verify");
+        run_worker(&machine.host, WorkerTask::StartAgain, &staged, unused)
+            .await
+            .unwrap();
+
+        assert_eq!(machine.calls(), [Call::Stop, Call::Start]);
     }
 
     /// A service whose new daemon has gone back before anyone could ask it.
