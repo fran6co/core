@@ -362,8 +362,9 @@ pub async fn handle_inbound_connect(
     }
 
     let waits = change_pending(paths, |list| {
+        let before = list.len();
         list.retain(|p| p.endpoint_id != remote_hex);
-        let has_room = list.len() < MAX_PENDING;
+        let has_room = list.len() < before || before < MAX_PENDING;
         if has_room {
             list.push(ConnectPending {
                 contact_id,
