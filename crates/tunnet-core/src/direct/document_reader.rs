@@ -81,12 +81,8 @@ impl DocumentReader {
         .await
     }
 
-    /// The key and the content's hash of each entry matching `query`, whether or
-    /// not the content can be read.
-    pub(super) async fn entries(
-        &self,
-        query: impl Into<Query>,
-    ) -> anyhow::Result<Vec<(Bytes, Hash)>> {
+    /// The entries matching `query`, whether or not their content can be read.
+    pub(super) async fn entries(&self, query: impl Into<Query>) -> anyhow::Result<Vec<Entry>> {
         let entries = self
             .doc
             .get_many(query)
@@ -95,9 +91,7 @@ impl DocumentReader {
         tokio::pin!(entries);
         let mut found = Vec::new();
         while let Some(entry) = entries.next().await {
-            let entry = entry.context("read membership document entry")?;
-            let key = Bytes::copy_from_slice(entry.key());
-            found.push((key, entry.content_hash()));
+            found.push(entry.context("read membership document entry")?);
         }
         Ok(found)
     }

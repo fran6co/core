@@ -83,9 +83,33 @@ struct AuthorityDisk {
     /// can tell which older invites were used or revoked since that backup.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     restored_at: Option<Timestamp>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    catching_up: Option<CatchingUpSince>,
+}
+
+/// Where the coordinator stood before it began to catch up, across restarts
+/// until it has. Its own entries from between the two times were written before
+/// that and are not from its backup, so finding one proves a restore.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+struct CatchingUpSince {
+    /// When the newest of its own entries was written, in microseconds.
+    newest_entry: u64,
+    started: Timestamp,
+}
+
+impl CatchingUpSince {
+    fn covers(&self, written: u64) -> bool {
+        let started = u64::try_from(self.started.as_microsecond()).unwrap_or_default();
+        self.newest_entry < written && written < started
+    }
 }
 
 impl AuthorityDisk {
+    fn note_restore(&mut self, restored_at: Timestamp) {
+        self.restored_at = self.restored_at.max(Some(restored_at));
+        self.catching_up = None;
+    }
+
     /// Reserves an address that no other member holds and that is reserved for
     /// nobody else: the one `endpoint_id` already has, if it still is.
     fn reserve_address(
@@ -236,6 +260,7 @@ impl DirectAuthority {
                 rejected: HashMap::new(),
                 reservations: HashMap::new(),
                 restored_at: None,
+                catching_up: None,
             }
         };
         Ok(Self {
@@ -326,13 +351,41 @@ impl DirectAuthority {
         tx.subscribe()
     }
 
+    /// Call before the first sync, with the times at which the coordinator's own
+    /// entries were written. Returns whether they prove that it was restored.
+    pub(super) async fn start_catching_up(
+        &self,
+        written: &[u64],
+        started: Timestamp,
+    ) -> anyhow::Result<bool> {
+        let mut g = self.inner.lock().await;
+        let since = *g.disk.catching_up.get_or_insert(CatchingUpSince {
+            newest_entry: written.iter().copied().max().unwrap_or_default(),
+            started,
+        });
+        let is_restored = written.is_empty() || written.iter().any(|at| since.covers(*at));
+        if is_restored {
+            g.disk.note_restore(started);
+        }
+        persist(&g)?;
+        Ok(is_restored)
+    }
+
+    pub(super) async fn finish_catching_up(&self) -> anyhow::Result<()> {
+        let mut g = self.inner.lock().await;
+        if g.disk.catching_up.take().is_some() {
+            persist(&g)?;
+        }
+        Ok(())
+    }
+
     /// From now on, joins with an invite issued before `restored_at` need approval.
     pub(super) async fn distrust_invites_before(
         &self,
         restored_at: Timestamp,
     ) -> anyhow::Result<()> {
         let mut g = self.inner.lock().await;
-        g.disk.restored_at = g.disk.restored_at.max(Some(restored_at));
+        g.disk.note_restore(restored_at);
         persist(&g)
     }
 

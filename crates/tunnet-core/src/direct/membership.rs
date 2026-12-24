@@ -31,6 +31,7 @@ use iroh_docs::engine::{LiveEvent, Origin, SyncEvent};
 use iroh_docs::net::ConnectError;
 use iroh_docs::protocol::Docs;
 use iroh_docs::store::Query;
+use iroh_docs::sync::Entry;
 use iroh_docs::{AuthorId, DocTicket, NamespaceId};
 use iroh_gossip::net::Gossip;
 use jiff::Timestamp;
@@ -178,6 +179,11 @@ fn membership_entries() -> [Query; 3] {
 
 fn decides_membership(key: &[u8]) -> bool {
     EntryKey::parse(key).is_ok_and(|key| !matches!(key, EntryKey::Metadata(_)))
+}
+
+fn key_and_hash(entry: &Entry) -> (Bytes, Hash) {
+    let key = Bytes::copy_from_slice(entry.key());
+    (key, entry.content_hash())
 }
 
 fn genesis_key() -> Bytes {
@@ -758,16 +764,18 @@ impl DocsMembership {
             membership.publish_genesis(&direct.genesis).await?;
         } else if direct.coordinator {
             let own = Query::author(author).build();
-            let own_entries = membership.inner.reader.entries(own).await?;
-            let document_lost = own_entries.is_empty();
-            if document_lost && let Some(authority) = &cfg.authority {
-                authority
-                    .distrust_invites_before(membership.inner.started)
+            let own = membership.inner.reader.entries(own).await?;
+            let document_lost = own.is_empty();
+            let mut is_restored = document_lost;
+            if let Some(authority) = &cfg.authority {
+                let written: Vec<u64> = own.iter().map(Entry::timestamp).collect();
+                is_restored = authority
+                    .start_catching_up(&written, membership.inner.started)
                     .await?;
             }
             let mut applied = membership.inner.applied.lock();
-            applied.own_entries.extend(own_entries);
-            applied.is_restored = document_lost;
+            applied.own_entries.extend(own.iter().map(key_and_hash));
+            applied.is_restored = is_restored;
             applied.catch_up = CatchUp::CatchingUp { document_lost };
         }
         membership.rebuild_from_doc().await?;
@@ -1053,6 +1061,9 @@ impl DocsMembership {
         });
         let finished = async {
             finished.await?;
+            if let Some(authority) = &self.inner.authority {
+                authority.finish_catching_up().await?;
+            }
             self.apply_pending_kicks().await
         };
         if let Err(error) = finished.await {
@@ -1177,7 +1188,8 @@ impl DocsMembership {
         let own = self.inner.reader.entries(own).await?;
         let has_lost = {
             let known = &self.inner.applied.lock().own_entries;
-            own.iter().any(|entry| !known.contains(entry))
+            own.iter()
+                .any(|entry| !known.contains(&key_and_hash(entry)))
         };
         if has_lost {
             authority
@@ -1635,7 +1647,7 @@ impl DocsMembership {
         let entries = self.inner.reader.entries(query).await?;
         let ids = entries
             .iter()
-            .filter_map(|(key, _)| match EntryKey::parse(key) {
+            .filter_map(|entry| match EntryKey::parse(entry.key()) {
                 Ok(EntryKey::Revocation(id)) => Some(id.to_string()),
                 _ => None,
             });
