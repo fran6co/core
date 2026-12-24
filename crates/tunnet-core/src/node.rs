@@ -932,6 +932,10 @@ struct OpenedParts {
 #[cfg(feature = "direct")]
 impl OpenedParts {
     async fn close(self) {
+        // Before the document stops answering.
+        for membership in &self.memberships {
+            membership.stop();
+        }
         if let Some(docs) = self.docs {
             iroh::protocol::ProtocolHandler::shutdown(&docs).await;
         }
@@ -1056,6 +1060,18 @@ async fn bootstrap_one_direct_network(
         }
     }
 
+    // Before anything runs: without it, the network does not start.
+    let authority = if direct.coordinator {
+        Some(Arc::new(DirectAuthority::load(
+            args.paths,
+            direct.network_id,
+            direct.genesis.clone(),
+            direct.topic_hash.clone(),
+        )?))
+    } else {
+        None
+    };
+
     if let Some(coord) = &direct.coordinator_endpoint_id
         && coord != args.my_id_hex
     {
@@ -1120,17 +1136,6 @@ async fn bootstrap_one_direct_network(
         docs.peers(),
     );
     spawn_seed_auth(args.endpoint.clone(), args.auth.clone(), &docs);
-
-    let authority = if direct.coordinator {
-        Some(Arc::new(DirectAuthority::load(
-            args.paths,
-            direct.network_id,
-            direct.genesis.clone(),
-            direct.topic_hash.clone(),
-        )?))
-    } else {
-        None
-    };
 
     Ok(BootstrappedNetwork {
         docs,

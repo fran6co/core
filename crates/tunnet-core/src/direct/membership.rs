@@ -674,6 +674,7 @@ impl DocsMembership {
         cfg: DocsBootstrap<'_>,
     ) -> anyhow::Result<(Self, Option<String>, String)> {
         let (membership, replica) = Self::open(&cfg).await?;
+        let stop_if_this_fails = membership.stopping().drop_guard();
         if let Err(e) = membership.apply_pending_kicks().await {
             tracing::warn!(?e, "apply pending kicks");
         }
@@ -763,6 +764,7 @@ impl DocsMembership {
             .start_sync(replica.ticket_peers)
             .await
             .context("start syncing the membership document")?;
+        stop_if_this_fails.disarm();
         Ok((membership, replica.created_ticket, replica.namespace))
     }
 
