@@ -19,6 +19,7 @@ pub(crate) mod listener_tests;
 mod removal_tests;
 mod server;
 mod session_child;
+#[cfg(unix)]
 mod sftp;
 mod tee;
 

@@ -4,8 +4,11 @@
 //! destination user's identity.
 
 use std::collections::HashMap;
-use std::fs::{self, File, OpenOptions, ReadDir};
+use std::ffi::CString;
+use std::fs::{self, File, FileTimes, OpenOptions, Permissions, ReadDir};
 use std::io::{self, Read, Seek, SeekFrom, Write};
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt, chown, fchown};
 use std::path::{Component, Path, PathBuf};
 
 use russh_sftp::protocol::{
@@ -30,6 +33,62 @@ struct DirState {
     path: PathBuf,
     iter: Option<ReadDir>,
     sent_dot: bool,
+}
+
+/// A file or directory that a client wants to change.
+enum Target<'a> {
+    Path(&'a Path),
+    File(&'a File),
+}
+
+impl Target<'_> {
+    /// Applies everything in `attrs`, up to the first that fails.
+    fn change(&self, attrs: &FileAttributes) -> io::Result<()> {
+        if let Some(size) = attrs.size {
+            match self {
+                Self::Path(path) => OpenOptions::new().write(true).open(path)?.set_len(size),
+                Self::File(file) => file.set_len(size),
+            }?;
+        }
+        if let Some(mode) = attrs.permissions {
+            let mode = Permissions::from_mode(mode & 0o7777);
+            match self {
+                Self::Path(path) => fs::set_permissions(path, mode),
+                Self::File(file) => file.set_permissions(mode),
+            }?;
+        }
+        if let (Ok(accessed), Ok(modified)) = (attrs.accessed(), attrs.modified()) {
+            let times = FileTimes::new().set_accessed(accessed);
+            match self {
+                Self::Path(path) => set_times(path, attrs),
+                Self::File(file) => file.set_times(times.set_modified(modified)),
+            }?;
+        }
+        if attrs.uid.is_some() || attrs.gid.is_some() {
+            match self {
+                Self::Path(path) => chown(path, attrs.uid, attrs.gid),
+                Self::File(file) => fchown(file, attrs.uid, attrs.gid),
+            }?;
+        }
+        Ok(())
+    }
+}
+
+/// The standard library can only do this for an open file, and not everybody who
+/// may do it may open the file.
+fn set_times(path: &Path, attrs: &FileAttributes) -> io::Result<()> {
+    let path = CString::new(path.as_os_str().as_bytes())?;
+    let times = [attrs.atime, attrs.mtime].map(|seconds| libc::timespec {
+        tv_sec: seconds.unwrap_or_default() as libc::time_t,
+        tv_nsec: 0,
+    });
+    // SAFETY: both pointers are valid for the call, and there are two times.
+    let result = unsafe { libc::utimensat(libc::AT_FDCWD, path.as_ptr(), times.as_ptr(), 0) };
+    if result == 0 {
+        Ok(())
+    } else {
+        Err(io::Error::last_os_error())
+    }
 }
 
 impl SftpSession {
@@ -91,43 +150,10 @@ impl SftpSession {
         FileAttributes::from(meta)
     }
 
-    fn apply_attrs(path: &Path, attrs: &FileAttributes) -> io::Result<()> {
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::{PermissionsExt, chown};
-            if let Some(mode) = attrs.permissions {
-                let mut perms = fs::metadata(path)?.permissions();
-                perms.set_mode(mode & 0o7777);
-                fs::set_permissions(path, perms)?;
-            }
-            if attrs.uid.is_some() || attrs.gid.is_some() {
-                let meta = fs::metadata(path)?;
-                let uid = attrs.uid.unwrap_or_else(|| {
-                    use std::os::unix::fs::MetadataExt;
-                    meta.uid()
-                });
-                let gid = attrs.gid.unwrap_or_else(|| {
-                    use std::os::unix::fs::MetadataExt;
-                    meta.gid()
-                });
-                chown(path, Some(uid), Some(gid))?;
-            }
-        }
-        #[cfg(windows)]
-        {
-            let _ = (path, attrs);
-            if let Some(mode) = attrs.permissions {
-                let mut perms = fs::metadata(path)?.permissions();
-                perms.set_readonly(mode & 0o222 == 0);
-                fs::set_permissions(path, perms)?;
-            }
-        }
-        let _ = attrs;
-        Ok(())
-    }
-
-    fn open_options(flags: OpenFlags) -> OpenOptions {
+    fn open_options(flags: OpenFlags, attrs: &FileAttributes) -> OpenOptions {
         let mut opts = OpenOptions::new();
+        // Only a new file gets it, less the umask.
+        opts.mode(attrs.permissions.unwrap_or(0o666) & 0o777);
         if flags.contains(OpenFlags::READ) {
             opts.read(true);
         }
@@ -181,12 +207,7 @@ impl Handler for SftpSession {
         attrs: FileAttributes,
     ) -> Result<Handle, Self::Error> {
         let path = self.resolve_path(&filename);
-        let created = pflags.contains(OpenFlags::CREATE);
-        let file = self.with_creds(|| Self::open_options(pflags).open(&path))?;
-
-        if created {
-            let _ = self.with_creds(|| Self::apply_attrs(&path, &attrs));
-        }
+        let file = self.with_creds(|| Self::open_options(pflags, &attrs).open(&path))?;
 
         let handle = self.alloc_handle("f");
         self.files.insert(handle.clone(), file);
@@ -262,7 +283,7 @@ impl Handler for SftpSession {
         attrs: FileAttributes,
     ) -> Result<Status, Self::Error> {
         let path = self.resolve_path(&path);
-        self.with_creds(|| Self::apply_attrs(&path, &attrs))?;
+        self.with_creds(|| Target::Path(&path).change(&attrs))?;
         Ok(Self::ok(id))
     }
 
@@ -273,21 +294,7 @@ impl Handler for SftpSession {
         attrs: FileAttributes,
     ) -> Result<Status, Self::Error> {
         let file = self.files.get(&handle).ok_or(StatusCode::Failure)?;
-        if let Some(mode) = attrs.permissions {
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                let mut perms = file.metadata().map_err(Self::map_io)?.permissions();
-                perms.set_mode(mode & 0o7777);
-                file.set_permissions(perms).map_err(Self::map_io)?;
-            }
-            #[cfg(windows)]
-            {
-                let mut perms = file.metadata().map_err(Self::map_io)?.permissions();
-                perms.set_readonly(mode & 0o222 == 0);
-                file.set_permissions(perms).map_err(Self::map_io)?;
-            }
-        }
+        self.with_creds(|| Target::File(file).change(&attrs))?;
         Ok(Self::ok(id))
     }
 
@@ -371,11 +378,10 @@ impl Handler for SftpSession {
         attrs: FileAttributes,
     ) -> Result<Status, Self::Error> {
         let path = self.resolve_path(&path);
-        self.with_creds(|| {
-            fs::create_dir(&path)?;
-            Self::apply_attrs(&path, &attrs)?;
-            Ok(())
-        })?;
+        let mut builder = fs::DirBuilder::new();
+        // Less the umask.
+        builder.mode(attrs.permissions.unwrap_or(0o777) & 0o777);
+        self.with_creds(|| builder.create(&path))?;
         Ok(Self::ok(id))
     }
 
@@ -450,22 +456,7 @@ impl Handler for SftpSession {
         let linkpath = self.resolve_path(&linkpath);
         // targetpath is stored as given (may be relative).
         let target = PathBuf::from(&targetpath);
-        self.with_creds(|| {
-            #[cfg(unix)]
-            {
-                std::os::unix::fs::symlink(&target, &linkpath)?;
-            }
-            #[cfg(windows)]
-            {
-                if target.is_dir() {
-                    std::os::windows::fs::symlink_dir(&target, &linkpath)?;
-                } else {
-                    std::os::windows::fs::symlink_file(&target, &linkpath)
-                        .or_else(|_| std::os::windows::fs::symlink_dir(&target, &linkpath))?;
-                }
-            }
-            Ok(())
-        })?;
+        self.with_creds(|| std::os::unix::fs::symlink(&target, &linkpath))?;
         Ok(Self::ok(id))
     }
 }

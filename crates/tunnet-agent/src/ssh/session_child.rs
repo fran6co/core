@@ -3,6 +3,7 @@
 //! The multithreaded agent execs this process instead of forking, then this
 //! process becomes the destination user and execs the shell or SFTP handler.
 
+#[cfg(unix)]
 use tokio_util::sync::{CancellationToken, DropGuard};
 
 pub fn maybe_run() -> bool {
@@ -103,16 +104,12 @@ fn clear_handoff_env() {
 
 #[cfg(windows)]
 fn run_windows() -> anyhow::Result<()> {
-    if std::env::var_os("TUNNET_SSH_SFTP").is_some() {
-        let home = std::env::var("TUNNET_SSH_HOME").unwrap_or_else(|_| "/".into());
-        let user = std::env::var("TUNNET_SSH_USER").unwrap_or_else(|_| "user".into());
-        return run_sftp(user, home.into());
-    }
     anyhow::bail!(
         "Windows interactive sessions are launched with CreateProcessAsUser, not this child"
     )
 }
 
+#[cfg(unix)]
 fn run_sftp(user: String, home: std::path::PathBuf) -> anyhow::Result<()> {
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -132,12 +129,14 @@ fn run_sftp(user: String, home: std::path::PathBuf) -> anyhow::Result<()> {
     })
 }
 
+#[cfg(unix)]
 struct StdioDuplex {
     reader: tokio::io::Stdin,
     writer: tokio::io::Stdout,
     _end: DropGuard,
 }
 
+#[cfg(unix)]
 impl tokio::io::AsyncRead for StdioDuplex {
     fn poll_read(
         mut self: std::pin::Pin<&mut Self>,
@@ -148,6 +147,7 @@ impl tokio::io::AsyncRead for StdioDuplex {
     }
 }
 
+#[cfg(unix)]
 impl tokio::io::AsyncWrite for StdioDuplex {
     fn poll_write(
         mut self: std::pin::Pin<&mut Self>,
