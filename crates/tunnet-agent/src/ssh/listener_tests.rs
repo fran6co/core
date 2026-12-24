@@ -11,7 +11,8 @@ use russh::client::{AuthResult, Handle, Msg};
 use russh::{Channel, ChannelMsg, ChannelWriteHalf};
 use russh_sftp::client::SftpSession;
 #[cfg(target_os = "linux")]
-use russh_sftp::protocol::{Init, Packet, ReadLink};
+use russh_sftp::protocol::ReadLink;
+use russh_sftp::protocol::{FileAttributes, Init, Open, OpenFlags, Packet, Write};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::{mpsc, watch};
 use tunnet_common::policy::PolicyBundle;
@@ -488,6 +489,40 @@ async fn an_sftp_client_gets_back_what_it_wrote() {
     let read = tokio::time::timeout(PATIENCE, session).await;
 
     assert!(read.expect("it answers") == content);
+    ssh.server.stop().await;
+}
+
+/// It ends its input at once, while most of what it asked for is still to do.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_sftp_client_that_ends_its_input_gets_everything_done() {
+    let mesh = Mesh::new().await;
+    let (ssh, _client, mut channel) = open_sftp(&mesh).await;
+    let path = mesh.dir.path().join("file");
+    let open = Packet::Open(Open {
+        id: 0,
+        filename: path.to_str().unwrap().into(),
+        pflags: OpenFlags::WRITE | OpenFlags::CREATE,
+        attrs: FileAttributes::empty(),
+    });
+    let mut requests = vec![Packet::Init(Init::new()), open];
+    requests.extend((0..1000).map(|id| {
+        Packet::Write(Write {
+            id,
+            handle: "f1".into(),
+            offset: u64::from(id) * 1000,
+            data: vec![7; 1000],
+        })
+    }));
+    let requests = requests.into_iter().map(bytes::Bytes::try_from);
+    let requests: Vec<_> = requests.map(Result::unwrap).collect();
+
+    channel.data(&requests.concat()[..]).await.unwrap();
+    channel.eof().await.unwrap();
+
+    let closed = async { while channel.wait().await.is_some() {} };
+    let closed = tokio::time::timeout(PATIENCE, closed).await;
+    closed.expect("the session goes on");
+    assert_eq!(std::fs::metadata(path).unwrap().len(), 1_000_000);
     ssh.server.stop().await;
 }
 
