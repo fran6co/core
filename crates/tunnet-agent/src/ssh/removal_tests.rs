@@ -1,6 +1,7 @@
 //! What happens to someone who is logged in when the rules change.
 
 use std::net::Ipv4Addr;
+use std::time::Duration;
 
 use rstest::rstest;
 use russh::client::Handle;
@@ -160,7 +161,7 @@ async fn a_removal_ends_an_sftp_session() {
     assert_eq!(unsafe { libc::mkfifo(c_pipe.as_ptr(), 0o600) }, 0);
     let large = mesh.dir.path().join("large").display().to_string();
     std::fs::write(&large, vec![7; 1 << 20]).unwrap();
-    let (ssh, _client, channel) = open_sftp(&mesh).await;
+    let (ssh, client, channel) = open_sftp(&mesh).await;
     let open = |id, filename: &str, pflags| {
         Packet::Open(Open {
             id,
@@ -169,22 +170,26 @@ async fn a_removal_ends_an_sftp_session() {
             attrs: FileAttributes::empty(),
         })
     };
+    // More than fit in the window, so that the process stops taking requests.
+    let read = |id| {
+        Packet::Read(Read {
+            id,
+            // Of the second file.
+            handle: "f2".into(),
+            offset: 0,
+            len: 1 << 17,
+        })
+    };
+    let encode = |packets: Vec<Packet>| {
+        let packets = packets.into_iter().map(bytes::Bytes::try_from);
+        packets.collect::<Result<Vec<_>, _>>().unwrap().concat()
+    };
     let mut requests = vec![
         Packet::Init(Init::new()),
         open(1, &pipe, OpenFlags::WRITE),
         open(2, &large, OpenFlags::READ),
     ];
-    // The handle of the second file.
-    requests.extend((3..200).map(|id| {
-        Packet::Read(Read {
-            id,
-            handle: "f2".into(),
-            offset: 0,
-            len: 1 << 17,
-        })
-    }));
-    let requests = requests.into_iter().map(bytes::Bytes::try_from);
-    let requests: Vec<_> = requests.map(Result::unwrap).collect();
+    requests.extend((3..8000).map(read));
     let (events, mut happened) = tokio::sync::mpsc::unbounded_channel();
     // Not a task, because the runtime would wait for it.
     std::thread::spawn(move || {
@@ -193,9 +198,19 @@ async fn a_removal_ends_an_sftp_session() {
         std::io::copy(&mut pipe, &mut std::io::sink()).unwrap();
         events.send("gone").ok();
     });
-    channel.data(&requests.concat()[..]).await.unwrap();
+    channel.data(&encode(requests)[..]).await.unwrap();
+    // More messages than the library keeps for a channel.
+    for id in 8000..8300 {
+        channel.data(&encode(vec![read(id)])[..]).await.unwrap();
+    }
     let opened = tokio::time::timeout(PATIENCE, happened.recv()).await;
     assert_eq!(opened.expect("it answers"), Some("opened"));
+    let stuck = async {
+        let answer = || tokio::time::timeout(Duration::from_millis(200), client.send_ping());
+        while answer().await.is_ok() {}
+    };
+    let stuck = tokio::time::timeout(PATIENCE, stuck).await;
+    stuck.expect("the library still notices what the client does");
 
     ssh.set_members(&[]);
 
