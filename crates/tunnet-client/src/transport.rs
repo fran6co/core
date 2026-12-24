@@ -35,6 +35,15 @@ pub async fn connect(path: &Path) -> io::Result<ClientStream> {
     }
 }
 
+/// Whether someone listens there but takes no other client now.
+pub fn is_busy(error: &io::Error) -> bool {
+    #[cfg(windows)]
+    let busy = Some(windows::Win32::Foundation::ERROR_PIPE_BUSY.0 as i32);
+    #[cfg(not(windows))]
+    let busy = None;
+    busy.is_some() && error.raw_os_error() == busy
+}
+
 pub enum ClientStream {
     #[cfg(unix)]
     Unix(tokio::net::UnixStream),

@@ -64,7 +64,8 @@ impl TunnetClient {
         Self { daemon }
     }
 
-    /// Whether a daemon listens. Fails if another account listens in its place.
+    /// Whether a daemon listens. Fails if it is busy, or if another account listens
+    /// in its place.
     pub async fn is_daemon_running(&self) -> anyhow::Result<bool> {
         match self.daemon.connect().await {
             Ok(_) => Ok(true),

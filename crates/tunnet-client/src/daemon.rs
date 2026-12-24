@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use tunnet_common::local_api::named_api_path;
 
 use crate::listener::Caller;
-use crate::transport::{ClientStream, connect};
+use crate::transport::{ClientStream, connect, is_busy};
 
 /// Where a client finds the daemon.
 #[derive(Clone, Debug)]
@@ -22,7 +22,7 @@ pub(crate) struct Daemon {
 #[derive(Debug)]
 pub(crate) enum ConnectError {
     NotRunning,
-    /// Whoever listens there, if anyone, must not get what this client sends.
+    /// Whoever listens is busy, or must not get what this client sends.
     Unusable(String),
 }
 
@@ -87,7 +87,14 @@ impl Daemon {
 }
 
 async fn reach(place: &Path) -> Result<ClientStream, ConnectError> {
-    connect(place).await.map_err(|_| ConnectError::NotRunning)
+    connect(place).await.map_err(|error| {
+        if is_busy(&error) {
+            let place = place.display();
+            ConnectError::Unusable(format!("the daemon at {place} is busy; try again"))
+        } else {
+            ConnectError::NotRunning
+        }
+    })
 }
 
 #[cfg(unix)]
