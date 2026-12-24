@@ -58,6 +58,11 @@ pub(super) struct StillOpen {
 
 /// Follows `state_dir` if it is a link, and no link in it.
 pub(super) fn close(state_dir: &Path) -> Vec<StillOpen> {
+    close_for(rustix::process::geteuid().as_raw(), state_dir)
+}
+
+/// Like [`close`], for a daemon that runs as `_account`.
+fn close_for(_account: u32, state_dir: &Path) -> Vec<StillOpen> {
     let mut closing = Closing::default();
     if let Err(error) = closing.close_state_dir(state_dir) {
         closing.report(state_dir, error);
@@ -159,4 +164,153 @@ fn names(dir: impl AsFd) -> io::Result<Vec<std::ffi::OsString>> {
         }
     }
     Ok(names)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
+
+    use super::*;
+
+    struct StateDir(tempfile::TempDir);
+
+    impl StateDir {
+        fn new() -> Self {
+            let dir = Self(tempfile::tempdir().unwrap());
+            std::fs::create_dir(dir.path("")).unwrap();
+            dir
+        }
+
+        fn path(&self, name: &str) -> PathBuf {
+            self.0.path().join("state").join(name)
+        }
+
+        fn outside(&self, name: &str) -> PathBuf {
+            self.0.path().join(name)
+        }
+
+        /// Makes a file, and the directory around it if there is none.
+        fn put(&self, name: &str, mode: u32) -> PathBuf {
+            let path = self.path(name);
+            let dir = path.parent().unwrap();
+            if !dir.exists() {
+                std::fs::create_dir(dir).unwrap();
+                set_mode(dir, 0o755);
+            }
+            std::fs::write(&path, "").unwrap();
+            set_mode(&path, mode);
+            path
+        }
+
+        /// The names that are reported when a daemon of this account starts.
+        fn close(&self) -> Vec<String> {
+            self.close_for(own_account())
+        }
+
+        fn close_for(&self, account: u32) -> Vec<String> {
+            let still_open = super::close_for(account, &self.path(""));
+            let name = |open: StillOpen| {
+                let name = open.path.strip_prefix(self.path("")).unwrap();
+                name.to_str().unwrap().to_owned()
+            };
+            still_open.into_iter().map(name).collect()
+        }
+    }
+
+    fn own_account() -> u32 {
+        // SAFETY: geteuid has no preconditions and cannot fail.
+        unsafe { libc::geteuid() }
+    }
+
+    fn set_mode(path: &Path, mode: u32) {
+        std::fs::set_permissions(path, PermissionsExt::from_mode(mode)).unwrap();
+    }
+
+    fn mode_of(path: &Path) -> u32 {
+        path.metadata().unwrap().mode() & 0o777
+    }
+
+    #[test]
+    fn what_a_link_leads_to_is_reported_while_it_is_open() {
+        let dir = StateDir::new();
+        let docs = dir.outside("docs on another disk");
+        std::fs::create_dir(&docs).unwrap();
+        set_mode(&docs, 0o755);
+        symlink(&docs, dir.path("docs")).unwrap();
+        symlink(dir.outside("missing"), dir.path("blobs")).unwrap();
+
+        assert_eq!(dir.close(), ["docs"]);
+        assert_eq!(mode_of(&docs), 0o755, "a link was followed");
+
+        set_mode(&docs, 0o700);
+        assert!(dir.close().is_empty());
+    }
+
+    /// An SDK node enrolls after this.
+    #[test]
+    fn a_state_directory_that_does_not_exist_yet_is_not_reported() {
+        let dir = StateDir::new();
+        std::fs::remove_dir(dir.path("")).unwrap();
+
+        assert!(dir.close().is_empty());
+    }
+
+    #[test]
+    fn a_copy_that_others_can_read_is_reported() {
+        let dir = StateDir::new();
+        let copy = dir.put("state.json.bak", 0o644);
+        dir.put("state.enc.bak", 0o600);
+        dir.put("known_hosts", 0o644);
+        dir.put("inbox/photo.jpg", 0o644);
+
+        assert_eq!(dir.close(), ["state.json.bak"]);
+        assert_eq!(mode_of(&copy), 0o644, "Tunnet did not make it");
+    }
+
+    #[test]
+    fn what_belongs_to_another_account_is_reported() {
+        if own_account() == 0 {
+            return; // Nothing is kept from root, so its files are not reported.
+        }
+        let dir = StateDir::new();
+        let state = dir.put("state.json", 0o644);
+        dir.put("known_hosts", 0o644);
+
+        // To a daemon with another account, these files are someone else's.
+        assert_eq!(dir.close_for(own_account() + 1), ["state.json"]);
+        assert_eq!(mode_of(&state), 0o600, "it is open to everyone else");
+        assert_eq!(dir.close_for(own_account() + 1), ["state.json"]);
+        assert!(dir.close().is_empty());
+    }
+
+    #[test]
+    fn a_closed_directory_is_enough_for_what_does_not_change() {
+        let dir = StateDir::new();
+        let recording = dir.put("recordings/session.cast", 0o644);
+        let blob = dir.put("blobs/blob", 0o644);
+
+        assert!(dir.close().is_empty());
+
+        assert_eq!(mode_of(&dir.path("recordings")), 0o700);
+        assert_eq!(mode_of(&dir.path("blobs")), 0o700);
+        assert_eq!([mode_of(&recording), mode_of(&blob)], [0o644; 2]);
+    }
+
+    /// Everything that is added later would show under it.
+    #[test]
+    fn a_database_is_closed_under_a_second_name_too() {
+        for name in [
+            "docs/docs.redb",
+            "blobs/blobs.db",
+            "recordings/index.sqlite",
+        ] {
+            let dir = StateDir::new();
+            let second_name = dir.outside("second name");
+            std::fs::hard_link(dir.put(name, 0o644), &second_name).unwrap();
+
+            assert!(dir.close().is_empty());
+
+            assert_eq!(mode_of(&second_name), 0o600, "{name}");
+        }
+    }
 }

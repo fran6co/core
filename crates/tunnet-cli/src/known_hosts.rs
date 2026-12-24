@@ -106,12 +106,15 @@ mod tests {
 
         let dir = tempfile::tempdir().unwrap();
         let state_dir = dir.path().join("lib").join("tunnet");
+        let mode = |dir: &Path| dir.metadata().unwrap().mode() & 0o777;
+        let ordinary_dir = dir.path().join("ordinary");
+        std::fs::create_dir(&ordinary_dir).unwrap();
+        let umask_allows = mode(&ordinary_dir);
 
         create_state_dir(&state_dir).unwrap();
 
-        let mode = |dir: &Path| dir.metadata().unwrap().mode() & 0o777;
-        assert_eq!(mode(&state_dir), 0o711);
-        assert_ne!(mode(state_dir.parent().unwrap()), 0o711);
+        assert_eq!(mode(&state_dir), 0o711 & umask_allows);
+        assert_eq!(mode(state_dir.parent().unwrap()), umask_allows);
     }
 
     #[test]

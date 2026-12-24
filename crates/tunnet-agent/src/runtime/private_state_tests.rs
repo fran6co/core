@@ -94,7 +94,8 @@ fn assert_private(state_dir: &Path) {
         let Some((_, is_public)) = NAMES.iter().find(|(name, _)| *name == first) else {
             panic!("may others read {first}? Say so in NAMES");
         };
-        if !is_public && reachable && mode(&path) & 0o066 != 0 {
+        let not_for_others = if *is_public { 0o022 } else { 0o066 };
+        if reachable && mode(&path) & not_for_others != 0 {
             open.push(format!("{} {:o}", relative.display(), mode(&path)));
         }
     }
@@ -312,7 +313,7 @@ async fn a_start_does_not_follow_links_in_the_state_directory() {
     symlink(&outside, machine.path("docs")).unwrap();
     symlink(&file, machine.path("identity.hex")).unwrap();
     std::fs::create_dir(machine.path("recordings")).unwrap();
-    symlink(&outside, machine.path("recordings/link")).unwrap();
+    symlink(&file, machine.path("recordings/index.sqlite")).unwrap();
 
     machine.start_and_stop().await;
 
@@ -324,7 +325,7 @@ async fn a_start_does_not_follow_links_in_the_state_directory() {
 async fn what_cannot_be_closed_stops_neither_the_start_nor_the_rest() {
     let machine = Machine::new();
     // This process cannot open it to change its mode.
-    let stubborn = machine.put("recordings/a.cast", 0o044);
+    let stubborn = machine.put("routing_cache.json", 0o044);
     if std::fs::read(&stubborn).is_ok() {
         return; // Permissions do not stop root.
     }
@@ -333,5 +334,4 @@ async fn what_cannot_be_closed_stops_neither_the_start_nor_the_rest() {
     machine.start_and_stop().await;
 
     assert_eq!(mode(&secret), 0o600);
-    assert_eq!(mode(&machine.path("recordings")), 0o700);
 }
