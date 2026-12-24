@@ -754,9 +754,12 @@ impl Handler for SshHandler {
         channel: ChannelId,
         session: &mut Session,
     ) -> Result<(), Self::Error> {
-        // A shell may still have something to say, and ends the session itself.
+        // A shell or an SFTP process may still have something to do, and ends
+        // the session itself.
         if self.shells.contains_key(&channel) {
             self.type_in(channel, TerminalInput::End, session)
+        } else if self.transfers.contains_key(&channel) {
+            Ok(())
         } else {
             session.close(channel)
         }
