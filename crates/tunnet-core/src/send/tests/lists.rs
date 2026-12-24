@@ -165,3 +165,22 @@ async fn a_start_keeps_only_as_many_unfinished_directories_as_fit() {
     let left = content.store().list().hashes().await.unwrap();
     assert_eq!(left.len(), 2);
 }
+
+/// Its receiver would refuse it.
+#[tokio::test]
+async fn a_directory_with_too_long_names_is_not_offered() {
+    let node = Node::spawn(&MemoryLookup::new()).await;
+    let source = node.tmp.path().join("photo");
+    std::fs::write(&source, "pixels").unwrap();
+    let content = &node.mgr.inner.content;
+    let mut files = Vec::new();
+    for name in ["a", "b"] {
+        let file = content.import(&source).await.unwrap();
+        files.push((name.repeat(65 * MIB), file));
+    }
+
+    let imported = content.import_directory(files).await;
+
+    let refused = imported.err().expect("it is refused");
+    assert_eq!(refused.to_string(), TOO_MANY);
+}
