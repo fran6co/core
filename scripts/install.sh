@@ -270,12 +270,18 @@ keep_daemon_of_v0_10_5() {
   $SUDO grep -q '"keychain"' "$meta" 2>/dev/null || return 0
   case "$("${INSTALL_DIR}/tunnetd" --version 2>/dev/null || true)" in
     *" 0.10."[0-5])
-      $SUDO cp -p "${INSTALL_DIR}/tunnetd" "${INSTALL_DIR}/tunnetd.v0.10.5"
+      $SUDO cp -p "${INSTALL_DIR}/tunnetd" "${INSTALL_DIR}/tunnetd.v0.10.5" \
+        || die "could not keep the installed tunnetd, which alone gets the key of your networks; nothing was changed"
       ;;
   esac
 }
 
 $SUDO mkdir -p "$INSTALL_DIR"
+
+# Before anything is replaced: the next run stops early if it finds the new client.
+if [ "$OS" = "darwin" ]; then
+  keep_daemon_of_v0_10_5
+fi
 
 INSTALLED_COUNT=0
 for bin in $BINS; do
@@ -283,9 +289,6 @@ for bin in $BINS; do
   if [ ! -f "$src" ]; then
     warn "skipping missing binary: ${bin}"
     continue
-  fi
-  if [ "$OS" = "darwin" ] && [ "$bin" = "tunnetd" ]; then
-    keep_daemon_of_v0_10_5
   fi
   $SUDO install -m 755 "$src" "${INSTALL_DIR}/${bin}"
   info "Installed ${bin} -> ${INSTALL_DIR}/${bin}"

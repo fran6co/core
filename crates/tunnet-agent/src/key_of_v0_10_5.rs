@@ -17,7 +17,7 @@ use anyhow::{Context, Result, ensure};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::UnixStream;
 use tunnet_core::secret_store::{
-    copy_secrets_of_v0_10_5, is_key_withheld, take_secrets_of_v0_10_5,
+    copy_secrets_of_v0_10_5, has_state_of_v0_10_5, is_key_withheld, take_secrets_of_v0_10_5,
 };
 use tunnet_core::{SealPolicy, StatePaths};
 
@@ -39,10 +39,13 @@ async fn take_within(limit: Duration, host: &UpdateHost, policy: SealPolicy) {
     let private = Private(host.paths.root().join("v0.10.5-key"));
     // A process that was killed can have left it.
     private.delete();
+    let kept = host.install_dir.join(KEPT);
+    if !has_state_of_v0_10_5(&host.paths) {
+        let _ = std::fs::remove_file(&kept);
+    }
     if !is_key_withheld(&host.paths) {
         return;
     }
-    let kept = host.install_dir.join(KEPT);
     let saved = host.paths.update_previous_dir().join("tunnetd");
     for program in [&kept, &saved].into_iter().filter(|path| path.is_file()) {
         let taken = take_with(program, &private, limit, &host.paths, policy).await;

@@ -9,7 +9,7 @@ use std::path::Path;
 
 use anyhow::{Context, bail};
 use serde::Deserialize;
-use tunnet_common::persistence::{atomic_copy, atomic_write, sync_directory};
+use tunnet_common::persistence::{atomic_write, create_private_dir_all, sync_directory};
 
 use super::{
     ENVELOPE_MAGIC, Envelope, KeyNotRead, NONCE_LEN, SealError, SealHeader, SealPolicy, SealTier,
@@ -167,11 +167,11 @@ pub fn take_secrets_of_v0_10_5(
         "the secrets are those of another node"
     );
     for network in networks {
-        anyhow::ensure!(
-            secrets.networks.contains_key(&network.network_id),
-            "the secrets of '{}' are missing",
-            network.network_name
-        );
+        if !secrets.networks.contains_key(&network.network_id) {
+            // v0.10.5 saves these last, and may have ended before.
+            let name = &network.network_name;
+            tracing::warn!("v0.10.5 saved no secrets of '{name}', so join it again");
+        }
     }
     save_secrets(&lock, paths, &secrets, policy)?;
     Ok(())
@@ -197,13 +197,13 @@ pub(crate) fn keep_for_going_back(paths: &StatePaths) -> anyhow::Result<()> {
     if !paths.update_pending_file().exists() || is_kept || !is_in_use(paths) {
         return Ok(());
     }
-    std::fs::create_dir_all(&kept)?;
+    create_private_dir_all(&kept)?;
     let root = paths.root();
     step()?;
     atomic_write(kept.join(META), std::fs::read(root.join(META))?)?;
     if paths.state_file().exists() {
         step()?;
-        atomic_copy(paths.state_file(), kept.join(NETWORKS))?;
+        atomic_write(kept.join(NETWORKS), std::fs::read(paths.state_file())?)?;
     }
     step()?;
     atomic_write(kept.join(SECRETS), std::fs::read(paths.secrets_file())?)?;
