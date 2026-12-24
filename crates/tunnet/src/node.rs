@@ -137,6 +137,7 @@ impl TunnetNode {
 
     async fn start(cfg: TunnetNodeBuilder) -> Result<Self> {
         let paths = StatePaths::resolve(cfg.state_dir.as_deref());
+        paths.close_to_others();
         let policy = tunnet_core::SealPolicy::from_env_and_flag(false);
 
         let identity = match tunnet_core::load_agent(&paths, policy) {

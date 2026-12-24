@@ -37,7 +37,7 @@ pub fn create_state_dir(state_dir: &Path) -> std::io::Result<()> {
     if cfg!(windows) {
         return Ok(());
     }
-    std::fs::create_dir_all(state_dir)
+    tunnet_common::persistence::create_state_dir(state_dir)
 }
 
 /// Upsert one peer's host key into an existing known_hosts file (gossip path).

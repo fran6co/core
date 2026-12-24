@@ -411,7 +411,7 @@ impl DirectAuthority {
 
 fn persist(inner: &Inner) -> anyhow::Result<()> {
     if let Some(parent) = inner.path.parent() {
-        std::fs::create_dir_all(parent)?;
+        tunnet_common::persistence::create_private_dir_all(parent)?;
     }
     tunnet_common::persistence::atomic_write(&inner.path, serde_json::to_vec_pretty(&inner.disk)?)?;
     Ok(())

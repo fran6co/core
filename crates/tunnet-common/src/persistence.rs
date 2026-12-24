@@ -4,8 +4,21 @@ use std::path::Path;
 
 use atomic_write_file::{AtomicWriteFile, OpenOptions};
 
+/// Replaces a file that only the account of this process may read, as everything
+/// in the state directory unless it is for others.
 pub fn atomic_write(path: impl AsRef<Path>, contents: impl AsRef<[u8]>) -> io::Result<()> {
-    write_with_options(OpenOptions::new(), path.as_ref(), contents.as_ref())
+    #[cfg(not(unix))]
+    let options = OpenOptions::new();
+    #[cfg(unix)]
+    let mut options = OpenOptions::new();
+    #[cfg(unix)]
+    {
+        use atomic_write_file::unix::OpenOptionsExt as _;
+        use std::os::unix::fs::OpenOptionsExt as _;
+
+        options.preserve_mode(false).mode(0o600);
+    }
+    write_with_options(options, path.as_ref(), contents.as_ref())
 }
 
 /// Like [`atomic_write`], for a file that every local account reads. On Windows
@@ -22,19 +35,39 @@ pub fn atomic_write_shared(path: impl AsRef<Path>, contents: impl AsRef<[u8]>) -
     file.commit()
 }
 
-pub fn atomic_write_private(path: impl AsRef<Path>, contents: impl AsRef<[u8]>) -> io::Result<()> {
-    #[cfg(not(unix))]
-    let options = OpenOptions::new();
-    #[cfg(unix)]
-    let mut options = OpenOptions::new();
-    #[cfg(unix)]
-    {
-        use atomic_write_file::unix::OpenOptionsExt as _;
-        use std::os::unix::fs::OpenOptionsExt as _;
+/// Like [`atomic_write`], for a file that belongs to a person: who may read it
+/// stays the same, and is up to the umask if the file is new.
+pub fn atomic_write_keeping_mode(
+    path: impl AsRef<Path>,
+    contents: impl AsRef<[u8]>,
+) -> io::Result<()> {
+    write_with_options(OpenOptions::new(), path.as_ref(), contents.as_ref())
+}
 
-        options.preserve_mode(false).mode(0o600);
+/// Creates the state directory if it is missing. Others can open what is for
+/// them by its name, and cannot list the rest.
+pub fn create_state_dir(directory: impl AsRef<Path>) -> io::Result<()> {
+    let directory = directory.as_ref();
+    if let Some(parent) = directory.parent() {
+        fs::create_dir_all(parent)?;
     }
-    write_with_options(options, path.as_ref(), contents.as_ref())
+    create_dir_all_with_mode(directory, 0o711)
+}
+
+/// Like [`fs::create_dir_all`], for the account of this process only.
+pub fn create_private_dir_all(directory: impl AsRef<Path>) -> io::Result<()> {
+    create_dir_all_with_mode(directory.as_ref(), 0o700)
+}
+
+/// On Windows, a directory inherits who may use it.
+fn create_dir_all_with_mode(directory: &Path, mode: u32) -> io::Result<()> {
+    let mut builder = fs::DirBuilder::new();
+    builder.recursive(true);
+    #[cfg(unix)]
+    std::os::unix::fs::DirBuilderExt::mode(&mut builder, mode);
+    #[cfg(not(unix))]
+    let _ = mode;
+    builder.create(directory)
 }
 
 pub fn atomic_copy(source: impl AsRef<Path>, destination: impl AsRef<Path>) -> io::Result<u64> {
@@ -70,8 +103,6 @@ fn write_with_options(options: OpenOptions, path: &Path, contents: &[u8]) -> io:
 #[cfg(test)]
 mod tests {
     use super::atomic_write;
-    #[cfg(unix)]
-    use super::atomic_write_private;
 
     #[test]
     fn atomic_write_replaces_existing_contents() {
@@ -109,7 +140,7 @@ mod tests {
         std::fs::set_permissions(&victim, std::fs::Permissions::from_mode(0o666)).unwrap();
         symlink(&victim, &path).unwrap();
 
-        atomic_write_private(&path, b"secret").unwrap();
+        atomic_write(&path, b"secret").unwrap();
 
         assert_eq!(std::fs::read(&victim).unwrap(), b"untouched");
         assert_eq!(std::fs::read(&path).unwrap(), b"secret");
@@ -128,7 +159,7 @@ mod tests {
         std::fs::write(&path, b"old secret").unwrap();
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o666)).unwrap();
 
-        atomic_write_private(&path, b"new secret").unwrap();
+        atomic_write(&path, b"new secret").unwrap();
 
         assert_eq!(std::fs::read(&path).unwrap(), b"new secret");
         assert_eq!(std::fs::metadata(path).unwrap().mode() & 0o777, 0o600);
