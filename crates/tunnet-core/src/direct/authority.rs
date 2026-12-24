@@ -79,6 +79,10 @@ struct AuthorityDisk {
     /// record is published until it is removed. Asking to join reserves none.
     #[serde(default)]
     reservations: HashMap<String, Ipv4Addr>,
+    /// When the coordinator last started on a backup, as far as it knows. Nobody
+    /// can tell which older invites were used or revoked since that backup.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    restored_at: Option<Timestamp>,
 }
 
 impl AuthorityDisk {
@@ -231,6 +235,7 @@ impl DirectAuthority {
                 approved: HashSet::new(),
                 rejected: HashMap::new(),
                 reservations: HashMap::new(),
+                restored_at: None,
             }
         };
         Ok(Self {
@@ -319,6 +324,16 @@ impl DirectAuthority {
             .entry(endpoint_id.to_string())
             .or_insert_with(|| tokio::sync::watch::channel(0).0);
         tx.subscribe()
+    }
+
+    /// From now on, joins with an invite issued before `restored_at` need approval.
+    pub(super) async fn distrust_invites_before(
+        &self,
+        restored_at: Timestamp,
+    ) -> anyhow::Result<()> {
+        let mut g = self.inner.lock().await;
+        g.disk.restored_at = g.disk.restored_at.max(Some(restored_at));
+        persist(&g)
     }
 
     pub async fn revoke_invite_secret(&self, invite_secret: &str) -> anyhow::Result<()> {
@@ -439,7 +454,8 @@ fn decide_locked(
     let hash = invite_secret_hash(invite_secret);
     let now = Timestamp::now();
 
-    let (reusable, admission, expired, revoked_invite) = {
+    let restored_at = inner.disk.restored_at;
+    let (reusable, admission, expired, revoked_invite, from_before_restore) = {
         let rec = inner
             .disk
             .invites
@@ -450,6 +466,7 @@ fn decide_locked(
             rec.admission,
             rec.expires_at < now,
             rec.revoked,
+            restored_at.is_some_and(|restored_at| rec.created_at < restored_at),
         )
     };
     if revoked_invite {
@@ -515,8 +532,12 @@ fn decide_locked(
     }
 
     let approved = inner.disk.approved.contains(endpoint_id);
-    let doubt = snapshot.doubt(endpoint_id);
-    if doubt.is_some() && !approved {
+    let doubt = snapshot
+        .doubt(endpoint_id)
+        .or(from_before_restore.then_some(JoinDoubt::InviteFromBeforeRestore));
+    if let Some(reason) = doubt
+        && !approved
+    {
         if !inner
             .disk
             .pending
@@ -525,8 +546,8 @@ fn decide_locked(
         {
             tracing::warn!(
                 peer = endpoint_id,
-                "join needs approval whatever the invite: the network has a removal by part of \
-                 this endpoint id, which may have deleted this endpoint's own removal"
+                %reason,
+                "join needs approval whatever the invite"
             );
         }
         return wait_for_approval(inner, endpoint_id, hostname, hash, doubt);

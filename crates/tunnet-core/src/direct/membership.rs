@@ -23,6 +23,7 @@ use ed25519_dalek::{SigningKey, VerifyingKey};
 use futures_util::StreamExt;
 use iroh::protocol::ProtocolHandler;
 use iroh::{EndpointAddr, EndpointId};
+use iroh_blobs::Hash;
 use iroh_blobs::store::fs::FsStore;
 use iroh_docs::api::Doc;
 use iroh_docs::api::protocol::{AddrInfoOptions, ShareMode};
@@ -41,7 +42,7 @@ use uuid::Uuid;
 use crate::acl::AclEngine;
 use crate::direct::admin::{canonical_endpoint_id, queue_kick};
 use crate::direct::auth::AuthCache;
-use crate::direct::authority::JoinSnapshot;
+use crate::direct::authority::{DirectAuthority, JoinSnapshot};
 use crate::direct::document_reader::{DocumentReader, MAX_CONTENT_LEN};
 use crate::direct::effective_membership::{
     EPOCH_KEY, EffectiveMembership, EntryKey, EntryRejection, HeldMembership, LeftOutMember,
@@ -377,6 +378,11 @@ struct AppliedMembership {
     catch_up: CatchUp,
     /// What the peers it synced with since it started have shown.
     answers: HashMap<String, Answer>,
+    /// The entries by this node's own author that it knows of. See
+    /// [`DocsMembership::look_for_lost_entries`].
+    own_entries: HashSet<(Bytes, Hash)>,
+    /// Whether it is known to have been restored from a backup.
+    is_restored: bool,
 }
 
 impl AppliedMembership {
@@ -458,6 +464,9 @@ struct DocsInner {
     doc: Doc,
     reader: DocumentReader,
     author: AuthorId,
+    started: Timestamp,
+    /// The coordinator's. Not used while a lock of this struct is held.
+    authority: Option<DirectAuthority>,
     applied: Mutex<AppliedMembership>,
     /// Never locked while `applied` is: adopting a record writes it to disk.
     self_record: Mutex<SignedMemberRecord>,
@@ -531,6 +540,8 @@ pub struct DocsBootstrap<'a> {
     pub relay_config: RelayConfigCell,
     /// Relay runtime to re-apply when the relay config changes.
     pub relay_runtime: Option<Arc<crate::direct::DirectRelayRuntime>>,
+    /// The coordinator's.
+    pub authority: Option<DirectAuthority>,
     /// [`CATCH_UP_LIMIT`], except in tests.
     pub catch_up_limit: Duration,
 }
@@ -691,6 +702,8 @@ impl DocsMembership {
                 doc: replica.doc.clone(),
                 reader: DocumentReader::new(replica.doc.clone(), cfg.blobs.clone()),
                 author,
+                started: Timestamp::now(),
+                authority: cfg.authority.clone(),
                 applied: Mutex::new(AppliedMembership {
                     epoch: direct.network_epoch,
                     ..AppliedMembership::default()
@@ -728,8 +741,17 @@ impl DocsMembership {
             membership.publish_genesis(&direct.genesis).await?;
         } else if direct.coordinator {
             let own = Query::author(author).build();
-            let document_lost = membership.inner.reader.keys(own).await?.is_empty();
-            membership.inner.applied.lock().catch_up = CatchUp::CatchingUp { document_lost };
+            let own_entries = membership.inner.reader.entries(own).await?;
+            let document_lost = own_entries.is_empty();
+            if document_lost && let Some(authority) = &cfg.authority {
+                authority
+                    .distrust_invites_before(membership.inner.started)
+                    .await?;
+            }
+            let mut applied = membership.inner.applied.lock();
+            applied.own_entries.extend(own_entries);
+            applied.is_restored = document_lost;
+            applied.catch_up = CatchUp::CatchingUp { document_lost };
         }
         membership.rebuild_from_doc().await?;
         // Publish the admitted self record unless the doc already holds a
@@ -792,6 +814,10 @@ impl DocsMembership {
             let mut limit_passed = false;
             let apply = async |bg: &Self, limit_passed| {
                 bg.resync(&auth, &routes, &acl, &policy).await;
+                // Before joins go on.
+                if let Err(error) = bg.look_for_lost_entries().await {
+                    tracing::warn!(?error, "look for entries lost with a backup");
+                }
                 bg.try_catch_up(limit_passed).await;
             };
             tokio::pin!(events);
@@ -976,18 +1002,13 @@ impl DocsMembership {
         if genesis.network_id != self.inner.network_id {
             anyhow::bail!("genesis network_id mismatch");
         }
-        set_json(&self.inner.doc, self.inner.author, genesis_key(), genesis).await?;
+        self.set_json(genesis_key(), genesis).await?;
 
         self.publish_epoch(0).await?;
         self.inner.applied.lock().epoch = 0;
 
-        set_str(
-            &self.inner.doc,
-            self.inner.author,
-            meta_key("name"),
-            &self.inner.network_name,
-        )
-        .await?;
+        self.set_str(meta_key("name"), &self.inner.network_name)
+            .await?;
         *self.inner.genesis.write() = Some(genesis.clone());
         Ok(())
     }
@@ -1047,14 +1068,68 @@ impl DocsMembership {
         sign_member_record(sk, record)
     }
 
+    async fn set_str(&self, key: Bytes, value: &str) -> anyhow::Result<()> {
+        self.set_content(key, Bytes::copy_from_slice(value.as_bytes()))
+            .await
+    }
+
+    async fn set_json<T: Serialize>(&self, key: Bytes, value: &T) -> anyhow::Result<()> {
+        self.set_content(key, Bytes::from(serde_json::to_vec(value)?))
+            .await
+    }
+
+    /// The only way this node writes to the document. Refuses what
+    /// [`DocumentReader`] would skip on every other node.
+    async fn set_content(&self, key: Bytes, content: Bytes) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            content.len() as u64 <= MAX_CONTENT_LEN,
+            "{} is {} bytes; a membership document entry holds at most {MAX_CONTENT_LEN}",
+            key.escape_ascii(),
+            content.len()
+        );
+        // First, so that nobody finds the entry before it is known.
+        let entry = (key.clone(), Hash::new(&content));
+        self.inner.applied.lock().own_entries.insert(entry);
+        self.inner
+            .doc
+            .set_bytes(self.inner.author, key, content)
+            .await
+            .context("doc set_bytes")?;
+        Ok(())
+    }
+
+    /// Finds out whether this node was restored from a backup: only it writes as
+    /// its own author, so an entry of that author which it neither held when it
+    /// started nor wrote since is one it had lost. Members cannot fake one.
+    async fn look_for_lost_entries(&self) -> anyhow::Result<()> {
+        let Some(authority) = &self.inner.authority else {
+            return Ok(());
+        };
+        if self.inner.applied.lock().is_restored {
+            return Ok(());
+        }
+        let own = Query::author(self.inner.author).build();
+        let own = self.inner.reader.entries(own).await?;
+        let has_lost = {
+            let known = &self.inner.applied.lock().own_entries;
+            own.iter().any(|entry| !known.contains(entry))
+        };
+        if has_lost {
+            authority
+                .distrust_invites_before(self.inner.started)
+                .await?;
+            self.inner.applied.lock().is_restored = true;
+            tracing::warn!(
+                network = %self.inner.network_name,
+                "this coordinator lacked entries that it wrote itself, so it was restored from a \
+                 backup; invites from before this start need approval from now on"
+            );
+        }
+        Ok(())
+    }
+
     async fn write_member_record(&self, record: &SignedMemberRecord) -> anyhow::Result<()> {
-        set_json(
-            &self.inner.doc,
-            self.inner.author,
-            record_key(&record.endpoint_id),
-            record,
-        )
-        .await
+        self.set_json(record_key(&record.endpoint_id), record).await
     }
 
     /// Runs `change` while no other admission, removal or repair is under way, so that
@@ -1251,13 +1326,8 @@ impl DocsMembership {
                 sig: String::new(),
             },
         )?;
-        set_json(
-            &self.inner.doc,
-            self.inner.author,
-            metadata_key(&record.endpoint_id),
-            &record,
-        )
-        .await?;
+        self.set_json(metadata_key(&record.endpoint_id), &record)
+            .await?;
         self.change_membership(|applied| {
             if let Some(member) = applied.members.get_mut(&record.endpoint_id) {
                 member.ssh_host_key = Some(key.to_string());
@@ -1402,13 +1472,8 @@ impl DocsMembership {
                     sig: String::new(),
                 },
             )?;
-            set_json(
-                &self.inner.doc,
-                self.inner.author,
-                revocation_key(endpoint_id),
-                &revocation,
-            )
-            .await?;
+            self.set_json(revocation_key(endpoint_id), &revocation)
+                .await?;
         }
         Ok(())
     }
@@ -1444,7 +1509,7 @@ impl DocsMembership {
             sig: String::new(),
         };
         let epoch = sign_epoch(sk, epoch)?;
-        set_json(&self.inner.doc, self.inner.author, epoch_key(), &epoch).await
+        self.set_json(epoch_key(), &epoch).await
     }
 
     /// Completes what past removals left undone: signs a new record for
@@ -1501,11 +1566,13 @@ impl DocsMembership {
     /// coordinator that alone proves a removal, since nobody else can write as
     /// its author.
     async fn filed_revocations(&self, query: impl Into<Query>) -> anyhow::Result<HashSet<String>> {
-        let keys = self.inner.reader.keys(query).await?;
-        let ids = keys.iter().filter_map(|key| match EntryKey::parse(key) {
-            Ok(EntryKey::Revocation(id)) => Some(id.to_string()),
-            _ => None,
-        });
+        let entries = self.inner.reader.entries(query).await?;
+        let ids = entries
+            .iter()
+            .filter_map(|(key, _)| match EntryKey::parse(key) {
+                Ok(EntryKey::Revocation(id)) => Some(id.to_string()),
+                _ => None,
+            });
         Ok(ids.collect())
     }
 
@@ -1813,13 +1880,8 @@ impl DocsMembership {
         };
         let sequence = next_sequence(self.relay_config().map_or(0, |current| current.sequence));
         let record = sign_relay_config(sk, self.inner.network_id, sequence, policy)?;
-        set_json(
-            &self.inner.doc,
-            self.inner.author,
-            Bytes::from(RELAY_CONFIG_KEY),
-            &record,
-        )
-        .await?;
+        self.set_json(Bytes::from(RELAY_CONFIG_KEY), &record)
+            .await?;
         self.store_relay_config(record.clone());
         Ok(record)
     }
@@ -2088,9 +2150,7 @@ impl DocsMembership {
         let timestamp = now;
         let bundle = sign_policy_bundle(sk, version, timestamp, global, by_hostname)?;
 
-        set_str(
-            &self.inner.doc,
-            self.inner.author,
+        self.set_str(
             Bytes::from(POLICY_BUNDLE_KEY),
             &serde_json::to_string(&bundle)?,
         )
@@ -2101,13 +2161,7 @@ impl DocsMembership {
     pub async fn clear_firewall_policy(&self) -> anyhow::Result<()> {
         use crate::direct::policy_docs::POLICY_BUNDLE_KEY;
 
-        set_str(
-            &self.inner.doc,
-            self.inner.author,
-            Bytes::from(POLICY_BUNDLE_KEY),
-            "",
-        )
-        .await?;
+        self.set_str(Bytes::from(POLICY_BUNDLE_KEY), "").await?;
         if let Some(fw) = &self.inner.firewall {
             fw.clear_suggested();
         }
@@ -2125,38 +2179,6 @@ impl DocsMembership {
             tracing::debug!(?e, "gossip accept ended");
         }
     }
-}
-
-async fn set_str(doc: &Doc, author: AuthorId, key: Bytes, value: &str) -> anyhow::Result<()> {
-    set_content(doc, author, key, Bytes::copy_from_slice(value.as_bytes())).await
-}
-
-async fn set_json<T: Serialize>(
-    doc: &Doc,
-    author: AuthorId,
-    key: Bytes,
-    value: &T,
-) -> anyhow::Result<()> {
-    set_content(doc, author, key, Bytes::from(serde_json::to_vec(value)?)).await
-}
-
-/// Refuses what [`DocumentReader`] would skip on every other node.
-async fn set_content(
-    doc: &Doc,
-    author: AuthorId,
-    key: Bytes,
-    content: Bytes,
-) -> anyhow::Result<()> {
-    anyhow::ensure!(
-        content.len() as u64 <= MAX_CONTENT_LEN,
-        "{} is {} bytes; a membership document entry holds at most {MAX_CONTENT_LEN}",
-        key.escape_ascii(),
-        content.len()
-    );
-    doc.set_bytes(author, key, content)
-        .await
-        .context("doc set_bytes")?;
-    Ok(())
 }
 
 impl crate::direct::join::JoinPublisher for DocsMembership {
@@ -2189,7 +2211,7 @@ mod tests {
     use super::*;
     use crate::acl::SelfIdentity;
     use crate::direct::addrplan::{allocate_peer_ip, select_peer_cidr};
-    use crate::direct::authority::{DirectAuthority, JoinDecision};
+    use crate::direct::authority::JoinDecision;
     use crate::direct::grants::{
         GENESIS_SCHEMA_VERSION, generate_coordinator_keypair, sign_genesis,
     };
@@ -2326,6 +2348,7 @@ mod tests {
                 dns: DnsConfig::default(),
                 relay_config: Arc::new(parking_lot::RwLock::new(KnownRelayConfig::Unpublished)),
                 relay_runtime: None,
+                authority: None,
                 catch_up_limit: CATCH_UP_LIMIT,
             })
             .await

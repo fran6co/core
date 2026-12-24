@@ -426,6 +426,7 @@ async fn start_node(
         dns: DnsConfig::default(),
         relay_config,
         relay_runtime: None,
+        authority: authority.clone(),
         catch_up_limit,
     })
     .await
