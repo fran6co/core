@@ -580,9 +580,9 @@ impl RoutingTable {
 
             let removed_set: std::collections::HashSet<&str> =
                 removed.iter().map(String::as_str).collect();
-            slice.peers.retain(|p| {
-                p.endpoint_id != self_endpoint_id && !removed_set.contains(p.endpoint_id.as_str())
-            });
+            slice
+                .peers
+                .retain(|p| !removed_set.contains(p.endpoint_id.as_str()));
 
             for peer in added {
                 if peer.endpoint_id == self_endpoint_id {
