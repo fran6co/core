@@ -1,6 +1,6 @@
 //! Directories whose list of files a hostile sender chose.
 
-use super::super::content::TransferContent;
+use super::super::content::{Download, TransferContent};
 use super::*;
 
 const MIB: usize = 1024 * 1024;
@@ -115,55 +115,113 @@ async fn a_member_cannot_ask_for_the_files_in_something_large(#[case] is_documen
     assert!(!requester.has(large).await.unwrap(), "it was answered");
 }
 
-/// A deletion follows all of them at once.
-#[tokio::test]
-async fn unfinished_directories_share_a_limit() {
-    let node = Node::spawn(&MemoryLookup::new()).await;
-    let content = &node.mgr.inner.content;
-    let mut downloads = Vec::new();
-    for name in ["1", "2", "3", "4"] {
-        let directory = HashAndFormat::hash_seq(Hash::new(name));
-        downloads.push(content.download(directory).await.unwrap());
-    }
-    let take = |index: usize, bytes: usize| {
-        let directory = HashAndFormat::hash_seq(Hash::new((index + 1).to_string()));
-        let taken = content.take_list(directory, bytes as u64);
-        taken.map_err(|error| error.to_string())
-    };
+const BUSY: &str = "another large directory of this sender is still arriving; try again later";
 
-    assert_eq!(take(0, LONGEST), Ok(()));
-    assert_eq!(take(1, LONGEST), Ok(()));
-    let crowded = "too many files in directories that are arriving; try again later";
-    assert_eq!(take(2, LONGEST), Err(crowded.into()));
-    assert_eq!(take(3, 1000 * 32), Ok(()), "a small one always fits");
-
-    // What a failed download has brought gives way.
-    drop(downloads.remove(0));
-    assert_eq!(take(2, LONGEST), Ok(()));
+/// Someone whose transfers are accepted.
+struct Peer {
+    id: EndpointId,
+    content: Arc<TransferContent>,
 }
 
-/// They were all accepted by an earlier run that had no limit, or crashed.
-#[tokio::test]
-async fn a_start_keeps_only_as_many_unfinished_directories_as_fit() {
-    let dir = tempfile::tempdir().unwrap();
-    let content = TransferContent::open(dir.path()).await.unwrap();
-    let mut lists = Vec::new();
-    for index in 1..=3 {
-        // Of another length each. Only two of them fit.
-        let list = list_of(24 * MIB + index * 32);
-        let list = content.store().add_bytes(list).temp_tag().await.unwrap();
-        lists.push(list.hash());
-        let directory = HashAndFormat::hash_seq(list.hash());
-        drop(content.download(directory).await.unwrap());
+impl Peer {
+    fn of(node: &Node) -> Self {
+        Self {
+            id: iroh::SecretKey::generate().public(),
+            content: node.mgr.inner.content.clone(),
+        }
     }
-    content.close().await;
-    drop(content);
 
-    let content = TransferContent::open(dir.path()).await.unwrap();
-    content.delete_unused().await.unwrap();
+    /// Begins to bring something, with a list of `list_bytes` if it is a directory.
+    async fn bring(&self, content: HashAndFormat, list_bytes: usize) -> Result<Download, String> {
+        let download = self.content.download(self.id, content).await.unwrap();
+        if content.format.is_hash_seq() {
+            let list = self.content.take_list(self.id, content, list_bytes as u64);
+            if let Err(error) = list {
+                assert!(error.leaves_hope(), "what was here before is given up");
+                return Err(error.to_string());
+            }
+        }
+        Ok(download)
+    }
 
-    let left = content.store().list().hashes().await.unwrap();
-    assert_eq!(left.len(), 2);
+    /// Whether what a download has brought stays, for another try.
+    async fn keeps(&self, content: HashAndFormat) -> bool {
+        self.content.delete_unused().await.unwrap();
+        let mut tags = self.content.store().tags().list().await.unwrap();
+        while let Some(tag) = tags.next().await {
+            if tag.unwrap().hash_and_format() == content {
+                return true;
+            }
+        }
+        false
+    }
+}
+
+fn directory_named(name: &str) -> HashAndFormat {
+    HashAndFormat::hash_seq(Hash::new(name))
+}
+
+#[tokio::test]
+async fn one_peer_takes_nothing_from_another() {
+    let node = Node::spawn(&MemoryLookup::new()).await;
+    let (alice, mallory) = (Peer::of(&node), Peer::of(&node));
+    let photo = HashAndFormat::raw(Hash::new("photo"));
+    let album = directory_named("album");
+    for content in [photo, album] {
+        drop(alice.bring(content, LONGEST).await.unwrap());
+    }
+
+    let mut brought = Vec::new();
+    for name in ["1", "2", "3", "4"] {
+        brought.push(mallory.bring(directory_named(name), LONGEST).await);
+    }
+
+    for content in [photo, album] {
+        assert!(alice.keeps(content).await, "{content}");
+    }
+    let again = alice.bring(album, LONGEST).await;
+    assert!(again.is_ok(), "{:?}", again.err());
+    for number in 0..20 {
+        let brought = Peer::of(&node).bring(album, LONGEST).await;
+        assert!(brought.is_ok(), "peer {number}: {:?}", brought.err());
+    }
+}
+
+#[tokio::test]
+async fn a_peer_brings_one_large_directory_at_a_time() {
+    let node = Node::spawn(&MemoryLookup::new()).await;
+    let alice = Peer::of(&node);
+    let [first, second, small] = ["first", "second", "small"].map(directory_named);
+
+    let running = alice.bring(first, LONGEST).await.unwrap();
+    assert_eq!(alice.bring(second, LONGEST).await.err(), Some(BUSY.into()));
+    assert_eq!(alice.bring(first, LONGEST).await.err(), Some(BUSY.into()));
+    let small_one = alice.bring(small, 1000 * 32).await;
+    assert!(small_one.is_ok(), "{:?}", small_one.err());
+
+    // What it has brought before stays, although the same was refused since.
+    drop(running);
+    assert!(alice.keeps(first).await);
+
+    // Its own next one takes the place.
+    let running = alice.bring(second, LONGEST).await.unwrap();
+    assert!(!alice.keeps(first).await);
+    drop(running);
+    assert!(alice.keeps(second).await);
+}
+
+/// Directories take a place on the disk too, and one byte of a name can make one.
+#[tokio::test]
+async fn nested_directories_count_as_files() {
+    let (sender, receiver) = Node::spawn_pair().await;
+    let names = ["a", "b", "c"].map(|first| format!("{first}/{}file", "d/".repeat(400_000)));
+    let names = names.each_ref().map(|name| (name.as_str(), ""));
+    let (offer, _) = sender.directory_offer(&names).await;
+
+    let answer = sender.offer(&receiver, offer).await;
+
+    assert_eq!(answer.error.as_deref(), Some(TOO_MANY));
+    assert_eq!(receiver.received(), []);
 }
 
 /// Its receiver would refuse it.

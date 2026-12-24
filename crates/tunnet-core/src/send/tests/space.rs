@@ -169,6 +169,10 @@ impl Node {
     }
 }
 
+fn peer() -> EndpointId {
+    iroh::SecretKey::generate().public()
+}
+
 async fn held_bytes(store: &FsStore, content: HashAndFormat) -> u64 {
     store.remote().local(content).await.unwrap().local_bytes()
 }
@@ -209,7 +213,7 @@ async fn an_interrupted_download_can_go_on_until_it_is_too_old() {
     assert!(held_bytes(next_start.store(), content).await > 0);
 
     *next_start.retention.lock() = Duration::ZERO;
-    drop(next_start.download(content).await.unwrap());
+    drop(next_start.download(peer(), content).await.unwrap());
     next_start.delete_unused().await.unwrap();
     assert_eq!(held_bytes(next_start.store(), content).await, 0);
 }
@@ -460,7 +464,7 @@ async fn content_is_never_taken_into_use_while_some_is_deleted() {
     let expected = HashAndFormat::raw(Hash::new(std::fs::read(&source).unwrap()));
 
     let mut import = std::pin::pin!(content.import(&source));
-    let mut download = std::pin::pin!(content.download(expected));
+    let mut download = std::pin::pin!(content.download(peer(), expected));
     let wait = Duration::from_millis(200);
     assert!(tokio::time::timeout(wait, &mut import).await.is_err());
     assert!(tokio::time::timeout(wait, &mut download).await.is_err());

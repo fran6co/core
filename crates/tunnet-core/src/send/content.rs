@@ -10,6 +10,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::Context;
 use futures_util::StreamExt;
+use iroh::EndpointId;
 use iroh_blobs::api::TempTag;
 use iroh_blobs::format::collection::Collection;
 use iroh_blobs::store::fs::FsStore;
@@ -191,6 +192,7 @@ impl TransferContent {
     /// Takes content into use that is about to arrive, or is here already.
     pub(super) async fn download(
         self: &Arc<Self>,
+        _from: EndpointId,
         content: HashAndFormat,
     ) -> anyhow::Result<Download> {
         let held = {
@@ -218,6 +220,7 @@ impl TransferContent {
     /// failed downloads have brought gives way.
     pub(super) fn take_list(
         &self,
+        _from: EndpointId,
         directory: HashAndFormat,
         list_bytes: u64,
     ) -> Result<(), ReceiveError> {

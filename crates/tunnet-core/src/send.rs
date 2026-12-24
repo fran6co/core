@@ -1058,7 +1058,7 @@ impl SendManager {
             SendBlobFormat::HashSeq => BlobFormat::HashSeq,
         };
         let content = HashAndFormat { hash, format };
-        let download = self.inner.content.download(content).await;
+        let download = self.inner.content.download(peer, content).await;
         let mut download = download.map_err(ReceiveError::Save)?;
         match self.download_and_save(offer, peer, &download).await {
             Ok(inbox) => Ok((inbox, download)),
@@ -1105,7 +1105,7 @@ impl SendManager {
         // A disk that is slow to tell what has arrived before is not the sender's
         // fault, so only what follows is timed.
         let content = HashAndFormat { hash, format };
-        let take_list = |bytes| self.inner.content.take_list(content, bytes);
+        let take_list = |bytes| self.inner.content.take_list(peer, content, bytes);
         if format.is_hash_seq() {
             // Before the list is read, if it is here already.
             let stored = self.inner.content.stored_bytes(hash).await;

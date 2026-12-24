@@ -674,6 +674,25 @@ mod tests {
         assert_eq!(collected.store().list().hashes().await.unwrap(), []);
     }
 
+    /// Only its running download keeps it, until that has failed.
+    #[tokio::test]
+    async fn a_list_that_is_too_long_is_not_read_while_it_is_in_use() {
+        let dir = tempfile::tempdir().unwrap();
+        let collected = open(dir.path()).await;
+        let store = collected.store().clone();
+        let file = store.add_bytes("a file").temp_tag().await.unwrap().hash();
+        let list: HashSeq = std::iter::repeat_n(file, 1024 * 1024 + 1).collect();
+        let list = store.add_bytes(list).temp_tag().await.unwrap().hash();
+        let in_use = store.tags().temp_tag(HashAndFormat::hash_seq(list)).await;
+
+        let deleted = collected.delete_unneeded(HashSet::new(), None).await;
+
+        assert_eq!(deleted.unwrap(), None);
+        // Whoever had read it would have kept the file.
+        assert_eq!(store.list().hashes().await.unwrap(), [list]);
+        drop(in_use);
+    }
+
     /// The list may be in order, and the process only short of file handles.
     #[tokio::test]
     async fn nothing_is_deleted_if_a_list_cannot_be_read_for_another_reason() {
