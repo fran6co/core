@@ -235,7 +235,7 @@ async fn run_connect(
         "-o".into(),
         "StrictHostKeyChecking=yes".into(),
         "-o".into(),
-        format!("UserKnownHostsFile={}", known_hosts_value(&known_hosts)),
+        format!("UserKnownHostsFile={}", known_hosts_value(&known_hosts)?),
         "-o".into(),
         format!("ProxyCommand={proxy}"),
         "-o".into(),
@@ -440,19 +440,30 @@ async fn run_ssh_config(path: Option<String>, state_dir: Option<String>) -> anyh
 
 fn proxy_command_string(state_dir: Option<&str>) -> anyhow::Result<String> {
     let exe = std::env::current_exe().context("resolve tunnet binary path")?;
-    let exe = exe.display().to_string().replace('\\', "/");
+    let exe = path_for_ssh(&exe.display().to_string());
     let mut cmd = format!("\"{exe}\" ssh-proxy %h %p");
     if let Some(dir) = state_dir.filter(|d| !d.is_empty()) {
-        let dir = dir.replace('\\', "/");
+        let dir = path_for_ssh(dir);
         cmd.push_str(&format!(" --state-dir \"{dir}\""));
     }
     Ok(cmd)
 }
 
 /// The value of `UserKnownHostsFile` for a file.
-fn known_hosts_value(known_hosts: &std::path::Path) -> String {
+fn known_hosts_value(known_hosts: &std::path::Path) -> anyhow::Result<String> {
+    let path = path_for_ssh(&known_hosts.display().to_string());
+    // It would insert an environment variable, and nothing prevents that.
+    anyhow::ensure!(
+        !path.contains("${"),
+        "OpenSSH cannot use {path}, because of the `${{` in it"
+    );
     // OpenSSH takes several files, separated by spaces.
-    format!("\"{}\"", known_hosts.display()).replace('\\', "/")
+    Ok(format!("\"{path}\""))
+}
+
+/// A path in a setting in which OpenSSH replaces `%h` and the like.
+fn path_for_ssh(path: &str) -> String {
+    path.replace('\\', "/").replace('%', "%%")
 }
 
 /// Whether the block that `tunnet ssh config` wrote names something in `dir`.
@@ -492,7 +503,7 @@ fn ssh_config_block(
     state_dir: Option<&str>,
 ) -> anyhow::Result<String> {
     let proxy = proxy_command_string(state_dir)?;
-    let kh = known_hosts_value(known_hosts);
+    let kh = known_hosts_value(known_hosts)?;
     Ok(format!(
         "{SSH_CONFIG_BEGIN}\n\
 Host *.tunnet\n\
@@ -697,7 +708,7 @@ mod tests {
         let known_hosts = std::path::Path::new(r"C:\Program Files\Tunnet\state\known_hosts");
         let quoted = "\"C:/Program Files/Tunnet/state/known_hosts\"";
 
-        assert_eq!(known_hosts_value(known_hosts), quoted);
+        assert_eq!(known_hosts_value(known_hosts).unwrap(), quoted);
         let block = ssh_config_block(known_hosts, None).unwrap();
         assert!(
             block.contains(&format!("\tUserKnownHostsFile {quoted}\n")),
@@ -717,6 +728,7 @@ mod tests {
         assert!(block.contains("\"D:/100%%h/known_hosts\""), "{block}");
         assert!(block.contains("--state-dir \"D:/100%%h\""), "{block}");
         assert!(block.contains(" ssh-proxy %h %p"), "{block}");
+        known_hosts_value(std::path::Path::new("/a${HOME}/known_hosts")).unwrap_err();
     }
 
     #[test]
