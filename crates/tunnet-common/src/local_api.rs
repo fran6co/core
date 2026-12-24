@@ -8,7 +8,11 @@
 use std::collections::BTreeMap;
 #[cfg(feature = "managed")]
 use std::collections::HashMap;
+use std::ffi::OsString;
 use std::net::Ipv4Addr;
+#[cfg(windows)]
+use std::path::Path;
+use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 
@@ -87,24 +91,31 @@ pub struct OkResponse {
     pub message: String,
 }
 
+/// Where the user of this process wants the Local API to be: at a socket, or on
+/// Windows at a pipe or a file with the name of one.
+pub fn named_api_path() -> Option<PathBuf> {
+    path_in(std::env::var_os("TUNNET_API_PATH"))
+}
+
+fn path_in(variable: Option<OsString>) -> Option<PathBuf> {
+    variable.map(PathBuf::from)
+}
+
 /// The pipe of the daemon on Windows, whose name clients know without asking. Any
 /// account could answer with another one where an earlier version kept it.
 #[cfg(windows)]
 pub const PIPE: &str = r"\\.\pipe\tunnetd";
 
-/// The pipe for a chosen API path, which is either its name or that of a file with
-/// its name in it.
+/// The pipe that a chosen API path names. `None` if it is a file without a name,
+/// or no file at all.
 #[cfg(windows)]
-pub fn pipe_of(path: &std::path::Path) -> String {
-    let shown = path.to_string_lossy();
-    if shown.starts_with(r"\\.\pipe\") {
-        return shown.into_owned();
+pub fn pipe_of(path: &Path) -> Option<PathBuf> {
+    if path.to_string_lossy().starts_with(r"\\.\pipe\") {
+        return Some(path.into());
     }
-    let name = std::fs::read_to_string(path).unwrap_or_default();
-    match name.trim() {
-        "" => PIPE.into(),
-        name => name.into(),
-    }
+    let name = std::fs::read_to_string(path).ok()?;
+    let name = name.trim();
+    (!name.is_empty()).then(|| name.into())
 }
 
 // ---------------------------------------------------------------------------

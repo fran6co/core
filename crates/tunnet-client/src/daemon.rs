@@ -3,8 +3,10 @@
 use std::io;
 use std::path::{Path, PathBuf};
 
+use tunnet_common::local_api::named_api_path;
+
 use crate::listener::Caller;
-use crate::transport::{ClientStream, connect, default_api_path};
+use crate::transport::{ClientStream, connect};
 
 /// Where a client finds the daemon.
 #[derive(Clone, Debug)]
@@ -26,9 +28,8 @@ pub(crate) enum ConnectError {
 
 impl Daemon {
     pub(crate) fn usual() -> Self {
-        let is_named = std::env::var("TUNNET_API_PATH").is_ok();
         Self {
-            named: is_named.then(default_api_path),
+            named: named_api_path(),
             places: usual_places(),
             caller: Caller::current,
         }
@@ -44,7 +45,9 @@ impl Daemon {
     /// Checks who listens on the very connection that it returns.
     pub(crate) async fn connect(&self) -> Result<ClientStream, ConnectError> {
         if let Some(path) = &self.named {
-            let stream = connect(path).await.map_err(|_| ConnectError::NotRunning)?;
+            let place = self.place_of(path);
+            let stream = connect(&place).await;
+            let stream = stream.map_err(|_| ConnectError::NotRunning)?;
             if leads_nowhere_else(path) {
                 return Ok(stream);
             }
@@ -66,6 +69,18 @@ impl Daemon {
         }
         refusals.append(&mut silent);
         Err(ConnectError::Refused(refusals.join("; ")))
+    }
+
+    /// Where a named path leads.
+    #[cfg(windows)]
+    fn place_of(&self, path: &Path) -> PathBuf {
+        let usual = || self.places.first().cloned().unwrap_or_default();
+        tunnet_common::local_api::pipe_of(path).unwrap_or_else(usual)
+    }
+
+    #[cfg(not(windows))]
+    fn place_of(&self, path: &Path) -> PathBuf {
+        path.into()
     }
 
     fn trusted(&self, place: &Path, stream: ClientStream) -> Result<ClientStream, String> {
@@ -95,10 +110,20 @@ fn leads_nowhere_else(_: &Path) -> bool {
 
 #[cfg(unix)]
 fn usual_places() -> Vec<PathBuf> {
-    crate::transport::unix_api_candidates()
+    let chosen = std::env::var_os("TUNNET_RUNTIME_DIR").map(PathBuf::from);
+    let usual = ["/run/tunnet", "/tmp"].map(PathBuf::from);
+    let dirs = chosen.into_iter().chain(usual);
+    let mut places: Vec<_> = dirs.map(|dir| dir.join("tunnetd.sock")).collect();
+    places.dedup();
+    places
 }
 
-#[cfg(not(unix))]
+#[cfg(windows)]
 fn usual_places() -> Vec<PathBuf> {
-    vec![default_api_path()]
+    vec![tunnet_common::local_api::PIPE.into()]
+}
+
+#[cfg(not(any(unix, windows)))]
+fn usual_places() -> Vec<PathBuf> {
+    vec![]
 }

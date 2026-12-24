@@ -32,7 +32,7 @@ fn api_path_override() -> Option<PathBuf> {
     if let Some(path) = API_PATH_OVERRIDE.get() {
         return Some(path.clone());
     }
-    std::env::var("TUNNET_API_PATH").ok().map(PathBuf::from)
+    tunnet_common::local_api::named_api_path()
 }
 
 /// Sticky world-writable dirs already allow traversal; do not loosen them.
@@ -80,6 +80,7 @@ pub struct ApiListener {
 
 #[cfg(windows)]
 struct WindowsListener {
+    pipe: String,
     /// Next server instance waiting for a client.
     pending: tokio::sync::Mutex<Option<tokio::net::windows::named_pipe::NamedPipeServer>>,
     /// The file that this listener wrote the name of its pipe to.
@@ -132,6 +133,7 @@ impl ApiListener {
             Ok((
                 Self {
                     windows: WindowsListener {
+                        pipe: PIPE.into(),
                         pending: tokio::sync::Mutex::new(Some(first)),
                         marker,
                     },
@@ -168,6 +170,7 @@ impl ApiListener {
         Ok((
             Self {
                 windows: WindowsListener {
+                    pipe: name.into(),
                     pending: tokio::sync::Mutex::new(Some(first)),
                     marker: Some(marker.clone()),
                 },
@@ -199,7 +202,7 @@ impl ApiListener {
             // instance before connect() races clients onto an unserved pipe.
             server.connect().await?;
 
-            let next = create_server_pipe(PIPE, false)?;
+            let next = create_server_pipe(&self.windows.pipe, false)?;
             *self.windows.pending.lock().await = Some(next);
             Ok(ApiStream::Windows(server))
         }

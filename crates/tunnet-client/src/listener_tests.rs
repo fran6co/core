@@ -28,12 +28,12 @@ impl Listener {
     fn start() -> Self {
         let dir = tempfile::tempdir().unwrap();
         let got = Arc::new(Mutex::new(Vec::new()));
-        let task = serve(dir.path().join("tunnetd"), got.clone());
+        let task = serve(place_for(&dir), got.clone());
         Self { dir, got, task }
     }
 
     fn place(&self) -> PathBuf {
-        self.dir.path().join("tunnetd")
+        place_for(&self.dir)
     }
 
     fn got(&self) -> String {
@@ -62,53 +62,12 @@ fn serve(place: PathBuf, got: Arc<Mutex<Vec<u8>>>) -> JoinHandle<()> {
 /// also if it is one of them.
 #[cfg(windows)]
 fn serve(place: PathBuf, got: Arc<Mutex<Vec<u8>>>) -> JoinHandle<()> {
-    use tokio::net::windows::named_pipe::{NamedPipeServer, ServerOptions};
-    use windows::Win32::Foundation::{HLOCAL, LocalFree};
-    use windows::Win32::Security::Authorization::{
-        ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW,
-        SDDL_REVISION_1,
-    };
-    use windows::Win32::Security::{PSECURITY_DESCRIPTOR, PSID, SECURITY_ATTRIBUTES};
-    use windows::core::{HSTRING, PWSTR};
-
-    fn create(name: &str) -> NamedPipeServer {
-        let mut account = Caller::current().unwrap().account;
-        let mut shown = PWSTR::null();
-        let mut descriptor = PSECURITY_DESCRIPTOR::default();
-        // SAFETY: the SID and the attributes outlive the calls that get them, and
-        // what Windows allocates is freed after its last use.
-        unsafe {
-            ConvertSidToStringSidW(PSID(account.as_mut_ptr().cast()), &mut shown).unwrap();
-            let rules = format!("O:{}D:(A;;GA;;;WD)", shown.to_string().unwrap());
-            LocalFree(Some(HLOCAL(shown.0.cast())));
-            ConvertStringSecurityDescriptorToSecurityDescriptorW(
-                &HSTRING::from(rules),
-                SDDL_REVISION_1,
-                &mut descriptor,
-                None,
-            )
-            .unwrap();
-            let mut attributes = SECURITY_ATTRIBUTES {
-                nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
-                lpSecurityDescriptor: descriptor.0,
-                bInheritHandle: false.into(),
-            };
-            let pipe = ServerOptions::new()
-                .create_with_security_attributes_raw(name, (&raw mut attributes).cast())
-                .unwrap();
-            LocalFree(Some(HLOCAL(descriptor.0)));
-            pipe
-        }
-    }
-
-    let dir = place.parent().unwrap().file_name().unwrap();
-    let name = format!(r"\\.\pipe\tunnet-test-{}", dir.to_str().unwrap());
-    std::fs::write(&place, &name).unwrap();
-    let mut pipe = create(&name);
+    let account = tunnet_common::windows_security::own_account().unwrap();
+    let mut pipe = create_pipe(&place, &account);
     tokio::spawn(async move {
         loop {
             let connected = pipe.connect().await;
-            let connection = std::mem::replace(&mut pipe, create(&name));
+            let connection = std::mem::replace(&mut pipe, create_pipe(&place, &account));
             if connected.is_ok() {
                 tokio::spawn(answer(connection, got.clone()));
             }
@@ -116,11 +75,33 @@ fn serve(place: PathBuf, got: Arc<Mutex<Vec<u8>>>) -> JoinHandle<()> {
     })
 }
 
-/// A place in `dir` where nobody listens.
-fn silent_place(dir: &tempfile::TempDir) -> PathBuf {
-    let place = dir.path().join("silent");
+/// A pipe that everyone may use.
+#[cfg(windows)]
+fn create_pipe(
+    name: &std::path::Path,
+    owner: &str,
+) -> tokio::net::windows::named_pipe::NamedPipeServer {
+    use tokio::net::windows::named_pipe::ServerOptions;
+    use tunnet_common::windows_security::SecurityDescriptor;
+
+    let security = SecurityDescriptor::parse(&format!("O:{owner}D:(A;;GA;;;WD)")).unwrap();
+    let mut attributes = security.attributes();
+    let options = ServerOptions::new();
+    // SAFETY: the attributes are valid, and the descriptor outlives the call.
+    unsafe { options.create_with_security_attributes_raw(name, (&raw mut attributes).cast()) }
+        .unwrap()
+}
+
+/// Where a test listens that has `dir` for itself: at a socket in it, or at a
+/// pipe that is called after it.
+fn place_for(dir: &tempfile::TempDir) -> PathBuf {
+    #[cfg(unix)]
+    let place = dir.path().join("tunnetd");
     #[cfg(windows)]
-    std::fs::write(&place, r"\\.\pipe\tunnet-test-silent").unwrap();
+    let place = {
+        let dir = dir.path().file_name().unwrap().to_str().unwrap();
+        format!(r"\\.\pipe\tunnet-test-{dir}").into()
+    };
     place
 }
 
@@ -262,7 +243,7 @@ async fn a_refusal_says_where_no_daemon_answers_and_who_listens_instead() {
         return;
     }
     let dir = tempfile::tempdir().unwrap();
-    let silent = silent_place(&dir);
+    let silent = place_for(&dir);
     let impostor = Listener::start();
     let client = client_as(someone_else, vec![silent.clone(), impostor.place()]);
 
@@ -281,7 +262,7 @@ async fn a_refusal_says_where_no_daemon_answers_and_who_listens_instead() {
 async fn a_daemon_of_the_same_account_is_used() {
     let daemon = Listener::start();
     let dir = tempfile::tempdir().unwrap();
-    let places = vec![silent_place(&dir), daemon.place()];
+    let places = vec![place_for(&dir), daemon.place()];
     let client = client_as(Caller::current, places);
 
     for asked in [Asked::IsRunning, Asked::Join, Asked::Send] {
@@ -313,7 +294,7 @@ async fn a_named_path_where_nobody_listens_does_not_lead_to_another_daemon() {
     let other = Listener::start();
     let dir = tempfile::tempdir().unwrap();
     let client = TunnetClient::of(Daemon {
-        named: Some(silent_place(&dir)),
+        named: Some(place_for(&dir)),
         places: vec![other.place()],
         caller: Caller::current,
     });
