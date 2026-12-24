@@ -535,6 +535,37 @@ mod start_tests {
         assert_eq!(copies, ["state.enc"]);
     }
 
+    /// Waits until a trial in which the network has loaded has ended.
+    async fn end_well(trial: Trial, is_decided: impl Fn() -> bool) -> bool {
+        let loaded = Notify::new();
+        loaded.notify_one();
+        let decided = async {
+            while !is_decided() {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        };
+        tokio::select! {
+            error = trial.failure(&loaded) => panic!("{error:#}"),
+            decided = tokio::time::timeout(Duration::from_secs(10), decided) => decided.is_ok(),
+        }
+    }
+
+    #[tokio::test]
+    async fn nothing_of_v0_10_5_is_left_once_an_update_is_kept() {
+        let (install, trial) = on_trial_after_v0_10_5();
+        save(&install, "1-on-trial");
+        let paths = install.paths();
+        let copies = || state_of_v0_10_5::copies_of_secrets(paths.root());
+        assert!(copies().len() > 1, "it is still needed");
+
+        let previous = paths.update_previous_dir();
+        assert!(end_well(trial, || !previous.exists()).await);
+
+        assert_eq!(copies(), ["state.enc"]);
+        assert!(!paths.update_pending_file().exists());
+        assert_eq!(saved(&install), ["1-on-trial"]);
+    }
+
     #[tokio::test]
     async fn a_healthy_version_stays_although_its_record_cannot_be_deleted() {
         let (install, trial) = on_trial_after_v0_10_5();
@@ -544,25 +575,15 @@ mod start_tests {
             return;
         };
 
-        let loaded = Notify::new();
-        loaded.notify_one();
         let saved_daemon = paths.update_previous_dir().join("tunnetd");
-        let is_decided = async {
-            while saved_daemon.exists() {
-                tokio::time::sleep(Duration::from_millis(20)).await;
-            }
-        };
-        let decided = tokio::select! {
-            error = trial.failure(&loaded) => panic!("{error:#}"),
-            decided = tokio::time::timeout(Duration::from_secs(10), is_decided) => decided,
-        };
+        let decided = end_well(trial, || !saved_daemon.exists()).await;
         drop(update);
         save(&install, "2-later");
         start(&install);
 
         assert_eq!(saved(&install), ["1-on-trial", "2-later"]);
         assert_eq!(install.installed(), [TRIAL, TRIAL]);
-        assert!(decided.is_ok(), "the version before could still come back");
+        assert!(decided, "the version before could still come back");
     }
 
     /// Otherwise it keeps the record for good, and never updates itself again.

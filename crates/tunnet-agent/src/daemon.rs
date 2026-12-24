@@ -1075,30 +1075,6 @@ mod update_tests {
             .unwrap();
     }
 
-    #[tokio::test(flavor = "multi_thread")]
-    async fn nothing_of_v0_10_5_is_left_once_an_update_is_kept() {
-        let window = Duration::from_secs(5);
-        let (install, _guard) = updated_from_v0_10_5(window).await;
-        let paths = install.paths();
-
-        // During the trial, when the old state is still needed.
-        let mut first = Daemon::start(&install);
-        (&mut first.ready).await.expect("the new version starts");
-        save_a_relay_token(&paths);
-        let decided = wait_until(window + PATIENCE, || !paths.update_previous_dir().exists());
-        assert!(decided.await, "the update was never marked healthy");
-
-        assert_kept(&install);
-        assert!(!paths.update_pending_file().exists());
-        assert_eq!(
-            state_of_v0_10_5::copies_of_secrets(paths.root()),
-            ["state.enc"]
-        );
-        let tokens = tunnet_core::load_relay_auth(&paths).unwrap();
-        assert_eq!(tokens.len(), 2);
-        first.stop().await;
-    }
-
     /// Makes loading block for as long as nothing writes to `tunnet.toml`.
     struct BlockedConfig(std::path::PathBuf);
 
