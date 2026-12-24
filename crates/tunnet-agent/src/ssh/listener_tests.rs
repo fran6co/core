@@ -614,7 +614,7 @@ async fn the_control_plane_ends_a_session_that_waits_for_its_client() {
 /// As for a daemon that is not root, whose client made the shell another
 /// user's. From now on, no process that starts here can be signalled.
 #[cfg(target_os = "linux")]
-fn forbid_signals() {
+pub(super) fn forbid_signals() {
     const ALLOW: u32 = libc::SECCOMP_RET_ALLOW;
     const FORBID: u32 = libc::SECCOMP_RET_ERRNO | libc::EPERM as u32;
     let skip_unless = |call: libc::c_long| {

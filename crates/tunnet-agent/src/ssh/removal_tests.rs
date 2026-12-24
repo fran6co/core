@@ -80,6 +80,26 @@ async fn a_removal_ends_the_shells_of_one_member_and_of_nobody_else() {
     ssh.server.stop().await;
 }
 
+/// It goes on, as when its client leaves, but its client is out.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_shell_that_cannot_be_killed_does_not_hold_up_a_removal() {
+    let mesh = Mesh::new().await;
+    let mut ssh = mesh.start(true, USER).await.unwrap();
+    let (client, _) = mesh.log_in().await;
+    let (_channel, shell) = Shell::run(&client, &mesh.stubborn(&Mesh::pause())).await;
+    let session = ssh.next_session().await;
+    super::listener_tests::forbid_signals();
+
+    ssh.set_members(&[member(HERE, "bob")]);
+
+    assert!(reason_of_next_end(&mut ssh, &session).await.is_some());
+    gets_no_shell(&client).await;
+    let (_bob, is_in) = mesh.log_in().await;
+    assert!(is_in && shell.is_there());
+    ssh.server.stop().await;
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn someone_removed_after_the_login_gets_no_shell() {
     let mesh = Mesh::new().await;
