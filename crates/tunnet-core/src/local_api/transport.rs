@@ -119,33 +119,37 @@ impl ApiListener {
         }
         #[cfg(windows)]
         {
-            // Whoever chose a file for the name of the pipe reads it there.
-            let marker = api_path_override();
-            if let Some(marker) = &marker {
-                if let Some(parent) = marker.parent() {
-                    std::fs::create_dir_all(parent)?;
-                }
-                std::fs::write(marker, PIPE)?;
-            }
-            let first = create_server_pipe(PIPE, true)?;
-            tracing::info!(pipe = PIPE, ?marker, "Local API listening (windows)");
-            let path = marker.clone().unwrap_or_else(|| PIPE.into());
-            Ok((
-                Self {
-                    windows: WindowsListener {
-                        pipe: PIPE.into(),
-                        pending: tokio::sync::Mutex::new(Some(first)),
-                        marker,
-                    },
-                    path: path.clone(),
-                },
-                path,
-            ))
+            Self::bind_pipe(api_path_override())
         }
         #[cfg(not(any(unix, windows)))]
         {
             anyhow::bail!("Local API not supported on this platform");
         }
+    }
+
+    #[cfg(windows)]
+    fn bind_pipe(marker: Option<PathBuf>) -> anyhow::Result<(Self, PathBuf)> {
+        // Whoever chose a file for the name of the pipe reads it there.
+        if let Some(marker) = &marker {
+            if let Some(parent) = marker.parent() {
+                std::fs::create_dir_all(parent)?;
+            }
+            std::fs::write(marker, PIPE)?;
+        }
+        let first = create_server_pipe(PIPE, true)?;
+        tracing::info!(pipe = PIPE, ?marker, "Local API listening (windows)");
+        let path = marker.clone().unwrap_or_else(|| PIPE.into());
+        Ok((
+            Self {
+                windows: WindowsListener {
+                    pipe: PIPE.into(),
+                    pending: tokio::sync::Mutex::new(Some(first)),
+                    marker,
+                },
+                path: path.clone(),
+            },
+            path,
+        ))
     }
 
     #[cfg(all(test, unix))]
@@ -161,22 +165,20 @@ impl ApiListener {
     }
 
     #[cfg(all(test, windows))]
-    pub(crate) fn bind_test(marker: PathBuf, name: &str) -> anyhow::Result<(Self, PathBuf)> {
-        if let Some(parent) = marker.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
-        std::fs::write(&marker, name)?;
-        let first = create_server_pipe(name, true)?;
+    pub(crate) fn bind_test(path: PathBuf) -> anyhow::Result<(Self, PathBuf)> {
+        let pipe = path.to_str().unwrap().to_owned();
+        let first = create_server_pipe(&pipe, true)?;
+        let windows = WindowsListener {
+            pipe,
+            pending: tokio::sync::Mutex::new(Some(first)),
+            marker: None,
+        };
         Ok((
             Self {
-                windows: WindowsListener {
-                    pipe: name.into(),
-                    pending: tokio::sync::Mutex::new(Some(first)),
-                    marker: Some(marker.clone()),
-                },
-                path: marker.clone(),
+                windows,
+                path: path.clone(),
             },
-            marker,
+            path,
         ))
     }
 
@@ -316,10 +318,12 @@ mod windows_tests {
 
     use super::*;
 
-    fn listener(dir: &tempfile::TempDir) -> ApiListener {
-        let pipe = format!(r"\\.\pipe\tunnet-test-{}", uuid::Uuid::new_v4());
-        let marker = dir.path().join("api.pipe");
-        ApiListener::bind_test(marker, &pipe).unwrap().0
+    fn new_pipe() -> PathBuf {
+        format!(r"\\.\pipe\tunnet-test-{}", uuid::Uuid::new_v4()).into()
+    }
+
+    fn listener() -> ApiListener {
+        ApiListener::bind_test(new_pipe()).unwrap().0
     }
 
     fn connect_to(listener: &ApiListener) -> NamedPipeClient {
@@ -330,8 +334,7 @@ mod windows_tests {
     /// Any local account may do that as often as it likes.
     #[tokio::test]
     async fn a_client_that_leaves_at_once_does_not_end_the_api() {
-        let dir = tempfile::tempdir().unwrap();
-        let listener = listener(&dir);
+        let listener = listener();
 
         for _ in 0..3 {
             drop(connect_to(&listener));
@@ -346,8 +349,7 @@ mod windows_tests {
     /// would get its answer.
     #[tokio::test]
     async fn a_client_that_has_no_pipe_after_it_is_not_mixed_up_with_the_next() {
-        let dir = tempfile::tempdir().unwrap();
-        let mut listener = listener(&dir);
+        let mut listener = listener();
         let mut first = connect_to(&listener);
         first.write_all(b"first").await.unwrap();
         // Windows makes no pipe with this name, as if it had no handle left.
@@ -383,5 +385,33 @@ mod windows_tests {
         let mut request = [0; 6];
         to_second.read_exact(&mut request).await.unwrap();
         assert_eq!(&request, b"second");
+    }
+
+    #[tokio::test]
+    async fn the_api_listens_at_the_pipe_that_was_named() {
+        let pipe = new_pipe();
+
+        let (listener, path) = ApiListener::bind_pipe(Some(pipe.clone())).unwrap();
+
+        assert_eq!(path, pipe);
+        let _client = ClientOptions::new().open(&pipe).unwrap();
+        listener.accept().await.unwrap();
+    }
+
+    /// Clients would not look there, or it might not be on this machine.
+    #[rstest::rstest]
+    #[case::a_file(None)]
+    #[case::elsewhere(Some(r"\\localhost\pipe\tunnet-test-nobody"))]
+    #[case::without_its_usual_form(Some(r"\??\pipe\tunnet-test-nobody"))]
+    #[tokio::test]
+    async fn the_api_listens_at_nothing_but_a_pipe_of_this_machine(#[case] path: Option<&str>) {
+        // Nothing can be made below a file.
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let path = path.map_or_else(|| file.path().join("pipe"), PathBuf::from);
+
+        let bound = ApiListener::bind_pipe(Some(path));
+
+        let refusal = bound.err().expect("it listens").to_string();
+        assert!(refusal.contains("not a pipe of this machine"), "{refusal}");
     }
 }

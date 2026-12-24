@@ -361,19 +361,13 @@ fn only_a_plain_name_is_that_of_a_local_pipe(#[case] name: &str, #[case] is_loca
 
 #[cfg(windows)]
 mod windows {
-    use std::path::Path;
     use std::time::Duration;
 
+    use tokio::net::windows::named_pipe::ClientOptions;
+    use tunnet_common::windows_security::own_account;
     use tunnet_common::windows_test::OrdinaryAccount;
 
     use super::*;
-
-    /// The name of a pipe in a file, as the daemon writes it for its clients.
-    fn file_with(name: &Path) -> tempfile::TempPath {
-        let file = tempfile::NamedTempFile::new().unwrap().into_temp_path();
-        std::fs::write(&file, name.to_str().unwrap()).unwrap();
-        file
-    }
 
     fn client_of(named: PathBuf, caller: fn() -> io::Result<Caller>) -> TunnetClient {
         TunnetClient::of(Daemon {
@@ -383,79 +377,75 @@ mod windows {
         })
     }
 
-    /// A daemon always listens on the same pipe, whatever path its clients name, and
-    /// anyone can take that one while the daemon is down.
+    /// Anyone can take the name of a pipe while the daemon is down.
     #[rstest]
     #[tokio::test]
     async fn a_pipe_is_checked_if_it_is_named_as_well(
-        #[values(true, false)] in_a_file: bool,
         #[values(Asked::Send, Asked::Join, Asked::Events, Asked::IsRunning)] asked: Asked,
     ) {
+        if !runs_as_ordinary_account() {
+            return;
+        }
         let impostor = Listener::start();
-        let file = file_with(&impostor.place());
-        let named = if in_a_file {
-            file.to_path_buf()
-        } else {
-            impostor.place()
-        };
 
-        let answered = asked.of(&client_of(named.clone(), someone_else)).await;
+        let answered = asked.of(&client_of(impostor.place(), someone_else)).await;
 
         assert_eq!(impostor.got(), "", "what the other account got");
         let refusal = answered.expect_err("the client trusted it").to_string();
         assert!(refusal.contains("the pipe belongs to neither"), "{refusal}");
-        let own = client_of(named, Caller::current);
+        let own = client_of(impostor.place(), Caller::current);
         assert!(own.is_daemon_running().await.unwrap());
+    }
+
+    /// Whoever can write the file would choose the pipe, and the file could be a
+    /// pipe itself.
+    #[tokio::test]
+    async fn a_file_does_not_name_a_pipe() {
+        let daemon = Listener::start();
+        let file = tempfile::NamedTempFile::new().unwrap().into_temp_path();
+        std::fs::write(&file, daemon.place().to_str().unwrap()).unwrap();
+        let client = client_of(file.to_path_buf(), Caller::current);
+
+        let answered = Asked::Join.of(&client).await;
+
+        assert_eq!(daemon.got(), "", "what the pipe in the file got");
+        let refusal = answered.expect_err("the client read it").to_string();
+        assert!(refusal.contains("not a pipe of this machine"), "{refusal}");
     }
 
     /// An account has the same SID on every machine if it is SYSTEM or that of the
     /// administrators, so the owner of a pipe on another one proves nothing.
     #[rstest]
+    #[case(r"\\localhost\pipe\tunnet-test-nobody")]
+    #[case(r"\\?\pipe\tunnet-test-nobody")]
+    #[case(r"\??\pipe\tunnet-test-nobody")]
+    #[case(r"\\.\pipe\..\UNC\localhost\pipe\tunnet-test-nobody")]
+    #[case("//localhost/pipe/tunnet-test-nobody")]
     #[tokio::test]
-    async fn a_name_that_may_lead_to_another_machine_is_refused(
-        #[values(true, false)] in_a_file: bool,
-        #[values(
-            r"\\localhost\pipe\tunnet-test-nobody",
-            r"\\?\pipe\tunnet-test-nobody",
-            r"\\.\pipe\..\UNC\localhost\pipe\tunnet-test-nobody",
-            "//localhost/pipe/tunnet-test-nobody"
-        )]
-        name: &str,
-    ) {
-        let file = file_with(Path::new(name));
-        let named = if in_a_file {
-            file.to_path_buf()
-        } else {
-            name.into()
-        };
+    async fn a_name_that_may_lead_to_another_machine_is_refused(#[case] name: &str) {
+        let client = client_of(name.into(), Caller::current);
 
-        let answered = client_of(named, Caller::current).is_daemon_running().await;
+        let answered = client.is_daemon_running().await;
 
         let refusal = answered.expect_err("the client looked for it").to_string();
         assert!(refusal.contains("not a pipe of this machine"), "{refusal}");
     }
 
-    /// The daemon that wrote the name there is gone.
-    #[rstest]
+    /// As while the daemon cannot make another pipe.
     #[tokio::test]
-    async fn a_file_without_a_name_does_not_lead_to_the_usual_pipe(
-        #[values(true, false)] is_there: bool,
-    ) {
-        let other = Listener::start();
-        let file = file_with(Path::new("\n"));
-        if !is_there {
-            std::fs::remove_file(&file).unwrap();
+    async fn a_daemon_whose_pipes_are_all_in_use_is_busy() {
+        let dir = tempfile::tempdir().unwrap();
+        let _pipe = create_pipe(&place_for(&dir), &own_account().unwrap());
+        let _other_client = ClientOptions::new().open(place_for(&dir)).unwrap();
+
+        for client in [
+            client_as(Caller::current, vec![place_for(&dir)]),
+            client_of(place_for(&dir), Caller::current),
+        ] {
+            let answered = client.is_daemon_running().await;
+            let reason = answered.expect_err("it is running or not").to_string();
+            assert!(reason.contains("busy"), "{reason}");
         }
-        let client = TunnetClient::of(Daemon {
-            named: Some(file.to_path_buf()),
-            places: vec![other.place()],
-            caller: Caller::current,
-        });
-
-        let refusal = Asked::Join.of(&client).await.expect_err("another daemon");
-
-        assert_eq!(other.got(), "", "what the other daemon got");
-        assert!(refusal.to_string().contains("not running"), "{refusal}");
     }
 
     #[tokio::test]

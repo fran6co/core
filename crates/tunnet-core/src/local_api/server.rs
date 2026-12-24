@@ -256,13 +256,13 @@ mod tests {
     #[tokio::test]
     async fn shutdown_releases_listener_before_returning() {
         let temp = tempfile::tempdir().unwrap();
-        let marker = temp.path().join("api.pipe");
         let pipe = format!(r"\\.\pipe\tunnet-test-{}", uuid::Uuid::new_v4());
-        let (listener, path) = ApiListener::bind_test(marker.clone(), &pipe).unwrap();
+        let pipe = std::path::PathBuf::from(pipe);
+        let (listener, path) = ApiListener::bind_test(pipe.clone()).unwrap();
         let admins = AdminUsers::from_config_file(temp.path().join("tunnet.toml"));
         let first = spawn_bound_listener(listener, path, admins.clone(), |_| Router::new());
         first.shutdown().await;
-        let (listener, path) = ApiListener::bind_test(marker, &pipe).unwrap();
+        let (listener, path) = ApiListener::bind_test(pipe).unwrap();
         let second = spawn_bound_listener(listener, path, admins, |_| Router::new());
         second.shutdown().await;
     }

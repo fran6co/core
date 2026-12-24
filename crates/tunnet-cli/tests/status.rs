@@ -202,12 +202,10 @@ mod windows {
             .user
             .act(|| std::fs::read(state_dir.join("state.json")));
         assert!(hidden.is_err(), "the state is readable");
-        let name = machine.home.join("name-of-the-pipe");
-        std::fs::write(&name, &machine.pipe).unwrap();
 
         let output = machine.status(&[
             ("TUNNET_STATE_DIR", state_dir.as_os_str()),
-            ("TUNNET_API_PATH", name.as_os_str()),
+            ("TUNNET_API_PATH", machine.pipe.as_ref()),
         ]);
 
         assert_connected(&output);
@@ -256,8 +254,8 @@ mod windows {
             .env("PROGRAMFILES", dir.path().join("Program Files"))
             .env("ProgramW6432", dir.path().join("Program Files"))
             .env_remove("TUNNET_STATE_DIR")
-            // No daemon has written the name of its pipe there.
-            .env("TUNNET_API_PATH", dir.path().join("name-of-the-pipe"))
+            // No daemon listens there.
+            .env("TUNNET_API_PATH", r"\\.\pipe\tunnet-test-nobody")
             .output()
             .unwrap();
 
