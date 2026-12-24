@@ -1242,6 +1242,11 @@ pub(crate) async fn direct_kick(
                 "Kicked {peer_id}: they are out. The members learn of it as this coordinator \
                  reaches them, and get new records once it has caught up with one of them."
             ),
+            crate::direct::Removal::RecordsNotQueued => format!(
+                "Kicked {peer_id}: they are out. The members learn of it as this coordinator \
+                 reaches them, but that they need new records could not be saved. Once it has \
+                 caught up with one of them, kick {peer_id} again."
+            ),
         }
     } else {
         crate::direct::admin::queue_kick(&state.node.paths, network_id, peer_id)?;

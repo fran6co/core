@@ -379,6 +379,9 @@ pub enum Removal {
     Complete,
     /// The others get new records once this node has caught up with a member.
     RecordsFollow,
+    /// The others get none, because that part could not be saved. Removing the
+    /// same peer once more, after this node has caught up, makes up for it.
+    RecordsNotQueued,
 }
 
 /// Live Direct membership document (iroh-docs) plus protocol handlers for accept.
@@ -1492,11 +1495,13 @@ impl DocsMembership {
         if !self.has_caught_up() {
             // First, so that a stop in between loses nothing. If it fails, they
             // still have to get out.
+            let mut removal = Removal::RecordsFollow;
             for endpoint_id in &targets {
                 if let Err(error) =
                     queue_kick(&self.inner.paths, self.inner.network_id, endpoint_id)
                 {
                     tracing::warn!(?error, peer = %endpoint_id, "queue the rest of a removal");
+                    removal = Removal::RecordsNotQueued;
                 }
             }
             // At the epoch it knows: a higher one would look like a removal
@@ -1508,7 +1513,7 @@ impl DocsMembership {
                     applied.remove(endpoint_id.clone());
                 }
             });
-            return Ok(Removal::RecordsFollow);
+            return Ok(removal);
         }
 
         let new_epoch = self.network_epoch().saturating_add(1);
