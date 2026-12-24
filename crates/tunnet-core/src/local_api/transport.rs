@@ -1,11 +1,12 @@
 //! Cross-platform Local Management API transport: Unix domain sockets / Windows named pipes.
 
+#[cfg(windows)]
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
 #[cfg(windows)]
-use tunnet_common::local_api::{PIPE, pipe_of};
+use tunnet_common::local_api::PIPE;
 
 /// Process-wide override for the API endpoint, set programmatically.
 ///
@@ -32,49 +33,6 @@ fn api_path_override() -> Option<PathBuf> {
         return Some(path.clone());
     }
     std::env::var("TUNNET_API_PATH").ok().map(PathBuf::from)
-}
-
-/// Resolve the fixed Local Management API endpoint: a socket or a pipe.
-pub fn default_api_path() -> PathBuf {
-    if let Some(override_path) = api_path_override() {
-        return override_path;
-    }
-    #[cfg(unix)]
-    {
-        unix_api_candidates()
-            .into_iter()
-            .next()
-            .unwrap_or_else(|| PathBuf::from("/tmp/tunnetd.sock"))
-    }
-    #[cfg(windows)]
-    {
-        PathBuf::from(PIPE)
-    }
-    #[cfg(not(any(unix, windows)))]
-    {
-        PathBuf::from("tunnetd.api")
-    }
-}
-
-/// Prefer system runtime dir when present (systemd `RuntimeDirectory=tunnet`), else `/tmp`.
-#[cfg(unix)]
-pub fn unix_api_candidates() -> Vec<PathBuf> {
-    let mut paths = Vec::new();
-    let mut push = |p: PathBuf| {
-        if !paths.iter().any(|x| x == &p) {
-            paths.push(p);
-        }
-    };
-
-    if let Some(override_path) = api_path_override() {
-        push(override_path);
-    }
-    if let Ok(dir) = std::env::var("TUNNET_RUNTIME_DIR") {
-        push(PathBuf::from(dir).join("tunnetd.sock"));
-    }
-    push(PathBuf::from("/run/tunnet/tunnetd.sock"));
-    push(PathBuf::from("/tmp/tunnetd.sock"));
-    paths
 }
 
 /// Sticky world-writable dirs already allow traversal; do not loosen them.
@@ -139,11 +97,8 @@ pub enum ApiStream {
 impl ApiListener {
     pub async fn bind() -> anyhow::Result<(Self, PathBuf)> {
         #[cfg(unix)]
-        let path = unix_bind_path();
-        #[cfg(not(unix))]
-        let path = default_api_path();
-        #[cfg(unix)]
         {
+            let path = unix_bind_path();
             if path.exists() {
                 let _ = std::fs::remove_file(&path);
             }
@@ -173,6 +128,7 @@ impl ApiListener {
             }
             let first = create_server_pipe(PIPE, true)?;
             tracing::info!(pipe = PIPE, ?marker, "Local API listening (windows)");
+            let path = marker.clone().unwrap_or_else(|| PIPE.into());
             Ok((
                 Self {
                     windows: WindowsListener {
@@ -296,106 +252,6 @@ impl Drop for ApiListener {
 }
 
 impl ApiStream {
-    pub fn split(
-        self,
-    ) -> (
-        Box<dyn tokio::io::AsyncRead + Unpin + Send>,
-        Box<dyn tokio::io::AsyncWrite + Unpin + Send>,
-    ) {
-        match self {
-            #[cfg(unix)]
-            Self::Unix(stream) => {
-                let (r, w) = stream.into_split();
-                (Box::new(r), Box::new(w))
-            }
-            #[cfg(windows)]
-            Self::Windows(pipe) => {
-                let (r, w) = tokio::io::split(pipe);
-                (Box::new(r), Box::new(w))
-            }
-        }
-    }
-}
-
-/// Client-side connect to a running Local API endpoint.
-pub async fn connect(path: &Path) -> io::Result<ClientStream> {
-    #[cfg(unix)]
-    {
-        let mut last = None;
-        let mut tried = std::collections::HashSet::new();
-        for candidate in std::iter::once(path.to_path_buf()).chain(unix_api_candidates()) {
-            if !tried.insert(candidate.clone()) {
-                continue;
-            }
-            match tokio::net::UnixStream::connect(&candidate).await {
-                Ok(stream) => return Ok(ClientStream::Unix(stream)),
-                Err(e) => last = Some(e),
-            }
-        }
-        Err(last.unwrap_or_else(|| io::Error::other("unix socket connect failed")))
-    }
-    #[cfg(windows)]
-    {
-        use std::time::Duration;
-        use tokio::net::windows::named_pipe::ClientOptions;
-
-        let pipe_name = pipe_of(path);
-
-        let mut last = None;
-        for _ in 0..40 {
-            match ClientOptions::new().open(&pipe_name) {
-                Ok(pipe) => return Ok(ClientStream::Windows(pipe)),
-                Err(e) => {
-                    last = Some(e);
-                    tokio::time::sleep(Duration::from_millis(50)).await;
-                }
-            }
-        }
-        Err(last.unwrap_or_else(|| io::Error::other("named pipe connect failed")))
-    }
-    #[cfg(not(any(unix, windows)))]
-    {
-        let _ = path;
-        Err(io::Error::new(
-            io::ErrorKind::Unsupported,
-            "Local API not supported on this platform",
-        ))
-    }
-}
-
-/// Returns true when a live Local API endpoint is reachable.
-pub async fn endpoint_reachable(path: &Path) -> bool {
-    #[cfg(windows)]
-    {
-        use tokio::net::windows::named_pipe::ClientOptions;
-        let pipe_name = pipe_of(path);
-        ClientOptions::new().open(&pipe_name).is_ok()
-    }
-    #[cfg(unix)]
-    {
-        let _ = path;
-        for candidate in unix_api_candidates() {
-            if tokio::net::UnixStream::connect(&candidate).await.is_ok() {
-                return true;
-            }
-        }
-        false
-    }
-    #[cfg(not(any(unix, windows)))]
-    {
-        let _ = path;
-        false
-    }
-}
-
-pub enum ClientStream {
-    #[cfg(unix)]
-    Unix(tokio::net::UnixStream),
-    #[cfg(windows)]
-    Windows(tokio::net::windows::named_pipe::NamedPipeClient),
-}
-
-impl ClientStream {
     pub fn split(
         self,
     ) -> (
