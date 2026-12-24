@@ -70,7 +70,7 @@ impl Drop for Held {
 
 impl TransferContent {
     pub(super) async fn open(dir: &Path) -> anyhow::Result<Arc<Self>> {
-        // The database never shrinks, so no file is kept in it.
+        // The database gives back little of its space, so no file is kept in it.
         let store = CollectedStore::open(dir, InlineOptions::NO_INLINE).await?;
         let mut partial = HashMap::new();
         let mut tags = store.store().tags().list_prefix(PARTIAL_PREFIX).await?;

@@ -320,6 +320,13 @@ async fn a_damaged_file_is_never_saved_and_downloaded_again(#[case] is_missing: 
     assert_eq!(receiver.received(), []);
 
     receiver.delete_unused().await;
+    if is_missing {
+        // The library gives up on this hash until it is opened again.
+        let next_start = receiver.reopen_store().await;
+        let left = next_start.store().list().hashes().await.unwrap();
+        assert!(left.is_empty(), "{left:?}");
+        return;
+    }
     let ends = sender.send_to(&receiver, &source).await;
     assert_eq!(ends, [TransferStatus::Completed; 2]);
     let expected = [

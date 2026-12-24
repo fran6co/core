@@ -36,6 +36,7 @@ use crate::transport_auth::TransportAuth;
 
 mod content;
 mod disk;
+mod fetching;
 #[cfg(unix)]
 mod half_imported;
 mod inbox;
@@ -51,6 +52,7 @@ mod upload;
 
 use content::{Download, Held, TransferContent};
 use disk::{DiskLedger, LookAtDisk, disk_space};
+use fetching::fetch;
 #[cfg(unix)]
 pub(crate) use half_imported::remove_half_imported_files;
 pub use inbox::{InboxError, InboxPolicy, ProcessRights};
@@ -100,7 +102,26 @@ enum ReceiveError {
     Interrupted,
 }
 
+/// The store cannot read what it takes for complete. A power cut can damage
+/// small files like that, because they are not written through to the disk.
+#[derive(Debug, thiserror::Error)]
+#[error("read the blob store: {0}")]
+struct Unreadable(String);
+
+impl Unreadable {
+    fn new(error: impl std::fmt::Display) -> Self {
+        Self(error.to_string())
+    }
+}
+
 impl ReceiveError {
+    fn is_damage(&self) -> bool {
+        match self {
+            Self::Download(error) | Self::Save(error) => error.is::<Unreadable>(),
+            _ => false,
+        }
+    }
+
     /// Whether another try may go on with what has arrived.
     fn leaves_hope(&self) -> bool {
         match self {
@@ -1036,7 +1057,10 @@ impl SendManager {
         match self.download_and_save(offer, peer, &download).await {
             Ok(inbox) => Ok((inbox, download)),
             Err(error) => {
-                if !error.leaves_hope() {
+                if error.is_damage() {
+                    // Another try has to download it again.
+                    download.finish().await;
+                } else if !error.leaves_hope() {
                     download.give_up();
                 }
                 Err(error)
@@ -1078,7 +1102,7 @@ impl SendManager {
         let local = remote
             .local(HashAndFormat { hash, format })
             .await
-            .map_err(|e| ReceiveError::Download(anyhow::anyhow!("read the blob store: {e}")))?;
+            .map_err(|e| ReceiveError::Download(Unreadable::new(e).into()))?;
         let mut space = IncomingSpace::new(&self.inner, &self.inbox_path(), total);
         if local.is_complete() {
             return Ok(space);
@@ -1097,57 +1121,63 @@ impl SendManager {
             .context("connect blobs ALPN")
             .map_err(ReceiveError::Download)?;
 
-        let mut stream = remote.execute_get(conn, local.missing()).stream();
+        let (progress, mut arrived) = mpsc::channel(32);
+        let store = self.inner.store.as_ref();
+        let mut fetching = std::pin::pin!(fetch(store, conn, local.missing(), progress));
+        let mut fetched = None;
         let mut deadline = tokio::time::Instant::now() + stall_limit;
         let mut received = 0;
         let mut last_emit = Instant::now() - PROGRESS_THROTTLE;
         let mut last_pct = -1.0f32;
-        while let Some(item) = tokio::time::timeout_at(deadline, stream.next())
-            .await
-            .map_err(|_| ReceiveError::Stalled)?
-        {
-            match item {
-                iroh_blobs::api::remote::GetProgressItem::Progress(bytes) => {
-                    if bytes > most {
-                        return Err(ReceiveError::MoreThanOffered);
-                    }
-                    let reported = self.update_progress(transfer_id, bytes, total);
-                    let pct = if total > 0 {
-                        (bytes as f32 / total as f32) * 100.0
-                    } else {
-                        0.0
-                    };
-                    if last_emit.elapsed() >= PROGRESS_THROTTLE || (pct - last_pct).abs() >= 1.0 {
-                        last_emit = Instant::now();
-                        last_pct = pct;
-                        self.emit_local(LocalEvent::TransferProgress {
-                            id: transfer_id.to_string(),
-                            bytes,
-                        });
-                        if reported {
-                            self.inner.reports.send_now(ClientMsg::TransferProgress {
-                                transfer_id: transfer_id.to_string(),
-                                percent: pct,
-                                bytes_transferred: bytes,
-                                bytes_total: Some(total),
-                            });
-                        }
-                    }
-                    if bytes > received {
-                        space.spend(bytes - received)?;
-                        received = bytes;
-                        deadline = tokio::time::Instant::now() + stall_limit;
-                    }
+        loop {
+            let bytes = tokio::select! {
+                biased;
+                Some(bytes) = arrived.recv() => bytes,
+                result = &mut fetching, if fetched.is_none() => {
+                    fetched = Some(result);
+                    continue;
                 }
-                iroh_blobs::api::remote::GetProgressItem::Done(_) => return Ok(space),
-                iroh_blobs::api::remote::GetProgressItem::Error(e) => {
-                    return Err(ReceiveError::Download(anyhow::anyhow!("{e}")));
+                () = tokio::time::sleep_until(deadline), if fetched.is_none() => {
+                    return Err(ReceiveError::Stalled);
+                }
+                else => break,
+            };
+            if bytes > most {
+                return Err(ReceiveError::MoreThanOffered);
+            }
+            let reported = self.update_progress(transfer_id, bytes, total);
+            let pct = if total > 0 {
+                (bytes as f32 / total as f32) * 100.0
+            } else {
+                0.0
+            };
+            if last_emit.elapsed() >= PROGRESS_THROTTLE || (pct - last_pct).abs() >= 1.0 {
+                last_emit = Instant::now();
+                last_pct = pct;
+                self.emit_local(LocalEvent::TransferProgress {
+                    id: transfer_id.to_string(),
+                    bytes,
+                });
+                if reported {
+                    self.inner.reports.send_now(ClientMsg::TransferProgress {
+                        transfer_id: transfer_id.to_string(),
+                        percent: pct,
+                        bytes_transferred: bytes,
+                        bytes_total: Some(total),
+                    });
                 }
             }
+            if bytes > received {
+                space.spend(bytes - received)?;
+                received = bytes;
+                deadline = tokio::time::Instant::now() + stall_limit;
+            }
         }
-        Err(ReceiveError::Download(anyhow::anyhow!(
-            "download stream ended without result"
-        )))
+        let fetched = fetched.context("the download was dropped");
+        fetched
+            .and_then(|result| result)
+            .map_err(ReceiveError::Download)?;
+        Ok(space)
     }
 
     async fn export_to_inbox(
@@ -1160,7 +1190,7 @@ impl SendManager {
         if is_collection(offer) {
             let collection = Collection::load(hash, self.inner.store.as_ref())
                 .await
-                .map_err(|e| ReceiveError::Save(anyhow::anyhow!("load collection: {e}")))?;
+                .map_err(|e| ReceiveError::Save(Unreadable::new(e).into()))?;
             for (name, _) in collection.iter() {
                 ensure_safe_name(name)?;
             }
@@ -1182,7 +1212,8 @@ impl SendManager {
     async fn content_size(&self, offer: &TransferOffer, hash: Hash) -> Result<u64, ReceiveError> {
         let store = &self.inner.store;
         let files = if is_collection(offer) {
-            let listing = store.get_bytes(hash).await.map_err(anyhow::Error::from);
+            let listing = store.get_bytes(hash).await;
+            let listing = listing.map_err(|e| anyhow::Error::from(Unreadable::new(e)));
             let listing = listing.and_then(|hashes| Ok(HashSeq::try_from(hashes)?));
             // The first is that of the names.
             listing
@@ -1289,7 +1320,7 @@ impl SendManager {
                 .store
                 .get_bytes(hash)
                 .await
-                .map_err(|e| anyhow::anyhow!("get encrypted blob: {e}"))?;
+                .map_err(Unreadable::new)?;
             let plain = crate::direct::grants::decrypt_content(&key, &enc)?;
             file.write_all(&plain).await?;
         } else {
@@ -1303,8 +1334,8 @@ impl SendManager {
                     Some(EncodedItem::Leaf(leaf)) => file.write_all(&leaf.data).await?,
                     Some(EncodedItem::Size(_) | EncodedItem::Parent(_)) => {}
                     Some(EncodedItem::Done) => break,
-                    Some(EncodedItem::Error(e)) => bail!("read blob: {e}"),
-                    None => bail!("the store does not have the whole blob"),
+                    Some(EncodedItem::Error(e)) => bail!(Unreadable::new(e)),
+                    None => bail!(Unreadable::new("it does not have the whole blob")),
                 }
             }
         }
