@@ -30,7 +30,7 @@ use tunnet_common::local_api::{
 
 use tunnet_common::upload::{UPLOAD_API_VERSION, UPLOAD_CONTENT_TYPE};
 
-use crate::daemon::Daemon;
+use crate::daemon::{ConnectError, Daemon};
 use crate::transport::ClientStream;
 use crate::upload::{Interrupted, Upload};
 
@@ -47,10 +47,14 @@ pub struct TunnetClient {
 
 impl TunnetClient {
     /// A client of the daemon at `TUNNET_API_PATH`, or where one usually listens.
+    ///
+    /// Without that variable, the client only talks to a daemon that root,
+    /// SYSTEM, an administrator or its own account runs.
     pub fn connect() -> Self {
         Self::of(Daemon::usual())
     }
 
+    /// A client of the daemon at `path`, whoever runs it.
     pub fn with_path(path: impl Into<std::path::PathBuf>) -> Self {
         Self::of(Daemon::at(path.into()))
     }
@@ -59,9 +63,13 @@ impl TunnetClient {
         Self { daemon }
     }
 
-    /// Whether a daemon listens.
+    /// Whether a daemon listens. Fails if another account listens in its place.
     pub async fn is_daemon_running(&self) -> anyhow::Result<bool> {
-        Ok(self.daemon.connect().await.is_ok())
+        match self.daemon.connect().await {
+            Ok(_) => Ok(true),
+            Err(ConnectError::NotRunning) => Ok(false),
+            Err(ConnectError::Refused(refusal)) => bail!(refusal),
+        }
     }
 
     // -----------------------------------------------------------------------
@@ -774,10 +782,13 @@ impl TunnetClient {
         B: Body<Data = Bytes> + Send + 'static,
         B::Error: Into<Box<dyn std::error::Error + Send + Sync>>,
     {
-        let stream =
-            self.daemon.connect().await.map_err(|_| {
-                anyhow::anyhow!(format_api_error(&ApiErrorCode::DaemonNotRunning, ""))
-            })?;
+        let stream = match self.daemon.connect().await {
+            Ok(stream) => stream,
+            Err(ConnectError::NotRunning) => {
+                bail!(format_api_error(&ApiErrorCode::DaemonNotRunning, ""))
+            }
+            Err(ConnectError::Refused(refusal)) => bail!(refusal),
+        };
 
         let io = match stream {
             #[cfg(unix)]

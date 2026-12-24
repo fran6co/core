@@ -1,7 +1,7 @@
-//! Where to look for the daemon.
+//! Where to look for the daemon, and whether whoever listens there may be it.
 
 use std::io;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use crate::listener::Caller;
 use crate::transport::{ClientStream, connect, default_api_path};
@@ -9,12 +9,19 @@ use crate::transport::{ClientStream, connect, default_api_path};
 /// Where a client finds the daemon.
 #[derive(Clone, Debug)]
 pub(crate) struct Daemon {
-    /// The path that the user of this client named.
+    /// The path that the user of this client named. Whoever listens there is
+    /// the daemon, and nobody else is.
     pub(crate) named: Option<PathBuf>,
-    /// Where a daemon usually listens.
+    /// Where a daemon usually listens. Other accounts may listen there too.
     pub(crate) places: Vec<PathBuf>,
-    #[allow(dead_code)]
     pub(crate) caller: fn() -> io::Result<Caller>,
+}
+
+#[derive(Debug)]
+pub(crate) enum ConnectError {
+    NotRunning,
+    /// Nobody listens but someone who must not get what this client sends.
+    Refused(String),
 }
 
 impl Daemon {
@@ -34,16 +41,56 @@ impl Daemon {
         }
     }
 
-    pub(crate) async fn connect(&self) -> io::Result<ClientStream> {
-        let mut last = None;
-        for place in self.named.iter().chain(&self.places) {
+    /// Checks who listens on the very connection that it returns.
+    pub(crate) async fn connect(&self) -> Result<ClientStream, ConnectError> {
+        if let Some(path) = &self.named {
+            let stream = connect(path).await.map_err(|_| ConnectError::NotRunning)?;
+            if leads_nowhere_else(path) {
+                return Ok(stream);
+            }
+            return self.trusted(path, stream).map_err(ConnectError::Refused);
+        }
+        let mut silent = Vec::new();
+        let mut refusals = Vec::new();
+        for place in &self.places {
             match connect(place).await {
-                Ok(stream) => return Ok(stream),
-                Err(e) => last = Some(e),
+                Ok(stream) => match self.trusted(place, stream) {
+                    Ok(stream) => return Ok(stream),
+                    Err(refusal) => refusals.push(refusal),
+                },
+                Err(_) => silent.push(format!("no daemon answers at {}", place.display())),
             }
         }
-        Err(last.unwrap_or_else(|| io::Error::other("there is nowhere to connect to")))
+        if refusals.is_empty() {
+            return Err(ConnectError::NotRunning);
+        }
+        refusals.append(&mut silent);
+        Err(ConnectError::Refused(refusals.join("; ")))
     }
+
+    fn trusted(&self, place: &Path, stream: ClientStream) -> Result<ClientStream, String> {
+        let caller = (self.caller)().map_err(anyhow::Error::from);
+        match caller.and_then(|caller| caller.check(&stream)) {
+            Ok(()) => Ok(stream),
+            Err(reason) => Err(format!(
+                "refused to talk to {}: {reason:#}",
+                place.display()
+            )),
+        }
+    }
+}
+
+/// Whether [`connect`] goes where the user said. On Windows, a path is that of a
+/// pipe or of a file with its name, and without the file the usual pipe is opened.
+#[cfg(windows)]
+fn leads_nowhere_else(path: &Path) -> bool {
+    path.to_string_lossy().starts_with(r"\\.\pipe\")
+        || std::fs::read_to_string(path).is_ok_and(|name| !name.trim().is_empty())
+}
+
+#[cfg(not(windows))]
+fn leads_nowhere_else(_: &Path) -> bool {
+    true
 }
 
 #[cfg(unix)]
