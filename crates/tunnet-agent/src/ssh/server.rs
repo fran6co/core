@@ -644,6 +644,7 @@ impl Handler for SshHandler {
                 let _ = session.channel_success(channel);
                 let stream = ch.into_stream();
                 let access = self.access.clone();
+                let idle_limit = self.deps.idle_limit;
                 self.tasks.spawn_finishing(async move {
                     use tokio::io::{AsyncReadExt, AsyncWriteExt};
                     // All of it, not only its pipes: whoever drops it kills it.
@@ -670,6 +671,8 @@ impl Handler for SshHandler {
                         }
                         Ok::<_, std::io::Error>(())
                     };
+                    // While a client takes no answers, the library may notice
+                    // nothing else, such as that the client has left.
                     let download = async {
                         let mut buf = [0u8; 8192];
                         loop {
@@ -677,7 +680,8 @@ impl Handler for SshHandler {
                             if n == 0 {
                                 break;
                             }
-                            writer.write_all(&buf[..n]).await?;
+                            let answer = writer.write_all(&buf[..n]);
+                            tokio::time::timeout(idle_limit, answer).await??;
                         }
                         Ok::<_, std::io::Error>(())
                     };
