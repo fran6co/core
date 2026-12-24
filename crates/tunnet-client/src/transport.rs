@@ -26,16 +26,13 @@ pub fn default_api_path() -> PathBuf {
 }
 
 #[cfg(unix)]
-fn unix_api_candidates() -> Vec<PathBuf> {
+pub(crate) fn unix_api_candidates() -> Vec<PathBuf> {
     let mut paths = Vec::new();
     let mut push = |p: PathBuf| {
         if !paths.iter().any(|x| x == &p) {
             paths.push(p);
         }
     };
-    if let Ok(override_path) = std::env::var("TUNNET_API_PATH") {
-        push(PathBuf::from(override_path));
-    }
     if let Ok(dir) = std::env::var("TUNNET_RUNTIME_DIR") {
         push(PathBuf::from(dir).join("tunnetd.sock"));
     }
@@ -62,18 +59,8 @@ fn pipe_name_for() -> String {
 pub async fn connect(path: &Path) -> io::Result<ClientStream> {
     #[cfg(unix)]
     {
-        let mut last = None;
-        let mut tried = std::collections::HashSet::new();
-        for candidate in std::iter::once(path.to_path_buf()).chain(unix_api_candidates()) {
-            if !tried.insert(candidate.clone()) {
-                continue;
-            }
-            match tokio::net::UnixStream::connect(&candidate).await {
-                Ok(stream) => return Ok(ClientStream::Unix(stream)),
-                Err(e) => last = Some(e),
-            }
-        }
-        Err(last.unwrap_or_else(|| io::Error::other("unix socket connect failed")))
+        let stream = tokio::net::UnixStream::connect(path).await?;
+        Ok(ClientStream::Unix(stream))
     }
     #[cfg(windows)]
     {
@@ -122,11 +109,6 @@ fn windows_pipe_candidates(preferred_marker: &Path) -> Vec<String> {
     }
     push(pipe_name_for());
     names
-}
-
-/// Returns true when a live Local API endpoint is reachable.
-pub async fn endpoint_reachable(path: &Path) -> bool {
-    connect(path).await.is_ok()
 }
 
 pub enum ClientStream {
