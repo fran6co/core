@@ -1453,6 +1453,15 @@ impl DocsMembership {
         }
 
         if !self.has_caught_up() {
+            // First, so that a stop in between loses nothing. If it fails, they
+            // still have to get out.
+            for endpoint_id in &targets {
+                if let Err(error) =
+                    queue_kick(&self.inner.paths, self.inner.network_id, endpoint_id)
+                {
+                    tracing::warn!(?error, peer = %endpoint_id, "queue the rest of a removal");
+                }
+            }
             // At the epoch it knows: a higher one would look like a removal
             // that repair has to finish.
             self.file_revocations(&targets, self.network_epoch())
@@ -1462,14 +1471,6 @@ impl DocsMembership {
                     applied.remove(endpoint_id.clone());
                 }
             });
-            // They are out, so this is no reason to report a failure.
-            for endpoint_id in &targets {
-                if let Err(error) =
-                    queue_kick(&self.inner.paths, self.inner.network_id, endpoint_id)
-                {
-                    tracing::warn!(?error, peer = %endpoint_id, "queue the rest of a removal");
-                }
-            }
             return Ok(Removal::RecordsFollow);
         }
 
