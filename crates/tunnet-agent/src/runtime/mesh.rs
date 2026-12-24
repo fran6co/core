@@ -249,7 +249,7 @@ async fn compose_mesh(
             .filter(|t| !t.is_empty())
             .collect();
         if !wanted.is_empty() {
-            crate::managed::apply_self_tags(&node, &wanted).await;
+            crate::managed::apply_self_tags(&node, wanted);
         }
     }
 
