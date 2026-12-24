@@ -202,14 +202,12 @@ impl ApiListener {
             // instance before connect() races clients onto an unserved pipe.
             let connected = server.connect().await;
 
-            // Whatever fails, one instance has to wait for the next client. Without
-            // any, the API would be gone, and its name free for others to take.
+            // Without another instance, the name would be free for others to take.
+            // So this one stays, and its client is accepted by the next call. It
+            // must not be used for a second client: it may hold data of the first.
             let (next, accepted) = match create_server_pipe(&self.windows.pipe, false) {
                 Ok(next) => (next, connected.map(|()| ApiStream::Windows(server))),
-                Err(error) => {
-                    server.disconnect().ok();
-                    (server, Err(error))
-                }
+                Err(error) => (server, Err(error)),
             };
             *self.windows.pending.lock().await = Some(next);
             Ok(accepted?)
