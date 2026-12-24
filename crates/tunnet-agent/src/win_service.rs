@@ -204,7 +204,15 @@ fn correct_service(cli: &DaemonCli) -> anyhow::Result<bool> {
     let paths = StatePaths::resolve(cli.state_dir.as_deref());
     let service = tunnet_service::InstalledService::new(paths.root());
     let running = std::env::current_exe()?;
-    Installation::system().correct_service(&service, paths.root(), &running)
+    let installation = Installation::system();
+    let corrected = installation.correct_service(&service, &running)?;
+    if corrected && let Err(error) = installation.note_copy(&running) {
+        log(&format!(
+            "{} is not cleaned up: {error:#}",
+            running.display()
+        ));
+    }
+    Ok(corrected)
 }
 
 /// Writes to the log of the service, or to that of an earlier version if this one

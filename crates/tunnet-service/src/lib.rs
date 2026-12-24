@@ -136,6 +136,11 @@ fn install_inner(state_dir: Option<&str>, announce: bool) -> anyhow::Result<()> 
             service.use_program(&installation.daemon())?;
         } else {
             let put_programs = paths::stage_programs;
+            if !installation.daemon().is_file() {
+                // They show whether the registered program is only a copy of them.
+                std::fs::create_dir_all(installation.programs())?;
+                put_programs()?;
+            }
             warn_about(installation.change_over(&service, &state_dir, put_programs)?);
         }
         if let Some(message) = state_not_taken_over() {

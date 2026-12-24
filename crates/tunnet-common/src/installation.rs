@@ -19,6 +19,7 @@ use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
+use crate::persistence::is_same_file;
 use crate::send::INBOX_DIR_NAME;
 use crate::state_dir::{
     ADMINISTRATORS, Before, Distrust, Kind, LEFT_BEHIND, MOVED_FROM, Readers, SYSTEM, access,
@@ -202,7 +203,9 @@ impl Installation {
         })
     }
 
-    /// The program of an earlier version whose state this one needs.
+    /// The program of an earlier version whose state this one needs. A copy of the
+    /// installed one, which the desktop app 0.2.1 registers, does not show that an
+    /// earlier version was there.
     pub fn earlier_version(
         &self,
         service: &dyn Service,
@@ -212,11 +215,16 @@ impl Installation {
             return Ok(None);
         }
         let program = service.program()?;
-        let program = program.filter(|program| runs_from(program, &self.old_dir));
+        let Some(program) = program.filter(|program| runs_from(program, &self.old_dir)) else {
+            return Ok(None);
+        };
+        if is_same_file(&program, &self.daemon())? {
+            return Ok(None);
+        }
         // The earlier version may have gone on after a copy that was not used, and
         // a command of this one can make an empty directory.
         let is_complete = has_state(&self.state_dir()) && !self.moved_from_file().try_exists()?;
-        Ok(program.filter(|_| !is_complete))
+        Ok((!is_complete).then_some(program))
     }
 
     /// What to tell a person whose networks may be in the old directory, while this
@@ -266,15 +274,10 @@ impl Installation {
     /// Makes the service run the installed program if it runs `running`, a copy in
     /// the old directory. The desktop app 0.2.1 makes and registers one when it
     /// starts the service. Returns whether that was so, and the service has to start
-    /// again.
+    /// again. Then [`Self::note_copy`] is next.
     ///
     /// Fails for any other program: this version serves from its own directory only.
-    pub fn correct_service(
-        &self,
-        service: &dyn Service,
-        state_dir: &Path,
-        running: &Path,
-    ) -> Result<bool> {
+    pub fn correct_service(&self, service: &dyn Service, running: &Path) -> Result<bool> {
         if is_same_place(running, &self.daemon()) {
             return Ok(false);
         }
@@ -282,21 +285,22 @@ impl Installation {
         let is_copy = registered.is_some_and(|program| is_same_place(&program, running))
             && runs_from(running, &self.old_dir)
             && self.daemon().is_file();
-        let has_earlier_networks = self.earlier_version(service, state_dir)?.is_some()
-            && (has_state(&self.old_dir) || self.can_go_back());
-        ensure!(is_copy && !has_earlier_networks, self.how_to_serve(running));
-        self.note_copy(running)?;
+        ensure!(is_copy, self.how_to_serve(running));
         service.use_program(&self.daemon())?;
         Ok(true)
     }
 
     /// Lets [`Self::finish`] delete the program `copy` and what is not needed next to
     /// it. Nobody knows whose the rest is, so it stays.
-    fn note_copy(&self, copy: &Path) -> Result<()> {
+    pub fn note_copy(&self, copy: &Path) -> Result<()> {
         let state_dir = self.state_dir();
         require_closed(&state_dir)?;
         let note = state_dir.join(LEFT_BEHIND);
-        if note.try_exists()? {
+        if self.can_go_back() || note.try_exists()? {
+            return Ok(());
+        }
+        if !has_state(&state_dir) && self.has_trusted_old_state()? {
+            // The cleanup would hide it from `state_not_taken_over`.
             return Ok(());
         }
         let names = names_in(old_root(copy))?.into_iter().map(PathBuf::from);
@@ -321,7 +325,7 @@ impl Installation {
     fn how_to_serve(&self, program: &Path) -> String {
         format!(
             "The service runs {}, but this version serves only from {}. Run `tunnet service \
-             install` as an administrator, which also keeps the networks of an earlier version",
+             install` as an administrator",
             shown(program),
             shown(&self.programs())
         )
@@ -1389,10 +1393,11 @@ mod tests {
 
     /// Whether the service is told to start again.
     pub(super) fn starts_again(machine: &Machine, running: &Path) -> Result<bool> {
-        let state_dir = machine.installation.state_dir();
-        machine
-            .installation
-            .correct_service(machine, &state_dir, running)
+        let corrected = machine.installation.correct_service(machine, running)?;
+        if corrected {
+            machine.installation.note_copy(running)?;
+        }
+        Ok(corrected)
     }
 
     #[test]
@@ -1418,6 +1423,12 @@ mod tests {
                 );
             }
             assert!(!starts_again(&machine, &machine.installation.daemon()).unwrap());
+            let note = machine.installation.state_dir().join(LEFT_BEHIND);
+            if stopped && copy.exists() && !note.exists() {
+                // A power cut just after the correction leaves only this.
+                assert_eq!(std::fs::read_to_string(&copy).unwrap(), "new");
+                std::fs::remove_file(&copy).unwrap();
+            }
             machine.installation.finish(&machine).unwrap();
             machine.assert_finished();
             machine.assert_state("state.json");
@@ -1559,7 +1570,7 @@ mod tests {
         std::fs::remove_dir_all(installation.state_dir()).unwrap();
         std::fs::write(installation.state_dir(), "no directory").unwrap();
 
-        let corrected = installation.correct_service(&machine, &installation.state_dir(), &copy);
+        let corrected = installation.correct_service(&machine, &copy);
 
         assert!(corrected.unwrap() && machine.has_new_version());
     }
@@ -1636,7 +1647,7 @@ mod tests {
             .unwrap();
         let copy = restart_with_desktop_app(&machine);
 
-        let corrected = installation.correct_service(&machine, &chosen, &copy);
+        let corrected = installation.correct_service(&machine, &copy);
 
         assert!(corrected.unwrap() && machine.has_new_version());
     }
