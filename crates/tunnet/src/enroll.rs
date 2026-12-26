@@ -130,6 +130,7 @@ pub async fn enroll(cfg: EnrollConfig) -> Result<EnrollResult> {
                 metadata: Some(metadata.clone()),
                 labels: None,
                 expires_in: None,
+                tags: Vec::new(),
             })
             .await
             .map_err(Error::enrollment)?

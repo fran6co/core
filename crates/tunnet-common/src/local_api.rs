@@ -466,6 +466,9 @@ pub struct LocalEnrollRequest {
     pub labels: Option<HashMap<String, String>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expires_in: Option<String>,
+    /// ACL tags to ask the control plane for.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tags: Vec<String>,
     #[serde(default)]
     pub no_encrypt_state: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]

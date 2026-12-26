@@ -52,7 +52,7 @@ impl AgentBootstrapOps {
     }
 }
 
-fn normalize_tag(raw: &str) -> String {
+pub(crate) fn normalize_tag(raw: &str) -> String {
     raw.trim().trim_start_matches("tag:").to_lowercase()
 }
 
@@ -130,15 +130,22 @@ impl ManagedOps for AgentBootstrapOps {
             labels: None,
             labels_json,
             expires_in: req.expires_in,
+            tags: req.tags,
             no_encrypt_state: req.no_encrypt_state,
             management_url: req.management_url,
             dashboard_url: req.dashboard_url,
         };
-        crate::cmds_enroll::run_enroll(args, self.state_dir().as_deref())
+        let missing_tags = crate::cmds_enroll::run_enroll(args, self.state_dir().as_deref())
             .await
             .map_err(|e| map_error(format!("{e:#}")))?;
         self.activate_if_idle().await?;
-        Ok(ok("enrolled"))
+        if missing_tags.is_empty() {
+            return Ok(ok("enrolled"));
+        }
+        Ok(ok(format!(
+            "enrolled without these requested tags: {}",
+            missing_tags.join(", ")
+        )))
     }
 
     async fn network_upgrade(&self, req: NetworkUpgradeRequest) -> Result<OkResponse, ApiError> {

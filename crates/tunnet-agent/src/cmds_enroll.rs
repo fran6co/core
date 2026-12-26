@@ -1,6 +1,8 @@
 //! Managed-mode enrollment: `enroll` and Direct-to-Managed `upgrade`, used by
 //! [`api_bootstrap_managed`](crate::api_bootstrap_managed).
 
+use std::collections::BTreeSet;
+
 use anyhow::Context;
 use clap::Args;
 use tunnet_core::direct::MembershipEntry;
@@ -8,6 +10,8 @@ use tunnet_core::{
     AgentIdentity, ManagedState, PersistedState, SealPolicy, SealTier, StatePaths, change_agent,
     load_agent, persist_new_agent,
 };
+
+use crate::api_bootstrap_managed::normalize_tag;
 
 fn paths(cli_state_dir: Option<&str>) -> StatePaths {
     StatePaths::resolve(cli_state_dir)
@@ -37,6 +41,8 @@ pub struct EnrollArgs {
     pub labels_json: Option<String>,
     #[arg(long, env = "TUNNET_EXPIRES_IN")]
     pub expires_in: Option<String>,
+    #[arg(long, env = "TUNNET_TAGS", value_delimiter = ',')]
+    pub tags: Vec<String>,
     #[arg(long, env = "TUNNET_NO_ENCRYPT_STATE")]
     pub no_encrypt_state: bool,
     #[arg(long, env = "TUNNET_MANAGEMENT_URL")]
@@ -82,7 +88,8 @@ fn save_upgrade(
     })
 }
 
-pub async fn run_enroll(args: EnrollArgs, state_dir: Option<&str>) -> anyhow::Result<()> {
+/// Returns the requested tags that the control plane did not give this node.
+pub async fn run_enroll(args: EnrollArgs, state_dir: Option<&str>) -> anyhow::Result<Vec<String>> {
     let paths = paths(state_dir);
     paths.ensure()?;
 
@@ -150,6 +157,8 @@ pub async fn run_enroll(args: EnrollArgs, state_dir: Option<&str>) -> anyhow::Re
         _ => unreachable!("clap conflicts_with"),
     };
 
+    let tags = requested_tags(&args.tags);
+
     let mut resp = client
         .enroll(tunnet_common::EnrollRequest {
             enrollment_token: token,
@@ -163,6 +172,7 @@ pub async fn run_enroll(args: EnrollArgs, state_dir: Option<&str>) -> anyhow::Re
             metadata: Some(metadata),
             labels,
             expires_in: args.expires_in.clone(),
+            tags: tags.clone(),
         })
         .await
         .context("enroll with control plane")?;
@@ -190,6 +200,7 @@ pub async fn run_enroll(args: EnrollArgs, state_dir: Option<&str>) -> anyhow::Re
         peers = membership.ipv4_peers.len(),
         "enrollment successful"
     );
+    let missing_tags = missing_tags(tags, &membership.self_tags);
 
     let management_url = args
         .management_url
@@ -221,7 +232,23 @@ pub async fn run_enroll(args: EnrollArgs, state_dir: Option<&str>) -> anyhow::Re
         seal = %tier.as_str(),
         "enrolled"
     );
-    Ok(())
+    Ok(missing_tags)
+}
+
+fn requested_tags(raw: &[String]) -> Vec<String> {
+    let tags: BTreeSet<String> = raw
+        .iter()
+        .map(|tag| normalize_tag(tag))
+        .filter(|tag| !tag.is_empty())
+        .collect();
+    tags.into_iter().collect()
+}
+
+fn missing_tags(requested: Vec<String>, granted: &[String]) -> Vec<String> {
+    requested
+        .into_iter()
+        .filter(|tag| !granted.contains(tag))
+        .collect()
 }
 
 fn parse_network_arg(
@@ -329,6 +356,7 @@ pub async fn run_upgrade(args: UpgradeArgs, state_dir: Option<&str>) -> anyhow::
             })),
             labels: None,
             expires_in: None,
+            tags: Vec::new(),
         })
         .await
         .context("enroll into Managed during upgrade")?;
@@ -409,6 +437,19 @@ mod tests {
             .await
             .unwrap();
         (dir, paths)
+    }
+
+    #[test]
+    fn requested_tags_are_normalized_once() {
+        let raw = ["tag:Camera", " camera ", "", "edge"].map(String::from);
+        assert_eq!(requested_tags(&raw), ["camera", "edge"]);
+    }
+
+    #[test]
+    fn tags_the_control_plane_left_out_are_reported() {
+        let requested = vec!["camera".to_string(), "edge".to_string()];
+        let granted = ["edge".to_string(), "lab".to_string()];
+        assert_eq!(missing_tags(requested, &granted), ["camera"]);
     }
 
     #[tokio::test]

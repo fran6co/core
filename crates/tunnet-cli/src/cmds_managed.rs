@@ -37,6 +37,10 @@ pub struct EnrollArgs {
     pub labels_json: Option<String>,
     #[arg(long, env = "TUNNET_EXPIRES_IN")]
     pub expires_in: Option<String>,
+    /// ACL tags to request, comma-separated. With --org they apply once an admin
+    /// approves; with --token they must be among the token's tags.
+    #[arg(long, env = "TUNNET_TAGS", value_delimiter = ',')]
+    pub tags: Vec<String>,
     #[arg(long, env = "TUNNET_NO_ENCRYPT_STATE")]
     pub no_encrypt_state: bool,
     #[arg(long, env = "TUNNET_MANAGEMENT_URL")]
@@ -84,6 +88,7 @@ pub async fn run_enroll(args: EnrollArgs, state_dir: Option<&str>) -> anyhow::Re
         wait_secs: args.wait_secs,
         labels,
         expires_in: args.expires_in,
+        tags: args.tags,
         no_encrypt_state: args.no_encrypt_state,
         management_url: args.management_url,
         dashboard_url: args.dashboard_url,
