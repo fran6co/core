@@ -6,7 +6,7 @@ use std::time::Instant;
 use tunnet_common::local_api::LocalEvent;
 
 use crate::node::CoreNode;
-use crate::send::SendManager;
+use crate::send::{SendManager, UploadArea};
 use crate::serve::ServeManager;
 use crate::tunnel::TunnelManager;
 
@@ -28,6 +28,7 @@ pub struct LocalApiState {
     pub serves: ServeManager,
     pub tunnels: TunnelManager,
     pub send: SendManager,
+    pub uploads: UploadArea,
     pub data_plane: Arc<dyn DataPlaneControl>,
     pub bootstrap: Arc<dyn BootstrapOps>,
     pub events: tokio::sync::broadcast::Sender<LocalEvent>,

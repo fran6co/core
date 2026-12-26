@@ -120,3 +120,26 @@ pub fn init_logging(cli: &Cli) {
         let _ = sub.try_init();
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn send_and_validate_keep_their_arguments() {
+        let command = ["tunnet", "send", "a.jpg", "db", "--message", "hi", "--json"];
+        let Command::Send(send) = Cli::parse_from(command).command else {
+            panic!("not a send command");
+        };
+        assert_eq!(send.path.as_deref(), Some("a.jpg"));
+        assert_eq!(send.target.as_deref(), Some("db"));
+        assert_eq!(send.message.as_deref(), Some("hi"));
+        assert!(send.json);
+
+        let command = ["tunnet", "validate", "--config", "mine.toml"];
+        let Command::Validate(validate) = Cli::parse_from(command).command else {
+            panic!("not a validate command");
+        };
+        assert_eq!(validate.config.as_deref(), Some("mine.toml"));
+    }
+}

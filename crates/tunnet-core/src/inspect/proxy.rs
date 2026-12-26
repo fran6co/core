@@ -8,12 +8,16 @@ use std::net::{Ipv4Addr, SocketAddr};
 use std::sync::Arc;
 
 use anyhow::{Context, bail};
+use futures_util::future::OptionFuture;
 use tokio::net::TcpListener;
 use tokio::sync::oneshot;
 
 use super::InspectorHub;
 use super::http_tee::inspect_bidirectional;
 use super::store::ExchangeStore;
+use crate::accept::next_connection;
+use crate::task_group::TaskGroup;
+use crate::transport_auth::TransportAuth;
 
 /// Accept connections on `listener`, tee HTTP through the inspector, forward to `upstream`.
 pub async fn run_local_proxy(
@@ -21,28 +25,38 @@ pub async fn run_local_proxy(
     upstream: SocketAddr,
     store: ExchangeStore,
     tunnel_id: String,
+    members: Option<TransportAuth>,
     mut stop: oneshot::Receiver<()>,
-) -> anyhow::Result<()> {
+    tasks: TaskGroup,
+) {
     loop {
         tokio::select! {
             _ = &mut stop => {
                 tracing::info!(%upstream, "inspect proxy stopped");
                 break;
             }
-            accepted = listener.accept() => {
-                let (client, peer) = accepted.context("accept")?;
+            (client, peer) = next_connection("inspect proxy", || listener.accept()) => {
                 let _ = client.set_nodelay(true);
                 let store = store.clone();
                 let tid = tunnel_id.clone();
-                tokio::spawn(async move {
-                    if let Err(e) = proxy_one(client, upstream, store, tid).await {
-                        tracing::debug!(?e, %peer, "inspect connection ended");
+                let removal = members.as_ref().map(|members| members.removal_at(peer));
+                if matches!(removal, Some(None)) {
+                    tracing::debug!(%peer, "no member has this address");
+                    continue;
+                }
+                tasks.spawn(async move {
+                    tokio::select! {
+                        Some(()) = OptionFuture::from(removal.flatten()) => {}
+                        proxied = proxy_one(client, upstream, store, tid) => {
+                            if let Err(e) = proxied {
+                                tracing::debug!(?e, %peer, "inspect connection ended");
+                            }
+                        }
                     }
                 });
             }
         }
     }
-    Ok(())
 }
 
 async fn proxy_one(
@@ -80,6 +94,8 @@ pub async fn start_local_inspect_session(
     mesh_ip: Ipv4Addr,
     port: u16,
     inspect_addr: Option<&str>,
+    members: Option<TransportAuth>,
+    tasks: &TaskGroup,
 ) -> anyhow::Result<(String, String, oneshot::Sender<()>)> {
     if mesh_ip.is_unspecified() {
         bail!("mesh IP not assigned; bring the data plane up (`tunnet up`) and retry");
@@ -106,8 +122,18 @@ pub async fn start_local_inspect_session(
     let hub = Arc::new(hub.clone());
     let tid_cleanup = tid.clone();
 
-    tokio::spawn(async move {
-        let _ = run_local_proxy(listener, upstream, store, tid, stop_rx).await;
+    let connections = tasks.clone();
+    tasks.spawn(async move {
+        run_local_proxy(
+            listener,
+            upstream,
+            store,
+            tid,
+            members,
+            stop_rx,
+            connections,
+        )
+        .await;
         hub.unregister_tunnel(&tid_cleanup);
     });
 

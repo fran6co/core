@@ -44,7 +44,7 @@ pub(crate) fn control_client(_node: &CoreNode) -> Option<ControlClient> {
     None
 }
 
-pub(crate) async fn apply_self_tags(_node: &CoreNode, _wanted: &[String]) {}
+pub(crate) fn apply_self_tags(_node: &CoreNode, _wanted: Vec<String>) {}
 
 #[cfg(feature = "ssh")]
 pub(crate) fn publish_ssh_host_key(_node: &CoreNode, _hostname: &str, _pubkey: &str) {}

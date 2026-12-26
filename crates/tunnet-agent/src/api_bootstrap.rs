@@ -80,7 +80,13 @@ impl BootstrapOps for AgentBootstrapOps {
             network: req.network,
             name: req.name,
         };
-        crate::cmds_direct::run_leave(args, self.state_dir().as_deref())
+        let name = self
+            .require_handle()?
+            .leave(args)
+            .await
+            .map_err(map_error)?;
+        println!("Left Direct network '{name}'. Restart the agent to apply.");
+        crate::cmds::finish_after_config(self.state_dir().as_deref(), true)
             .await
             .map_err(map_error)?;
         Ok(ok("left direct network"))
@@ -88,6 +94,7 @@ impl BootstrapOps for AgentBootstrapOps {
 
     async fn reset(&self, req: ResetRequest) -> Result<OkResponse, ApiError> {
         let args = crate::cli::ResetArgs { yes: req.yes };
+        let _phase = self.require_handle()?.hold_phase().await;
         crate::cli::run_reset(args, self.state_dir().as_deref())
             .await
             .map_err(map_error)?;
@@ -99,14 +106,11 @@ impl BootstrapOps for AgentBootstrapOps {
     }
 
     async fn validate_config(&self, req: ValidateConfigRequest) -> Result<OkResponse, ApiError> {
-        use std::path::Path;
         use tunnet_core::TunnetConfig;
 
         let cfg = if let Some(contents) = &req.contents {
             tunnet_core::agent_config::parse_toml(contents)
                 .map_err(|e| map_error(format!("parse config: {e}")))?
-        } else if let Some(path) = &req.path {
-            TunnetConfig::load_path(Path::new(path)).map_err(map_error)?
         } else {
             TunnetConfig::ensure(&self.paths).map_err(map_error)?
         };

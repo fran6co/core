@@ -31,8 +31,7 @@ pub fn install_dialer_datagram_pump(
     ingress: IngressRegistry,
     #[cfg(feature = "ssh")] ssh_intercept: crate::ssh::SshIntercept,
 ) {
-    let pool_for_hook = pool.clone();
-    pool.set_tunnel_hook(Arc::new(move |peer, conn| {
+    pool.set_tunnel_hook(Arc::new(move |pool, peer, conn| {
         let tun_slot = tun_slot.clone();
         let routes = routes.clone();
         let acl = acl.clone();
@@ -40,7 +39,7 @@ pub fn install_dialer_datagram_pump(
         let spoofs = spoofs.clone();
         let metrics = metrics.clone();
         let direct_auth = direct_auth.clone();
-        let pool = pool_for_hook.clone();
+        let pool = pool.clone();
         let ingress = ingress.clone();
         #[cfg(feature = "ssh")]
         let ssh_intercept = ssh_intercept.clone();

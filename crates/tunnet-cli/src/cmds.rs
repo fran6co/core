@@ -1,13 +1,15 @@
 //! Rich CLI subcommands that talk to the running agent over IPC.
 
-use crate::state::{PersistedState, StatePaths};
+use crate::state::{LocalState, PersistedState, StatePaths};
 use anyhow::Context;
 use clap::Args;
 use tunnet_client::{
     ApiErrorCode, NetworkSummary, NodeSummary, PeerSummary, PingEvent, PingLost, PingProbe,
     PingSummary, TunnetClient, format_api_error,
 };
-use tunnet_common::local_api::{ServeStartRequest, TunnelStartRequest};
+use tunnet_common::local_api::{
+    NodeModeApi, ServeStartRequest, TunnelStartRequest, ValidateConfigRequest,
+};
 
 use crate::output::{self, Output};
 
@@ -18,7 +20,29 @@ pub struct ServiceInstallArgs {
     /// admin_users` in tunnet.toml. Lifecycle commands still need elevation.
     #[arg(long = "operator", value_name = "USER")]
     pub operators: Vec<String>,
+    /// Keep the networks that an earlier version left in %ProgramData%\tunnet if
+    /// its service is gone. Says first what to check, and then needs --yes.
+    #[cfg(windows)]
+    #[arg(long)]
+    pub take_over: bool,
+    #[cfg(windows)]
+    #[arg(long, requires = "take_over")]
+    pub yes: bool,
 }
+
+/// What a person has to judge, because the program cannot.
+#[cfg(windows)]
+const BEFORE_TAKING_OVER: &str = "\
+No service shows that the state in %ProgramData%\\tunnet is yours. Every account can \
+add a file that is missing there, at any time, and can make it look like one of an \
+administrator. The service would use it with full rights. So first check there:\n\
+- state.json: do you know every network in it?\n\
+- tunnet.toml: do you know every account in `admin_users`, and the other settings?\n\
+- posture.d: do you know every script in it?\n\
+Files that ordinary accounts own are not copied, but some that they could change may be. \
+Once this version works, what was copied is deleted there. The files you received stay.\n\
+If an earlier version ran on this machine and all of that is yours, run:\n\
+tunnet service install --take-over --yes";
 
 /// `tunnet service install`: install the service, then record `--operator`
 /// accounts in `tunnet.toml`. The running daemon picks the change up on the
@@ -35,22 +59,26 @@ pub fn run_service_install(
             "--operator {user}: no such local account"
         );
     }
-    tunnet_service::install(state_dir)?;
+    #[cfg(windows)]
+    if args.take_over {
+        if !args.yes {
+            anyhow::ensure!(
+                tunnet_service::state_not_taken_over().is_some(),
+                "there is nothing to take over"
+            );
+            println!("{BEFORE_TAKING_OVER}");
+            return Ok(());
+        }
+        tunnet_service::take_over(state_dir)?;
+    }
+    let state_dir = tunnet_service::install(state_dir)?;
     if operators.is_empty() {
         return Ok(());
     }
-    let paths = tunnet_core::StatePaths::resolve(state_dir);
+    let paths = tunnet_core::StatePaths::from_dir(state_dir);
     let mut cfg = tunnet_core::TunnetConfig::ensure(&paths)?;
     cfg.add_local_api_admin_users(operators);
     cfg.save(&paths)?;
-    #[cfg(unix)]
-    {
-        // tunnetd ignores admin_users in a group- or world-writable tunnet.toml.
-        use std::os::unix::fs::PermissionsExt;
-        let file = paths.config_toml_file();
-        let mode = std::fs::metadata(&file)?.permissions().mode();
-        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(mode & !0o022))?;
-    }
     println!(
         "Local API admin users: {} ({})",
         cfg.local_api.admin_users.join(", "),
@@ -145,7 +173,7 @@ pub struct NetcheckArgs {
 /// Connect to the Local API, or return a clear "daemon not running" error.
 pub async fn ipc_or_err(_state_dir: Option<&str>) -> anyhow::Result<TunnetClient> {
     let client = TunnetClient::connect();
-    if !tunnet_client::endpoint_reachable(client.path()).await {
+    if !client.is_daemon_running().await? {
         anyhow::bail!("{}", format_api_error(&ApiErrorCode::DaemonNotRunning, ""));
     }
     Ok(client)
@@ -181,7 +209,7 @@ pub async fn ensure_daemon_running(
     purpose: &str,
 ) -> anyhow::Result<TunnetClient> {
     let client = TunnetClient::connect();
-    if tunnet_client::endpoint_reachable(client.path()).await {
+    if client.is_daemon_running().await? {
         return Ok(client);
     }
 
@@ -198,7 +226,7 @@ pub async fn ensure_daemon_running(
         tunnet_service::ensure_admin()?;
     }
 
-    if !tunnet_client::endpoint_reachable(client.path()).await {
+    if !client.is_daemon_running().await? {
         tunnet_service::start(state_dir)?;
         wait_until_daemon(state_dir, 60).await?;
     }
@@ -215,37 +243,24 @@ pub async fn run_status(args: StatusArgs) -> anyhow::Result<()> {
     let paths = StatePaths::resolve(args.state_dir.as_deref());
     let service = tunnet_service::probe();
     let client = TunnetClient::connect();
-    let daemon_up = tunnet_client::endpoint_reachable(client.path()).await;
+    let daemon_up = client.is_daemon_running().await?;
 
-    let Some(persisted) = PersistedState::try_load(&paths)? else {
-        if out.json {
-            return out.print_json(&serde_json::json!({
-                "connected": false,
-                "daemon_running": daemon_up,
-                "service": {
-                    "installed": service.installed,
-                    "active": service.active,
-                    "state": service.state,
-                },
-            }));
-        }
-        print_system_header(&out, daemon_up);
-        out.writeln(format!("  network    {}", out.dim("not connected")));
-        print_daemon_lines(&out, daemon_up, &service);
-        if daemon_up {
-            out.writeln(out.dim(IDLE_HINT));
-        } else {
-            out.writeln(out.dim(
-                "  Start the daemon with `tunnet service start` (or `tunnetd` for foreground).",
-            ));
-        }
-        return Ok(());
-    };
+    let state = LocalState::read(&paths)?;
+    if matches!(state, LocalState::Missing) {
+        return print_unconnected(&out, daemon_up, &service);
+    }
 
-    let mode = persisted.mode();
     if daemon_up {
         match client.node().await {
             Ok(node) => {
+                let mode = match (&state, &node.mode) {
+                    (LocalState::Known(persisted), _) => persisted.mode(),
+                    (_, NodeModeApi::Direct) => "Direct",
+                    (_, NodeModeApi::Managed) => "Managed",
+                    (_, NodeModeApi::Idle) => {
+                        return print_unconnected(&out, daemon_up, &service);
+                    }
+                };
                 let peers_by_network = if args.peers {
                     fetch_peers_by_network(&client, &node).await?
                 } else {
@@ -286,6 +301,10 @@ pub async fn run_status(args: StatusArgs) -> anyhow::Result<()> {
                 return Ok(());
             }
             Err(e) => {
+                let LocalState::Known(persisted) = &state else {
+                    return Err(e);
+                };
+                let mode = persisted.mode();
                 let msg = e.to_string();
                 if out.json {
                     return out.print_json(&serde_json::json!({
@@ -301,7 +320,7 @@ pub async fn run_status(args: StatusArgs) -> anyhow::Result<()> {
                         },
                     }));
                 }
-                let offline = offline_status(&paths, &persisted);
+                let offline = offline_status(&paths, persisted);
                 out.writeln(format!(
                     "{} {}  {}  {}",
                     out.online_dot(false),
@@ -322,7 +341,28 @@ pub async fn run_status(args: StatusArgs) -> anyhow::Result<()> {
         }
     }
 
-    let offline = offline_status(&paths, &persisted);
+    let LocalState::Known(persisted) = &state else {
+        if out.json {
+            return out.print_json(&serde_json::json!({
+                "connected": null,
+                "daemon_running": false,
+                "service": {
+                    "installed": service.installed,
+                    "active": service.active,
+                    "state": service.state,
+                },
+            }));
+        }
+        print_system_header(&out, false);
+        out.writeln(format!(
+            "  network    {}",
+            out.dim("only administrators can see it while the daemon is stopped")
+        ));
+        print_daemon_lines(&out, false, &service);
+        return Ok(());
+    };
+    let mode = persisted.mode();
+    let offline = offline_status(&paths, persisted);
     if out.json {
         return out.print_json(&serde_json::json!({
             "connected": true,
@@ -342,6 +382,37 @@ pub async fn run_status(args: StatusArgs) -> anyhow::Result<()> {
         }));
     }
     print_offline_status(&out, &offline, mode, &service, &paths.dir);
+    Ok(())
+}
+
+fn print_unconnected(
+    out: &Output,
+    daemon_up: bool,
+    service: &tunnet_service::ServiceProbe,
+) -> anyhow::Result<()> {
+    if out.json {
+        return out.print_json(&serde_json::json!({
+            "connected": false,
+            "daemon_running": daemon_up,
+            "service": {
+                "installed": service.installed,
+                "active": service.active,
+                "state": service.state,
+            },
+        }));
+    }
+    print_system_header(out, daemon_up);
+    out.writeln(format!("  network    {}", out.dim("not connected")));
+    print_daemon_lines(out, daemon_up, service);
+    if daemon_up {
+        out.writeln(out.dim(IDLE_HINT));
+    } else {
+        out.writeln(
+            out.dim(
+                "  Start the daemon with `tunnet service start` (or `tunnetd` for foreground).",
+            ),
+        );
+    }
     Ok(())
 }
 
@@ -382,6 +453,25 @@ fn print_daemon_lines(out: &Output, daemon_up: bool, service: &tunnet_service::S
         out.dim("not installed")
     };
     out.writeln(format!("  autostart  {autostart}"));
+    #[cfg(windows)]
+    if let Some(inbox) = tunnet_common::installation::Installation::system().earlier_inbox() {
+        let inbox = inbox.display();
+        out.writeln(format!(
+            "  received   files from before the update are in {inbox}"
+        ));
+    }
+    #[cfg(windows)]
+    if crate::cmds_ssh::config_is_outdated() {
+        out.writeln("  ssh        run `tunnet ssh config` again, or `ssh` does not find Tunnet");
+    }
+    #[cfg(windows)]
+    if !daemon_up && let Some(message) = tunnet_service::runs_elsewhere() {
+        out.writeln(message);
+    }
+    #[cfg(windows)]
+    if let Some(message) = tunnet_service::state_not_taken_over() {
+        out.writeln(message);
+    }
 }
 
 fn print_service_lines(out: &Output, service: &tunnet_service::ServiceProbe, agent_running: bool) {
@@ -834,16 +924,18 @@ pub async fn run_dns_status(args: DnsStatusArgs) -> anyhow::Result<()> {
 }
 
 pub async fn run_validate(args: ValidateArgs) -> anyhow::Result<()> {
-    use tunnet_common::local_api::ValidateConfigRequest;
-
+    let body = validation_request(args.config)?;
     let client = ipc_or_err(args.state_dir.as_deref()).await?;
-    let body = ValidateConfigRequest {
-        path: args.config,
-        contents: None,
-    };
     let resp = client.validate_config(&body).await?;
     println!("{}", resp.message);
     Ok(())
+}
+
+fn validation_request(config: Option<String>) -> anyhow::Result<ValidateConfigRequest> {
+    let contents = config
+        .map(|path| std::fs::read_to_string(&path).with_context(|| format!("read {path}")))
+        .transpose()?;
+    Ok(ValidateConfigRequest { contents })
 }
 
 pub async fn run_reload(args: ReloadArgs) -> anyhow::Result<()> {
@@ -1455,4 +1547,42 @@ pub async fn run_down(state_dir: Option<&str>) -> anyhow::Result<()> {
     let resp = client.data_plane_down().await?;
     println!("{}", resp.message);
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn validating_a_file_sends_what_it_contains() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = dir.path().join("mine.toml");
+        std::fs::write(&config, "hostname = \"laptop\"\n").unwrap();
+
+        let request = validation_request(Some(config.display().to_string())).unwrap();
+
+        assert_eq!(
+            serde_json::to_value(request).unwrap(),
+            serde_json::json!({ "contents": "hostname = \"laptop\"\n" })
+        );
+    }
+
+    #[test]
+    fn validating_a_missing_file_fails_in_the_caller() {
+        let dir = tempfile::tempdir().unwrap();
+        let missing = dir.path().join("missing.toml").display().to_string();
+
+        let error = validation_request(Some(missing.clone())).unwrap_err();
+
+        assert!(error.to_string().contains(&missing), "{error}");
+    }
+
+    #[test]
+    fn without_a_file_the_daemon_validates_its_own_configuration() {
+        let request = validation_request(None).unwrap();
+        assert_eq!(
+            serde_json::to_value(request).unwrap(),
+            serde_json::json!({})
+        );
+    }
 }

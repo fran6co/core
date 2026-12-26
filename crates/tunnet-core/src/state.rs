@@ -3,8 +3,21 @@ use std::path::PathBuf;
 use anyhow::Context;
 use jiff::{SignedDuration, Timestamp};
 use serde::{Deserialize, Serialize};
+use tunnet_common::persistence::create_private_dir_all;
 use uuid::Uuid;
 use zeroize::{Zeroize, ZeroizeOnDrop};
+
+#[cfg(unix)]
+mod closing;
+
+/// Held from reading the saved state until it is written back with a change, so
+/// that no change made meanwhile is lost. Whatever writes takes it as proof.
+///
+/// One for all state directories of this process. Another process, such as
+/// `tunnet leave` while the daemon does not answer, does not wait for it.
+pub(crate) static SAVED_STATE: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
+
+pub(crate) type SavedStateLock = parking_lot::MutexGuard<'static, ()>;
 
 /// Filesystem layout for all agent state. Single boundary between the agent
 /// and disk: every state path is derived here, never constructed ad hoc.
@@ -21,8 +34,7 @@ impl StatePaths {
         }
         #[cfg(windows)]
         {
-            let base = std::env::var("PROGRAMDATA").unwrap_or_else(|_| r"C:\ProgramData".into());
-            PathBuf::from(base).join("tunnet")
+            tunnet_common::installation::Installation::system().state_dir()
         }
         #[cfg(not(any(unix, windows)))]
         {
@@ -35,21 +47,17 @@ impl StatePaths {
     }
 
     pub fn resolve(explicit: Option<&str>) -> Self {
-        if let Some(p) = explicit {
-            return Self {
-                dir: PathBuf::from(p),
-            };
-        }
-        if let Ok(p) = std::env::var("TUNNET_STATE_DIR")
-            && !p.is_empty()
-        {
-            return Self {
-                dir: PathBuf::from(p),
-            };
-        }
-        Self {
-            dir: Self::system_dir(),
-        }
+        let from_env = || std::env::var("TUNNET_STATE_DIR").ok();
+        let chosen = explicit.map(String::from).or_else(from_env);
+        #[cfg(windows)]
+        let dir = tunnet_common::installation::Installation::system().choose(chosen.as_deref());
+        #[cfg(not(windows))]
+        let dir = match (explicit, chosen) {
+            (None, Some(from_env)) if from_env.is_empty() => Self::system_dir(),
+            (_, Some(chosen)) => chosen.into(),
+            (_, None) => Self::system_dir(),
+        };
+        Self { dir }
     }
 
     pub fn state_file(&self) -> PathBuf {
@@ -86,8 +94,22 @@ impl StatePaths {
     pub fn update_staging_dir(&self) -> PathBuf {
         self.update_dir().join("staged")
     }
+    /// Content of the documents of Direct networks. Up to v0.10.5, that of
+    /// transfers as well.
     pub fn blobs_dir(&self) -> PathBuf {
         self.dir.join("blobs")
+    }
+    /// Content of transfers.
+    pub fn transfers_dir(&self) -> PathBuf {
+        self.dir.join("transfers")
+    }
+    /// Default inbox of a privileged daemon. Wiping the state directory keeps it.
+    pub fn inbox_dir(&self) -> PathBuf {
+        self.dir.join(tunnet_common::send::INBOX_DIR_NAME)
+    }
+    /// Files that local clients are uploading to send them.
+    pub fn uploads_dir(&self) -> PathBuf {
+        self.dir.join("uploads")
     }
     /// Shared iroh-docs store root (one engine across all networks).
     pub fn docs_root_dir(&self) -> PathBuf {
@@ -167,9 +189,26 @@ impl StatePaths {
     }
 
     pub fn ensure(&self) -> anyhow::Result<()> {
-        std::fs::create_dir_all(&self.dir)
+        tunnet_common::persistence::create_state_dir(&self.dir)
             .with_context(|| format!("mkdir {}", self.dir.display()))?;
         Ok(())
+    }
+
+    /// Takes from other accounts what an earlier version let them read. Whoever
+    /// runs a node calls this before the node opens its state.
+    ///
+    /// Goes on if that fails: a node that does not start would not hide what was
+    /// readable until now, and may be the only way to reach this computer. On
+    /// Windows, `require_closed` of the installation does this for the service.
+    pub fn close_to_others(&self) {
+        #[cfg(unix)]
+        for closing::StillOpen { path, error } in closing::close(&self.dir) {
+            tracing::error!(
+                path = %path.display(),
+                %error,
+                "other accounts of this computer may be able to read the state of Tunnet"
+            );
+        }
     }
 
     pub fn ensure_network_dirs(&self, network_id: Uuid) -> anyhow::Result<()> {
@@ -181,7 +220,7 @@ impl StatePaths {
             self.pending_dir(),
             self.pending_kick_dir(),
         ] {
-            std::fs::create_dir_all(&sub).with_context(|| format!("mkdir {}", sub.display()))?;
+            create_private_dir_all(&sub).with_context(|| format!("mkdir {}", sub.display()))?;
         }
         Ok(())
     }
@@ -305,17 +344,19 @@ pub enum PersistedState {
 }
 
 impl PersistedState {
-    /// Write public (non-secret) fields to `state.json`.
-    pub fn save_public(&self, paths: &StatePaths) -> anyhow::Result<()> {
+    /// Write public (non-secret) fields to `state.json`. Secrets go through
+    /// [`crate::secret_store`].
+    pub(crate) fn save_public(
+        &self,
+        _lock: &SavedStateLock,
+        paths: &StatePaths,
+    ) -> anyhow::Result<()> {
         paths.ensure()?;
         let json = serde_json::to_vec_pretty(self)?;
+        crate::secret_store::keep_for_going_back(paths)?;
+        crate::secret_store::step()?;
         tunnet_common::persistence::atomic_write(paths.state_file(), json)?;
         Ok(())
-    }
-
-    /// Alias: public state only. Secrets go through [`crate::secret_store`].
-    pub fn save(&self, paths: &StatePaths) -> anyhow::Result<()> {
-        self.save_public(paths)
     }
 
     pub fn load(paths: &StatePaths) -> anyhow::Result<Self> {
@@ -530,7 +571,7 @@ pub fn load_snapshot_cache(paths: &StatePaths) -> Option<tunnet_common::Endpoint
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::direct::{GENESIS_SCHEMA_VERSION, MEMBER_SCHEMA_VERSION, MemberRole, NetworkGrant};
 
@@ -576,7 +617,7 @@ mod tests {
         }
     }
 
-    fn test_direct(name: &str, id: Uuid, cidr: &str, ip: &str) -> DirectState {
+    pub(crate) fn test_direct(name: &str, id: Uuid, cidr: &str, ip: &str) -> DirectState {
         DirectState {
             network_name: name.into(),
             join_secret: String::new(),

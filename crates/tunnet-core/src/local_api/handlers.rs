@@ -18,7 +18,9 @@ use tunnet_common::local_api::{
 
 use super::auth::PeerIdentity;
 use super::state::LocalApiState;
+use crate::direct::JoinPublisher;
 use crate::node::CoreNode;
+use crate::send::UploadError;
 
 pub(crate) fn api_err(code: ApiErrorCode, message: impl Into<String>) -> ApiError {
     ApiError {
@@ -30,6 +32,26 @@ pub(crate) fn api_err(code: ApiErrorCode, message: impl Into<String>) -> ApiErro
 pub(crate) fn map_anyhow(e: impl std::fmt::Display) -> ApiError {
     let message = e.to_string();
     api_err(classify_error(&message), message)
+}
+
+pub(crate) fn upload_error(e: UploadError) -> ApiError {
+    let code = match &e {
+        UploadError::Target(e) => return map_anyhow(e),
+        UploadError::CutOff
+        | UploadError::Stalled
+        | UploadError::Malformed(_)
+        | UploadError::UnsafeName { .. }
+        | UploadError::ConflictingName(_)
+        | UploadError::TooManyNames => ApiErrorCode::InvalidRequest,
+        UploadError::Busy | UploadError::DiskFull | UploadError::Area(_) | UploadError::Stopped => {
+            ApiErrorCode::Internal
+        }
+        UploadError::Daemon(cause) => {
+            tracing::warn!(?cause, "could not take in an upload");
+            ApiErrorCode::Internal
+        }
+    };
+    api_err(code, e.to_string())
 }
 
 pub(crate) fn classify_error(message: &str) -> ApiErrorCode {
@@ -100,6 +122,16 @@ pub(crate) async fn reload_config(state: &LocalApiState) -> anyhow::Result<Strin
         engine.reload_local(&fw_cfg);
     }
 
+    let mut without_ssh_server = Vec::new();
+    for network in state.node.direct.values() {
+        let name = &network.state.network_name;
+        let ssh = cfg.ssh_for_network(name);
+        if ssh.enabled && network.ssh.receiver_count() == 0 {
+            without_ssh_server.push(name.clone());
+        }
+        network.ssh.send_replace(ssh);
+    }
+
     // DNS into membership + routes
     let dns = cfg.dns_for_network(&network);
     if let Some(docs) = state.node.primary_docs() {
@@ -107,42 +139,24 @@ pub(crate) async fn reload_config(state: &LocalApiState) -> anyhow::Result<Strin
         let policy = (**state.node.acl.bundle.load()).clone();
         docs.apply_to_routes(&state.node.routes, &state.node.acl, &policy);
     } else {
-        let peers: Vec<_> = state
-            .node
-            .routes
-            .peers()
-            .into_iter()
-            .map(|p| tunnet_common::PeerEntry {
-                ip: p.ip,
-                endpoint_id: p.endpoint_hex.clone(),
-                hostname: p.hostname.clone(),
-                tags: p.tags.clone(),
-                ssh_host_key: p.ssh_host_key.clone(),
-            })
-            .collect();
-        let version = state.node.routes.version() + 1;
-        state.node.routes.replace(
-            &peers,
-            &[],
-            &[],
-            &[],
-            &tunnet_common::DeviceProfile::default(),
-            &dns,
-            &network,
-            network_id,
-            &state.node.endpoint_id_hex(),
-            version,
-        );
+        state.node.routes.set_dns(network_id, &dns);
     }
 
     if let Some(net) = cfg.direct.get(&network) {
         state.node.pool.set_keep_alive(net.keep_alive);
     }
 
-    Ok(format!(
-        "reloaded firewall, dns (suffix={}), keep-alive from tunnet.toml; logging.level={}",
+    let mut message = format!(
+        "reloaded firewall, SSH users, dns (suffix={}), keep-alive from tunnet.toml; logging.level={}",
         dns.suffix, cfg.logging.level
-    ))
+    );
+    if !without_ssh_server.is_empty() {
+        message += &format!(
+            "; the SSH server of {} starts when the daemon restarts",
+            without_ssh_server.join(", ")
+        );
+    }
+    Ok(message)
 }
 
 pub(crate) fn transfer_info(r: crate::send::TransferRecord) -> TransferInfo {
@@ -165,6 +179,17 @@ pub(crate) fn transfer_info(r: crate::send::TransferRecord) -> TransferInfo {
         error: r.error,
         inbox_path: r.inbox_path,
         is_directory: r.is_directory,
+    }
+}
+
+pub(crate) fn send_config_info(
+    send: &crate::send::SendManager,
+) -> tunnet_common::local_api::SendConfigInfo {
+    let config = send.config();
+    tunnet_common::local_api::SendConfigInfo {
+        consent: config.consent.as_str().into(),
+        inbox_path: send.inbox_path().display().to_string(),
+        pin_blobs: config.pin_blobs,
     }
 }
 
@@ -1123,9 +1148,20 @@ pub(crate) async fn direct_requests(
     let direct = state.node.persisted.require_direct_network(network)?;
     let authority = authority_for(state, direct.network_id)?;
     let list = authority.pending().await;
+    // A removal may have arrived since they last asked.
+    let membership = state
+        .node
+        .docs_for(direct.network_id)
+        .map(JoinPublisher::snapshot);
+    let is_removed = |id: &str| membership.as_ref().is_some_and(|m| m.revoked.contains(id));
     Ok(list
         .into_iter()
+        .filter(|p| !is_removed(&p.endpoint_id))
         .map(|p| DirectPendingInfo {
+            doubt: membership
+                .as_ref()
+                .and_then(|membership| membership.doubt(&p.endpoint_id))
+                .or(p.doubt),
             endpoint_id: p.endpoint_id,
             hostname: p.hostname,
         })
@@ -1140,12 +1176,25 @@ pub(crate) async fn direct_accept(
     let direct = require_direct_coord(state, network)?;
     let network_id = direct.network_id;
     let authority = authority_for(state, network_id)?;
-    let pending = authority.approve(peer_id).await?;
+    let peer_id = authority.pending_id(peer_id).await?;
+    let docs = state.node.docs_for(network_id);
+    if docs.is_some_and(|docs| docs.revoked_snapshot().contains(&peer_id)) {
+        anyhow::bail!("{peer_id} was removed from the network and cannot join it again");
+    }
+    let pending = authority.approve(&peer_id).await?;
     state.emit(LocalEvent::PeerOnline {
         network_id: network_id.to_string(),
         endpoint_id: pending.endpoint_id.clone(),
     });
-    Ok(format!("Approved {}.", pending.endpoint_id))
+    let wait = match state.node.docs_for(network_id) {
+        Some(docs) if docs.is_catching_up() => format!(
+            " This coordinator has just started: they get in once it has caught up with the \
+             members, {} seconds after its start at the latest.",
+            crate::direct::CATCH_UP_LIMIT.as_secs()
+        ),
+        _ => String::new(),
+    };
+    Ok(format!("Approved {}.{wait}", pending.endpoint_id))
 }
 
 pub(crate) async fn direct_deny(
@@ -1167,8 +1216,9 @@ pub(crate) async fn direct_kick(
 ) -> anyhow::Result<String> {
     let direct = require_direct_coord(state, network)?;
     let network_id = direct.network_id;
+    let peer_id = &crate::direct::admin::canonical_endpoint_id(peer_id)?;
     let result = if let Some(rt) = state.node.direct.get(&network_id) {
-        rt.docs.kick_peer(peer_id).await?;
+        let removal = rt.docs.kick_peer(peer_id).await?;
         if let Some(auth) = &state.node.direct_auth {
             let policy = (**state.node.acl.bundle.load()).clone();
             rt.docs
@@ -1185,7 +1235,18 @@ pub(crate) async fn direct_kick(
             state.node.tunnel_pool.revoke_peer(ep).await;
         }
         rt.docs.rebuild_from_doc().await.ok();
-        format!("Kicked {peer_id}")
+        match removal {
+            crate::direct::Removal::Complete => format!("Kicked {peer_id}"),
+            crate::direct::Removal::RecordsFollow => format!(
+                "Kicked {peer_id}: they are out. The members learn of it as this coordinator \
+                 reaches them, and get new records once it has caught up with one of them."
+            ),
+            crate::direct::Removal::RecordsNotQueued => format!(
+                "Kicked {peer_id}: they are out. The members learn of it as this coordinator \
+                 reaches them, but that they need new records could not be saved. Once it has \
+                 caught up with one of them, kick {peer_id} again."
+            ),
+        }
     } else {
         crate::direct::admin::queue_kick(&state.node.paths, network_id, peer_id)?;
         format!("Queued kick for {peer_id} (docs not ready; will apply shortly)")

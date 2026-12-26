@@ -91,6 +91,11 @@ pub fn asciinema_output_event(time_secs: f64, data: &str) -> String {
     serde_json::json!([time_secs, "o", data]).to_string()
 }
 
+/// Build an asciinema v2 marker event line (without trailing newline).
+pub fn asciinema_marker_event(time_secs: f64, label: &str) -> String {
+    serde_json::json!([time_secs, "m", label]).to_string()
+}
+
 /// Build an asciinema v2 resize event line.
 pub fn asciinema_resize_event(time_secs: f64, cols: u16, rows: u16) -> String {
     serde_json::json!([time_secs, "r", format!("{cols}x{rows}")]).to_string()

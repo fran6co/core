@@ -81,7 +81,7 @@ fn enable_forwarding() {
     }
     #[cfg(target_os = "windows")]
     {
-        let _ = Command::new("powershell")
+        let _ = Command::new(tunnet_common::windows_security::powershell())
             .args([
                 "-NoProfile",
                 "-Command",
@@ -195,7 +195,7 @@ fn install_masquerade(uplink: &str) -> bool {
     {
         // Best-effort Hyper-V style NAT; fail loud if unavailable.
         let ps = "if (-not (Get-NetNat -Name 'TunnetExit' -ErrorAction SilentlyContinue)) { New-NetNat -Name 'TunnetExit' -InternalIPInterfaceAddressPrefix '0.0.0.0/0' -ErrorAction SilentlyContinue }; Write-Output 'ok'";
-        let ok = Command::new("powershell")
+        let ok = Command::new(tunnet_common::windows_security::powershell())
             .args(["-NoProfile", "-Command", ps])
             .status()
             .map(|s| s.success())
@@ -252,7 +252,7 @@ fn remove_masquerade(uplink: &str, used_nft: bool) {
     #[cfg(target_os = "windows")]
     {
         let _ = uplink;
-        let _ = Command::new("powershell")
+        let _ = Command::new(tunnet_common::windows_security::powershell())
             .args([
                 "-NoProfile",
                 "-Command",

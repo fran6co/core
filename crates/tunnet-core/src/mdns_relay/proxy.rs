@@ -8,6 +8,8 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::oneshot;
 
 use super::types::LocalService;
+use crate::accept::next_connection;
+use crate::task_group::TaskGroup;
 
 struct ActiveProxy {
     lan_ip: Ipv4Addr,
@@ -19,13 +21,15 @@ struct ActiveProxy {
 pub struct ServiceProxy {
     mesh_ip: Ipv4Addr,
     inner: Arc<Mutex<HashMap<u16, ActiveProxy>>>,
+    tasks: TaskGroup,
 }
 
 impl ServiceProxy {
-    pub fn new(mesh_ip: Ipv4Addr) -> Self {
+    pub fn new(mesh_ip: Ipv4Addr, tasks: TaskGroup) -> Self {
         Self {
             mesh_ip,
             inner: Arc::new(Mutex::new(HashMap::new())),
+            tasks,
         }
     }
 
@@ -70,8 +74,8 @@ impl ServiceProxy {
         let (stop_tx, mut stop_rx) = oneshot::channel::<()>();
         let mesh_ip = self.mesh_ip;
 
-        let rt_handle = tokio::runtime::Handle::current();
-        rt_handle.spawn(async move {
+        let connections = self.tasks.clone();
+        self.tasks.spawn(async move {
             let listener = match TcpListener::bind(bind).await {
                 Ok(l) => l,
                 Err(e) => {
@@ -86,20 +90,12 @@ impl ServiceProxy {
                         tracing::debug!(%bind, "service proxy stopped");
                         break;
                     }
-                    acc = listener.accept() => {
-                        match acc {
-                            Ok((inbound, peer)) => {
-                                tokio::spawn(async move {
-                                    if let Err(e) = proxy_one(inbound, lan_ip, port).await {
-                                        tracing::debug!(%peer, ?e, "service proxy session ended");
-                                    }
-                                });
+                    (inbound, peer) = next_connection("service proxy", || listener.accept()) => {
+                        connections.spawn(async move {
+                            if let Err(e) = proxy_one(inbound, lan_ip, port).await {
+                                tracing::debug!(%peer, ?e, "service proxy session ended");
                             }
-                            Err(e) => {
-                                tracing::warn!(%bind, ?e, "service proxy accept error");
-                                break;
-                            }
-                        }
+                        });
                     }
                 }
             }

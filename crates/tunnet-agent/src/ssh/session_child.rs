@@ -3,6 +3,12 @@
 //! The multithreaded agent execs this process instead of forking, then this
 //! process becomes the destination user and execs the shell or SFTP handler.
 
+#[cfg(unix)]
+use std::pin::pin;
+
+#[cfg(unix)]
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+
 pub fn maybe_run() -> bool {
     let mut args = std::env::args();
     let _exe = args.next();
@@ -69,7 +75,7 @@ fn run_unix() -> anyhow::Result<()> {
         }
     }
     if sftp {
-        return run_sftp(user, home);
+        return run_sftp(user);
     }
     exec_shell(login, command.as_deref(), &shell)
 }
@@ -101,68 +107,61 @@ fn clear_handoff_env() {
 
 #[cfg(windows)]
 fn run_windows() -> anyhow::Result<()> {
-    if std::env::var_os("TUNNET_SSH_SFTP").is_some() {
-        let home = std::env::var("TUNNET_SSH_HOME").unwrap_or_else(|_| "/".into());
-        let user = std::env::var("TUNNET_SSH_USER").unwrap_or_else(|_| "user".into());
-        return run_sftp(user, home.into());
-    }
     anyhow::bail!(
         "Windows interactive sessions are launched with CreateProcessAsUser, not this child"
     )
 }
 
-fn run_sftp(user: String, home: std::path::PathBuf) -> anyhow::Result<()> {
+#[cfg(unix)]
+fn run_sftp(user: String) -> anyhow::Result<()> {
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?;
-    rt.block_on(async {
-        let stream = StdioDuplex {
-            reader: tokio::io::stdin(),
-            writer: tokio::io::stdout(),
-        };
-        let handler = super::sftp::SftpSession::for_account(user, home)?;
-        russh_sftp::server::run(stream, handler).await;
-        Ok(())
-    })
+    let handler = super::sftp::SftpSession::new(user);
+    let served = rt.block_on(serve_sftp(handler, tokio::io::stdin(), tokio::io::stdout()));
+    // Otherwise it waits for more input.
+    rt.shutdown_background();
+    served
 }
 
-struct StdioDuplex {
-    reader: tokio::io::Stdin,
-    writer: tokio::io::Stdout,
+#[cfg(unix)]
+async fn serve_sftp(
+    handler: impl russh_sftp::server::Handler + Send + 'static,
+    input: impl AsyncRead + Unpin,
+    mut output: impl AsyncWrite + Unpin,
+) -> anyhow::Result<()> {
+    let (process, client) = tokio::io::duplex(super::sftp::MAX_REQUEST as usize);
+    // Only starts a task, which drops the stream at the end of its input.
+    russh_sftp::server::run(process, handler).await;
+    let (mut answers, requests) = tokio::io::split(client);
+    let mut answering = pin!(tokio::io::copy(&mut answers, &mut output));
+    tokio::select! {
+        passed = pass_on_requests(input, requests) => passed?,
+        answered = &mut answering => {
+            answered?;
+            anyhow::bail!("the SFTP server ended before its input");
+        }
+    }
+    answering.await?;
+    Ok(())
 }
 
-impl tokio::io::AsyncRead for StdioDuplex {
-    fn poll_read(
-        mut self: std::pin::Pin<&mut Self>,
-        cx: &mut std::task::Context<'_>,
-        buf: &mut tokio::io::ReadBuf<'_>,
-    ) -> std::task::Poll<std::io::Result<()>> {
-        std::pin::Pin::new(&mut self.reader).poll_read(cx, buf)
+/// Until the end, or up to a request that is too long. The library would skip
+/// only the length of that and take its content for requests.
+#[cfg(unix)]
+async fn pass_on_requests(
+    mut from: impl AsyncRead + Unpin,
+    mut to: impl AsyncWrite + Unpin,
+) -> std::io::Result<()> {
+    while let Ok(length) = from.read_u32().await {
+        if length > super::sftp::MAX_REQUEST {
+            eprintln!("tunnet ssh-session: a request of {length} bytes is too long");
+            break;
+        }
+        to.write_u32(length).await?;
+        tokio::io::copy(&mut (&mut from).take(length.into()), &mut to).await?;
     }
-}
-
-impl tokio::io::AsyncWrite for StdioDuplex {
-    fn poll_write(
-        mut self: std::pin::Pin<&mut Self>,
-        cx: &mut std::task::Context<'_>,
-        buf: &[u8],
-    ) -> std::task::Poll<std::io::Result<usize>> {
-        std::pin::Pin::new(&mut self.writer).poll_write(cx, buf)
-    }
-
-    fn poll_flush(
-        mut self: std::pin::Pin<&mut Self>,
-        cx: &mut std::task::Context<'_>,
-    ) -> std::task::Poll<std::io::Result<()>> {
-        std::pin::Pin::new(&mut self.writer).poll_flush(cx)
-    }
-
-    fn poll_shutdown(
-        mut self: std::pin::Pin<&mut Self>,
-        cx: &mut std::task::Context<'_>,
-    ) -> std::task::Poll<std::io::Result<()>> {
-        std::pin::Pin::new(&mut self.writer).poll_shutdown(cx)
-    }
+    to.shutdown().await
 }
 
 #[cfg(unix)]
@@ -177,8 +176,56 @@ where
 #[cfg(all(test, unix))]
 mod tests {
     use std::ffi::OsStr;
+    use std::time::Duration;
+
+    use russh_sftp::protocol::{Packet, Stat};
+    use tokio::io::AsyncWriteExt;
 
     use super::is_handoff_var;
+    use crate::ssh::exec::unix::SFTP_OUTPUT;
+
+    /// Does nothing unless a server in another test started it.
+    #[test]
+    fn serves_sftp_for_another_test() {
+        if std::env::var_os("TUNNET_SSH_SFTP").is_none() {
+            return;
+        }
+        // SAFETY: the server has opened it for this process.
+        unsafe {
+            assert!(libc::dup2(SFTP_OUTPUT, libc::STDOUT_FILENO) >= 0);
+            libc::close(SFTP_OUTPUT);
+        }
+        super::run_unix().unwrap();
+        std::process::exit(0);
+    }
+
+    struct Panics;
+
+    impl russh_sftp::server::Handler for Panics {
+        type Error = russh_sftp::protocol::StatusCode;
+
+        fn unimplemented(&self) -> Self::Error {
+            panic!("as the library can");
+        }
+    }
+
+    /// Its client is still there, and would wait for an answer.
+    #[tokio::test]
+    async fn sftp_ends_when_the_library_panics() {
+        let (mut client, input) = tokio::io::duplex(1024);
+        let request = Packet::Stat(Stat {
+            id: 1,
+            path: ".".into(),
+        });
+        let request = bytes::Bytes::try_from(request).unwrap();
+        client.write_all(&request).await.unwrap();
+
+        let served = super::serve_sftp(Panics, input, tokio::io::sink());
+
+        let served = tokio::time::timeout(Duration::from_secs(10), served).await;
+        served.expect("it goes on").unwrap_err();
+        drop(client);
+    }
 
     #[test]
     fn handoff_vars_are_recognized() {

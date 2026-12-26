@@ -78,7 +78,9 @@ fn default_scripts_dir() -> PathBuf {
     }
     #[cfg(windows)]
     {
-        PathBuf::from(r"C:\ProgramData\Tunnet\posture.d")
+        tunnet_common::installation::Installation::system()
+            .state_dir()
+            .join("posture.d")
     }
     #[cfg(not(any(unix, windows)))]
     {

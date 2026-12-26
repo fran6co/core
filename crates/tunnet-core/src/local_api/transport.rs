@@ -1,8 +1,12 @@
 //! Cross-platform Local Management API transport: Unix domain sockets / Windows named pipes.
 
+#[cfg(windows)]
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
+
+#[cfg(windows)]
+use tunnet_common::local_api::{PIPE, ensure_local_pipe};
 
 /// Process-wide override for the API endpoint, set programmatically.
 ///
@@ -28,50 +32,7 @@ fn api_path_override() -> Option<PathBuf> {
     if let Some(path) = API_PATH_OVERRIDE.get() {
         return Some(path.clone());
     }
-    std::env::var("TUNNET_API_PATH").ok().map(PathBuf::from)
-}
-
-/// Resolve the fixed Local Management API endpoint path / pipe marker.
-pub fn default_api_path() -> PathBuf {
-    if let Some(override_path) = api_path_override() {
-        return override_path;
-    }
-    #[cfg(unix)]
-    {
-        unix_api_candidates()
-            .into_iter()
-            .next()
-            .unwrap_or_else(|| PathBuf::from("/tmp/tunnetd.sock"))
-    }
-    #[cfg(windows)]
-    {
-        system_api_marker_path()
-    }
-    #[cfg(not(any(unix, windows)))]
-    {
-        PathBuf::from("tunnetd.api")
-    }
-}
-
-/// Prefer system runtime dir when present (systemd `RuntimeDirectory=tunnet`), else `/tmp`.
-#[cfg(unix)]
-pub fn unix_api_candidates() -> Vec<PathBuf> {
-    let mut paths = Vec::new();
-    let mut push = |p: PathBuf| {
-        if !paths.iter().any(|x| x == &p) {
-            paths.push(p);
-        }
-    };
-
-    if let Some(override_path) = api_path_override() {
-        push(override_path);
-    }
-    if let Ok(dir) = std::env::var("TUNNET_RUNTIME_DIR") {
-        push(PathBuf::from(dir).join("tunnetd.sock"));
-    }
-    push(PathBuf::from("/run/tunnet/tunnetd.sock"));
-    push(PathBuf::from("/tmp/tunnetd.sock"));
-    paths
+    tunnet_common::local_api::named_api_path()
 }
 
 /// Sticky world-writable dirs already allow traversal; do not loosen them.
@@ -108,34 +69,14 @@ fn unix_bind_path() -> PathBuf {
     PathBuf::from("/tmp/tunnetd.sock")
 }
 
-#[cfg(windows)]
-fn system_api_marker_path() -> PathBuf {
-    let base = std::env::var("PROGRAMDATA").unwrap_or_else(|_| r"C:\ProgramData".into());
-    PathBuf::from(base)
-        .join("tunnet")
-        .join("ipc")
-        .join("tunnetd.pipe")
-}
-
-#[cfg(windows)]
-pub fn pipe_name_for() -> String {
-    r"\\.\pipe\tunnetd".to_string()
-}
-
 /// Abstract listener accepting Local API connections.
 pub struct ApiListener {
     #[cfg(unix)]
     unix: tokio::net::UnixListener,
-    #[cfg(windows)]
-    windows: WindowsListener,
-    path: PathBuf,
-}
-
-#[cfg(windows)]
-struct WindowsListener {
     /// Next server instance waiting for a client.
+    #[cfg(windows)]
     pending: tokio::sync::Mutex<Option<tokio::net::windows::named_pipe::NamedPipeServer>>,
-    marker: PathBuf,
+    path: PathBuf,
 }
 
 /// Accepted duplex connection.
@@ -149,11 +90,8 @@ pub enum ApiStream {
 impl ApiListener {
     pub async fn bind() -> anyhow::Result<(Self, PathBuf)> {
         #[cfg(unix)]
-        let path = unix_bind_path();
-        #[cfg(not(unix))]
-        let path = default_api_path();
-        #[cfg(unix)]
         {
+            let path = unix_bind_path();
             if path.exists() {
                 let _ = std::fs::remove_file(&path);
             }
@@ -173,24 +111,7 @@ impl ApiListener {
         }
         #[cfg(windows)]
         {
-            let marker = resolve_bind_marker(&path)?;
-            if let Some(parent) = marker.parent() {
-                std::fs::create_dir_all(parent)?;
-            }
-            let name = pipe_name_for();
-            std::fs::write(&marker, &name)?;
-            let first = create_server_pipe(&name, true)?;
-            tracing::info!(pipe = %name, marker = %marker.display(), "Local API listening (windows)");
-            Ok((
-                Self {
-                    windows: WindowsListener {
-                        pending: tokio::sync::Mutex::new(Some(first)),
-                        marker: marker.clone(),
-                    },
-                    path: marker.clone(),
-                },
-                marker,
-            ))
+            Self::bind_pipe(api_path_override())
         }
         #[cfg(not(any(unix, windows)))]
         {
@@ -198,23 +119,37 @@ impl ApiListener {
         }
     }
 
-    #[cfg(all(test, windows))]
-    pub(crate) fn bind_test(marker: PathBuf, name: &str) -> anyhow::Result<(Self, PathBuf)> {
-        if let Some(parent) = marker.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
-        std::fs::write(&marker, name)?;
-        let first = create_server_pipe(name, true)?;
+    /// Listens at `named`, or else at the usual pipe.
+    #[cfg(windows)]
+    fn bind_pipe(named: Option<PathBuf>) -> anyhow::Result<(Self, PathBuf)> {
+        let path = named.unwrap_or_else(|| PIPE.into());
+        ensure_local_pipe(&path)?;
+        let first = create_server_pipe(&path, true)?;
+        tracing::info!(pipe = %path.display(), "Local API listening (windows)");
         Ok((
             Self {
-                windows: WindowsListener {
-                    pending: tokio::sync::Mutex::new(Some(first)),
-                    marker: marker.clone(),
-                },
-                path: marker.clone(),
+                pending: tokio::sync::Mutex::new(Some(first)),
+                path: path.clone(),
             },
-            marker,
+            path,
         ))
+    }
+
+    #[cfg(all(test, unix))]
+    pub(crate) fn bind_test(path: PathBuf) -> anyhow::Result<(Self, PathBuf)> {
+        let unix = tokio::net::UnixListener::bind(&path)?;
+        Ok((
+            Self {
+                unix,
+                path: path.clone(),
+            },
+            path,
+        ))
+    }
+
+    #[cfg(all(test, windows))]
+    pub(crate) fn bind_test(path: PathBuf) -> anyhow::Result<(Self, PathBuf)> {
+        Self::bind_pipe(Some(path))
     }
 
     pub fn path(&self) -> &Path {
@@ -229,8 +164,7 @@ impl ApiListener {
         }
         #[cfg(windows)]
         {
-            let name = pipe_name_for();
-            let mut guard = self.windows.pending.lock().await;
+            let mut guard = self.pending.lock().await;
             let server = guard.take().ok_or_else(|| {
                 anyhow::anyhow!("Local API listener has no pending named pipe instance")
             })?;
@@ -238,25 +172,23 @@ impl ApiListener {
 
             // Wait for the client on this instance first. Creating the next
             // instance before connect() races clients onto an unserved pipe.
-            server.connect().await?;
+            let connected = server.connect().await;
 
-            let next = create_server_pipe(&name, false)?;
-            *self.windows.pending.lock().await = Some(next);
-            Ok(ApiStream::Windows(server))
+            // Without another instance, the name would be free for others to take.
+            // So this one stays, and its client is accepted by the next call. It
+            // must not be used for a second client: it may hold data of the first.
+            let (next, accepted) = match create_server_pipe(&self.path, false) {
+                Ok(next) => (next, connected.map(|()| ApiStream::Windows(server))),
+                Err(error) => (server, Err(error)),
+            };
+            *self.pending.lock().await = Some(next);
+            Ok(accepted?)
         }
         #[cfg(not(any(unix, windows)))]
         {
             anyhow::bail!("Local API not supported on this platform");
         }
     }
-}
-
-#[cfg(windows)]
-fn resolve_bind_marker(preferred: &Path) -> io::Result<PathBuf> {
-    if let Some(parent) = preferred.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
-    Ok(preferred.to_path_buf())
 }
 
 /// Create a named-pipe server instance that Authenticated Users can open.
@@ -266,177 +198,33 @@ fn resolve_bind_marker(preferred: &Path) -> io::Result<PathBuf> {
 /// is healthy.
 #[cfg(windows)]
 fn create_server_pipe(
-    name: &str,
+    name: &Path,
     first_instance: bool,
 ) -> io::Result<tokio::net::windows::named_pipe::NamedPipeServer> {
     use tokio::net::windows::named_pipe::ServerOptions;
-    use windows::Win32::Foundation::{HLOCAL, LocalFree};
-    use windows::Win32::Security::Authorization::{
-        ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
-    };
-    use windows::Win32::Security::{PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES};
-    use windows::core::w;
+    use tunnet_common::windows_security::SecurityDescriptor;
 
     // SYSTEM + Administrators + Authenticated Users: full access.
     // GRGW alone is not enough for CreateFile(GENERIC_READ|GENERIC_WRITE) on
     // named pipes under Local System - user CLIs get Access Denied.
-    let sddl = w!("D:(A;;GA;;;SY)(A;;GA;;;BA)(A;;GA;;;IU)");
-    let mut sd = PSECURITY_DESCRIPTOR::default();
-    unsafe {
-        ConvertStringSecurityDescriptorToSecurityDescriptorW(sddl, SDDL_REVISION_1, &mut sd, None)
-            .map_err(|e| io::Error::other(format!("pipe SDDL: {e}")))?;
+    let security = SecurityDescriptor::parse("D:(A;;GA;;;SY)(A;;GA;;;BA)(A;;GA;;;IU)")?;
+    let mut attributes = security.attributes();
+    let mut options = ServerOptions::new();
+    if first_instance {
+        options.first_pipe_instance(true);
     }
-
-    let mut attrs = SECURITY_ATTRIBUTES {
-        nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
-        lpSecurityDescriptor: sd.0,
-        bInheritHandle: false.into(),
-    };
-
-    let result = unsafe {
-        let mut opts = ServerOptions::new();
-        if first_instance {
-            opts.first_pipe_instance(true);
-        }
-        opts.create_with_security_attributes_raw(name, (&raw mut attrs).cast())
-    };
-
-    unsafe {
-        let _ = LocalFree(Some(HLOCAL(sd.0 as _)));
-    }
-
-    result
+    // SAFETY: the attributes are valid, and the descriptor outlives the call.
+    unsafe { options.create_with_security_attributes_raw(name, (&raw mut attributes).cast()) }
 }
 
+#[cfg(unix)]
 impl Drop for ApiListener {
     fn drop(&mut self) {
-        #[cfg(unix)]
-        {
-            let _ = std::fs::remove_file(&self.path);
-        }
-        #[cfg(windows)]
-        {
-            let _ = std::fs::remove_file(&self.windows.marker);
-        }
+        let _ = std::fs::remove_file(&self.path);
     }
 }
 
 impl ApiStream {
-    pub fn split(
-        self,
-    ) -> (
-        Box<dyn tokio::io::AsyncRead + Unpin + Send>,
-        Box<dyn tokio::io::AsyncWrite + Unpin + Send>,
-    ) {
-        match self {
-            #[cfg(unix)]
-            Self::Unix(stream) => {
-                let (r, w) = stream.into_split();
-                (Box::new(r), Box::new(w))
-            }
-            #[cfg(windows)]
-            Self::Windows(pipe) => {
-                let (r, w) = tokio::io::split(pipe);
-                (Box::new(r), Box::new(w))
-            }
-        }
-    }
-}
-
-/// Client-side connect to a running Local API endpoint.
-pub async fn connect(path: &Path) -> io::Result<ClientStream> {
-    #[cfg(unix)]
-    {
-        let mut last = None;
-        let mut tried = std::collections::HashSet::new();
-        for candidate in std::iter::once(path.to_path_buf()).chain(unix_api_candidates()) {
-            if !tried.insert(candidate.clone()) {
-                continue;
-            }
-            match tokio::net::UnixStream::connect(&candidate).await {
-                Ok(stream) => return Ok(ClientStream::Unix(stream)),
-                Err(e) => last = Some(e),
-            }
-        }
-        Err(last.unwrap_or_else(|| io::Error::other("unix socket connect failed")))
-    }
-    #[cfg(windows)]
-    {
-        use std::time::Duration;
-        use tokio::net::windows::named_pipe::ClientOptions;
-
-        let pipe_name = resolve_windows_pipe_name(path);
-
-        let mut last = None;
-        for _ in 0..40 {
-            match ClientOptions::new().open(&pipe_name) {
-                Ok(pipe) => return Ok(ClientStream::Windows(pipe)),
-                Err(e) => {
-                    last = Some(e);
-                    tokio::time::sleep(Duration::from_millis(50)).await;
-                }
-            }
-        }
-        Err(last.unwrap_or_else(|| io::Error::other("named pipe connect failed")))
-    }
-    #[cfg(not(any(unix, windows)))]
-    {
-        let _ = path;
-        Err(io::Error::new(
-            io::ErrorKind::Unsupported,
-            "Local API not supported on this platform",
-        ))
-    }
-}
-
-#[cfg(windows)]
-fn resolve_windows_pipe_name(path: &Path) -> String {
-    let candidates = [path.to_path_buf(), system_api_marker_path()];
-    for candidate in &candidates {
-        if let Ok(s) = std::fs::read_to_string(candidate) {
-            let trimmed = s.trim();
-            if !trimmed.is_empty() {
-                return trimmed.to_string();
-            }
-        }
-    }
-    // Named pipe is machine-global even when no marker is visible to this user.
-    pipe_name_for()
-}
-
-/// Returns true when a live Local API endpoint is reachable.
-pub async fn endpoint_reachable(path: &Path) -> bool {
-    #[cfg(windows)]
-    {
-        use tokio::net::windows::named_pipe::ClientOptions;
-        let pipe_name = resolve_windows_pipe_name(path);
-        ClientOptions::new().open(&pipe_name).is_ok()
-    }
-    #[cfg(unix)]
-    {
-        let _ = path;
-        for candidate in unix_api_candidates() {
-            if tokio::net::UnixStream::connect(&candidate).await.is_ok() {
-                return true;
-            }
-        }
-        false
-    }
-    #[cfg(not(any(unix, windows)))]
-    {
-        let _ = path;
-        false
-    }
-}
-
-pub enum ClientStream {
-    #[cfg(unix)]
-    Unix(tokio::net::UnixStream),
-    #[cfg(windows)]
-    Windows(tokio::net::windows::named_pipe::NamedPipeClient),
-}
-
-impl ClientStream {
     pub fn split(
         self,
     ) -> (
@@ -480,5 +268,112 @@ mod tests {
         let dir_mode = std::fs::metadata(dir.path()).unwrap().permissions().mode() & 0o777;
         assert_eq!(sock_mode, 0o666);
         assert_eq!(dir_mode, 0o755);
+    }
+}
+
+#[cfg(all(test, windows))]
+mod windows_tests {
+    use std::time::Duration;
+
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::windows::named_pipe::{ClientOptions, NamedPipeClient};
+
+    use super::*;
+
+    fn new_pipe() -> PathBuf {
+        format!(r"\\.\pipe\tunnet-test-{}", uuid::Uuid::new_v4()).into()
+    }
+
+    fn listener() -> ApiListener {
+        ApiListener::bind_test(new_pipe()).unwrap().0
+    }
+
+    fn connect_to(listener: &ApiListener) -> NamedPipeClient {
+        let client = ClientOptions::new().open(&listener.path);
+        client.expect("the API has ended")
+    }
+
+    /// Any local account may do that as often as it likes.
+    #[tokio::test]
+    async fn a_client_that_leaves_at_once_does_not_end_the_api() {
+        let listener = listener();
+
+        for _ in 0..3 {
+            drop(connect_to(&listener));
+            listener.accept().await.ok();
+        }
+
+        let _client = connect_to(&listener);
+        listener.accept().await.unwrap();
+    }
+
+    /// Its request would run with the rights of the other client, and the other one
+    /// would get its answer.
+    #[tokio::test]
+    async fn a_client_that_has_no_pipe_after_it_is_not_mixed_up_with_the_next() {
+        let mut listener = listener();
+        let mut first = connect_to(&listener);
+        first.write_all(b"first").await.unwrap();
+        // Windows makes no pipe with this name, as if it had no handle left.
+        let pipe = std::mem::replace(&mut listener.path, "not a pipe".into());
+        assert!(listener.accept().await.is_err());
+        listener.path = pipe;
+        let second = async {
+            loop {
+                // All are busy until the first client is accepted.
+                match ClientOptions::new().open(&listener.path) {
+                    Ok(client) => break client,
+                    Err(_) => tokio::time::sleep(Duration::from_millis(10)).await,
+                }
+            }
+        };
+
+        let both = async { tokio::join!(listener.accept(), second) };
+        let both = tokio::time::timeout(Duration::from_secs(20), both).await;
+
+        let (accepted, mut second) = both.expect("the API has ended");
+        let ApiStream::Windows(mut to_first) = accepted.unwrap();
+        let mut request = [0; 5];
+        to_first.read_exact(&mut request).await.unwrap();
+        assert_eq!(&request, b"first");
+        to_first.write_all(b"answer").await.unwrap();
+        let mut answer = [0; 6];
+        let answered = first.read_exact(&mut answer).await;
+        answered.expect("the request of the first client came from the second one");
+        assert_eq!(&answer, b"answer");
+
+        second.write_all(b"second").await.unwrap();
+        let ApiStream::Windows(mut to_second) = listener.accept().await.unwrap();
+        let mut request = [0; 6];
+        to_second.read_exact(&mut request).await.unwrap();
+        assert_eq!(&request, b"second");
+    }
+
+    #[tokio::test]
+    async fn the_api_listens_at_the_pipe_that_was_named() {
+        let pipe = new_pipe();
+
+        let (listener, path) = ApiListener::bind_pipe(Some(pipe.clone())).unwrap();
+
+        assert_eq!(path, pipe);
+        let _client = ClientOptions::new().open(&pipe).unwrap();
+        listener.accept().await.unwrap();
+    }
+
+    /// Clients would not look there, or it might not be on this machine.
+    #[rstest::rstest]
+    #[case::a_file(None)]
+    #[case::elsewhere(Some(r"\\localhost\pipe\tunnet-test-nobody"))]
+    #[case::without_its_usual_form(Some(r"\??\pipe\tunnet-test-nobody"))]
+    #[tokio::test]
+    async fn the_api_listens_at_nothing_but_a_pipe_of_this_machine(#[case] path: Option<&str>) {
+        // Nothing can be made below a file.
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let path = path.map_or_else(|| file.path().join("pipe"), PathBuf::from);
+
+        let bound = ApiListener::bind_pipe(Some(path));
+
+        let refusal = bound.err().expect("it listens").to_string();
+        assert!(refusal.contains("not a pipe of this machine"), "{refusal}");
     }
 }

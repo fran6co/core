@@ -554,6 +554,14 @@ impl RoutingTable {
         self.rebuild(None);
     }
 
+    /// Changes the DNS settings of one network, and nothing else.
+    pub fn set_dns(&self, network_id: Uuid, dns: &DnsConfig) {
+        if let Some(slice) = self.slices.lock().get_mut(&network_id) {
+            slice.dns = dns.clone();
+        }
+        self.rebuild(None);
+    }
+
     /// Apply a peer membership delta for one network without replacing routes/policy.
     pub fn apply_peer_delta(
         &self,
@@ -580,9 +588,9 @@ impl RoutingTable {
 
             let removed_set: std::collections::HashSet<&str> =
                 removed.iter().map(String::as_str).collect();
-            slice.peers.retain(|p| {
-                p.endpoint_id != self_endpoint_id && !removed_set.contains(p.endpoint_id.as_str())
-            });
+            slice
+                .peers
+                .retain(|p| !removed_set.contains(p.endpoint_id.as_str()));
 
             for peer in added {
                 if peer.endpoint_id == self_endpoint_id {
@@ -605,12 +613,8 @@ impl RoutingTable {
     fn rebuild(&self, version: Option<u64>) {
         self.change_seq
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let slices: Vec<(Uuid, NetworkSlice)> = {
-            let g = self.slices.lock();
-            let mut v: Vec<_> = g.iter().map(|(k, s)| (*k, s.clone())).collect();
-            v.sort_by_key(|(id, _)| *id);
-            v
-        };
+        // Held to the end, so that no older state is stored last.
+        let slices = self.slices.lock();
 
         let version = version.unwrap_or_else(|| self.inner.load().version.saturating_add(1));
         let mut by_ip: std::collections::HashMap<Ipv4Addr, Arc<PeerInfo>> =
@@ -632,7 +636,7 @@ impl RoutingTable {
         let mut dns_suffix = "tunnet".to_string();
         let mut primary_network_name = String::new();
 
-        for (network_id, slice) in &slices {
+        for (network_id, slice) in slices.iter() {
             if primary_network_name.is_empty() {
                 primary_network_name = slice.network_name.clone();
             }
@@ -1056,7 +1060,10 @@ mod tests {
         let peer_b = "c".repeat(64);
         let nid = Uuid::nil();
         table.replace(
-            &[peer(&peer_a, "10.7.0.5", "alice")],
+            &[
+                peer(&peer_a, "10.7.0.5", "alice"),
+                peer(&self_id, "10.7.0.1", "myself"),
+            ],
             &[],
             &[],
             &[],
@@ -1069,6 +1076,7 @@ mod tests {
         );
         assert!(table.lookup_endpoint(&peer_a).is_some());
         assert!(table.lookup_endpoint(&peer_b).is_none());
+        assert!(table.lookup_endpoint(&self_id).is_some());
 
         table.apply_peer_delta(
             nid,
@@ -1092,6 +1100,7 @@ mod tests {
         assert_eq!(table.version(), 3);
         assert!(table.lookup_endpoint(&peer_a).is_none());
         assert!(table.lookup_endpoint(&peer_b).is_some());
+        assert!(table.lookup_endpoint(&self_id).is_some());
     }
 
     #[tokio::test]
@@ -1113,6 +1122,33 @@ mod tests {
         );
         rx.changed().await.expect("rebuild");
         assert_eq!(*rx.borrow(), 1);
+    }
+
+    #[test]
+    fn a_change_of_one_network_undoes_none_of_another() {
+        let table = RoutingTable::new();
+        let member = peer(&"b".repeat(64), "10.7.0.5", "member");
+        let networks = [1, 2].map(Uuid::from_u128);
+        let turns = std::sync::Barrier::new(2);
+        let (table, member, turns) = (&table, &member, &turns);
+
+        std::thread::scope(|scope| {
+            for network in networks {
+                scope.spawn(move || {
+                    for turn in 0..2000 {
+                        let is_member = turn % 2 == 0;
+                        let members = is_member.then(|| member.clone());
+                        turns.wait();
+                        table.replace_network(network, members.as_slice(), &dns(), "n", "self", 1);
+                        turns.wait();
+                        for network in networks {
+                            let route = table.lookup_endpoint_in(network, &member.endpoint_id);
+                            assert_eq!(route.is_some(), is_member, "turn {turn}");
+                        }
+                    }
+                });
+            }
+        });
     }
 
     #[test]

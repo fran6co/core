@@ -13,6 +13,7 @@ use iroh_gossip::{TopicId, api::Event};
 use jiff::{SignedDuration, Timestamp};
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
+use tokio_util::task::AbortOnDropHandle;
 use uuid::Uuid;
 
 pub const PRESENCE_TTL: SignedDuration = SignedDuration::from_secs(90);
@@ -90,8 +91,10 @@ pub struct PresenceConfig {
     pub bootstrap: Vec<EndpointId>,
 }
 
+/// Presence runs until this is dropped.
 pub struct PresenceHandle {
     pub table: Arc<PresenceTable>,
+    _tasks: [AbortOnDropHandle<()>; 2],
 }
 
 fn sign_bytes(sk: &SigningKey, payload: &[u8]) -> String {
@@ -187,7 +190,7 @@ pub async fn spawn_presence(cfg: PresenceConfig) -> anyhow::Result<PresenceHandl
     let (sender, mut receiver) = cfg.gossip.subscribe(topic, cfg.bootstrap).await?.split();
 
     let recv_table = table.clone();
-    tokio::spawn(async move {
+    let receive = tokio::spawn(async move {
         while let Some(ev) = receiver.next().await {
             match ev {
                 Ok(Event::Received(msg)) => {
@@ -222,8 +225,7 @@ pub async fn spawn_presence(cfg: PresenceConfig) -> anyhow::Result<PresenceHandl
     let mesh_ip = cfg.mesh_ip;
     let agent_version = cfg.agent_version;
     let network_id = cfg.network_id;
-    let _gossip = cfg.gossip;
-    tokio::spawn(async move {
+    let publish = tokio::spawn(async move {
         let mut ticker = tokio::time::interval(PRESENCE_PUBLISH_INTERVAL);
         loop {
             ticker.tick().await;
@@ -250,7 +252,10 @@ pub async fn spawn_presence(cfg: PresenceConfig) -> anyhow::Result<PresenceHandl
         }
     });
 
-    Ok(PresenceHandle { table })
+    Ok(PresenceHandle {
+        table,
+        _tasks: [receive, publish].map(AbortOnDropHandle::new),
+    })
 }
 
 #[cfg(test)]

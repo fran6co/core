@@ -101,7 +101,7 @@ jobs:
           - host: [ubuntu-latest]
             target: armv7-unknown-linux-musleabihf
             cross: true
-          - host: macos-latest
+          - host: macos-26-intel
             target: aarch64-apple-darwin
           - host: windows-latest
             target: x86_64-pc-windows-msvc

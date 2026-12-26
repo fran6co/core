@@ -15,7 +15,7 @@ use tunnet_core::direct::DiscoveryOptions;
 use tunnet_core::direct::build_auth_server_context;
 #[cfg(feature = "local-api")]
 use tunnet_core::local_api::LocalApiState;
-use tunnet_core::{CoreNode, CoreNodeConfig};
+use tunnet_core::{CoreNode, CoreNodeConfig, TaskGroup};
 use uuid::Uuid;
 
 use crate::accept::AcceptDeps;
@@ -43,7 +43,10 @@ use crate::ssh::bindings_from_runtime;
 /// Live mesh: actor tree, node, and the pieces a host needs to observe or drain.
 pub(crate) struct MeshSession {
     supervisor: kameo::actor::ActorRef<AgentSupervisor>,
-    ssh_handle: Option<tokio::task::JoinHandle<()>>,
+    #[cfg(feature = "ssh")]
+    pub(super) ssh: Option<crate::ssh::SshServer>,
+    /// They hold sockets that the next mesh needs, or never end by themselves.
+    tasks: TaskGroup,
     dns_controller: Option<Arc<DnsController>>,
     /// Released when the mesh drains. iroh mDNS is bound at construction.
     _multicast: crate::multicast_demand::MulticastLease,
@@ -63,9 +66,15 @@ impl MeshSession {
     }
 
     pub(crate) async fn drain(self) {
+        #[cfg(feature = "local-api")]
+        self.api_state.uploads.stop();
+        #[cfg(feature = "ssh")]
+        if let Some(ssh) = self.ssh {
+            ssh.stop().await;
+        }
         drain(
             self.supervisor,
-            self.ssh_handle,
+            self.tasks,
             self.dns_controller,
             self.router,
             &self.node,
@@ -74,6 +83,8 @@ impl MeshSession {
     }
 }
 
+/// Leaves nothing running if it fails, so that the mesh can start again on
+/// another state.
 pub(crate) async fn start_mesh(
     identity: tunnet_core::AgentIdentity,
     persisted: tunnet_core::PersistedState,
@@ -81,7 +92,26 @@ pub(crate) async fn start_mesh(
     args: &AgentConfig,
     handle: AgentHandle,
 ) -> anyhow::Result<MeshSession> {
-    let metrics = AgentMetrics::new().context("metrics")?;
+    let mut started = None;
+    let mesh = compose_mesh(identity, persisted, paths, args, handle, &mut started).await;
+    if mesh.is_err()
+        && let Some(node) = started
+    {
+        node.shutdown().await;
+    }
+    mesh
+}
+
+/// Puts the node in `started` as soon as it runs.
+async fn compose_mesh(
+    identity: tunnet_core::AgentIdentity,
+    persisted: tunnet_core::PersistedState,
+    paths: tunnet_core::StatePaths,
+    args: &AgentConfig,
+    handle: AgentHandle,
+    started: &mut Option<CoreNode>,
+) -> anyhow::Result<MeshSession> {
+    let metrics = AgentMetrics::shared().context("metrics")?;
     #[cfg(feature = "local-api")]
     let started_at = Instant::now();
 
@@ -180,6 +210,8 @@ pub(crate) async fn start_mesh(
             } || args.keep_alive,
             effective_config: Some(config_store.clone()),
             direct_relay,
+            send: args.send.clone(),
+            rights: args.rights,
         },
     )
     .await?;
@@ -192,6 +224,7 @@ pub(crate) async fn start_mesh(
     };
     #[cfg(not(feature = "managed"))]
     let node = bootstrapped;
+    *started = Some(node.clone());
 
     let config_store = node.effective_config.clone();
 
@@ -206,11 +239,6 @@ pub(crate) async fn start_mesh(
         let _ = config_store.apply_remote(&agent_cfg, remote);
     }
 
-    #[cfg(feature = "updater")]
-    if let Err(e) = crate::auto_update::on_agent_start(&node.paths) {
-        tracing::warn!(?e, "auto-update pending check failed");
-    }
-
     // Request configured self tags from control plane (best-effort, one-shot).
     if !is_direct && !agent_cfg.tags.self_tags.is_empty() {
         let wanted: Vec<String> = agent_cfg
@@ -221,7 +249,7 @@ pub(crate) async fn start_mesh(
             .filter(|t| !t.is_empty())
             .collect();
         if !wanted.is_empty() {
-            crate::managed::apply_self_tags(&node, &wanted).await;
+            crate::managed::apply_self_tags(&node, wanted);
         }
     }
 
@@ -472,6 +500,7 @@ pub(crate) async fn start_mesh(
             serves: node.serves.clone(),
             tunnels: node.tunnels.clone(),
             send: node.send.clone(),
+            uploads: tunnet_core::UploadArea::open(&node.paths, args.rights),
             data_plane: data_plane_control.clone(),
             bootstrap,
             events: events_tx.clone(),
@@ -490,6 +519,8 @@ pub(crate) async fn start_mesh(
         }
         api_state
     };
+
+    let tasks = TaskGroup::default();
 
     // Dataplane up via the owning actor (builds TUN, DNS, routes).
     // Kameo flattens `Result` replies into the `ask` error channel.
@@ -510,7 +541,7 @@ pub(crate) async fn start_mesh(
             }
         }
         let dataplane_bg = dataplane_ref.clone();
-        tokio::spawn(async move {
+        tasks.spawn(async move {
             let mut tick = tokio::time::interval(std::time::Duration::from_secs(2));
             loop {
                 tick.tick().await;
@@ -616,69 +647,64 @@ pub(crate) async fn start_mesh(
         .unwrap_or("tunnet")
         .to_string();
 
-    let ssh_handle = {
-        #[cfg(feature = "ssh")]
-        {
-            let recording_store =
-                match crate::recorder::RecordingStore::open(node.paths.recordings_dir()) {
-                    Ok(s) => Some(Arc::new(s)),
-                    Err(e) => {
-                        tracing::warn!(?e, "recording store unavailable");
-                        None
-                    }
-                };
-            let ssh_deps = crate::ssh::SshServeDeps {
-                routes: node.routes.clone(),
-                acl: node.acl.clone(),
-                sessions: ssh_registry.clone(),
-                #[cfg(feature = "local-api")]
-                cp_tx: node.serves.client_tx(),
-                #[cfg(not(feature = "local-api"))]
-                cp_tx: None,
-                pool: node.pool.clone(),
-                store: recording_store.clone(),
-                signed: crate::managed::control_client(&node),
-                hostname: hostname.clone(),
-                network_name: network_name.clone(),
-            };
-            let bindings =
-                bindings_from_runtime(&node, is_direct, network_id, &network_name, &agent_cfg);
-            let ssh_handle = if bindings.is_empty() {
-                tracing::info!("embedded SSH disabled (no enabled network bindings)");
-                None
-            } else {
-                match crate::ssh::spawn_ssh_listener(
-                    bindings,
-                    ssh_intercept.clone(),
-                    &node.paths,
-                    ssh_deps,
-                )
-                .await
-                {
-                    Ok(handle) => Some(handle),
-                    Err(e) => {
-                        tracing::error!(?e, "failed to start SSH listener");
-                        None
-                    }
+    #[cfg(feature = "ssh")]
+    let ssh = {
+        let recording_store =
+            match crate::recorder::RecordingStore::open(node.paths.recordings_dir()) {
+                Ok(s) => Some(Arc::new(s)),
+                Err(e) => {
+                    tracing::warn!(?e, "recording store unavailable");
+                    None
                 }
             };
-            if let Ok(pubkey) = crate::ssh::host_pubkey_openssh(&node.paths) {
-                crate::managed::publish_ssh_host_key(&node, &hostname, &pubkey);
-                for rt in node.direct.values() {
-                    if let Err(e) = rt.docs.set_ssh_host_key(&pubkey).await {
-                        tracing::warn!(?e, "failed to publish SSH host key to iroh-docs");
-                    } else {
-                        tracing::info!("published SSH host key to iroh-docs");
-                    }
+        let ssh_deps = crate::ssh::SshServeDeps {
+            routes: node.routes.clone(),
+            acl: node.acl.clone(),
+            direct_auth: node.direct_auth.clone(),
+            sessions: ssh_registry.clone(),
+            #[cfg(feature = "local-api")]
+            cp_tx: node.serves.client_tx(),
+            #[cfg(not(feature = "local-api"))]
+            cp_tx: None,
+            pool: node.pool.clone(),
+            store: recording_store.clone(),
+            signed: crate::managed::control_client(&node),
+            hostname: hostname.clone(),
+            idle_limit: crate::ssh::IDLE_LIMIT,
+            network_name: network_name.clone(),
+        };
+        let bindings = bindings_from_runtime(&node, is_direct, network_id, &network_name);
+        let ssh = if bindings.is_empty() {
+            tracing::info!("embedded SSH disabled (no enabled network bindings)");
+            None
+        } else {
+            match crate::ssh::start_ssh_server(
+                bindings,
+                ssh_intercept.clone(),
+                &node.paths,
+                ssh_deps,
+            )
+            .await
+            {
+                Ok(ssh) => Some(ssh),
+                Err(e) => {
+                    tracing::error!(?e, "failed to start SSH listener");
+                    None
                 }
             }
-            let _ = recording_store;
-            ssh_handle
+        };
+        if let Ok(pubkey) = crate::ssh::host_pubkey_openssh(&node.paths) {
+            crate::managed::publish_ssh_host_key(&node, &hostname, &pubkey);
+            for rt in node.direct.values() {
+                if let Err(e) = rt.docs.set_ssh_host_key(&pubkey).await {
+                    tracing::warn!(?e, "failed to publish SSH host key to iroh-docs");
+                } else {
+                    tracing::info!("published SSH host key to iroh-docs");
+                }
+            }
         }
-        #[cfg(not(feature = "ssh"))]
-        {
-            None
-        }
+        let _ = recording_store;
+        ssh
     };
 
     let router = crate::accept::spawn(AcceptDeps {
@@ -688,6 +714,7 @@ pub(crate) async fn start_mesh(
         metrics: metrics.clone(),
         tun: published.clone(),
         stream_handler,
+        members: node.transport_auth(),
         #[cfg(feature = "ssh")]
         cp_tx: {
             #[cfg(feature = "local-api")]
@@ -723,7 +750,7 @@ pub(crate) async fn start_mesh(
     });
 
     #[cfg(feature = "metrics-serve")]
-    crate::metrics::spawn_listeners(metrics.clone(), &args.metrics_bind, metrics_bind);
+    crate::metrics::spawn_listeners(metrics.clone(), &args.metrics_bind, metrics_bind, &tasks);
 
     if agent_cfg.effective_service_relay() && lan {
         if let Some(gossip) = node.shared_gossip() {
@@ -735,14 +762,17 @@ pub(crate) async fn start_mesh(
                 .filter_map(|p| p.endpoint_hex.parse().ok())
                 .collect();
             let topic = tunnet_common::mdns_relay_topic_hex(&network_id);
-            let _mdns_task = tunnet_core::mdns_relay::spawn(tunnet_core::mdns_relay::SpawnConfig {
-                gossip,
-                topic_hex: topic,
-                bootstrap: peers,
-                mesh_ip: node.self_ipv4,
-                endpoint_id: node.endpoint_id_hex(),
-                routes: node.routes.clone(),
-            });
+            tunnet_core::mdns_relay::spawn(
+                tunnet_core::mdns_relay::SpawnConfig {
+                    gossip,
+                    topic_hex: topic,
+                    bootstrap: peers,
+                    mesh_ip: node.self_ipv4,
+                    endpoint_id: node.endpoint_id_hex(),
+                    routes: node.routes.clone(),
+                },
+                &tasks,
+            );
         } else {
             tracing::warn!("mDNS service relay skipped (no shared Gossip)");
         }
@@ -759,7 +789,9 @@ pub(crate) async fn start_mesh(
 
     Ok(MeshSession {
         supervisor,
-        ssh_handle,
+        #[cfg(feature = "ssh")]
+        ssh,
+        tasks,
         dns_controller,
         _multicast: multicast,
         node,
@@ -815,7 +847,7 @@ fn spawn_view_pump(
 /// Graceful drain with bounded waits; abort only as a final fallback.
 async fn drain(
     supervisor: kameo::actor::ActorRef<AgentSupervisor>,
-    ssh_handle: Option<tokio::task::JoinHandle<()>>,
+    tasks: TaskGroup,
     dns_controller: Option<Arc<DnsController>>,
     router: iroh::protocol::Router,
     node: &CoreNode,
@@ -828,9 +860,7 @@ async fn drain(
         supervisor.wait_for_shutdown().await;
     })
     .await;
-    if let Some(handle) = ssh_handle {
-        handle.abort();
-    }
+    tasks.stop().await;
     if let Some(dns) = dns_controller {
         match tokio::task::spawn_blocking(move || dns.restore()).await {
             Ok(Ok(())) => {}

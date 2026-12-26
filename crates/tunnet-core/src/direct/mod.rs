@@ -21,6 +21,12 @@ pub mod connectivity;
 #[cfg(feature = "direct")]
 pub mod discovery;
 #[cfg(feature = "direct")]
+mod document_content;
+#[cfg(feature = "direct")]
+mod document_reader;
+#[cfg(feature = "direct")]
+mod effective_membership;
+#[cfg(feature = "direct")]
 pub mod invite;
 #[cfg(feature = "direct")]
 pub mod ip;
@@ -30,6 +36,8 @@ pub mod join;
 pub mod mdns;
 #[cfg(feature = "direct")]
 pub mod membership;
+#[cfg(feature = "direct")]
+mod missing_content;
 #[cfg(feature = "direct")]
 pub mod policy_docs;
 #[cfg(feature = "direct")]
@@ -51,11 +59,11 @@ pub use admin::queue_kick;
 pub use antispoof::{SpoofTracker, source_matches_peer};
 #[cfg(feature = "direct")]
 pub use auth::{
-    AUTH_ALPN, AuthCache, AuthServerContext, DirectAuthHook, SharedAuthServerContext,
-    build_auth_server_context, run_auth_client, run_auth_server,
+    AUTH_ALPN, AuthCache, AuthClientError, AuthServerContext, CLOSE_GRANT_REFUSED, DirectAuthHook,
+    SharedAuthServerContext, build_auth_server_context, run_auth_client, run_auth_server,
 };
 #[cfg(feature = "direct")]
-pub use authority::{DirectAuthority, JoinDecision, JoinSnapshot, PendingJoin};
+pub use authority::{DirectAuthority, JoinDecision, JoinSnapshot, OutdatedDecision, PendingJoin};
 #[cfg(any(feature = "direct", feature = "managed"))]
 pub use connectivity::{
     ConnectivityOptions, DiscoveryOptions, RelayFilteredLookup, RelayFilteredLookupBuilder,
@@ -66,6 +74,8 @@ pub use connectivity::{
 pub use contact::{contact_id_from_endpoint, contact_id_from_hex, is_contact_id, parse_contact_id};
 #[cfg(feature = "direct")]
 pub use discovery::{DiscoveryHandle, spawn_discovery, spawn_seed_auth, topic_from_name_secret};
+#[cfg(feature = "direct")]
+pub(crate) use document_content::open_document_content;
 pub use firewall::{
     EvalResult, FirewallConfig, FirewallEngine, FirewallRule, FirewallStats, PacketDirection,
     default_firewall,
@@ -75,9 +85,9 @@ pub use grants::{
     MEMBER_SCHEMA_VERSION, MemberRole, NetworkGrant, Revocation, SignedMemberMetadata,
     SignedMemberRecord, decrypt_content, encrypt_content, generate_coordinator_keypair,
     grant_expiry, sign_epoch, sign_genesis, sign_grant, sign_member_metadata, sign_member_record,
-    sign_revocation, signing_key_from_hex, validate_member_against_genesis,
-    validate_membership_set, verify_epoch, verify_genesis, verify_grant, verify_member_metadata,
-    verify_member_record, verify_revocation, verifying_key_from_hex,
+    sign_revocation, signing_key_from_hex, validate_member_against_genesis, verify_epoch,
+    verify_genesis, verify_grant, verify_member_metadata, verify_member_record, verify_revocation,
+    verifying_key_from_hex,
 };
 #[cfg(feature = "direct")]
 pub use invite::{
@@ -88,15 +98,17 @@ pub use invite::{
 pub use ip::network_id_from_topic;
 #[cfg(feature = "direct")]
 pub use join::{
-    JOIN_ALPN, JoinAdmission, JoinPublisher, JoinRequest, JoinResponse, JoinStatus,
-    decode_and_preflight, preflight_invite, run_join_client, run_join_client_notified,
-    run_join_server, run_join_server_dispatch, run_join_server_dispatch_with_pending,
-    verify_admission,
+    JOIN_ALPN, JoinAdmission, JoinPublisher, JoinRequest, JoinResponse, JoinStatus, JoinWait,
+    preflight_invite, run_join_client, run_join_client_notified, run_join_server,
+    run_join_server_dispatch, run_join_server_dispatch_with_pending, verify_admission,
 };
 #[cfg(feature = "direct")]
 pub use mdns::apply_mdns;
 #[cfg(feature = "direct")]
-pub use membership::{DocsBootstrap, DocsMembership, MembershipEntry, WeakDocsMembership};
+pub use membership::{
+    CATCH_UP_LIMIT, CatchUpLimits, DocsBootstrap, DocsMembership, MembershipEntry, Removal,
+    WeakDocsMembership,
+};
 #[cfg(feature = "direct")]
 pub use policy_docs::{
     POLICY_BUNDLE_KEY, PendingSuggestion, PolicyBundleDoc, SuggestedPolicy, effective_suggested,
@@ -110,8 +122,8 @@ pub use presence::{
 #[cfg(feature = "direct")]
 pub use relay_docs::{
     KnownRelayConfig, RELAY_CONFIG_KEY, RELAY_CONFIG_SCHEMA_VERSION, RelayConfigCell,
-    SignedRelayConfig, load_persisted_relay_config, persist_relay_config, select_relay_config,
-    sign_relay_config, verify_relay_config,
+    SignedRelayConfig, load_persisted_relay_config, persist_relay_config, sign_relay_config,
+    verify_relay_config,
 };
 pub use relay_policy::{
     DirectRelayInput, DirectRelayMode, DirectRelayResolution, EffectiveRelayPolicy,

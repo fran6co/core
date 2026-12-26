@@ -47,9 +47,13 @@ mod ssh;
 #[cfg(feature = "updater")]
 mod auto_update;
 #[cfg(feature = "updater")]
-mod cmds_update;
-#[cfg(feature = "updater")]
 mod core_update;
+#[cfg(all(test, feature = "updater"))]
+mod state_of_v0_10_5;
+#[cfg(feature = "updater")]
+mod unit_swap;
+#[cfg(feature = "updater")]
+mod update_host;
 
 #[cfg(feature = "local-api")]
 mod api_bootstrap;
@@ -70,6 +74,8 @@ mod policy_api;
 
 #[cfg(feature = "daemon-base")]
 pub mod daemon;
+#[cfg(all(feature = "daemon-base", unix))]
+mod key_of_v0_10_5;
 #[cfg(all(feature = "daemon-base", unix, not(vpn_host)))]
 mod sd_notify;
 #[cfg(feature = "daemon-base")]
@@ -108,9 +114,14 @@ use clap::Parser;
 /// `tunnetd` entry point. Parses argv, so only the binary should call it.
 #[cfg(feature = "daemon-base")]
 pub fn run_cli() {
+    #[cfg(windows)]
+    if let Err(error) = tunnet_common::windows_security::load_system_libraries_only() {
+        eprintln!("{error}");
+        exit_with(1);
+    }
     install_crypto_provider();
 
-    #[cfg(feature = "updater")]
+    #[cfg(all(feature = "updater", windows))]
     match crate::core_update::maybe_run_activation_worker() {
         Ok(true) => return,
         Ok(false) => {}
@@ -163,6 +174,6 @@ async fn async_main() -> anyhow::Result<()> {
     let _ = dotenvy::dotenv();
     let cli = daemon::DaemonCli::parse();
 
-    daemon::init_logging(&cli);
+    daemon::prepare(&cli)?;
     daemon::run(cli.state_dir.as_deref(), cli.run).await
 }
