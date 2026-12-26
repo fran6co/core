@@ -77,6 +77,9 @@ pub struct EnrollRequest {
     pub labels: Option<HashMap<String, String>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expires_in: Option<String>,
+    /// ACL tags this node asks for. The control plane decides which it gets.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tags: Vec<String>,
 }
 
 #[cfg(feature = "managed")]
