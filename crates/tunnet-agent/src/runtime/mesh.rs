@@ -540,6 +540,25 @@ async fn compose_mesh(
                 tracing::warn!(error = %e, "dataplane bring-up timed out; degraded");
             }
         }
+        if let Some(dns) = dns_controller.clone().filter(|dns| dns.follows_system()) {
+            tasks.spawn(async move {
+                let mut tick = tokio::time::interval(std::time::Duration::from_secs(2));
+                let mut failing = false;
+                loop {
+                    tick.tick().await;
+                    let dns = dns.clone();
+                    match tokio::task::spawn_blocking(move || dns.follow_system()).await {
+                        Ok(Ok(())) => failing = false,
+                        Ok(Err(error)) if !failing => {
+                            failing = true;
+                            tracing::warn!(%error, "following the system's DNS servers failed");
+                        }
+                        Ok(Err(_)) => {}
+                        Err(_) => return,
+                    }
+                }
+            });
+        }
         let dataplane_bg = dataplane_ref.clone();
         tasks.spawn(async move {
             let mut tick = tokio::time::interval(std::time::Duration::from_secs(2));

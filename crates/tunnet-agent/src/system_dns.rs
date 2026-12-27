@@ -11,7 +11,7 @@
 //! ```text
 //! DnsController::create()                    // manager + stale recovery
 //!        ↓
-//! capture underlay upstream (PeerDNS start, before overlay)
+//! forward_to(resolver)                      // who hears of the system's servers
 //!        ↓
 //! apply(ifname, resolver_ip, suffix)            // apply → hold Lease
 //!        ↓
@@ -25,6 +25,11 @@
 //! watcher. Resource-set changes report [`osdns::Error::UpdateRequiresRebind`].
 //! A vanished native incarnation reports [`osdns::Error::ResourceGone`]. Both
 //! are terminal for the current lease: restore it, then apply fresh.
+//!
+//! Where only all of DNS can be sent to PeerDNS, as with a plain
+//! `/etc/resolv.conf`, what others write there are the servers PeerDNS has to
+//! forward to. Enforce would put the overlay back without a word of them. The
+//! manager is `Cooperative` there, and [`DnsController::follow_system`] does it.
 //! [`osdns::Error::ResourceIdentity`] means incarnation equality is unproven
 //! (replacement or ambiguity). That is not a rebind signal; Tunnet fails closed.
 
@@ -36,6 +41,7 @@ use osdns::{
     BackendKind, Capabilities, ConflictPolicy, DnsConfig, DnsManager, DnsScope, InterfaceSelector,
     Lease, RecoveryOutcome, RestoreFailure,
 };
+use tunnet_core::dns::Resolver;
 
 /// Owner tag for every lease, journal record, and platform ownership marker.
 pub const OWNER: &str = "io.tunnet.agent";
@@ -51,10 +57,24 @@ pub const OWNER: &str = "io.tunnet.agent";
 pub struct DnsController {
     manager: DnsManager,
     state: parking_lot::Mutex<State>,
+    /// Held over everything that changes the lease. `update` restores.
+    changing: parking_lot::ReentrantMutex<()>,
 }
 
 struct State {
     lease: Option<Lease>,
+    /// What `follow_system` keeps in place.
+    overlay: Option<Overlay>,
+    /// What others wrote, as it was the last time.
+    seen: Option<DnsConfig>,
+    resolver: Option<Arc<Resolver>>,
+}
+
+#[derive(Clone)]
+struct Overlay {
+    ifname: String,
+    resolver_ip: Ipv4Addr,
+    suffix: String,
 }
 
 impl DnsController {
@@ -67,12 +87,17 @@ impl DnsController {
     /// Targets with no OS DNS backend (including Android) fail with
     /// [`osdns::Error::UnsupportedPlatform`].
     pub fn create() -> osdns::Result<Arc<Self>> {
-        Self::wrap(
+        let manager = |policy| {
             DnsManager::builder()
                 .owner(OWNER)
-                .conflict_policy(ConflictPolicy::Enforce)
-                .build()?,
-        )
+                .conflict_policy(policy)
+                .build()
+        };
+        let enforcing = manager(ConflictPolicy::Enforce)?;
+        if takes_all_dns(&enforcing.capabilities()?) {
+            return Self::wrap(manager(ConflictPolicy::Cooperative)?);
+        }
+        Self::wrap(enforcing)
     }
 
     /// Shared initialization for production managers and
@@ -98,8 +123,60 @@ impl DnsController {
         }
         Ok(Arc::new(Self {
             manager,
-            state: parking_lot::Mutex::new(State { lease: None }),
+            state: parking_lot::Mutex::new(State {
+                lease: None,
+                overlay: None,
+                seen: None,
+                resolver: None,
+            }),
+            changing: parking_lot::ReentrantMutex::new(()),
         }))
+    }
+
+    /// Who forwards the names that are not Tunnet's. Comes before `apply`.
+    pub fn forward_to(&self, resolver: Arc<Resolver>) {
+        self.state.lock().resolver = Some(resolver);
+    }
+
+    /// Whether `follow_system` has anything to do.
+    pub fn follows_system(&self) -> bool {
+        self.manager.conflict_policy() == ConflictPolicy::Cooperative
+            && self
+                .manager
+                .capabilities()
+                .is_ok_and(|caps| takes_all_dns(&caps))
+    }
+
+    /// Has PeerDNS forward to the servers that DHCP or anybody else set since,
+    /// and puts the overlay back over them. `restore` then returns to those.
+    ///
+    /// To be called every few seconds: it waits for two equal looks, as a DHCP
+    /// client writes one line at a time. Until then the system uses the new
+    /// servers directly. Blocking; call via `spawn_blocking`.
+    pub fn follow_system(&self) -> osdns::Result<()> {
+        let _changing = self.changing.lock();
+        let Some(overlay) = self.state.lock().overlay.clone() else {
+            return Ok(());
+        };
+        let current = self.manager.snapshot(&DnsScope::Global)?;
+        let lease = {
+            let mut state = self.state.lock();
+            let ours = current.nameservers() == [IpAddr::V4(overlay.resolver_ip)];
+            if ours && state.lease.is_some() {
+                state.seen = None;
+                return Ok(());
+            }
+            if state.seen.as_ref() != Some(&current) {
+                state.seen = Some(current);
+                return Ok(());
+            }
+            state.seen = None;
+            state.lease.take()
+        };
+        if let Some(lease) = lease {
+            lease.abandon()?;
+        }
+        self.apply_fresh(&overlay.ifname, overlay.resolver_ip, &overlay.suffix)
     }
 
     /// Whether a PeerDNS lease is currently held.
@@ -114,6 +191,7 @@ impl DnsController {
     /// that was not already ours, and [`DnsController::is_active`] stays
     /// `false` so callers never claim PeerDNS is active without the overlay.
     pub fn apply(&self, ifname: &str, resolver_ip: Ipv4Addr, suffix: &str) -> osdns::Result<()> {
+        let _changing = self.changing.lock();
         if self.state.lock().lease.is_some() {
             return self.update(ifname, resolver_ip, suffix);
         }
@@ -129,6 +207,7 @@ impl DnsController {
     ///
     /// Blocking; call via `spawn_blocking`.
     pub fn update(&self, ifname: &str, resolver_ip: Ipv4Addr, suffix: &str) -> osdns::Result<()> {
+        let _changing = self.changing.lock();
         if self.state.lock().lease.is_none() {
             return self.apply_fresh(ifname, resolver_ip, suffix);
         }
@@ -187,7 +266,13 @@ impl DnsController {
     ///
     /// Blocking; call via `spawn_blocking`.
     pub fn restore(&self) -> osdns::Result<()> {
-        let lease = self.state.lock().lease.take();
+        let _changing = self.changing.lock();
+        let lease = {
+            let mut state = self.state.lock();
+            state.overlay = None;
+            state.seen = None;
+            state.lease.take()
+        };
         let Some(lease) = lease else { return Ok(()) };
         match lease.restore() {
             Ok(()) => {
@@ -217,6 +302,16 @@ impl DnsController {
     fn apply_fresh(&self, ifname: &str, resolver_ip: Ipv4Addr, suffix: &str) -> osdns::Result<()> {
         let caps = self.manager.capabilities()?;
         let config = desired_config(&caps, tun_selector(&caps, ifname), resolver_ip, suffix)?;
+        if self.follows_system() {
+            let system = self.manager.snapshot(&DnsScope::Global)?;
+            let resolver = self.state.lock().resolver.clone();
+            if let Some(resolver) = resolver
+                && let Err(error) =
+                    resolver.use_system_nameservers(system.nameservers().iter().copied())
+            {
+                tracing::warn!(%error, "PeerDNS cannot use the system's DNS servers");
+            }
+        }
         match self.manager.apply(&config) {
             Ok(lease) => {
                 if lease.is_noop() {
@@ -238,7 +333,15 @@ impl DnsController {
                         "PeerDNS lease applied"
                     );
                 }
-                self.state.lock().lease = Some(lease);
+                {
+                    let mut state = self.state.lock();
+                    state.lease = Some(lease);
+                    state.overlay = Some(Overlay {
+                        ifname: ifname.to_owned(),
+                        resolver_ip,
+                        suffix: suffix.to_owned(),
+                    });
+                }
                 self.flush_cache_best_effort();
                 Ok(())
             }
@@ -261,6 +364,11 @@ impl DnsController {
             tracing::warn!(error = %e, "osdns DNS cache flush failed");
         }
     }
+}
+
+/// Whether the overlay replaces the system's DNS servers for everything.
+fn takes_all_dns(caps: &Capabilities) -> bool {
+    caps.global_dns && !caps.per_interface_dns
 }
 
 /// Tunnet's product identity for its TUN interface: "use this interface".
@@ -866,6 +974,51 @@ mod tests {
             );
             assert!(!dns.is_active());
             assert_eq!(probe.debug_enforce_refs(), 0);
+        }
+
+        #[test]
+        fn follows_what_others_write_where_it_takes_all_dns() {
+            let dir = tempfile::tempdir().unwrap();
+            let fake = FakeDns::with_capabilities(
+                Capabilities::new(BackendKind::Fake)
+                    .with_read(true)
+                    .with_global_dns(true)
+                    .with_watch(true),
+            );
+            let manager = manager_for_testing_with_policy(
+                "io.tunnet.agent",
+                dir.path(),
+                &fake,
+                Duration::from_secs(5),
+                ConflictPolicy::Cooperative,
+            )
+            .unwrap();
+            let now = || fake.current_state("fake:global").unwrap().unwrap();
+            let write = |state| fake.external_change("fake:global", state).unwrap();
+            let dns = DnsController::wrap(manager).unwrap();
+            assert!(dns.follows_system());
+            dns.follow_system().unwrap();
+
+            dns.apply("tunnet0", RESOLVER_IP, "tunnet").unwrap();
+            dns.follow_system().unwrap();
+            assert_eq!(now(), configured(RESOLVER_IP));
+
+            // Still being written: it only looks.
+            write(configured(Ipv4Addr::new(192, 0, 2, 1)));
+            dns.follow_system().unwrap();
+            write(foreign_state());
+            dns.follow_system().unwrap();
+            assert_eq!(now(), foreign_state());
+
+            dns.follow_system().unwrap();
+            assert_eq!(now(), configured(RESOLVER_IP));
+            assert!(dns.is_active());
+
+            dns.restore().unwrap();
+            assert_eq!(now(), foreign_state());
+            dns.follow_system().unwrap();
+            dns.follow_system().unwrap();
+            assert_eq!(now(), foreign_state(), "nothing comes back after restore");
         }
 
         #[test]

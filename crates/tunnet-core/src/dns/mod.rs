@@ -24,8 +24,8 @@ mod upstream;
 pub use in_tun::{InTun, targets_virtual_resolver};
 pub use nameserver::{UpstreamSource, parse_upstream};
 pub use upstream::{
-    HickoryLookup, build_resolver, capture_underlay_upstream_specs, filter_self_nameservers,
-    system_nameservers_excluding, tunnet_resolver_opts, with_underlay_upstream,
+    HickoryLookup, build_resolver, filter_self_nameservers, system_nameservers_excluding,
+    tunnet_resolver_opts,
 };
 
 use peerdns::{answer_owned, answer_ptr, base_response, owned_forward_name, parse_in_addr_arpa};
@@ -42,12 +42,20 @@ pub struct Resolver {
 
 impl Resolver {
     pub fn new(routes: RoutingTable, dns: &DnsConfig) -> anyhow::Result<Arc<Self>> {
-        let dns = with_underlay_upstream(dns);
         Ok(Arc::new(Self {
             routes,
             suffix: Arc::from(dns.suffix.as_str()),
-            lookup: Arc::new(HickoryLookup::from_dns_config(&dns)?),
+            lookup: Arc::new(HickoryLookup::from_dns_config(dns)?),
         }))
+    }
+
+    /// The system's DNS servers are now these. Only matters if external names
+    /// go to the system's.
+    pub fn use_system_nameservers(
+        &self,
+        servers: impl IntoIterator<Item = std::net::IpAddr>,
+    ) -> anyhow::Result<()> {
+        self.lookup.use_system_nameservers(servers)
     }
 
     pub async fn answer(&self, bytes: &[u8]) -> Vec<u8> {
@@ -276,8 +284,7 @@ mod tests {
     use super::nameserver::connection_summary;
     use super::peerdns::name_in_suffix;
     use super::upstream::{
-        ExtLookupFut, ExternalAnswer, ExternalLookup, filter_self_nameservers,
-        tunnet_resolver_opts, with_underlay_upstream,
+        ExtLookupFut, ExternalAnswer, ExternalLookup, filter_self_nameservers, tunnet_resolver_opts,
     };
 
     struct MockLookup {
@@ -535,28 +542,32 @@ mod tests {
         assert_ne!(bind.ip(), std::net::IpAddr::V4(Ipv4Addr::UNSPECIFIED));
     }
 
-    #[test]
-    fn underlay_snapshot_never_selects_peerdns_itself() {
-        let dns = DnsConfig {
-            upstream: vec!["system".into()],
+    #[tokio::test]
+    async fn forwards_to_the_system_servers_of_the_moment() {
+        let ip = |s: &str| s.parse::<std::net::IpAddr>().unwrap();
+        let config = |upstream: &str| DnsConfig {
+            upstream: vec![upstream.into()],
             ..DnsConfig::default()
         };
-        let pinned = with_underlay_upstream(&dns);
-        match parse_upstream(&pinned.upstream).unwrap() {
-            UpstreamSource::System => {}
-            UpstreamSource::Config(config) => {
-                assert!(!config.name_servers.is_empty());
-                assert!(
-                    config
-                        .name_servers
-                        .iter()
-                        .all(|ns| !tunnet_common::resolver_self_ips()
-                            .iter()
-                            .any(|ip| ns.ip == std::net::IpAddr::V4(*ip))),
-                    "Hickory must never use PeerDNS as its own upstream"
-                );
-            }
-        }
+        let lookup = HickoryLookup::from_dns_config(&config("system")).unwrap();
+        let tell = |servers: &[&str]| {
+            lookup
+                .use_system_nameservers(servers.iter().map(|s| ip(s)))
+                .unwrap();
+            lookup.upstream()
+        };
+        assert_eq!(
+            tell(&["127.0.0.1", "192.0.2.1", "2001:db8::1"]),
+            ["udp+tcp://192.0.2.1:53", "udp+tcp://[2001:db8::1]:53"]
+        );
+        assert_eq!(tell(&["192.0.2.2"]), ["udp+tcp://192.0.2.2:53"]);
+        // Only ourselves, or nothing: the last ones still are the best guess.
+        assert_eq!(tell(&["127.0.0.1"]), ["udp+tcp://192.0.2.2:53"]);
+        assert_eq!(tell(&[]), ["udp+tcp://192.0.2.2:53"]);
+
+        let phone = HickoryLookup::from_dns_config(&config("192.0.2.9")).unwrap();
+        phone.use_system_nameservers([ip("192.0.2.2")]).unwrap();
+        assert_eq!(phone.upstream(), ["192.0.2.9"]);
     }
 
     #[test]
