@@ -183,8 +183,6 @@ pub enum TomlPort {
 pub struct DirectDnsSection {
     #[serde(default = "default_tld")]
     pub tld: String,
-    #[serde(default = "default_upstream")]
-    pub upstream: Vec<String>,
     #[serde(default)]
     pub dnssec: bool,
 }
@@ -193,7 +191,6 @@ impl Default for DirectDnsSection {
     fn default() -> Self {
         Self {
             tld: default_tld(),
-            upstream: default_upstream(),
             dnssec: false,
         }
     }
@@ -335,9 +332,6 @@ fn default_health_window_secs() -> u64 {
 }
 fn default_tld() -> String {
     "tunnet".into()
-}
-fn default_upstream() -> Vec<String> {
-    tunnet_common::default_dns_upstream()
 }
 fn default_log_level() -> String {
     "info".into()
@@ -681,11 +675,7 @@ impl DirectDnsSection {
     pub fn to_dns_config(&self) -> DnsConfig {
         DnsConfig {
             suffix: self.tld.clone(),
-            upstream: if self.upstream.is_empty() {
-                default_upstream()
-            } else {
-                self.upstream.clone()
-            },
+            upstream: tunnet_common::default_dns_upstream(),
             dnssec: self.dnssec,
         }
     }
@@ -951,6 +941,23 @@ pub fn save_connect_allowlist(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn no_configuration_chooses_the_dns_servers() {
+        let cfg: TunnetConfig =
+            parse_toml("[direct.home.dns]\ntld = \"home\"\nupstream = [\"192.0.2.1\"]\n").unwrap();
+        let dns = cfg.dns_for_network("home");
+        assert_eq!(dns.suffix, "home");
+        assert_eq!(dns.upstream, ["system"]);
+
+        let policy: tunnet_common::RemoteAgentPolicy =
+            serde_json::from_str(r#"{"dns": {"suffix": "corp", "upstream": ["192.0.2.1"]}}"#)
+                .unwrap();
+        let effective =
+            tunnet_common::merge_agent_config(&policy, &Default::default(), Default::default());
+        assert_eq!(effective.dns_suffix.value, "corp");
+        assert_eq!(effective.dns_upstream.value, ["system"]);
+    }
 
     #[test]
     fn local_api_admin_users_default_empty_and_omitted() {
