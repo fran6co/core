@@ -839,7 +839,11 @@ mod tests {
             fake.external_change("fake:interface:1", foreign_state())
                 .unwrap();
             let outcome = probe.debug_reconcile("fake:interface:1").unwrap();
-            assert_eq!(outcome, DebugReconcile::Rebased);
+            // A background pass that was under way may have rebased it already.
+            assert!(
+                matches!(outcome, DebugReconcile::Rebased | DebugReconcile::StillOurs),
+                "got {outcome:?}"
+            );
 
             // The Tunnet overlay is reapplied on top of the new external base.
             let current = fake
