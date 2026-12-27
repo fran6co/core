@@ -219,11 +219,15 @@ pub async fn request_connect(state: &LocalApiState, contact_id: &str) -> anyhow:
     match resp.get("status").and_then(|v| v.as_str()) {
         Some("accepted") => {
             let peer_hex = format!("{peer}");
-            let verified = state
+            let route = state
                 .node
                 .routes
-                .lookup_endpoint_in(direct.network_id, &peer_hex)
-                .context("the contact accepted, but there is no route to it")?;
+                .lookup_endpoint_in(direct.network_id, &peer_hex);
+            let Some(verified) = route else {
+                // Removed before it accepted, and its route already with it.
+                require_member(state, direct, &peer)?;
+                anyhow::bail!("the contact accepted, but there is no route to it");
+            };
             let peer_ip = verified.ip;
             let peer_host = resp
                 .get("hostname")
