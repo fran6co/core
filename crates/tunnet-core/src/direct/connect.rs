@@ -642,6 +642,38 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_contact_removed_with_its_route_before_it_accepts_is_not_a_member() {
+        let api = ApiFixture::new().await;
+        let contact = Contact::reachable_from(&api).await;
+        let id = contact.endpoint.id();
+        api.admit(id, api.address(1)).await;
+
+        let request = ask_to_connect(&api, PeerIdentity::OtherUser, &contact);
+        let remove = async {
+            api.docs().kick_peer(&id.to_string()).await.unwrap();
+            let node = &api.state.node;
+            let network = node.persisted.require_direct_network(None).unwrap();
+            node.routes.apply_peer_delta(
+                network.network_id,
+                &[],
+                &[id.to_string()],
+                node.routes.version() + 1,
+                &node.endpoint_id_hex(),
+                &network.network_name,
+            );
+        };
+        let accept = async {
+            let conn = contact.next_dial().await.await.unwrap();
+            receive_and_answer_after(&conn, "accepted", remove).await
+        };
+        let (response, received) = tokio::join!(request, accept);
+
+        received.unwrap();
+        assert!(!has_a_route(&api, id));
+        expect_not_a_member(response).await;
+    }
+
+    #[tokio::test]
     async fn this_node_still_resolves_its_own_name_after_a_connect() {
         let api = ApiFixture::new().await;
         let contact = Contact::reachable_from(&api).await;
