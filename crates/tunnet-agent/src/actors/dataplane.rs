@@ -304,7 +304,8 @@ impl DataPlaneActor {
         let resolver = tunnet_core::dns::Resolver::new(self.node.routes.clone(), &self.cfg.dns_cfg)
             .map_err(|error| DataPlaneError::Dns(format!("{error:#}")))?;
         self.in_tun_dns = Some(tunnet_core::dns::InTun::new(resolver.clone()));
-        if self.cfg.dns.is_some() {
+        if let Some(dns) = &self.cfg.dns {
+            dns.forward_to(resolver.clone());
             match tunnet_core::dns::listen_udp(tunnet_core::dns::bind_addr(), resolver).await {
                 Ok(task) => self.dns_task = Some(task),
                 Err(error) => {

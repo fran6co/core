@@ -4,8 +4,10 @@ use std::future::Future;
 use std::pin::Pin;
 use std::time::Duration;
 
-use std::net::{IpAddr, Ipv4Addr};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::sync::Arc;
 
+use arc_swap::ArcSwapOption;
 use hickory_proto::op::ResponseCode;
 use hickory_proto::rr::{Name, Record, RecordType};
 use hickory_resolver::config::{
@@ -32,21 +34,97 @@ pub trait ExternalLookup: Send + Sync {
 }
 
 pub struct HickoryLookup {
+    /// None while the system has no DNS servers.
+    forwarder: ArcSwapOption<Forwarder>,
+    dns: DnsConfig,
+}
+
+struct Forwarder {
+    upstream: Vec<String>,
     resolver: TokioResolver,
 }
 
-impl HickoryLookup {
-    pub fn from_dns_config(dns: &DnsConfig) -> anyhow::Result<Self> {
+impl Forwarder {
+    fn new(dns: &DnsConfig) -> anyhow::Result<Self> {
         Ok(Self {
+            upstream: dns.upstream.clone(),
             resolver: build_resolver(dns)?,
         })
     }
 }
 
+impl HickoryLookup {
+    pub fn from_dns_config(dns: &DnsConfig) -> anyhow::Result<Self> {
+        if wants_system(dns) {
+            let lookup = Self {
+                forwarder: ArcSwapOption::empty(),
+                dns: dns.clone(),
+            };
+            lookup.use_system_nameservers(system_nameservers_excluding(std::iter::empty()))?;
+            return Ok(lookup);
+        }
+        Ok(Self {
+            forwarder: ArcSwapOption::from_pointee(Forwarder::new(dns)?),
+            dns: dns.clone(),
+        })
+    }
+
+    /// Forward to these from now on, if the configuration says `"system"`.
+    ///
+    /// PeerDNS itself is left out. With nothing else in the list the previous
+    /// servers stay: a DHCP client empties it before it writes the new ones.
+    pub fn use_system_nameservers(
+        &self,
+        servers: impl IntoIterator<Item = IpAddr>,
+    ) -> anyhow::Result<()> {
+        if !wants_system(&self.dns) {
+            return Ok(());
+        }
+        let upstream: Vec<String> =
+            filter_self_nameservers(servers, tunnet_common::resolver_self_ips())
+                .into_iter()
+                .map(|ip| format!("udp+tcp://{}", SocketAddr::new(ip, 53)))
+                .collect();
+        let same = self
+            .forwarder
+            .load()
+            .as_ref()
+            .is_some_and(|forwarder| forwarder.upstream == upstream);
+        if upstream.is_empty() || same {
+            return Ok(());
+        }
+        tracing::info!(?upstream, "PeerDNS forwards to the system's DNS servers");
+        let forwarder = Forwarder::new(&DnsConfig {
+            upstream,
+            ..self.dns.clone()
+        })?;
+        self.forwarder.store(Some(Arc::new(forwarder)));
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+impl HickoryLookup {
+    pub(super) fn upstream(&self) -> Vec<String> {
+        self.forwarder
+            .load()
+            .as_ref()
+            .map(|forwarder| forwarder.upstream.clone())
+            .unwrap_or_default()
+    }
+}
+
+fn wants_system(dns: &DnsConfig) -> bool {
+    matches!(parse_upstream(&dns.upstream), Ok(UpstreamSource::System))
+}
+
 impl ExternalLookup for HickoryLookup {
     fn lookup(&self, name: Name, qtype: RecordType) -> ExtLookupFut<'_> {
         Box::pin(async move {
-            match self.resolver.lookup(name, qtype).await {
+            let Some(forwarder) = self.forwarder.load_full() else {
+                return ExternalAnswer::ServFail;
+            };
+            match forwarder.resolver.lookup(name, qtype).await {
                 Ok(lookup) => {
                     let msg = lookup.message();
                     let mut records = Vec::new();
@@ -72,12 +150,8 @@ fn ensure_rustls() {
 /// Read the OS resolver list, dropping any entry that points at PeerDNS
 /// itself (loopback listener or in-TUN virtual address).
 ///
-/// This is the second line of defense against DNS loops. The primary
-/// invariant is ordering: the agent captures the underlay upstream
-/// *before* installing the osdns overlay that points the OS at PeerDNS
-/// (see `capture_underlay_upstream_specs`). Even if a resolver is (re)built
-/// after the overlay is live, filtering guarantees Hickory never selects
-/// PeerDNS as its own upstream merely because system DNS changed.
+/// Whatever the system configuration says when a resolver is built, Hickory
+/// never selects PeerDNS as its own upstream.
 pub fn system_nameservers_excluding(excluded: impl IntoIterator<Item = Ipv4Addr>) -> Vec<IpAddr> {
     let Ok((conf, _)) = hickory_resolver::system_conf::read_system_conf() else {
         return Vec::new();
@@ -101,46 +175,6 @@ pub fn filter_self_nameservers(
         out.push(ip);
     }
     out
-}
-
-/// Snapshot the current (pre-overlay) system upstreams as explicit
-/// `udp+tcp://ip:53` specs, excluding PeerDNS itself.
-///
-/// Returns an empty vec when the system exposes no usable upstream; callers
-/// should then fail safely instead of falling back to a recursive `"system"`
-/// read performed after the overlay is installed.
-pub fn capture_underlay_upstream_specs(
-    excluded: impl IntoIterator<Item = Ipv4Addr>,
-) -> Vec<String> {
-    system_nameservers_excluding(excluded)
-        .into_iter()
-        .map(|ip| format!("udp+tcp://{ip}:53"))
-        .collect()
-}
-
-/// Rewrite a `"system"` upstream into the explicit underlay snapshot taken
-/// before the osdns overlay is applied.
-///
-/// Must be called *before* installing the overlay; after the overlay the OS
-/// state points at PeerDNS and a fresh `"system"` read would loop. When no
-/// underlay servers are visible the config is returned unchanged and
-/// [`build_resolver`] will refuse to build a looping resolver.
-pub fn with_underlay_upstream(dns: &DnsConfig) -> DnsConfig {
-    let wants_system = dns
-        .upstream
-        .iter()
-        .any(|s| s.trim().eq_ignore_ascii_case("system"));
-    if !wants_system {
-        return dns.clone();
-    }
-    let captured = capture_underlay_upstream_specs(tunnet_common::resolver_self_ips());
-    if captured.is_empty() {
-        return dns.clone();
-    }
-    DnsConfig {
-        upstream: captured,
-        ..dns.clone()
-    }
 }
 
 pub fn build_resolver(dns: &DnsConfig) -> anyhow::Result<TokioResolver> {
