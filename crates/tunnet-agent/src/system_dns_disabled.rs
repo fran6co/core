@@ -12,6 +12,16 @@ impl DnsController {
         Ok(())
     }
 
+    pub fn forward_to(&self, _: std::sync::Arc<tunnet_core::dns::Resolver>) {}
+
+    pub fn follows_system(&self) -> bool {
+        false
+    }
+
+    pub fn follow_system(&self) -> anyhow::Result<()> {
+        Ok(())
+    }
+
     pub fn is_active(&self) -> bool {
         false
     }
