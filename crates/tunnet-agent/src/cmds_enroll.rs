@@ -194,7 +194,14 @@ pub async fn run_enroll(args: EnrollArgs, state_dir: Option<&str>) -> anyhow::Re
             resp.network_name,
             args.wait_secs,
         );
-        resp = wait_for_approval(&client, &identity, resp, args.wait_secs).await?;
+        resp = wait_for_approval(
+            client,
+            &args.control_url,
+            &identity,
+            resp.network_id,
+            args.wait_secs,
+        )
+        .await?;
     }
 
     let membership = resp
@@ -272,10 +279,13 @@ fn parse_network_arg(
     Ok((None, Some(raw.to_string())))
 }
 
+/// Waits through failures that may pass: an admin can take days, and the
+/// connection of a node is not up for all of them.
 async fn wait_for_approval(
-    client: &tunnet_core::UnauthedClient,
+    mut client: tunnet_core::UnauthedClient,
+    control_url: &str,
     identity: &AgentIdentity,
-    pending: tunnet_common::EnrollResponse,
+    network_id: uuid::Uuid,
     wait_secs: u64,
 ) -> anyhow::Result<tunnet_common::EnrollResponse> {
     let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(wait_secs);
@@ -288,10 +298,21 @@ async fn wait_for_approval(
         let status = client
             .enroll_status(tunnet_common::EnrollStatusRequest {
                 endpoint_id: identity.endpoint_id_hex(),
-                network_id: pending.network_id,
+                network_id,
             })
-            .await
-            .context("poll enroll status")?;
+            .await;
+        let status = match status {
+            Ok(status) => status,
+            Err(error) if may_pass(&error) => {
+                tracing::warn!(error = %format!("{error:#}"), "cannot ask for the enroll status; trying again");
+                // It keeps the address it found at first.
+                if let Ok(fresh) = tunnet_core::UnauthedClient::new(control_url.to_owned()) {
+                    client = fresh;
+                }
+                continue;
+            }
+            Err(error) => return Err(error.context("poll enroll status")),
+        };
 
         match status {
             tunnet_common::EnrollStatusResponse::Pending { .. } => continue,
@@ -316,6 +337,19 @@ async fn wait_for_approval(
             }
         }
     }
+}
+
+/// Whether a request may work later as it is: no answer came, or one that blames
+/// the server.
+fn may_pass(error: &anyhow::Error) -> bool {
+    error
+        .chain()
+        .find_map(|cause| cause.downcast_ref::<reqwest::Error>())
+        .is_some_and(|error| {
+            error.status().is_none_or(|status| {
+                status.is_server_error() || status == reqwest::StatusCode::TOO_MANY_REQUESTS
+            })
+        })
 }
 
 pub async fn run_upgrade(args: UpgradeArgs, state_dir: Option<&str>) -> anyhow::Result<()> {
@@ -503,5 +537,60 @@ mod tests {
         assert!(state.is_direct());
         save_upgrade(&paths, &identity, managed(), POLICY).unwrap();
         assert!(load_agent(&paths, POLICY).unwrap().1.is_managed());
+    }
+
+    /// Answers one request with each of `answers`, in order. `None` hangs up.
+    async fn control_plane(answers: Vec<Option<(u16, &'static str)>>) -> String {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        // SAFETY: every test that sets this gives it the same value.
+        unsafe { std::env::set_var("TUNNET_ALLOW_PRIVATE_CONTROL_ENDPOINTS", "1") };
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            for answer in answers {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let _ = stream.read(&mut [0; 4096]).await;
+                if let Some((status, body)) = answer {
+                    let length = body.len();
+                    let answer = format!(
+                        "HTTP/1.1 {status} -\r\ncontent-length: {length}\r\nconnection: close\r\n\r\n{body}"
+                    );
+                    stream.write_all(answer.as_bytes()).await.unwrap();
+                }
+            }
+        });
+        url
+    }
+
+    async fn wait_at(url: &str) -> String {
+        let client = tunnet_core::UnauthedClient::new(url.into()).unwrap();
+        let identity = AgentIdentity::generate();
+        let error = wait_for_approval(client, url, &identity, uuid::Uuid::nil(), 60)
+            .await
+            .expect_err("nobody approved it");
+        format!("{error:#}")
+    }
+
+    #[tokio::test]
+    async fn waiting_for_approval_goes_on_after_a_failure_that_may_pass() {
+        let rejected = Some((200, r#"{"status":"rejected"}"#));
+        let url = control_plane(vec![None, Some((502, "bad gateway")), rejected]).await;
+
+        let error = wait_at(&url).await;
+
+        assert!(
+            error.contains("rejected by an organization admin"),
+            "{error}"
+        );
+    }
+
+    #[tokio::test]
+    async fn waiting_for_approval_ends_when_the_control_plane_refuses() {
+        let url = control_plane(vec![Some((403, "device membership is suspended"))]).await;
+
+        let error = wait_at(&url).await;
+
+        assert!(error.contains("device membership is suspended"), "{error}");
     }
 }

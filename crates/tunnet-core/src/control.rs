@@ -237,11 +237,15 @@ impl UnauthedClient {
             .send()
             .await
             .with_context(|| format!("POST {url}"))?;
-        let status = resp.status();
-        let body = resp.text().await?;
-        if !status.is_success() {
-            anyhow::bail!("enroll status failed: {status}: {body}");
+        let failure = resp.error_for_status_ref().err();
+        let body = resp.text().await;
+        if let Some(failure) = failure {
+            let body = body.unwrap_or_default();
+            return Err(
+                anyhow::Error::new(failure).context(format!("enroll status failed: {body}"))
+            );
         }
+        let body = body?;
         Ok(serde_json::from_str(&body)?)
     }
 }
