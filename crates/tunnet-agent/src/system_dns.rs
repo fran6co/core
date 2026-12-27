@@ -380,11 +380,14 @@ fn recover_stale(manager: &DnsManager) -> osdns::Result<()> {
                         )
                     }
                     RecoveryOutcome::ExternalConflict { resource, lease_id } => {
-                        tracing::error!(
+                        // Somebody set DNS since we died, as a DHCP client does at
+                        // boot. Theirs stays. Our record would fail every apply.
+                        tracing::warn!(
                             ?resource,
                             %lease_id,
-                            "stale DNS transaction conflicts with external state; left untouched"
-                        )
+                            "OS DNS changed externally since the last run; forgetting ours"
+                        );
+                        manager.abandon_journal(&resource)?;
                     }
                     RecoveryOutcome::Busy { resource } => {
                         tracing::warn!(?resource, "stale DNS resource busy; left untouched")
@@ -978,6 +981,34 @@ mod tests {
                 "expected external conflict, got {outcomes:?}"
             );
             // Ownership is never guessed: the foreign state is left alone.
+            assert_eq!(
+                fake.current_state("fake:global").unwrap(),
+                Some(foreign_state())
+            );
+        }
+
+        #[test]
+        fn starts_where_dns_was_set_after_a_crash() {
+            use osdns::testing::{CrashOutcome, FaultInjector, TxPoint, catch_crash};
+
+            let (manager, fake, _dir) = enforce_manager(full_caps());
+            let injector = FaultInjector::new();
+            injector.crash_at(TxPoint::AfterApplied);
+            manager.install_fault_injector(injector.clone());
+            let outcome = catch_crash(|| manager.apply(&global_config()));
+            assert!(matches!(outcome, CrashOutcome::Crashed));
+            injector.clear();
+            fake.external_change("fake:global", foreign_state())
+                .unwrap();
+            assert!(manager.apply(&global_config()).is_err());
+
+            recover_stale(&manager).unwrap();
+            assert_eq!(
+                fake.current_state("fake:global").unwrap(),
+                Some(foreign_state())
+            );
+            let lease = manager.apply(&global_config()).unwrap();
+            lease.restore().unwrap();
             assert_eq!(
                 fake.current_state("fake:global").unwrap(),
                 Some(foreign_state())
