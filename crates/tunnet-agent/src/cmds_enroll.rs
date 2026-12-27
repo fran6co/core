@@ -57,6 +57,15 @@ pub struct UpgradeArgs {
     pub token: Option<String>,
 }
 
+/// The identity to enroll with, saved before the control plane hears of it. An
+/// attempt that ends while it waits for approval would otherwise leave behind a
+/// device that nobody can be, and the next one would ask as another.
+fn enrolling_identity(paths: &StatePaths, policy: SealPolicy) -> anyhow::Result<AgentIdentity> {
+    let (secrets, _) = tunnet_core::secret_store::load_or_create_secrets(paths, policy)
+        .context("save the identity of this node")?;
+    Ok(secrets.identity())
+}
+
 /// Saves the first network of a node, whose control plane may have taken long
 /// to let it in.
 fn save_enrollment(
@@ -141,8 +150,9 @@ pub async fn run_enroll(args: EnrollArgs, state_dir: Option<&str>) -> anyhow::Re
         .or_else(crate::runtime::default_hostname)
         .unwrap_or_else(|| "tunnet-node".into());
 
-    let identity = AgentIdentity::generate();
-    tracing::info!(endpoint_id = %identity.endpoint_id_hex(), "generated new agent identity");
+    let policy = SealPolicy::from_env_and_flag(args.no_encrypt_state);
+    let identity = enrolling_identity(&paths, policy)?;
+    tracing::info!(endpoint_id = %identity.endpoint_id_hex(), "enrolling");
 
     let client = tunnet_core::UnauthedClient::new(args.control_url.clone())?;
     let metadata =
@@ -221,7 +231,6 @@ pub async fn run_enroll(args: EnrollArgs, state_dir: Option<&str>) -> anyhow::Re
         dashboard_url,
         local_ui: tunnet_common::local_api::LocalUiPolicy::default(),
     });
-    let policy = SealPolicy::from_env_and_flag(args.no_encrypt_state);
     let tier = save_enrollment(&paths, &identity, persisted, policy)?;
     tunnet_core::state::save_snapshot_cache(&paths, &resp.snapshot)?;
 
@@ -464,6 +473,20 @@ mod tests {
         let (identity, state, _) = load_agent(&paths, POLICY).unwrap();
         assert_eq!(identity.endpoint_id_hex(), before.endpoint_id_hex());
         assert!(state.direct_networks()[0].coordinator_signing_key.is_some());
+    }
+
+    #[test]
+    fn an_enrollment_that_is_tried_again_asks_as_the_same_node() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = paths(dir.path().to_str());
+
+        let first = enrolling_identity(&paths, POLICY).unwrap();
+        let second = enrolling_identity(&paths, POLICY).unwrap();
+
+        assert_eq!(first.endpoint_id_hex(), second.endpoint_id_hex());
+        save_enrollment(&paths, &second, managed(), POLICY).unwrap();
+        let (enrolled, _, _) = load_agent(&paths, POLICY).unwrap();
+        assert_eq!(enrolled.endpoint_id_hex(), first.endpoint_id_hex());
     }
 
     #[tokio::test]
