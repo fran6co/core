@@ -106,7 +106,11 @@ fn init_logging(cli: &DaemonCli) -> Option<tracing_appender::non_blocking::Worke
         return init_service_logging(filter);
     }
 
-    let sub = tracing_subscriber::fmt().with_env_filter(filter);
+    // Reporting a failed write panics when stderr is gone too. A stop that takes
+    // the reader of our log with it would then leave the OS DNS pointing at us.
+    let sub = tracing_subscriber::fmt()
+        .with_env_filter(filter)
+        .log_internal_errors(false);
     if cli.json_logs {
         let _ = sub.json().try_init();
     } else {
