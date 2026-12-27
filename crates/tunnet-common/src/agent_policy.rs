@@ -102,8 +102,6 @@ impl Default for RemoteAutoUpdatePolicy {
 pub struct RemoteDnsPolicy {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub suffix: Option<String>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub upstream: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dnssec: Option<bool>,
 }
@@ -222,6 +220,7 @@ pub struct EffectiveAgentConfig {
     pub exit_nodes_allow_advertise: ResolvedSetting<bool>,
     pub exit_nodes_allow_use: ResolvedSetting<bool>,
     pub dns_suffix: ResolvedSetting<String>,
+    /// Not a setting: the control plane expects it in the report.
     pub dns_upstream: ResolvedSetting<Vec<String>>,
     pub dnssec: ResolvedSetting<bool>,
     /// Always local source.
@@ -270,11 +269,6 @@ pub fn inherit_remote_policy(
         dns: match (&network.dns, &org.dns) {
             (Some(n), Some(o)) => Some(RemoteDnsPolicy {
                 suffix: n.suffix.clone().or_else(|| o.suffix.clone()),
-                upstream: if n.upstream.is_empty() {
-                    o.upstream.clone()
-                } else {
-                    n.upstream.clone()
-                },
                 dnssec: n.dnssec.or(o.dnssec),
             }),
             (Some(n), None) => Some(n.clone()),
@@ -311,8 +305,6 @@ pub fn merge_agent_config(
     local_dual: &LocalDualOverrides,
     local_only: LocalOnlySettings,
 ) -> EffectiveAgentConfig {
-    let default_upstream = crate::default_dns_upstream();
-
     let auto_enabled_remote = remote.auto_update.as_ref().map(|a| a.enabled);
     let auto_interval_remote = remote.auto_update.as_ref().map(|a| a.check_interval_hours);
 
@@ -326,13 +318,6 @@ pub fn merge_agent_config(
     });
 
     let dns_suffix_remote = remote.dns.as_ref().and_then(|d| d.suffix.clone());
-    let dns_upstream_remote = remote.dns.as_ref().and_then(|d| {
-        if d.upstream.is_empty() {
-            None
-        } else {
-            Some(d.upstream.clone())
-        }
-    });
     let dnssec_remote = remote.dns.as_ref().and_then(|d| d.dnssec);
 
     let relay_policy_remote = remote.relay.as_ref().map(|r| r.policy);
@@ -366,7 +351,7 @@ pub fn merge_agent_config(
         exit_nodes_allow_advertise: resolve_remote_only(exit_advertise_remote, false),
         exit_nodes_allow_use: resolve_remote_only(exit_use_remote, true),
         dns_suffix: resolve_remote_only(dns_suffix_remote, DEFAULT_DNS_SUFFIX.into()),
-        dns_upstream: resolve_remote_only(dns_upstream_remote, default_upstream),
+        dns_upstream: resolve_remote_only(None, crate::default_dns_upstream()),
         dnssec: resolve_remote_only(dnssec_remote, false),
         local: local_only,
     }
