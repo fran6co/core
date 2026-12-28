@@ -125,7 +125,7 @@ iroh-blobs = "0.103"
 iroh-docs = "0.101"
 tun-rs = { version = "2", features = ["async_tokio"] }
 etherparse = "0.21"
-route_manager = { version = "0.2.13", features = ["async"] }
+route_manager = { version = "0.2.19", features = ["async"] }
 russh = { version = "0.65", default-features = false, features = ["ring"] }
 russh-sftp = "3.0"
 async-trait = "0.1"
