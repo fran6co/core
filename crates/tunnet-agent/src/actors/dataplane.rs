@@ -7,6 +7,7 @@ use std::net::Ipv4Addr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
+use anyhow::Context as _;
 use arc_swap::ArcSwapOption;
 use kameo::actor::{Actor, ActorRef, WeakActorRef};
 use kameo::error::{ActorStopReason, Infallible};
@@ -27,6 +28,9 @@ use crate::runtime::DataPlaneMode;
 use crate::system_dns::DnsController;
 #[cfg(not(vpn_host))]
 use crate::system_routes::desired_from_membership;
+
+/// How often PeerDNS is tried again after it failed to start.
+const DNS_RETRY_INTERVAL: std::time::Duration = std::time::Duration::from_secs(30);
 
 /// Immutable generation published by `DataPlaneActor`.
 ///
@@ -128,6 +132,10 @@ pub struct DataPlaneActor {
     generation_cancel: Option<tokio_util::sync::CancellationToken>,
     dns_task: Option<tokio::task::JoinHandle<()>>,
     in_tun_dns: Option<std::sync::Arc<tunnet_core::dns::InTun>>,
+    resolver: Option<Arc<tunnet_core::dns::Resolver>>,
+    dns_bind: std::net::SocketAddr,
+    /// Set while PeerDNS should run but failed to start.
+    dns_retry_at: Option<std::time::Instant>,
     tun_if_index: Option<u32>,
     tun_name: Option<String>,
 }
@@ -138,25 +146,7 @@ impl Actor for DataPlaneActor {
 
     async fn on_start(args: Self::Args, actor_ref: ActorRef<Self>) -> Result<Self, Self::Error> {
         let auto_up = args.auto_up;
-        let this = Self {
-            up: args.initially_up,
-            generation: args.initial_generation,
-            cfg: args.config,
-            node: args.node,
-            metrics: args.metrics,
-            peer_dns_active: args.peer_dns_active,
-            events: args.events,
-            route_actor: args.route_actor,
-            published: args.published,
-            status: args.status,
-            ingress: args.ingress,
-            outbound: None,
-            generation_cancel: None,
-            dns_task: None,
-            in_tun_dns: None,
-            tun_if_index: None,
-            tun_name: None,
-        };
+        let this = Self::new(args);
         if auto_up && this.cfg.mode == DataPlaneMode::Enabled {
             // Reconstruct service after (re)start from durable state.
             // try_send avoids a bounded self-tell deadlock during on_start.
@@ -179,6 +169,31 @@ impl Actor for DataPlaneActor {
 }
 
 impl DataPlaneActor {
+    fn new(args: DataPlaneActorArgs) -> Self {
+        Self {
+            up: args.initially_up,
+            generation: args.initial_generation,
+            cfg: args.config,
+            node: args.node,
+            metrics: args.metrics,
+            peer_dns_active: args.peer_dns_active,
+            events: args.events,
+            route_actor: args.route_actor,
+            published: args.published,
+            status: args.status,
+            ingress: args.ingress,
+            outbound: None,
+            generation_cancel: None,
+            dns_task: None,
+            in_tun_dns: None,
+            resolver: None,
+            dns_bind: tunnet_core::dns::bind_addr(),
+            dns_retry_at: None,
+            tun_if_index: None,
+            tun_name: None,
+        }
+    }
+
     async fn direct_conflicts(&self) -> Vec<tunnet_core::direct::NetworkConflict> {
         #[cfg(vpn_host)]
         {
@@ -263,6 +278,8 @@ impl DataPlaneActor {
             dns_task.abort();
         }
         self.in_tun_dns = None;
+        self.resolver = None;
+        self.dns_retry_at = None;
         // Close tunnel connections so old ingress readers exit.
         self.node.tunnel_pool.close_all().await;
         #[cfg(not(vpn_host))]
@@ -287,11 +304,65 @@ impl DataPlaneActor {
         self.status.set_up(false);
     }
 
+    /// Runs PeerDNS and points the OS at it. Peers stay reachable by IP without
+    /// it, so a failure doesn't take the data plane down.
+    async fn start_host_dns(&mut self) {
+        self.dns_retry_at = None;
+        let Some(dns) = self.cfg.dns.clone() else {
+            self.peer_dns_active.store(true, Ordering::SeqCst);
+            return;
+        };
+        if let Err(error) = self.try_start_host_dns(dns.clone()).await {
+            tracing::warn!(
+                error = format!("{error:#}"),
+                retry_secs = DNS_RETRY_INTERVAL.as_secs(),
+                "PeerDNS unavailable; peers are reachable by IP only"
+            );
+            self.dns_retry_at = Some(std::time::Instant::now() + DNS_RETRY_INTERVAL);
+            // An earlier bring-up may still hold the OS setting.
+            let held = dns.clone();
+            let _ = tokio::task::spawn_blocking(move || held.restore()).await;
+            // While the OS still points at the listener, it has to answer.
+            if !dns.is_active()
+                && let Some(task) = self.dns_task.take()
+            {
+                task.abort();
+            }
+        }
+        self.peer_dns_active
+            .store(dns.is_active() && self.dns_task.is_some(), Ordering::SeqCst);
+    }
+
+    async fn try_start_host_dns(&mut self, dns: Arc<DnsController>) -> anyhow::Result<()> {
+        // The listener has to run before the OS is pointed at it.
+        if self.dns_task.is_none() {
+            let resolver = self.resolver.clone().context("no resolver")?;
+            self.dns_task = Some(tunnet_core::dns::listen_udp(self.dns_bind, resolver).await?);
+        }
+        let ifname = self.ifname().to_owned();
+        let resolver_ip = tunnet_common::LocalResolverEndpoint::default().ip;
+        let suffix = self.cfg.dns_cfg.suffix.clone();
+        tokio::task::spawn_blocking(move || dns.apply(&ifname, resolver_ip, &suffix))
+            .await
+            .context("configuration task")?
+            .context("OS configuration")
+    }
+
+    async fn retry_host_dns(&mut self) {
+        if self
+            .dns_retry_at
+            .is_some_and(|at| at <= std::time::Instant::now())
+        {
+            self.start_host_dns().await;
+        }
+    }
+
     async fn do_bring_up(
         &mut self,
         self_ref: kameo::actor::WeakActorRef<Self>,
     ) -> Result<(), DataPlaneError> {
         if self.up {
+            self.retry_host_dns().await;
             return Ok(());
         }
         let conflicts = self.direct_conflicts().await;
@@ -304,15 +375,7 @@ impl DataPlaneActor {
         let resolver = tunnet_core::dns::Resolver::new(self.node.routes.clone(), &self.cfg.dns_cfg)
             .map_err(|error| DataPlaneError::Dns(format!("{error:#}")))?;
         self.in_tun_dns = Some(tunnet_core::dns::InTun::new(resolver.clone()));
-        if self.cfg.dns.is_some() {
-            match tunnet_core::dns::listen_udp(tunnet_core::dns::bind_addr(), resolver).await {
-                Ok(task) => self.dns_task = Some(task),
-                Err(error) => {
-                    self.teardown().await;
-                    return Err(DataPlaneError::Dns(format!("{error:#}")));
-                }
-            }
-        }
+        self.resolver = Some(resolver);
         let result = self.do_bring_up_mutating(self_ref).await;
         if result.is_err() {
             self.teardown().await;
@@ -357,30 +420,7 @@ impl DataPlaneActor {
         })));
         self.generation_cancel = Some(cancel);
 
-        // OS DNS work stays off the actor executor thread. Probe the
-        // host-local endpoint before switching OS DNS toward it.
-        let dns_active = match self.cfg.dns.clone() {
-            Some(dns) => {
-                let ifname = self.ifname().to_owned();
-                let endpoint = tunnet_common::LocalResolverEndpoint::default();
-                let resolver_ip = endpoint.ip;
-                let suffix = self.cfg.dns_cfg.suffix.clone();
-                let worker = dns.clone();
-                match tokio::task::spawn_blocking(move || {
-                    worker.apply(&ifname, resolver_ip, &suffix)
-                })
-                .await
-                {
-                    Ok(Ok(())) => dns.is_active(),
-                    Ok(Err(e)) => {
-                        return Err(DataPlaneError::Dns(format!("OS configuration: {e}")));
-                    }
-                    Err(e) => return Err(DataPlaneError::Dns(format!("configuration task: {e}"))),
-                }
-            }
-            None => true,
-        };
-        self.peer_dns_active.store(dns_active, Ordering::SeqCst);
+        self.start_host_dns().await;
 
         // Reconcile routes via RouteActor (one-way ask, bounded timeout).
         // Direct uses exact /32 peer routes; Managed uses subnet snapshots.
@@ -621,6 +661,7 @@ impl Message<ReconcileDirectState> for DataPlaneActor {
             )));
         }
         if self.up {
+            self.retry_host_dns().await;
             #[cfg(not(vpn_host))]
             {
                 self.reconcile_routes().await
@@ -761,6 +802,83 @@ mod tests {
             // Tests drive BringUp explicitly; no background reconstruction.
             auto_up: false,
         }
+    }
+
+    #[cfg(feature = "host-dns")]
+    async fn actor_with_dns(
+        dns: Arc<DnsController>,
+        ifname: &str,
+    ) -> (DataPlaneActor, tempfile::TempDir) {
+        let (node, tmp) = test_node().await;
+        let mut args = test_args(node);
+        args.config.dns = Some(dns);
+        args.config.ifname = ifname.into();
+        let mut actor = DataPlaneActor::new(args);
+        actor.dns_bind = "127.0.0.1:0".parse().unwrap();
+        actor.resolver = Some(
+            tunnet_core::dns::Resolver::new(actor.node.routes.clone(), &actor.cfg.dns_cfg).unwrap(),
+        );
+        (actor, tmp)
+    }
+
+    #[cfg(feature = "host-dns")]
+    fn fake_dns() -> (
+        Arc<DnsController>,
+        osdns::testing::FakeDns,
+        tempfile::TempDir,
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        let fake = osdns::testing::FakeDns::new();
+        let manager = osdns::testing::manager_for_testing(
+            crate::system_dns::OWNER,
+            dir.path(),
+            &fake,
+            std::time::Duration::from_secs(5),
+        )
+        .unwrap();
+        (DnsController::wrap(manager).unwrap(), fake, dir)
+    }
+
+    #[cfg(feature = "host-dns")]
+    #[tokio::test]
+    async fn failed_os_dns_is_retried_and_leaves_no_listener() {
+        let (dns, fake, _dir) = fake_dns();
+        // The fake backend knows `eth0`.
+        let (mut actor, _tmp) = actor_with_dns(dns.clone(), "eth0").await;
+        fake.inject_backend_failure(osdns::testing::FakeOp::Apply, 1, "not managed");
+
+        actor.start_host_dns().await;
+        assert!(!dns.is_active());
+        assert!(actor.dns_task.is_none());
+        assert!(!actor.peer_dns_active.load(Ordering::SeqCst));
+
+        actor.retry_host_dns().await;
+        assert!(!dns.is_active(), "retried before the interval passed");
+
+        actor.dns_retry_at = Some(std::time::Instant::now());
+        actor.retry_host_dns().await;
+        assert!(dns.is_active());
+        assert!(actor.dns_task.is_some());
+        assert!(actor.peer_dns_active.load(Ordering::SeqCst));
+        assert!(actor.dns_retry_at.is_none());
+
+        actor.teardown().await;
+        assert!(!dns.is_active());
+    }
+
+    #[cfg(feature = "host-dns")]
+    #[tokio::test]
+    async fn os_dns_is_left_alone_when_the_listener_cannot_start() {
+        let (dns, _fake, _dir) = fake_dns();
+        dns.apply("eth0", Ipv4Addr::LOCALHOST, "tunnet").unwrap();
+        let (mut actor, _tmp) = actor_with_dns(dns.clone(), "eth0").await;
+        // Not a loopback address, so it is refused.
+        actor.dns_bind = "192.0.2.1:53".parse().unwrap();
+
+        actor.start_host_dns().await;
+        assert!(!dns.is_active());
+        assert!(!actor.peer_dns_active.load(Ordering::SeqCst));
+        assert!(actor.dns_retry_at.is_some());
     }
 
     /// Membership routes while the plane is down must not touch routes or
