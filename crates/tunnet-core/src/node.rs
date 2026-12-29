@@ -418,7 +418,9 @@ impl CoreNode {
         )
         .context("resolve managed relay policy from control-plane snapshot")?;
         tracing::info!(relay = connectivity.relay.kind(), "managed relay policy");
+        let clock = crate::clock::ServiceClock::for_server(&managed.control_url);
         let builder = endpoint_builder(&connectivity)
+            .ca_tls_config(clock.ca_tls_config(iroh::tls::CaTlsConfig::default()))
             .secret_key(secret)
             .alpns(alpns)
             .hooks(crate::transport_auth::TransportHook::managed(&routes));

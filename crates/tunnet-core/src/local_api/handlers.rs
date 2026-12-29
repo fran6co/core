@@ -319,10 +319,20 @@ fn expiry_fields(state: &LocalApiState) -> (Option<String>, Option<u64>) {
         && let Some(at) = snap.expires_at
         && let Ok(expiry) = at.parse::<jiff::Timestamp>()
     {
-        let remaining = expiry.duration_since(jiff::Timestamp::now()).as_secs();
+        let remaining = expiry.duration_since(control_now(state)).as_secs();
         return (Some(at), Some(remaining.max(0) as u64));
     }
     (None, None)
+}
+
+/// The time that expiry set by the control plane is measured against.
+fn control_now(state: &LocalApiState) -> jiff::Timestamp {
+    #[cfg(feature = "managed")]
+    if let Ok(managed) = state.node.persisted.require_managed() {
+        return crate::clock::ServiceClock::for_server(&managed.control_url).now();
+    }
+    let _ = state;
+    jiff::Timestamp::now()
 }
 
 pub(super) fn firewall_stats_for_network(

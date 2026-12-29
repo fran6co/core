@@ -7,14 +7,19 @@ use ed25519_dalek::SigningKey;
 use futures_util::{SinkExt, StreamExt};
 use jiff::Timestamp;
 use parking_lot::Mutex;
-use tokio_tungstenite::tungstenite::Message;
+use reqwest::StatusCode;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+use tokio_tungstenite::tungstenite::{Error, Message};
+use tokio_tungstenite::{Connector, connect_async_tls_with_config};
 use tunnet_common::{
     HDR_ENDPOINT_ID, HDR_SIGNATURE, HDR_TIMESTAMP,
     local_api::LocalEvent,
     signing,
     ws::{ClientMsg, ServerMsg},
 };
+
+use crate::clock::{RunningTime, crypto_provider, may_be_certificate_date_error, response_date};
+use crate::control::{ServiceAccess, ServiceHttp};
 
 const MIN_BACKOFF: Duration = Duration::from_secs(1);
 const MAX_BACKOFF: Duration = Duration::from_secs(60);
@@ -26,7 +31,9 @@ const REFUSED_RETRY: Duration = Duration::from_secs(1);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 /// How often to probe wall clock / send a WS ping while connected.
 const KEEP_ALIVE_SECS: u64 = 5;
-/// Wall-clock gap while connected that forces a reconnect (VM suspend/resume).
+/// Wall-clock gap or step back while connected that forces a reconnect (VM
+/// suspend/resume, clock set). Only a new connection shows whether the clock is
+/// still right, which the relay needs too.
 const CONNECTED_RESUME_GAP: Duration = Duration::from_secs(15);
 
 /// Live WebSocket link to the control plane (Managed mode).
@@ -206,7 +213,9 @@ impl ControlTransport {
         cancel: tokio_util::sync::CancellationToken,
     ) {
         ensure_rustls_crypto_provider();
+        let access = ServiceAccess::for_server(&self.control_url);
         run(
+            access,
             self.control_url,
             self.endpoint_id,
             self.signing_key,
@@ -273,7 +282,9 @@ async fn handle_server_frame(
     }
 }
 
-async fn run(
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn run(
+    access: ServiceAccess,
     control_url: String,
     endpoint_id: String,
     signing_key: SigningKey,
@@ -298,17 +309,17 @@ async fn run(
                 link.mark_disconnected(Some("control transport shutdown".into()));
                 return;
             }
-            res = connect_once(&control_url, &endpoint_id, &signing_key) => res,
+            res = connect(&access, &control_url, &endpoint_id, &signing_key) => res,
         };
         match connect_res {
             Ok(mut ws) => {
                 backoff = MIN_BACKOFF;
+                let mut last_wall = access.clock.system_now();
                 link.mark_connected();
                 tracing::info!(outbound_closed, "ws connected to control plane");
                 let mut keep_alive = tokio::time::interval(Duration::from_secs(KEEP_ALIVE_SECS));
                 keep_alive.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
                 keep_alive.tick().await;
-                let mut last_wall = Timestamp::now();
 
                 let disconnect_reason = loop {
                     tokio::select! {
@@ -345,12 +356,10 @@ async fn run(
                             }
                         }
                         _ = keep_alive.tick() => {
-                            let now = Timestamp::now();
-                            if std::time::Duration::try_from(now.duration_since(last_wall))
-                                .is_ok_and(|duration| duration > CONNECTED_RESUME_GAP)
-                            {
+                            let now = access.clock.system_now();
+                            if now.duration_since(last_wall).unsigned_abs() > CONNECTED_RESUME_GAP {
                                 tracing::warn!(
-                                    "ws: wall clock jumped while connected (likely suspend/resume), reconnecting"
+                                    "ws: wall clock jumped while connected (likely suspend/resume or clock set), reconnecting"
                                 );
                                 break Some("suspend/resume clock jump".to_string());
                             }
@@ -419,13 +428,63 @@ async fn run(
     }
 }
 
-async fn connect_once(
+type ControlSocket =
+    tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
+
+/// Connect. If the server refuses because our clock is wrong, correct the clock
+/// and try once more.
+pub(crate) async fn connect(
+    access: &ServiceAccess,
     control_url: &str,
     endpoint_id: &str,
     signing_key: &SigningKey,
-) -> anyhow::Result<
-    tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>,
-> {
+) -> anyhow::Result<ControlSocket> {
+    let used = access.clock.read();
+    match connect_once(access, used, control_url, endpoint_id, signing_key).await {
+        Err(err) if correct_clock(access, used, control_url, &err).await => {
+            let time = access.clock.read();
+            connect_once(access, time, control_url, endpoint_id, signing_key).await
+        }
+        res => res,
+    }
+}
+
+/// Whether `err` came from `used` being wrong, and the clock is now corrected.
+async fn correct_clock(
+    access: &ServiceAccess,
+    used: RunningTime,
+    control_url: &str,
+    err: &anyhow::Error,
+) -> bool {
+    if !control_url.starts_with("https://") {
+        return false;
+    }
+    if let Some(Error::Http(resp)) = err.downcast_ref() {
+        return resp.status() == StatusCode::UNAUTHORIZED
+            && response_date(resp.headers()).is_some_and(|date| access.clock.correct(date, used));
+    }
+    if !may_be_certificate_date_error(err) {
+        return false;
+    }
+    let (url, access) = (control_url.to_owned(), access.clone());
+    // Resolves the host name, which blocks.
+    match tokio::task::spawn_blocking(move || ServiceHttp::with_access(&url, access)).await {
+        Ok(Ok(http)) => http.correct_after_error(err, used).await,
+        Ok(Err(err)) => {
+            tracing::warn!(?err, "could not ask the control server for the time");
+            false
+        }
+        Err(_) => false,
+    }
+}
+
+async fn connect_once(
+    access: &ServiceAccess,
+    time: RunningTime,
+    control_url: &str,
+    endpoint_id: &str,
+    signing_key: &SigningKey,
+) -> anyhow::Result<ControlSocket> {
     let ws_url = if let Some(rest) = control_url.strip_prefix("https://") {
         format!("wss://{rest}/v1/ws")
     } else if let Some(rest) = control_url.strip_prefix("http://") {
@@ -434,7 +493,7 @@ async fn connect_once(
         anyhow::bail!("control url must start with http:// or https://");
     };
 
-    let ts = Timestamp::now().as_second();
+    let ts = time.time.as_second();
     let sig = signing::sign(signing_key, "GET", "/v1/ws", ts, &[]);
 
     let mut req = ws_url.into_client_request().context("build ws request")?;
@@ -444,9 +503,16 @@ async fn connect_once(
         .insert(HDR_TIMESTAMP, ts.to_string().parse()?);
     req.headers_mut().insert(HDR_SIGNATURE, sig.parse()?);
 
-    let (ws, _resp) = tokio::time::timeout(CONNECT_TIMEOUT, tokio_tungstenite::connect_async(req))
-        .await
-        .context("websocket connect timed out")??;
+    let tls = access
+        .clock
+        .ca_tls_config(access.websocket_trust.clone())
+        .client_config(crypto_provider())?;
+    let (ws, _resp) = tokio::time::timeout(
+        CONNECT_TIMEOUT,
+        connect_async_tls_with_config(req, None, false, Some(Connector::Rustls(Arc::new(tls)))),
+    )
+    .await
+    .context("websocket connect timed out")??;
     Ok(ws)
 }
 

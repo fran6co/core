@@ -3,6 +3,8 @@ pub mod acl;
 pub mod agent_config;
 #[cfg(any(feature = "send", feature = "direct"))]
 mod blob_store;
+#[cfg(feature = "managed")]
+mod clock;
 pub mod cloud_relay_meter;
 #[cfg(feature = "managed")]
 pub mod control;
